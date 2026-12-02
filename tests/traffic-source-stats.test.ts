@@ -268,7 +268,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(dayRow!.cost_source).toBe("daily_stats");
   });
 
-  it("uses imported spend for the whole range once any day was imported", async () => {
+  it("keeps click cost on days that were not imported", async () => {
     const { source, program } = await adcashCampaign();
 
     await upsertCampaignMapping(env.DB, {
@@ -331,8 +331,8 @@ describe("traffic source daily stats and campaign mappings", () => {
     const yesterdayRow = trends.find((d) => d.date === yesterday)!;
     expect(yesterdayRow.click_cost_cents).toBe(100);
     expect(yesterdayRow.imported_spend_cents).toBeNull();
-    // The range has an import, so this day does not add its click cost into chart cost or ROI.
-    expect(yesterdayRow.cost_cents).toBe(0);
+    // No import for this day, so its click cost still counts. A later imported day must not zero it.
+    expect(yesterdayRow.cost_cents).toBe(100);
     expect(yesterdayRow.cost_source).toBe("clicks");
     expect(yesterdayRow.impressions).toBeNull();
 
@@ -341,6 +341,19 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(todayRow.imported_spend_cents).toBe(500);
     expect(todayRow.cost_source).toBe("daily_stats");
     expect(todayRow.impressions).toBe(5000);
+
+    const { campaigns } = await api<{
+      campaigns: Array<{
+        id: string;
+        metrics: { cost_cents: number; revenue_cents: number; profit_cents: number };
+        imported_spend_cents: number | null;
+      }>;
+    }>("GET", `/api/reports/campaigns?from=${from}&to=${to}`);
+    const campaign = campaigns.find((item) => item.id === program.id)!;
+    // Yesterday 100 click cents stay. Today's 50 click cents are replaced by 500 imported.
+    expect(campaign.metrics.cost_cents).toBe(150);
+    expect(campaign.imported_spend_cents).toBe(500);
+    expect(campaign.metrics.profit_cents).toBe(campaign.metrics.revenue_cents - 600);
   });
 
   it("handles campaigns without mappings gracefully", async () => {

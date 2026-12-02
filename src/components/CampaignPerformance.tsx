@@ -451,7 +451,7 @@ export function CampaignPerformance({
     const clickCost = list.reduce((sum, point) => sum + (point.click_cost_cents ?? point.cost_cents), 0);
     const hasImport = list.some((point) => point.imported_spend_cents != null);
     const spend = hasImport ? list.reduce((sum, point) => sum + (point.imported_spend_cents ?? 0), 0) : null;
-    // Same rule as the campaign row: any imported day makes the range use API spend only.
+    // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
     const profit = revenue - accounting;
     return {
@@ -481,7 +481,7 @@ export function CampaignPerformance({
       )}
       {totals.spend != null && (
         <p className="perf-note" role="status">
-          Profit and ROI use Spend (API) for this range. The cost line is that spend (a day with no import is 0). Cost is still the per-click sum.
+          Profit and ROI use Spend (API) on days that have an import, and click cost on the other days. Cost is still the per-click sum.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}

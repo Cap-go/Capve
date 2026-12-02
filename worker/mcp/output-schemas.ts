@@ -60,12 +60,12 @@ const metricFields = {
   leads: describe(integer, "Distinct converted clicks plus conversions without a click; multiple events on one click count once."),
   revenue_cents: describe(cents, "Approved revenue in cents in the accompanying report currency."),
   cost_cents: describe(cents, "Click-based traffic cost in cents (sum of per-click costs, including fractional cents). On campaign reports this is not replaced by imported API spend."),
-  profit_cents: describe(cents, "Revenue minus the accounting cost, in cents. On campaign reports the accounting cost is imported_spend_cents when that value is not null, otherwise cost_cents."),
+  profit_cents: describe(cents, "Revenue minus the accounting cost, in cents. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
   lp_ctr: describe(number, "Landing-page clicks divided by non-bot clicks, as a percentage."),
   cr: describe(number, "Conversions divided by non-bot clicks, as a percentage capped at 100."),
   epc_cents: describe(cents, "Revenue per non-bot click in cents."),
-  cpc_cents: describe(cents, "Accounting cost per non-bot click, in cents. On campaign reports this uses imported API spend when imported_spend_cents is not null."),
-  roi: { ...nullableNumber, description: "Return on investment percent from the accounting cost; null when that cost is zero. On campaign reports the accounting cost is imported API spend when imported_spend_cents is not null." },
+  cpc_cents: describe(cents, "Accounting cost per non-bot click, in cents. On campaign reports this uses imported spend on days that have a daily-stats row and click cost on the other days."),
+  roi: { ...nullableNumber, description: "Return on investment percent from the accounting cost; null when that cost is zero. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days." },
 };
 const eventFields = {
   events: dictionary(integer, "Approved conversion counts keyed by event name."),
@@ -73,7 +73,7 @@ const eventFields = {
     count: describe(integer, "Approved conversions for this event."),
     revenue_cents: describe(cents, "Approved event revenue in cents in the report currency."),
     cr: describe(number, "Event conversions divided by non-bot clicks, as a percentage capped at 100."),
-    cpa_cents: describe(nullableNumber, "Accounting cost per event conversion in cents; null when that cost or the event count is zero. On campaign reports this uses imported API spend when imported_spend_cents is not null."),
+    cpa_cents: describe(nullableNumber, "Accounting cost per event conversion in cents; null when that cost or the event count is zero. On campaign reports this uses imported spend on days that have a daily-stats row and click cost on the other days."),
   }), "Metrics keyed by conversion event name."),
   revenue_by_currency: dictionary(cents, "Revenue by currency code; never sum different currencies."),
 };
@@ -401,7 +401,7 @@ const contracts: Record<string, Schema> = {
   }), "Recent attempts for the selected outgoing postback, newest first.") }),
   report_campaigns: object({ campaigns: array(object({
     ...programFields, metrics: object(metricFields), currency: text, ...eventFields,
-    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of metrics.cost_cents when it is not null."),
+    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
     impressions: describe(nullableNumber, "Imported impressions for the report range. Null when no daily stats were imported."),
     cost_source: describe(text, "daily_stats when imported_spend_cents is not null; clicks when the row is click cost only."),
   })) }),
@@ -410,7 +410,7 @@ const contracts: Record<string, Schema> = {
     date: describe(text, "Report day in the account timezone, formatted YYYY-MM-DD."),
     clicks: metricFields.clicks, lp_clicks: metricFields.lp_clicks, leads: metricFields.leads,
     revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."),
-    cost_cents: describe(cents, "Chart cost in cents. When any day in the range has imported spend, this is that day's imported spend, or 0 when the day has no row, so the series sums to the campaign accounting cost. Otherwise it is the click cost."),
+    cost_cents: describe(cents, "Chart cost in cents for this day. Imported spend when the day has a daily-stats row, otherwise the click cost. One imported day does not zero the others, so the series sums to the campaign accounting cost."),
     click_cost_cents: describe(cents, "Per-click cost summed for this day. Not replaced by imported spend."),
     imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, or null when the day has no daily-stats row."),
     impressions: describe(nullableNumber, "Imported impressions for this day, or null when the day has no daily-stats row."),

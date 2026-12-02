@@ -21,8 +21,9 @@ export type CampaignReportRow = Program & {
   revenue_by_currency: Record<string, number>;
   /**
    * Sum of `traffic_source_daily_stats.spend_cents` for the range.
-   * Null when no imported row exists. Profit, ROI, CPC and event CPA use this
-   * instead of `metrics.cost_cents` when it is not null.
+   * Null when no imported row exists. Profit, ROI, CPC and event CPA replace
+   * click cost only on days that have a row (a reported zero still replaces
+   * that day). Other days keep their click cost.
    */
   imported_spend_cents: number | null;
   /** Sum of imported impressions for the range. Null when no imported row exists. */
@@ -41,10 +42,10 @@ export type TrendPoint = {
   leads: number;
   revenue_cents: number;
   /**
-   * Cost drawn on the performance chart. When the range has any imported spend,
-   * this is that day's imported spend (0 if the day has no row) so the line
-   * sums to the same accounting cost as campaign profit and ROI. Otherwise it
-   * is the click cost.
+   * Cost drawn on the performance chart and used for that day's share of
+   * profit and ROI. Imported spend when this day has a daily-stats row
+   * (including zero); otherwise the click cost. Days are not zeroed because
+   * some other day in the range was imported.
    */
   cost_cents: number;
   events: EventCounts;
@@ -731,6 +732,87 @@ export async function getGroupedReport(
   return rows.sort((a, b) => b.metrics.clicks - a.metrics.clicks || b.metrics.leads - a.metrics.leads);
 }
 
+/** D1 rejects a statement with more than 100 bound parameters. */
+const D1_BIND_CHUNK = 80;
+
+type DailyStats = { impressions: number; spend: number; days: Map<string, number> };
+
+/** Imported spend by campaign and UTC day. Days with a row count even when spend is 0. */
+async function loadDailyStats(
+  db: D1Database,
+  programIds: string[],
+  filters: ReportFilters,
+): Promise<Map<string, DailyStats>> {
+  const byProgram = new Map<string, DailyStats>();
+  for (let offset = 0; offset < programIds.length; offset += D1_BIND_CHUNK) {
+    const ids = programIds.slice(offset, offset + D1_BIND_CHUNK);
+    const binds: Array<string | number> = [...ids];
+    const dateSql: string[] = [];
+    // All-time reports omit from/to. A bounded range uses the UTC dates of those instants.
+    if (filters.from != null) {
+      dateSql.push("date >= ?");
+      binds.push(new Date(filters.from).toISOString().slice(0, 10));
+    }
+    if (filters.to != null) {
+      dateSql.push("date <= ?");
+      binds.push(new Date(filters.to).toISOString().slice(0, 10));
+    }
+    const { results } = await db
+      .prepare(
+        `SELECT program_id, date, SUM(impressions) AS impressions, SUM(spend_cents) AS cost_cents
+         FROM traffic_source_daily_stats
+         WHERE program_id IN (${ids.map(() => "?").join(",")})${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
+         GROUP BY program_id, date`,
+      )
+      .bind(...binds)
+      .all<{ program_id: string; date: string; impressions: number | null; cost_cents: number | null }>();
+    for (const row of results ?? []) {
+      const stats = byProgram.get(row.program_id) ?? { impressions: 0, spend: 0, days: new Map() };
+      const spend = row.cost_cents ?? 0;
+      stats.impressions += row.impressions ?? 0;
+      stats.spend += spend;
+      stats.days.set(row.date, (stats.days.get(row.date) ?? 0) + spend);
+      byProgram.set(row.program_id, stats);
+    }
+  }
+  return byProgram;
+}
+
+/**
+ * Non-bot click cost (CPC/CPM plus the click's CPA snapshot) on days that have
+ * an imported row. The date bucket matches the report chart (account timezone).
+ * Click-less CPA is not on a click, so it stays in the campaign click total.
+ */
+async function clickCostOnImportedDays(
+  db: D1Database,
+  stats: Map<string, DailyStats>,
+  filters: ReportFilters & { tz_offset_minutes?: number },
+): Promise<Map<string, number>> {
+  const ids = [...stats.keys()];
+  const replaced = new Map<string, number>();
+  const tz = tzModifier(filters.tz_offset_minutes);
+  const time = timeClause(filters, "c.created_at");
+  for (let offset = 0; offset < ids.length; offset += D1_BIND_CHUNK) {
+    const chunk = ids.slice(offset, offset + D1_BIND_CHUNK);
+    const { results } = await db
+      .prepare(
+        `SELECT c.program_id AS program_id,
+          strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
+          COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
+         FROM clicks c
+         WHERE c.program_id IN (${chunk.map(() => "?").join(",")})${time.sql}
+         GROUP BY c.program_id, day`,
+      )
+      .bind(...chunk, ...time.binds)
+      .all<{ program_id: string; day: string | null; cost: number }>();
+    for (const row of results ?? []) {
+      if (!row.day || !stats.get(row.program_id)?.days.has(row.day)) continue;
+      replaced.set(row.program_id, (replaced.get(row.program_id) ?? 0) + row.cost);
+    }
+  }
+  return replaced;
+}
+
 function timeClause(filters: ReportFilters, column: string) {
   const clauses: string[] = [];
   const binds: number[] = [];
@@ -748,7 +830,7 @@ function timeClause(filters: ReportFilters, column: string) {
 export async function listCampaignReports(
   db: D1Database,
   userId: string,
-  filters: ReportFilters,
+  filters: ReportFilters & { tz_offset_minutes?: number },
 ): Promise<CampaignReportRow[]> {
   const where = programWhere(userId, filters);
   const [{ results }, grouped] = await Promise.all([
@@ -774,44 +856,22 @@ export async function listCampaignReports(
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";
 
-  // Fetch daily stats for campaigns with imported cost/impressions
-  const dailyStatsMap = new Map<string, { impressions: number; cost_cents: number }>();
   const programIds = (results ?? []).map((p) => p.id);
-  if (programIds.length > 0) {
-    const placeholders = programIds.map(() => "?").join(",");
-    const binds: Array<string | number> = [...programIds];
-    const dateSql: string[] = [];
-    // All-time reports omit from/to. A bounded range uses the UTC dates of those instants.
-    if (filters.from != null) {
-      dateSql.push("date >= ?");
-      binds.push(new Date(filters.from).toISOString().slice(0, 10));
-    }
-    if (filters.to != null) {
-      dateSql.push("date <= ?");
-      binds.push(new Date(filters.to).toISOString().slice(0, 10));
-    }
-    const { results: statsRows } = await db
-      .prepare(
-        `SELECT program_id, SUM(impressions) AS impressions, SUM(spend_cents) AS cost_cents
-         FROM traffic_source_daily_stats
-         WHERE program_id IN (${placeholders})${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
-         GROUP BY program_id`,
-      )
-      .bind(...binds)
-      .all<{ program_id: string; impressions: number; cost_cents: number }>();
-    for (const row of statsRows ?? []) {
-      dailyStatsMap.set(row.program_id, { impressions: row.impressions, cost_cents: row.cost_cents });
-    }
-  }
+  const dailyStatsMap = await loadDailyStats(db, programIds, filters);
+  const replacedClickCost = await clickCostOnImportedDays(db, dailyStatsMap, filters);
 
   return (results ?? []).map((program) => {
-    const grouped = byCampaign.get(program.id);
-    const clickMetrics = grouped?.metrics ?? empty;
+    const groupedRow = byCampaign.get(program.id);
+    const clickMetrics = groupedRow?.metrics ?? empty;
     const dailyStats = dailyStatsMap.get(program.id);
     // A row with a zero spend still counts: the API reported the day.
-    const imported_spend_cents = dailyStats !== undefined ? dailyStats.cost_cents : null;
+    const imported_spend_cents = dailyStats !== undefined ? dailyStats.spend : null;
     const impressions = dailyStats !== undefined ? dailyStats.impressions : null;
-    const accounting = accountingCostCents(clickMetrics.cost_cents, imported_spend_cents);
+    // Replace click cost only on days the API returned. Other days keep it,
+    // so a two-day sync does not drop the rest of an all-time range.
+    const replaced = Math.min(clickMetrics.cost_cents, Math.round(replacedClickCost.get(program.id) ?? 0));
+    const accounting =
+      imported_spend_cents == null ? clickMetrics.cost_cents : clickMetrics.cost_cents - replaced + imported_spend_cents;
     const metrics =
       imported_spend_cents == null
         ? clickMetrics
@@ -829,10 +889,10 @@ export async function listCampaignReports(
           };
     const event_metrics =
       imported_spend_cents == null
-        ? (grouped?.event_metrics ?? {})
+        ? (groupedRow?.event_metrics ?? {})
         : computeEventMetrics(
             Object.fromEntries(
-              Object.entries(grouped?.event_metrics ?? {}).map(([name, metric]) => [
+              Object.entries(groupedRow?.event_metrics ?? {}).map(([name, metric]) => [
                 name,
                 { count: metric.count, revenue_cents: metric.revenue_cents },
               ]),
@@ -848,10 +908,10 @@ export async function listCampaignReports(
       cost_type: program.cost_type,
       default_cost_cents: program.default_cost_cents ?? 0,
       metrics,
-      events: grouped?.events ?? {},
+      events: groupedRow?.events ?? {},
       event_metrics,
       currency,
-      revenue_by_currency: grouped?.revenue_by_currency ?? {},
+      revenue_by_currency: groupedRow?.revenue_by_currency ?? {},
       imported_spend_cents,
       impressions,
       cost_source: imported_spend_cents == null ? "clicks" : "daily_stats",
@@ -900,7 +960,6 @@ export async function getCampaignTrends(
     }
   }
 
-  const hasRangeImport = dailyStatsMap.size > 0;
   const points: TrendPoint[] = rows
     .filter((row) => row.key)
     .map((row) => {
@@ -914,9 +973,8 @@ export async function getCampaignTrends(
         lp_clicks: row.metrics.lp_clicks,
         leads: row.metrics.leads,
         revenue_cents: row.metrics.revenue_cents,
-        // Same rule as the campaign row: once any day in the range was imported,
-        // the chart cost is imported spend only (0 on days the API did not return).
-        cost_cents: hasRangeImport ? (imported_spend_cents ?? 0) : click_cost_cents,
+        // This day only. A neighbouring imported day does not zero this click cost.
+        cost_cents: accountingCostCents(click_cost_cents, imported_spend_cents),
         events: row.events,
         click_cost_cents,
         imported_spend_cents,

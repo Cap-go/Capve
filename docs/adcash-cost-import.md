@@ -18,7 +18,7 @@ Capve now:
 1. **Imports daily stats** from the Adcash API (or other sources): impressions and spend per campaign/zone per day
 2. **Shows both figures.** `metrics.cost_cents` stays the sum of per-click costs (`[redirection_cost]` and similar). `imported_spend_cents` is the API spend for the range, or null when no daily-stats row exists. Impressions are returned the same way.
 3. **Profit, ROI, CPC and event CPA use the imported spend** when `imported_spend_cents` is not null, including a reported zero. They use the click cost otherwise. The two amounts are never added together.
-4. **The performance chart uses the same rule.** Once any day in the range has an import, each day's chart cost is that day's imported spend, or 0 when that day has no row, so the line sums to the same accounting cost as campaign profit and ROI.
+4. **The performance chart uses the same rule, per day.** A day with an imported row uses that spend (including zero). A day with no row keeps its click cost. One imported day does not drop the click cost of the others.
 
 ## Setup
 
@@ -80,9 +80,9 @@ Omit `date` to sync yesterday and today (default).
 
 `metrics.cost_cents` is always the click sum. `imported_spend_cents` is the sum of imported `spend_cents` for the selected range, or null when that campaign has no daily-stats rows in the range (`cost_source` is `daily_stats` or `clicks`).
 
-Profit, ROI, CPC and per-event CPA use `imported_spend_cents` for the whole range when it is not null. A partial import (only some days came back from the API) still replaces the whole range: days without a row contribute 0, not their click cost. The chart's `cost_cents` follows that same range rule per day.
+Profit, ROI, CPC and per-event CPA replace click cost only on days that have an imported row. Other days in the range keep their click cost. The two amounts are never added for the same day. The chart's `cost_cents` follows that same per-day rule, so a partial import (the hourly job only fills yesterday and today) does not zero the rest of the range.
 
-The hourly cron imports yesterday and today in UTC only. Older days stay empty until a manual sync for that date.
+The hourly cron imports yesterday and today in UTC only. Older days keep showing click cost until a manual sync for that date.
 
 ### Impressions
 

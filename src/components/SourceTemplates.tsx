@@ -578,8 +578,8 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
         Link each traffic-source campaign id (for Adcash, the number on the campaign, e.g.
         459729072) to the Capve campaign that uses this source. Without a link, sync cannot store
         Spend (API) for that campaign. The hourly sync only covers yesterday and today in UTC; use
-        Sync cost now with a date for older days. Once any day in a report range has imported
-        spend, profit and ROI use that spend for the whole range.
+        Sync cost now with a date for older days. Profit and ROI use imported spend on days that
+        have it, and click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
       {mappings.length === 0 && (

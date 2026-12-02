@@ -312,9 +312,9 @@ export type CampaignMetrics = {
   lp_ctr: number;
   cr: number;
   epc_cents: number;
-  /** Accounting cost per non-bot click. Uses imported spend when the row has it. */
+  /** Accounting cost per non-bot click. Imported spend replaces click cost only on imported days. */
   cpc_cents: number;
-  /** null when the accounting cost is zero. Uses imported spend when the row has it. */
+  /** null when the accounting cost is zero. Imported spend replaces click cost only on imported days. */
   roi: number | null;
 };
 
@@ -353,7 +353,7 @@ export type TrendPoint = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
-  /** Chart cost. Imported spend for the day when the range has any import, otherwise click cost. */
+  /** Chart cost for this day. Imported spend when the day has a row, otherwise click cost. */
   cost_cents: number;
   events: EventCounts;
   click_cost_cents?: number;
