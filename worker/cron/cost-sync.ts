@@ -31,6 +31,8 @@ export type CostSyncResult = {
   total_cents: number;
   daily_stats_created: number;
   total_impressions: number;
+  /** Shown on the traffic source. Null when the pull stored everything it could. */
+  warning: string | null;
 };
 
 function slotFor(tokens: SourceToken[], kind: "campaign" | "zone") {
@@ -40,11 +42,11 @@ function slotFor(tokens: SourceToken[], kind: "campaign" | "zone") {
 
 /**
  * Pulls spend for `days` from the source's cost API, stores daily stats (impressions + spend),
- * and also writes it onto the clicks of every campaign using that source as a fallback.
- * Spend rows are matched to campaigns through campaign mappings (external_campaign_id → program_id),
- * then matched to clicks through the source's tokens: the token with kind "campaign" (e.g. campaignid → sub2)
- * and kind "zone" (zoneid → sub1). Without those tokens the day's spend is spread over all the
- * source's clicks of that day.
+ * Spend rows with a campaign mapping (external_campaign_id → program_id) are stored as
+ * daily stats and do not overwrite per-click costs, so reports can show both.
+ * Rows with no mapping are spread onto clicks through the source's tokens: kind "campaign"
+ * (e.g. campaignid → sub2) and kind "zone" (zoneid → sub1). Without those tokens the day's
+ * spend is spread over all the source's clicks of that day.
  */
 export async function syncSourceCost(
   env: Pick<Env, "DB" | "AUTH_SECRET">,
@@ -85,39 +87,59 @@ export async function syncSourceCost(
     total_cents: 0,
     daily_stats_created: 0,
     total_impressions: 0,
+    warning: null,
   };
 
-  // First pass: store daily stats for each (campaign, zone, day) combination
+  // First pass: store daily stats for each mapped (campaign, zone, day).
+  // Mapped rows keep the original per-click cost so the report can show both.
   const dailyStatsMap = new Map<string, { programId: string; date: string; externalCampaignId?: string; externalZoneId?: string; cents: number; impressions: number }>();
-  
-  for (const row of rows as SpendRow[]) {
+  const mappedRows = new Set<number>();
+  const unmappedIds = new Set<string>();
+  let missingCampaignId = 0;
+
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index] as SpendRow;
     if (!days.includes(row.date)) continue;
-    
-    // Look up the campaign mapping if there's an external campaign ID
-    let programId: string | null = null;
-    if (row.campaign_id) {
-      programId = await getCampaignMapping(env.DB, settings.traffic_source_id, row.campaign_id);
+    result.total_cents += row.spend_cents;
+
+    if (!row.campaign_id) {
+      missingCampaignId += 1;
+      continue;
     }
-    
-    // If no mapping exists, we'll still aggregate by day for later per-click spreading
-    // but we won't store daily stats without a campaign mapping
-    if (programId) {
-      const key = `${programId}|${row.date}|${row.campaign_id ?? ""}|${row.zone_id ?? ""}`;
-      const existing = dailyStatsMap.get(key) ?? {
-        programId,
-        date: row.date,
-        externalCampaignId: row.campaign_id,
-        externalZoneId: row.zone_id,
-        cents: 0,
-        impressions: 0,
-      };
-      existing.cents += row.spend_cents;
-      if (row.impressions !== undefined) {
-        existing.impressions += row.impressions;
-      }
-      dailyStatsMap.set(key, existing);
+    const programId = await getCampaignMapping(env.DB, settings.traffic_source_id, row.campaign_id);
+    if (!programId) {
+      unmappedIds.add(row.campaign_id);
+      continue;
     }
+    mappedRows.add(index);
+    const key = `${programId}|${row.date}|${row.campaign_id}|${row.zone_id ?? ""}`;
+    const existing = dailyStatsMap.get(key) ?? {
+      programId,
+      date: row.date,
+      externalCampaignId: row.campaign_id,
+      externalZoneId: row.zone_id,
+      cents: 0,
+      impressions: 0,
+    };
+    existing.cents += row.spend_cents;
+    if (row.impressions !== undefined) existing.impressions += row.impressions;
+    dailyStatsMap.set(key, existing);
   }
+
+  const notes: string[] = [];
+  if (unmappedIds.size > 0) {
+    const ids = [...unmappedIds].slice(0, 8).join(", ");
+    notes.push(
+      `No Capve campaign is linked to external campaign ID(s): ${ids}. Link them on this traffic source so Spend can import.`,
+    );
+  }
+  if (missingCampaignId > 0) {
+    notes.push(`${missingCampaignId} spend row(s) had no campaign id, so they were not stored as daily spend.`);
+  }
+  if (rows.filter((row) => days.includes(row.date)).length === 0) {
+    notes.push("Cost API returned no spend rows for these days.");
+  }
+  result.warning = notes.length > 0 ? notes.join(" ") : null;
 
   // Store daily stats
   for (const stats of dailyStatsMap.values()) {
@@ -136,10 +158,11 @@ export async function syncSourceCost(
     result.total_impressions += stats.impressions;
   }
 
-  // Second pass: also spread spend onto clicks as before (fallback for when no daily stats exist)
+  // Second pass: spread only unmapped spend onto clicks. Mapped spend stays on daily stats.
   const groups = new Map<string, { date: string; filters: CostFilter[]; cents: number }>();
-  for (const row of rows as SpendRow[]) {
-    if (!days.includes(row.date)) continue;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index] as SpendRow;
+    if (!days.includes(row.date) || mappedRows.has(index)) continue;
     const filters: CostFilter[] = [];
     if (campaignSlot && row.campaign_id) filters.push({ dim: campaignSlot, value: row.campaign_id });
     if (zoneSlot && row.zone_id) filters.push({ dim: zoneSlot, value: row.zone_id });
@@ -162,7 +185,6 @@ export async function syncSourceCost(
     });
     result.updates += 1;
     result.clicks_updated += update.clicks_updated;
-    result.total_cents += group.cents;
   }
   return result;
 }
@@ -175,8 +197,9 @@ export async function syncAllSourceCosts(
   const results: CostSyncResult[] = [];
   for (const settings of await listCostApiSources(env.DB)) {
     try {
-      results.push(await syncSourceCost(env, settings, options));
-      await recordSyncResult(env.DB, settings.traffic_source_id, null);
+      const result = await syncSourceCost(env, settings, options);
+      results.push(result);
+      await recordSyncResult(env.DB, settings.traffic_source_id, result.warning?.slice(0, 500) ?? null);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await recordSyncResult(env.DB, settings.traffic_source_id, message.slice(0, 500));

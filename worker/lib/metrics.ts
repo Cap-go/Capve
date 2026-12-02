@@ -17,6 +17,16 @@ export type CampaignMetrics = {
   roi: number | null;
 };
 
+/**
+ * Cost used for profit, ROI, CPC and CPA.
+ * Imported traffic-source spend wins for the whole range when any daily-stats
+ * row exists (including a zero spend). Click cost is never added on top of it:
+ * the two figures measure the same traffic, and the API figure is the invoice.
+ */
+export function accountingCostCents(clickCostCents: number, importedSpendCents: number | null): number {
+  return importedSpendCents == null ? clickCostCents : importedSpendCents;
+}
+
 export function computeMetrics(input: {
   clicks: number;
   /** Bot clicks included in `clicks` (default 0). */

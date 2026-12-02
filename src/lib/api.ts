@@ -305,13 +305,16 @@ export type CampaignMetrics = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
+  /** Click-based cost. Not replaced by imported API spend. */
   cost_cents: number;
+  /** Revenue minus imported spend when that exists, otherwise minus cost_cents. */
   profit_cents: number;
   lp_ctr: number;
   cr: number;
   epc_cents: number;
+  /** Accounting cost per non-bot click. Uses imported spend when the row has it. */
   cpc_cents: number;
-  /** null when there is no cost. */
+  /** null when the accounting cost is zero. Uses imported spend when the row has it. */
   roi: number | null;
 };
 
@@ -337,6 +340,11 @@ export type CampaignReportRow = Program & {
   default_cost_cents: number;
   metrics: CampaignMetrics;
   events: EventCounts;
+  /** API spend for the range, or null when nothing was imported. */
+  imported_spend_cents: number | null;
+  /** Imported impressions, or null when nothing was imported. */
+  impressions: number | null;
+  cost_source: "daily_stats" | "clicks";
 } & CurrencyFields;
 
 export type TrendPoint = {
@@ -345,8 +353,13 @@ export type TrendPoint = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
+  /** Chart cost. Imported spend for the day when the range has any import, otherwise click cost. */
   cost_cents: number;
   events: EventCounts;
+  click_cost_cents?: number;
+  imported_spend_cents?: number | null;
+  impressions?: number | null;
+  cost_source?: "daily_stats" | "clicks";
 };
 
 export type GroupedReportRow = {

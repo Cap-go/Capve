@@ -27,7 +27,7 @@ export type TrafficSourceCampaignMapping = {
 /**
  * Upsert daily stats for a campaign from a traffic source cost API.
  * When a row exists for (program_id, date, external_campaign_id, external_zone_id),
- * reports should use this spend instead of summing click costs.
+ * campaign profit/ROI/CPC/CPA use this spend. Click cost stays on the click.
  */
 export async function upsertDailyStats(
   db: D1Database,

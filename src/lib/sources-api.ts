@@ -62,6 +62,22 @@ export type SourceLink = {
   labels: Partial<Record<TokenSlot, string>>;
 };
 
+export type CampaignMapping = {
+  id: string;
+  program_id: string;
+  external_campaign_id: string;
+  traffic_source_id: string;
+};
+
+export type CostSyncResult = {
+  updates: number;
+  clicks_updated: number;
+  total_cents: number;
+  daily_stats_created: number;
+  total_impressions: number;
+  warning: string | null;
+};
+
 export type CostUpdate = {
   id: string;
   program_id: string | null;
@@ -107,10 +123,19 @@ export const sourcesApi = {
     patch: { tokens?: SourceToken[]; api_provider?: string | null; api_key?: string | null },
   ) => request<{ settings: SourceSettings }>(`/api/sources/${sourceId}/settings`, json("PUT", patch)),
   syncCost: (sourceId: string, date?: string) =>
-    request<{ result: { updates: number; clicks_updated: number; total_cents: number } }>(
+    request<{ result: CostSyncResult }>(
       `/api/sources/${sourceId}/sync-cost`,
       json("POST", date ? { date } : {}),
     ),
+  campaignMappings: (sourceId: string) =>
+    request<{ mappings: CampaignMapping[] }>(`/api/sources/${sourceId}/campaign-mappings`),
+  createCampaignMapping: (sourceId: string, programId: string, externalCampaignId: string) =>
+    request<{ mapping: CampaignMapping }>(
+      `/api/sources/${sourceId}/campaign-mappings`,
+      json("POST", { program_id: programId, external_campaign_id: externalCampaignId }),
+    ),
+  deleteCampaignMapping: (sourceId: string, mappingId: string) =>
+    request<{ ok: boolean }>(`/api/sources/${sourceId}/campaign-mappings/${mappingId}`, { method: "DELETE" }),
   sourceLink: (campaignId: string) => request<SourceLink>(`/api/campaigns/${campaignId}/source-link`),
   costUpdates: (campaignId: string) =>
     request<{ cost_updates: CostUpdate[] }>(`/api/campaigns/${campaignId}/costs`),

@@ -133,7 +133,7 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     name: "sync_traffic_source_cost",
     title: "Sync cost from traffic source API",
     description:
-      "Fetch spend using this source’s configured cost provider and stored API key, then replace costs on matching non-bot clicks across its campaigns. Campaign/zone token mappings determine matching; without them spend is spread across the source’s non-bot clicks for that day. Returns day, row, update, click and spend totals.",
+      "Fetch spend using this source’s configured cost provider and stored API key. External campaign ids linked with create_campaign_mapping are stored as daily spend and impressions and do not replace per-click costs. Unlinked ids are spread onto matching non-bot clicks (or every click that day when the source has no campaign/zone token). Returns totals plus a warning when spend could not be stored.",
     inputSchema: schema(
       { traffic_source_id: str("Source whose integration settings or cost data to use; take its id from list_traffic_sources."), date: str("UTC spend day to synchronize, as YYYY-MM-DD. Omit to synchronize yesterday and today in UTC.") },
       ["traffic_source_id"],
@@ -143,6 +143,52 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
       method: "POST",
       path: `/api/sources/${id(a, "traffic_source_id")}/sync-cost`,
       body: pick(a, ["date"]),
+    }),
+  },
+  {
+    name: "list_campaign_mappings",
+    title: "List traffic source campaign mappings",
+    description:
+      "List links from this traffic source's external campaign ids to Capve campaigns. Imported API spend is stored only for linked ids; unlinked spend is spread onto clicks instead and the Spend column stays empty.",
+    inputSchema: schema({ traffic_source_id: str("Source whose campaign links to list; take its id from list_traffic_sources.") }, ["traffic_source_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/sources/${id(a, "traffic_source_id")}/campaign-mappings` }),
+  },
+  {
+    name: "create_campaign_mapping",
+    title: "Link an external campaign id",
+    description:
+      "Link one external campaign id (for example an Adcash campaign id) to a Capve campaign that uses this traffic source. Later cost syncs store that id's spend and impressions on the campaign. Repeating the same external id moves the link.",
+    inputSchema: schema(
+      {
+        traffic_source_id: str("Source that will report this external campaign id; take its id from list_traffic_sources."),
+        campaign_id: str("Capve campaign that uses this traffic source; take its id from list_campaigns."),
+        external_campaign_id: str("Campaign id at the traffic source, such as 459729072 for Adcash."),
+      },
+      ["traffic_source_id", "campaign_id", "external_campaign_id"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/sources/${id(a, "traffic_source_id")}/campaign-mappings`,
+      body: { program_id: a.campaign_id, external_campaign_id: a.external_campaign_id },
+    }),
+  },
+  {
+    name: "delete_campaign_mapping",
+    title: "Unlink an external campaign id",
+    description: "Remove one external-campaign link from this traffic source. Later syncs stop storing daily spend for that id.",
+    inputSchema: schema(
+      {
+        traffic_source_id: str("Source that owns the link; take its id from list_traffic_sources."),
+        mapping_id: str("Mapping id from list_campaign_mappings."),
+      },
+      ["traffic_source_id", "mapping_id"],
+    ),
+    annotations: overwrite,
+    call: (a) => ({
+      method: "DELETE",
+      path: `/api/sources/${id(a, "traffic_source_id")}/campaign-mappings/${id(a, "mapping_id")}`,
     }),
   },
   {

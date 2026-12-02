@@ -26,6 +26,8 @@ type ColumnKey =
   | "conversions"
   | "revenue"
   | "cost"
+  | "spend"
+  | "impressions"
   | "profit"
   | "roi";
 
@@ -48,6 +50,8 @@ const ALL_COLUMNS: ColumnConfig[] = [
   { key: "conversions", label: "Conversions", className: "num", defaultVisible: true },
   { key: "revenue", label: "Revenue", className: "num", defaultVisible: true },
   { key: "cost", label: "Cost", className: "num", defaultVisible: true },
+  { key: "spend", label: "Spend (API)", className: "num", defaultVisible: true },
+  { key: "impressions", label: "Impressions", className: "num", defaultVisible: false },
   { key: "profit", label: "Profit", className: "num", defaultVisible: true },
   { key: "roi", label: "ROI", className: "num", defaultVisible: true },
 ];
@@ -58,8 +62,14 @@ function loadColumnVisibility(): Set<ColumnKey> {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored) {
-      const parsed = JSON.parse(stored) as ColumnKey[];
-      return new Set(parsed);
+      const parsed = JSON.parse(stored) as ColumnKey[] | { columns?: ColumnKey[] };
+      // Older saves were a bare list and predate Spend (API). Turn that column on once.
+      if (Array.isArray(parsed)) {
+        const visible = new Set(parsed);
+        visible.add("spend");
+        return visible;
+      }
+      if (Array.isArray(parsed.columns)) return new Set(parsed.columns);
     }
   } catch {
     // fall through
@@ -69,7 +79,7 @@ function loadColumnVisibility(): Set<ColumnKey> {
 
 function saveColumnVisibility(visible: Set<ColumnKey>) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify([...visible]));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ columns: [...visible] }));
   } catch {
     // ignore
   }
@@ -326,6 +336,24 @@ export function CampaignList({
                   )}
                   {visibleColumns.has("cost") && (
                     <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.cost_cents, currency) : "…"}</td>
+                  )}
+                  {visibleColumns.has("spend") && (
+                    <td className="num">
+                      {metrics && !reportsLoading
+                        ? report?.imported_spend_cents == null
+                          ? "–"
+                          : formatMoney(report.imported_spend_cents, currency)
+                        : "…"}
+                    </td>
+                  )}
+                  {visibleColumns.has("impressions") && (
+                    <td className="num">
+                      {metrics && !reportsLoading
+                        ? report?.impressions == null
+                          ? "–"
+                          : report.impressions.toLocaleString()
+                        : "…"}
+                    </td>
                   )}
                   {visibleColumns.has("profit") && (
                     <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.profit_cents, currency) : "…"}</td>

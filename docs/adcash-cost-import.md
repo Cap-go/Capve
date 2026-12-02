@@ -16,9 +16,9 @@ The per-unit cost matches (~€0.0011), but the gap comes from impressions that 
 Capve now:
 
 1. **Imports daily stats** from the Adcash API (or other sources): impressions and spend per campaign/zone per day
-2. **Uses imported spend as the source of truth** when available: reports show the API-imported cost instead of summed click costs
-3. **Shows impressions** alongside clicks in campaign reports and trends
-4. **Falls back to click costs** when no import exists for a day
+2. **Shows both figures.** `metrics.cost_cents` stays the sum of per-click costs (`[redirection_cost]` and similar). `imported_spend_cents` is the API spend for the range, or null when no daily-stats row exists. Impressions are returned the same way.
+3. **Profit, ROI, CPC and event CPA use the imported spend** when `imported_spend_cents` is not null, including a reported zero. They use the click cost otherwise. The two amounts are never added together.
+4. **The performance chart uses the same rule.** Once any day in the range has an import, each day's chart cost is that day's imported spend, or 0 when that day has no row, so the line sums to the same accounting cost as campaign profit and ROI.
 
 ## Setup
 
@@ -33,7 +33,7 @@ The API key is encrypted with `AUTH_SECRET` and never returned by the API.
 
 ### 2. Map external campaign IDs
 
-Adcash reports stats per campaign ID (e.g., `459729072`). You need to tell Capve which Capve campaign each Adcash campaign ID belongs to.
+Adcash reports stats per campaign ID (e.g., `459729072`). You need to tell Capve which Capve campaign each Adcash campaign ID belongs to. In **Traffic sources → Spending API → Campaign IDs**, pick the Capve campaign and enter the Adcash campaign id.
 
 **Via API:**
 
@@ -78,25 +78,18 @@ Omit `date` to sync yesterday and today (default).
 
 ### Cost precedence
 
-When you view a campaign report:
+`metrics.cost_cents` is always the click sum. `imported_spend_cents` is the sum of imported `spend_cents` for the selected range, or null when that campaign has no daily-stats rows in the range (`cost_source` is `daily_stats` or `clicks`).
 
-1. **With daily stats**: Capve uses the imported spend from the Adcash API
-   - `cost_source: "daily_stats"`
-   - Shows impressions (if reported)
-2. **Without daily stats**: Capve sums the per-click `cost` parameter
-   - `cost_source: "clicks"`
-   - No impressions shown
+Profit, ROI, CPC and per-event CPA use `imported_spend_cents` for the whole range when it is not null. A partial import (only some days came back from the API) still replaces the whole range: days without a row contribute 0, not their click cost. The chart's `cost_cents` follows that same range rule per day.
 
-This is per (campaign, day). A campaign can have:
-- Day 1: `cost_source: "daily_stats"` (API import exists)
-- Day 2: `cost_source: "clicks"` (no import for that day)
+The hourly cron imports yesterday and today in UTC only. Older days stay empty until a manual sync for that date.
 
 ### Impressions
 
 When daily stats exist, reports show:
-- **Campaign list**: total impressions for the date range
-- **Trends**: impressions per day
-- **Cost per impression** (calculated: `cost / impressions`)
+- **Campaign list**: optional Impressions column (off until enabled in Columns). Total for the date range.
+- **Trends**: `impressions` on each day that has a daily-stats row
+- **Campaign report and CSV**: impressions for the range, blank when none were imported
 
 ### Timezone handling
 
