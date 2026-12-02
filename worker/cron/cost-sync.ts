@@ -41,7 +41,7 @@ function slotFor(tokens: SourceToken[], kind: "campaign" | "zone") {
 }
 
 /**
- * Pulls spend for `days` from the source's cost API, stores daily stats (impressions + spend),
+ * Pulls spend for `days` from the source's cost API and stores daily stats (impressions + spend).
  * Spend rows with a campaign mapping (external_campaign_id → program_id) are stored as
  * daily stats and do not overwrite per-click costs, so reports can show both.
  * Rows with no mapping are spread onto clicks through the source's tokens: kind "campaign"

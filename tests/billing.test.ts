@@ -446,7 +446,9 @@ describe("hosted billing", () => {
       if ((await run())?.cursor === "") break;
     }
     expect(fetch).toHaveBeenCalledTimes(2 * (BILLING_EMAIL_BATCH_SIZE + 1));
-  });
+    // The scan writes one page of accounts per invocation. GitHub runners have
+    // exceeded the default 5s limit without the assertions failing.
+  }, 20_000);
 
   it("rejects unsigned webhooks, invalid plans and cross-origin checkout", async () => {
     const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whsec_fake" };
