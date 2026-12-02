@@ -17,6 +17,17 @@ export type CampaignMetrics = {
   roi: number | null;
 };
 
+/**
+ * Cost used for one day (profit, ROI, CPC and CPA).
+ * Imported spend replaces that day's click cost when a daily-stats row exists,
+ * including a reported zero. A day with no row keeps its click cost. The two
+ * amounts are never added: they measure the same traffic, and the API figure
+ * is the invoice for the days it actually returned.
+ */
+export function accountingCostCents(clickCostCents: number, importedSpendCents: number | null): number {
+  return importedSpendCents == null ? clickCostCents : importedSpendCents;
+}
+
 export function computeMetrics(input: {
   clicks: number;
   /** Bot clicks included in `clicks` (default 0). */

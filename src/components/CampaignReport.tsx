@@ -377,6 +377,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                   <th>CPC</th>
                   <th>Revenue</th>
                   <th>Cost</th>
+                  <th>Spend (API)</th>
                   <th>Profit</th>
                   <th>ROI</th>
                 </tr>
@@ -384,7 +385,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
               <tbody>
                 {campaigns.length === 0 && (
                   <tr>
-                    <td colSpan={(canWrite ? 13 : 12) + campaignEvents.length} className="text-[var(--velo-muted)]">
+                    <td colSpan={(canWrite ? 14 : 13) + campaignEvents.length} className="text-[var(--velo-muted)]">
                       No campaigns match these filters.
                     </td>
                   </tr>
@@ -432,6 +433,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                     <td>{formatMoney(row.metrics.cpc_cents, row.currency)}</td>
                     <RevenueCell row={row} />
                     <td>{formatMoney(row.metrics.cost_cents, row.currency)}</td>
+                    <td>{row.imported_spend_cents == null ? "–" : formatMoney(row.imported_spend_cents, row.currency)}</td>
                     <td>{formatMoney(row.metrics.profit_cents, row.currency)}</td>
                     <td>{formatPercent(row.metrics.roi)}</td>
                   </tr>

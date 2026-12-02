@@ -156,6 +156,8 @@ describe("phase 4 reporting", () => {
     expect(res.headers.get("Content-Type")).toContain("text/csv");
     const text = await res.text();
     expect(text).toContain("Campaign");
+    expect(text).toContain("Spend (API)");
+    expect(text).toContain("Impressions");
     expect(text).toContain("ROI %");
   });
 

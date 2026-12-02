@@ -448,29 +448,40 @@ export function CampaignPerformance({
     const clicks = list.reduce((sum, point) => sum + point.clicks, 0);
     const leads = list.reduce((sum, point) => sum + point.leads, 0);
     const revenue = list.reduce((sum, point) => sum + point.revenue_cents, 0);
-    const cost = list.reduce((sum, point) => sum + point.cost_cents, 0);
-    const profit = revenue - cost;
+    const clickCost = list.reduce((sum, point) => sum + (point.click_cost_cents ?? point.cost_cents), 0);
+    const hasImport = list.some((point) => point.imported_spend_cents != null);
+    const spend = hasImport ? list.reduce((sum, point) => sum + (point.imported_spend_cents ?? 0), 0) : null;
+    // Each point's cost_cents is already that day's accounting cost.
+    const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
+    const profit = revenue - accounting;
     return {
       clicks,
       leads,
       revenue,
-      cost,
+      clickCost,
+      spend,
+      accounting,
       profit,
       cr: clicks > 0 ? (leads / clicks) * 100 : 0,
       epc: clicks > 0 ? revenue / clicks : 0,
-      roi: cost > 0 ? (profit / cost) * 100 : null,
+      roi: accounting > 0 ? (profit / accounting) * 100 : null,
     };
   }, [points]);
 
   const events = sortEvents([...new Set(rows.flatMap((row) => Object.keys(row.events)))]);
   const showActions = canWrite && actions.hasActions;
-  const needsCost = points != null && points.length > 0 && totals.cost === 0 && (totals.clicks > 0 || totals.leads > 0);
+  const needsCost = points != null && points.length > 0 && totals.accounting === 0 && (totals.clicks > 0 || totals.leads > 0);
 
   return (
     <div className="perf">
       {needsCost && (
         <p className="perf-note" role="status">
           ROI is n/a until this campaign has a cost. Set it on the Budget tab, or send cost on the click.
+        </p>
+      )}
+      {totals.spend != null && (
+        <p className="perf-note" role="status">
+          Profit and ROI use Spend (API) on days that have an import, and click cost on the other days. Cost is still the per-click sum.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -554,7 +565,8 @@ export function CampaignPerformance({
             <Kpi label="Conversions" value={points ? String(totals.leads) : "…"} />
             <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
             <Kpi label="Revenue" value={points ? formatMoney(totals.revenue, currency) : "…"} />
-            <Kpi label="Cost" value={points ? formatMoney(totals.cost, currency) : "…"} />
+            <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, currency) : "…"} />
+            <Kpi label="Spend (API)" value={points ? (totals.spend == null ? "–" : formatMoney(totals.spend, currency)) : "…"} />
             <Kpi label="Profit" value={points ? formatMoney(totals.profit, currency) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>

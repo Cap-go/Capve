@@ -59,13 +59,13 @@ const metricFields = {
   lp_clicks: describe(integer, "Tracked clicks from landing pages to offers."),
   leads: describe(integer, "Distinct converted clicks plus conversions without a click; multiple events on one click count once."),
   revenue_cents: describe(cents, "Approved revenue in cents in the accompanying report currency."),
-  cost_cents: describe(cents, "Recorded traffic cost in cents; can include fractional cents."),
-  profit_cents: describe(cents, "Revenue minus cost, in cents."),
+  cost_cents: describe(cents, "Click-based traffic cost in cents (sum of per-click costs, including fractional cents). On campaign reports this is not replaced by imported API spend."),
+  profit_cents: describe(cents, "Revenue minus the accounting cost, in cents. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
   lp_ctr: describe(number, "Landing-page clicks divided by non-bot clicks, as a percentage."),
   cr: describe(number, "Conversions divided by non-bot clicks, as a percentage capped at 100."),
   epc_cents: describe(cents, "Revenue per non-bot click in cents."),
-  cpc_cents: describe(cents, "Cost per non-bot click in cents."),
-  roi: { ...nullableNumber, description: "Return on investment percent; null when cost is zero." },
+  cpc_cents: describe(cents, "Accounting cost per non-bot click, in cents. On campaign reports this uses imported spend on days that have a daily-stats row and click cost on the other days."),
+  roi: { ...nullableNumber, description: "Return on investment percent from the accounting cost; null when that cost is zero. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days." },
 };
 const eventFields = {
   events: dictionary(integer, "Approved conversion counts keyed by event name."),
@@ -73,7 +73,7 @@ const eventFields = {
     count: describe(integer, "Approved conversions for this event."),
     revenue_cents: describe(cents, "Approved event revenue in cents in the report currency."),
     cr: describe(number, "Event conversions divided by non-bot clicks, as a percentage capped at 100."),
-    cpa_cents: describe(nullableNumber, "Cost per event conversion in cents; null when cost or the event count is zero or unavailable."),
+    cpa_cents: describe(nullableNumber, "Accounting cost per event conversion in cents; null when that cost or the event count is zero. On campaign reports this uses imported spend on days that have a daily-stats row and click cost on the other days."),
   }), "Metrics keyed by conversion event name."),
   revenue_by_currency: dictionary(cents, "Revenue by currency code; never sum different currencies."),
 };
@@ -399,12 +399,22 @@ const contracts: Record<string, Schema> = {
     attempt: describe(integer, "Attempt number: one for the initial request, two for its retry."),
     ok: describe(boolean, "Whether the delivery received a successful HTTP response."), created_at: timestamp,
   }), "Recent attempts for the selected outgoing postback, newest first.") }),
-  report_campaigns: object({ campaigns: array(object({ ...programFields, metrics: object(metricFields), currency: text, ...eventFields })) }),
+  report_campaigns: object({ campaigns: array(object({
+    ...programFields, metrics: object(metricFields), currency: text, ...eventFields,
+    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
+    impressions: describe(nullableNumber, "Imported impressions for the report range. Null when no daily stats were imported."),
+    cost_source: describe(text, "daily_stats when imported_spend_cents is not null; clicks when the row is click cost only."),
+  })) }),
   report_grouped: object({ by: text, rows: array(object(groupedFields)) }),
   report_trends: object({ trends: array(object({
     date: describe(text, "Report day in the account timezone, formatted YYYY-MM-DD."),
     clicks: metricFields.clicks, lp_clicks: metricFields.lp_clicks, leads: metricFields.leads,
-    revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."), cost_cents: metricFields.cost_cents,
+    revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."),
+    cost_cents: describe(cents, "Chart cost in cents for this day. Imported spend when the day has a daily-stats row, otherwise the click cost. One imported day does not zero the others, so the series sums to the campaign accounting cost."),
+    click_cost_cents: describe(cents, "Per-click cost summed for this day. Not replaced by imported spend."),
+    imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, or null when the day has no daily-stats row."),
+    impressions: describe(nullableNumber, "Imported impressions for this day, or null when the day has no daily-stats row."),
+    cost_source: describe(text, "daily_stats when this day has an imported row; clicks otherwise."),
     events: eventFields.events,
   }), "Daily campaign aggregates for the requested window.") }),
   report_drilldown: {
@@ -497,9 +507,12 @@ const contracts: Record<string, Schema> = {
     traffic_source_id: describe(text, "Source whose spend was fetched and applied."), provider: describe(text, "Cost API provider used."),
     days: array(text, "Requested UTC spend days, formatted YYYY-MM-DD."),
     rows: describe(integer, "Spend rows returned by the provider before filtering to the requested days."),
-    updates: describe(integer, "Cost-update records written after grouping spend by day and available token filters."),
-    clicks_updated: describe(integer, "Sum of click counts affected by the cost updates."),
-    total_cents: describe(cents, "Sum of spend submitted in the cost updates, in cents; does not imply every group had matching clicks."),
+    updates: describe(integer, "Cost-update records written for spend that had no campaign-id mapping. Mapped spend is stored as daily stats and does not replace click costs."),
+    clicks_updated: describe(integer, "Clicks whose costs were replaced. Mapped campaigns keep their per-click costs."),
+    total_cents: describe(cents, "Sum of in-range spend returned by the provider, in cents."),
+    daily_stats_created: describe(integer, "Daily spend rows written for external campaign ids linked to a Capve campaign."),
+    total_impressions: describe(integer, "Impressions stored on those daily rows."),
+    warning: describe(nullableText, "Why some spend was not stored as daily stats, or null when every in-range row was imported."),
   }), "Cost-sync results across this source’s campaigns.") }),
   get_campaign_source_link: object({
     traffic_source_id: describe(nullableText, "Assigned traffic source id, or null when unassigned."),
@@ -534,10 +547,24 @@ contracts.list_platform_operations = object({ operations: array(object({
   request: { type: "object", description: "Provider, connection revision, action and parameters recorded before dispatch." }, result: nullable(platformResult),
 })) });
 
+const campaignMapping = object({
+  id: describe(text, "Mapping id, used to delete the link."),
+  user_id: entityFields.user_id,
+  traffic_source_id: describe(text, "Traffic source whose cost API reports this external campaign id."),
+  program_id: describe(text, "Capve campaign that receives this external campaign's imported spend and impressions."),
+  external_campaign_id: describe(text, "Campaign id at the traffic source, such as an Adcash campaign id."),
+  created_at: timestamp,
+});
+contracts.list_campaign_mappings = object({
+  mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),
+});
+contracts.create_campaign_mapping = object({ mapping: campaignMapping });
+
 for (const name of [
   "delete_campaign", "delete_path", "delete_rule", "remove_from_blocklist", "delete_group",
   "delete_traffic_source", "delete_network", "delete_lander", "delete_offer", "delete_postback",
   "delete_trigger", "delete_automation_rule", "remove_blacklisted_zone", "delete_tracking_domain", "remove_team_member",
+  "delete_campaign_mapping",
 ]) contracts[name] = success;
 
 export function outputSchemaFor(name: string): Schema {

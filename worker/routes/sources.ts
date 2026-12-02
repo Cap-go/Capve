@@ -182,7 +182,7 @@ sources.post("/:id/sync-cost", async (c) => {
   }
   try {
     const result = await syncSourceCost(c.env, row, date ? { days: [date] } : {});
-    await recordSyncResult(c.env.DB, sourceId, null);
+    await recordSyncResult(c.env.DB, sourceId, result.warning?.slice(0, 500) ?? null);
     return c.json({ result });
   } catch (err) {
     const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
@@ -332,7 +332,8 @@ campaignMappings.post("/:id/campaign-mappings", async (c) => {
   const body = await c.req
     .json<{ program_id?: string; external_campaign_id?: string }>()
     .catch(() => null);
-  if (!body?.program_id || !body?.external_campaign_id) {
+  const externalCampaignId = body?.external_campaign_id?.trim() ?? "";
+  if (!body?.program_id || !externalCampaignId || externalCampaignId.length > 200) {
     return c.json({ error: "program_id and external_campaign_id required" }, 400);
   }
   const program = await getProgram(c.env.DB, body.program_id, session.account_id);
@@ -347,7 +348,7 @@ campaignMappings.post("/:id/campaign-mappings", async (c) => {
     userId: session.account_id,
     trafficSourceId: sourceId,
     programId: body.program_id,
-    externalCampaignId: body.external_campaign_id,
+    externalCampaignId,
   });
   return c.json({ mapping }, 201);
 });
@@ -376,7 +377,7 @@ campaignMappings.delete("/:id/campaign-mappings/:mappingId", async (c) => {
   
   const { deleteCampaignMapping } = await import("../db/traffic-source-stats");
   await deleteCampaignMapping(c.env.DB, mappingId);
-  return c.json({ success: true });
+  return c.json({ ok: true });
 });
 
 export { sources, campaignCosts, campaignMappings };

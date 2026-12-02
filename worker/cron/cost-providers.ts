@@ -82,6 +82,8 @@ export const adcashProvider: CostProvider = {
         date,
         campaign_id: firstString(row, ["campaign_id", "campaignId", "campaign"]),
         zone_id: firstString(row, ["zone_id", "zoneId", "zone"]),
+        // Major units in the advertiser wallet currency (EUR or USD at Adcash signup).
+        // No FX conversion: cents here match [redirection_cost], not the report's revenue currency.
         spend_cents: Math.round(spend * 100),
         impressions: impressions !== undefined && impressions >= 0 ? Math.round(impressions) : undefined,
       });

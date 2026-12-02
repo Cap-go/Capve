@@ -2,10 +2,11 @@ import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
-import { formatMoney, type TrafficSource } from "../lib/api";
+import { api, formatMoney, type Program, type TrafficSource } from "../lib/api";
 import {
   sourcesApi,
   TOKEN_SLOTS,
+  type CampaignMapping,
   type CostUpdate,
   type NetworkTemplate,
   type SourceLink,
@@ -300,7 +301,7 @@ export function SourceSettingsPanel({
     run("api", async () => {
       const { result } = await sourcesApi.syncCost(sourceId);
       setNotice(
-        `Synced ${formatMoney(result.total_cents)} onto ${result.clicks_updated} clicks (${result.updates} updates).`,
+        `Synced ${formatMoney(result.total_cents)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
       );
       setSettings((await sourcesApi.settings(sourceId)).settings);
     });
@@ -441,8 +442,9 @@ export function SourceSettingsPanel({
           <span className="text-sm font-normal text-[var(--velo-muted)]">optional</span>
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Copies the source&apos;s reported spending total onto clicks. It does not set the visit
-          price. Leave Cost API on None for the campaign link above.
+          Imports the source&apos;s reported spend into the Spend (API) column. Per-click Cost
+          stays the price on each visit. Link each external campaign id below or that spend is
+          not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>
@@ -472,18 +474,23 @@ export function SourceSettingsPanel({
             {apiProvider === "adcash" ? (
               <p className="text-sm text-[var(--velo-muted)]">
                 Only for copying Adcash&apos;s spending total. Paste the{" "}
-                <strong>Reporting API</strong> token from Adcash → Settings → API Tokens. An empty
-                key leaves this card off. Client API creates campaigns. Capve does not use it.
+                <strong>Reporting API</strong> token from Adcash → Settings → API Tokens. Leave
+                the key empty to keep the one already stored. Client API creates campaigns. Capve
+                does not use it.
               </p>
             ) : (
               <p className="text-sm text-[var(--velo-muted)]">
                 With None selected, Capve never calls the source. Visit prices still arrive on the URL.
               </p>
             )}
-            {settings.last_sync_at && (
-              <p className="text-sm text-[var(--velo-muted)]">
-                Last sync {new Date(settings.last_sync_at).toLocaleString()}
-                {settings.last_sync_error ? ` — error: ${settings.last_sync_error}` : " — ok"}
+            <p className="text-sm text-[var(--velo-muted)]">
+              {settings.last_sync_at
+                ? `Last sync ${new Date(settings.last_sync_at).toLocaleString()}${settings.last_sync_error ? ` — ${settings.last_sync_error}` : " — ok"}`
+                : "Never synced. The hourly job imports yesterday and today (UTC) at minute 17, after an API key is saved."}
+            </p>
+            {!settings.has_api_key && (
+              <p className="text-sm">
+                No API key saved. The import does not run until the Reporting API token is saved.
               </p>
             )}
             {errorScope === "api" && <ErrorBox message={error} />}
@@ -499,8 +506,136 @@ export function SourceSettingsPanel({
             )}
           </form>
         )}
+        {settings && sourceId && (
+          <CampaignMappings sourceId={sourceId} canWrite={canWrite} />
+        )}
       </div>
     </>
+  );
+}
+
+/** External campaign id → Capve campaign. Required before API spend is stored. */
+function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: boolean }) {
+  const [mappings, setMappings] = useState<CampaignMapping[]>([]);
+  const [programs, setPrograms] = useState<Program[]>([]);
+  const [programId, setProgramId] = useState("");
+  const [externalId, setExternalId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function reload(id: string) {
+    const [listed, { programs: all }] = await Promise.all([
+      sourcesApi.campaignMappings(id),
+      api.programs(),
+    ]);
+    setMappings(listed.mappings);
+    const mine = all.filter((program) => program.traffic_source_id === id && program.status !== "archived");
+    setPrograms(mine);
+    setProgramId((current) => (mine.some((program) => program.id === current) ? current : (mine[0]?.id ?? "")));
+  }
+
+  useEffect(() => {
+    setError("");
+    reload(sourceId).catch((err) => setError(message(err)));
+  }, [sourceId]);
+
+  async function onAdd(e: FormEvent) {
+    e.preventDefault();
+    const external = externalId.trim();
+    if (!programId || !external) return;
+    setBusy(true);
+    setError("");
+    try {
+      await sourcesApi.createCampaignMapping(sourceId, programId, external);
+      setExternalId("");
+      await reload(sourceId);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onDelete(mappingId: string) {
+    setBusy(true);
+    setError("");
+    try {
+      await sourcesApi.deleteCampaignMapping(sourceId, mappingId);
+      await reload(sourceId);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const nameById = new Map(programs.map((program) => [program.id, program.name]));
+
+  return (
+    <div className="mt-6 border-t border-[var(--velo-border)] pt-4">
+      <h3 className="font-semibold">Campaign IDs</h3>
+      <p className="mt-1 text-sm text-[var(--velo-muted)]">
+        Link each traffic-source campaign id (for Adcash, the number on the campaign, e.g.
+        459729072) to the Capve campaign that uses this source. Without a link, sync cannot store
+        Spend (API) for that campaign. The hourly sync only covers yesterday and today in UTC; use
+        Sync cost now with a date for older days. Profit and ROI use imported spend on days that
+        have it, and click cost on the other days.
+      </p>
+      {error && <ErrorBox message={error} />}
+      {mappings.length === 0 && (
+        <p className="mt-3 text-sm">No campaign ids linked. Spend (API) will stay empty for this source.</p>
+      )}
+      {mappings.length > 0 && (
+        <div className="mt-3 overflow-x-auto">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Capve campaign</th>
+                <th>External campaign id</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {mappings.map((mapping) => (
+                <tr key={mapping.id}>
+                  <td>{nameById.get(mapping.program_id) ?? mapping.program_id}</td>
+                  <td className="mono">{mapping.external_campaign_id}</td>
+                  <td>
+                    {canWrite && (
+                      <button className="underline" type="button" disabled={busy} onClick={() => onDelete(mapping.id)}>
+                        Remove
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {canWrite && (
+        <form className="mt-3 flex flex-wrap items-end gap-3" onSubmit={onAdd}>
+          <label className="block space-y-2">
+            <span className="text-sm font-medium text-[var(--velo-muted)]">Capve campaign</span>
+            <select className="input" value={programId} onChange={(e) => setProgramId(e.target.value)} disabled={programs.length === 0}>
+              {programs.length === 0 && <option value="">No campaigns use this source</option>}
+              {programs.map((program) => (
+                <option key={program.id} value={program.id}>{program.name}</option>
+              ))}
+            </select>
+          </label>
+          <Field
+            label="External campaign id"
+            value={externalId}
+            onChange={(e) => setExternalId(e.target.value)}
+            placeholder="459729072"
+          />
+          <button className="btn btn-secondary" type="submit" disabled={busy || !programId || !externalId.trim()}>
+            Link campaign
+          </button>
+        </form>
+      )}
+    </div>
   );
 }
 

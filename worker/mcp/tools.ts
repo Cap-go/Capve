@@ -893,7 +893,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_campaigns",
     title: "Campaign report",
     description:
-      `Metrics per campaign: clicks, LP clicks, conversions (metrics.leads), CR, revenue, cost, profit, ROI, EPC, CPC. ${METRICS_NOTE}`,
+      `Metrics per campaign. metrics.cost_cents is the click-based cost and is not replaced. imported_spend_cents is traffic-source API spend for the range, or null when none was imported; impressions matches it. Profit, ROI, CPC and event CPA use imported spend on days that have a daily-stats row (including a reported zero) and click cost on the other days. ${METRICS_NOTE}`,
     inputSchema: schema(reportFilters),
     annotations: read,
     call: (a) => ({ method: "GET", path: "/api/reports/campaigns", query: filters(a) }),
@@ -922,7 +922,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_trends",
     title: "Campaign trends",
     description:
-      "Daily clicks, conversions (leads, one per converted click), revenue and per-event counts for one campaign.",
+      "Daily clicks, conversions (leads, one per converted click), revenue and per-event counts for one campaign. cost_cents is that day's accounting cost: imported spend when the day has a daily-stats row, otherwise the click cost. A neighbouring imported day does not zero this one. click_cost_cents is always the per-click sum. imported_spend_cents is that day's API spend, or null.",
     inputSchema: schema({ campaign_id: campaignId, from: dateArg("Start"), to: dateArg("End") }, [
       "campaign_id",
     ]),

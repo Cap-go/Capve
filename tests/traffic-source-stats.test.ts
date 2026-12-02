@@ -129,6 +129,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(result.daily_stats_created).toBe(1);
     expect(result.total_impressions).toBe(84171);
     expect(result.total_cents).toBe(9879);
+    expect(result.warning).toBeNull();
 
     const stats = await getDailyStats(env.DB, program.id, day, day);
     expect(stats).toHaveLength(1);
@@ -207,15 +208,24 @@ describe("traffic source daily stats and campaign mappings", () => {
         ]),
     });
 
-    // After sync: cost is from daily stats (993 cents)
-    ({ campaigns } = await api<{
-      campaigns: Array<{ id: string; metrics: { clicks: number; cost_cents: number }; cost_source?: string; impressions?: number }>;
-    }>("GET", `/api/reports/campaigns?from=${from}&to=${to}`));
-    row = campaigns.find((c) => c.id === program.id)!;
-    expect(row.metrics.clicks).toBe(3);
-    expect(row.metrics.cost_cents).toBe(993);
-    expect(row.cost_source).toBe("daily_stats");
-    expect(row.impressions).toBe(9091);
+    // After sync: Cost stays the click sum. Spend is the API total. Profit/ROI use spend.
+    const after = await api<{
+      campaigns: Array<{
+        id: string;
+        metrics: { clicks: number; cost_cents: number; revenue_cents: number; profit_cents: number; roi: number | null };
+        imported_spend_cents: number | null;
+        cost_source?: string;
+        impressions?: number | null;
+      }>;
+    }>("GET", `/api/reports/campaigns?from=${from}&to=${to}`);
+    const synced = after.campaigns.find((c) => c.id === program.id)!;
+    expect(synced.metrics.clicks).toBe(3);
+    expect(synced.metrics.cost_cents).toBeLessThan(10);
+    expect(synced.imported_spend_cents).toBe(993);
+    expect(synced.metrics.profit_cents).toBe(synced.metrics.revenue_cents - 993);
+    expect(synced.metrics.roi).toBe(-100);
+    expect(synced.cost_source).toBe("daily_stats");
+    expect(synced.impressions).toBe(9091);
   });
 
   it("trend report includes impressions per day", async () => {
@@ -245,7 +255,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const from = Date.parse(`${day}T00:00:00Z`);
     const to = Date.parse(`${day}T23:59:59Z`);
     const { trends } = await api<{
-      trends: Array<{ date: string; clicks: number; cost_cents: number; impressions?: number; cost_source?: string }>;
+      trends: Array<{ date: string; clicks: number; cost_cents: number; imported_spend_cents: number | null; impressions?: number; cost_source?: string }>;
     }>("GET", `/api/reports/campaigns/${program.id}/trends?from=${from}&to=${to}`);
 
     expect(trends.length).toBeGreaterThan(0);
@@ -253,11 +263,12 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(dayRow).toBeDefined();
     expect(dayRow!.clicks).toBe(1);
     expect(dayRow!.cost_cents).toBe(1415);
+    expect(dayRow!.imported_spend_cents).toBe(1415);
     expect(dayRow!.impressions).toBe(12842);
     expect(dayRow!.cost_source).toBe("daily_stats");
   });
 
-  it("falls back to click cost when no daily stats exist for a day", async () => {
+  it("keeps click cost on days that were not imported", async () => {
     const { source, program } = await adcashCampaign();
 
     await upsertCampaignMapping(env.DB, {
@@ -306,19 +317,43 @@ describe("traffic source daily stats and campaign mappings", () => {
     const from = Date.parse(`${yesterday}T00:00:00Z`);
     const to = Date.parse(`${day}T23:59:59Z`);
     const { trends } = await api<{
-      trends: Array<{ date: string; clicks: number; cost_cents: number; impressions?: number; cost_source?: string }>;
+      trends: Array<{
+        date: string;
+        clicks: number;
+        cost_cents: number;
+        click_cost_cents: number;
+        imported_spend_cents: number | null;
+        impressions: number | null;
+        cost_source: string;
+      }>;
     }>("GET", `/api/reports/campaigns/${program.id}/trends?from=${from}&to=${to}`);
 
     const yesterdayRow = trends.find((d) => d.date === yesterday)!;
-    expect(yesterdayRow.cost_cents).toBe(100); // From click cost
-    // No daily stats exist for yesterday, so cost_source is undefined
-    expect(yesterdayRow.cost_source).toBeUndefined();
-    expect(yesterdayRow.impressions).toBeUndefined();
+    expect(yesterdayRow.click_cost_cents).toBe(100);
+    expect(yesterdayRow.imported_spend_cents).toBeNull();
+    // No import for this day, so its click cost still counts. A later imported day must not zero it.
+    expect(yesterdayRow.cost_cents).toBe(100);
+    expect(yesterdayRow.cost_source).toBe("clicks");
+    expect(yesterdayRow.impressions).toBeNull();
 
     const todayRow = trends.find((d) => d.date === day)!;
-    expect(todayRow.cost_cents).toBe(500); // From daily stats
+    expect(todayRow.cost_cents).toBe(500);
+    expect(todayRow.imported_spend_cents).toBe(500);
     expect(todayRow.cost_source).toBe("daily_stats");
     expect(todayRow.impressions).toBe(5000);
+
+    const { campaigns } = await api<{
+      campaigns: Array<{
+        id: string;
+        metrics: { cost_cents: number; revenue_cents: number; profit_cents: number };
+        imported_spend_cents: number | null;
+      }>;
+    }>("GET", `/api/reports/campaigns?from=${from}&to=${to}`);
+    const campaign = campaigns.find((item) => item.id === program.id)!;
+    // Yesterday 100 click cents stay. Today's 50 click cents are replaced by 500 imported.
+    expect(campaign.metrics.cost_cents).toBe(150);
+    expect(campaign.imported_spend_cents).toBe(500);
+    expect(campaign.metrics.profit_cents).toBe(campaign.metrics.revenue_cents - 600);
   });
 
   it("handles campaigns without mappings gracefully", async () => {
@@ -341,14 +376,16 @@ describe("traffic source daily stats and campaign mappings", () => {
 
     expect(result.daily_stats_created).toBe(0);
     expect(result.total_impressions).toBe(0);
+    expect(result.warning).toMatch(/unmapped-campaign/);
 
-    // Click cost still works
+    // Click cost still works. No daily stats, so Spend is empty.
     const { campaigns } = await api<{
-      campaigns: Array<{ id: string; metrics: { cost_cents: number }; impressions?: number }>;
+      campaigns: Array<{ id: string; metrics: { cost_cents: number }; imported_spend_cents: number | null; impressions: number | null }>;
     }>("GET", "/api/reports/campaigns");
     const row2 = campaigns.find((c) => c.id === program.id)!;
-    expect(row2.metrics.cost_cents).toBe(100); // From click
-    expect(row2.impressions).toBeUndefined();
+    expect(row2.metrics.cost_cents).toBe(100);
+    expect(row2.imported_spend_cents).toBeNull();
+    expect(row2.impressions).toBeNull();
   });
 
   it("deletes campaign mapping", async () => {
