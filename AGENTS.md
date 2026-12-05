@@ -83,6 +83,7 @@ Any PR that changes what a user sees (layout, styling, spacing, copy, icons, mot
 
 - Capture the real page on `main` (before) and on your branch (after). Run `main` in a separate worktree if you already edited. Mockups, generated images and DOM dumps do not count.
 - Use the same route, viewport, data and state for both. Cover each affected width: phone (390px), tablet (820px) and desktop (1280px) when the change touches responsive layout.
+- If the change adds a state, page or component that does not exist on `main`, capture the closest existing state as the before (for example the page without the new panel, or the old empty state) and say so in the caption.
 - Put them side by side (a table with **Before** / **After** columns works) and say in one line what changed in each pair.
 - Upload the images so reviewers can open them (GitHub attachments or a release asset); local paths are not evidence.
 - If a later commit changes the look again, replace the after screenshots.
