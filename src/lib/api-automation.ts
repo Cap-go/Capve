@@ -11,6 +11,10 @@ export type DrilldownNode = {
   bot_clicks: number;
   metrics: CampaignMetrics;
   events: EventCounts;
+  currency?: string;
+  cost_currency?: string | null;
+  cost_by_currency?: Record<string, number>;
+  profit_by_currency?: Record<string, number> | null;
   children: DrilldownNode[];
 };
 

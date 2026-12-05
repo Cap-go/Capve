@@ -14,6 +14,8 @@ export type TrafficSource = {
   cost_type: CostType;
   default_cost_cents: number;
   postback_percent: number;
+  /** ISO code of click cost and imported API spend. */
+  currency: string;
   created_at: number;
 };
 

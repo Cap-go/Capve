@@ -10,6 +10,7 @@ import {
   listCampaignReports,
 } from "../db/reports";
 import type { Env } from "../types";
+import { formatMoneyTotalsPlain, singleCurrencyCode } from "../../shared/currency";
 import { csvEscape, toCsv, type EventMetrics } from "../lib/metrics";
 import { zonedReportFilters } from "../lib/report-range";
 import { requireUser } from "../lib/access";
@@ -122,10 +123,13 @@ reports.get("/campaigns.csv", async (c) => {
     row.metrics.leads,
     row.metrics.cr,
     (row.metrics.revenue_cents / 100).toFixed(2),
-    (row.metrics.cost_cents / 100).toFixed(2),
+    formatMoneyTotalsPlain(row.cost_by_currency),
+    singleCurrencyCode(row.cost_by_currency),
     row.imported_spend_cents == null ? "" : (row.imported_spend_cents / 100).toFixed(2),
+    row.imported_spend_cents == null ? "" : (row.cost_currency ?? ""),
     row.impressions ?? "",
-    (row.metrics.profit_cents / 100).toFixed(2),
+    formatMoneyTotalsPlain(row.profit_by_currency),
+    row.profit_by_currency ? singleCurrencyCode(row.profit_by_currency) : "",
     row.metrics.roi ?? "",
     (row.metrics.epc_cents / 100).toFixed(2),
     (row.metrics.cpc_cents / 100).toFixed(2),
@@ -146,9 +150,12 @@ reports.get("/campaigns.csv", async (c) => {
       "CR %",
       `Revenue (${currency})`,
       "Cost",
+      "Cost currency",
       "Spend (API)",
+      "Spend currency",
       "Impressions",
       "Profit",
+      "Profit currency",
       "ROI %",
       "EPC",
       "CPC",
@@ -208,7 +215,9 @@ reports.get("/grouped.csv", async (c) => {
       "CR %",
       `Revenue (${currency})`,
       "Cost",
+      "Cost currency",
       "Profit",
+      "Profit currency",
       "ROI %",
       "EPC",
       ...extra.headers,
@@ -222,8 +231,10 @@ reports.get("/grouped.csv", async (c) => {
       row.metrics.leads,
       row.metrics.cr,
       (row.metrics.revenue_cents / 100).toFixed(2),
-      (row.metrics.cost_cents / 100).toFixed(2),
-      (row.metrics.profit_cents / 100).toFixed(2),
+      formatMoneyTotalsPlain(row.cost_by_currency),
+      singleCurrencyCode(row.cost_by_currency),
+      formatMoneyTotalsPlain(row.profit_by_currency),
+      row.profit_by_currency ? singleCurrencyCode(row.profit_by_currency) : "",
       row.metrics.roi ?? "",
       (row.metrics.epc_cents / 100).toFixed(2),
       ...extra.values(row),
@@ -246,7 +257,16 @@ reports.get("/campaigns/:id/trends", async (c) => {
   });
 
   const trends = await getCampaignTrends(c.env.DB, c.req.param("id"), session.account_id, filters);
-  return c.json({ trends });
+  const source = await c.env.DB
+    .prepare(
+      `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
+       FROM programs p
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+       WHERE p.id = ? AND p.user_id = ?`,
+    )
+    .bind(c.req.param("id"), session.account_id)
+    .first<{ currency: string }>();
+  return c.json({ trends, cost_currency: source?.currency || "USD" });
 });
 
 reports.get("/clicks.csv", async (c) => {

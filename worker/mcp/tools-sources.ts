@@ -71,6 +71,7 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
         template_id: str("Template id from list_source_templates (e.g. adcash)."),
         name: str("Display label for the new account record; omission uses the template’s name."),
         default_cost_cents: { ...int("Fallback charge in cents using the template cost model: per click for CPC, per thousand clicks for CPM, or once per converted click for CPA."), minimum: 0 },
+        currency: str("ISO 4217 code of this source’s click cost and imported API spend, for example EUR. Defaults to USD. Capve does not convert it."),
       },
       ["template_id"],
     ),
@@ -78,7 +79,7 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: "/api/sources/from-template",
-      body: pick(a, ["template_id", "name", "default_cost_cents"]),
+      body: pick(a, ["template_id", "name", "default_cost_cents", "currency"]),
     }),
   },
   {

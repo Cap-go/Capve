@@ -2,6 +2,7 @@ import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
+import { CURRENCY_CODES } from "../../shared/currency";
 import { api, formatMoney, type Program, type TrafficSource } from "../lib/api";
 import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../lib/cost-api-copy";
 import {
@@ -285,11 +286,14 @@ function CostApiFields({
 export function SourceSettingsPanel({
   sources,
   canWrite,
+  onUpdated,
 }: {
   sources: TrafficSource[];
   canWrite: boolean;
+  onUpdated?: () => void;
 }) {
   const [sourceId, setSourceId] = useState("");
+  const [currency, setCurrency] = useState("USD");
   const [settings, setSettings] = useState<SourceSettings | null>(null);
   const [tokens, setTokens] = useState<SourceToken[]>([]);
   const [apiProvider, setApiProvider] = useState("");
@@ -304,6 +308,11 @@ export function SourceSettingsPanel({
   useEffect(() => {
     sourcesApi.templates().then((data) => setProviders(data.cost_providers)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const source = sources.find((item) => item.id === sourceId);
+    if (source) setCurrency(source.currency || "USD");
+  }, [sourceId, sources]);
 
   useEffect(() => {
     setSettings(null);
@@ -372,7 +381,7 @@ export function SourceSettingsPanel({
     run("api", async () => {
       const { result } = await sourcesApi.syncCost(sourceId);
       setNotice(
-        `Synced ${formatMoney(result.total_cents)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
+        `Synced ${formatMoney(result.total_cents, currency)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
       );
       setSettings((await sourcesApi.settings(sourceId)).settings);
     });
@@ -409,6 +418,41 @@ export function SourceSettingsPanel({
 
         {settings && (
           <form className="mt-4 space-y-4" onSubmit={onSaveTokens}>
+            <label className="block space-y-2">
+              <span className="text-sm font-medium text-[var(--velo-muted)]">Account currency</span>
+              <span className="flex flex-wrap items-center gap-2">
+                <input
+                  className="input mono max-w-28"
+                  list="source-settings-currencies"
+                  maxLength={3}
+                  value={currency}
+                  disabled={!canWrite}
+                  onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+                />
+                <button
+                  className="btn btn-secondary"
+                  disabled={!canWrite || busy}
+                  type="button"
+                  onClick={() =>
+                    run("tokens", async () => {
+                      await api.updateTrafficSource(sourceId, { currency });
+                      setNotice(`Cost and API spend use ${currency}.`);
+                      onUpdated?.();
+                    })
+                  }
+                >
+                  Save currency
+                </button>
+              </span>
+              <datalist id="source-settings-currencies">
+                {((CURRENCY_CODES as readonly string[]).includes(currency) ? CURRENCY_CODES : [currency, ...CURRENCY_CODES]).map((code) => (
+                  <option key={code} value={code} />
+                ))}
+              </datalist>
+              <span className="text-xs text-[var(--velo-muted)]">
+                The currency this network charges. Click cost and imported spend use it. Capve does not convert it.
+              </span>
+            </label>
             {(costToken || adcashCost) && (
               <div className="rounded-md border border-[var(--velo-border)] px-4 py-3 text-sm">
                 <p className="font-medium">Visit price is the Cost row.</p>
@@ -514,8 +558,8 @@ export function SourceSettingsPanel({
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
           Available on every traffic source. Imports the selected provider&apos;s reported spend into the Spend (API)
-          column. Per-click Cost stays the price on each visit. Link each external campaign id
-          below or that spend is not stored.
+          column, in this source&apos;s account currency. Per-click Cost stays the price on each visit. Link each
+          external campaign id below or that spend is not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>

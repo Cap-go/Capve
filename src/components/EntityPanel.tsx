@@ -2,6 +2,7 @@ import { FormEvent, Fragment, useEffect, useState } from "react";
 import { ErrorBox, Field, SavedNote, SelectField, confirmDelete, useSaveState } from "../components/ui";
 import { PostbackList } from "./PostbackList";
 import { NetworkTemplatePicker, SourceSettingsPanel, SourceTemplatePicker } from "./SourceTemplates";
+import { CURRENCY_CODES } from "../../shared/currency";
 import {
   api,
   formatMoney,
@@ -42,6 +43,7 @@ type Draft = {
   url: string;
   costType: CostType;
   cost: string;
+  currency: string;
   postbackPercent: string;
   networkId: string;
   payout: string;
@@ -52,6 +54,7 @@ const EMPTY_DRAFT: Draft = {
   url: "",
   costType: "cpc",
   cost: "0",
+  currency: "USD",
   postbackPercent: "100",
   networkId: "",
   payout: "0",
@@ -126,6 +129,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
           name: draft.name,
           cost_type: draft.costType,
           default_cost_cents: toCents(draft.cost),
+          currency: draft.currency,
         });
       } else if (kind === "networks") {
         await api.createNetwork({ name: draft.name });
@@ -158,6 +162,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
             name: d.name,
             cost_type: d.costType,
             default_cost_cents: toCents(d.cost),
+            currency: d.currency,
             postback_percent: Math.min(100, Math.max(0, Math.round(Number(d.postbackPercent)) || 0)),
           });
         } else if (kind === "networks") {
@@ -209,7 +214,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
 
   const columns =
     1 +
-    (kind === "sources" ? 4 : 0) +
+    (kind === "sources" ? 5 : 0) +
     (kind === "networks" ? 1 : 0) +
     (kind === "offers" ? 3 : 0) +
     (kind === "landers" ? 1 : 0) +
@@ -322,6 +327,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                 {kind === "sources" && (
                   <>
                     <th>Cost</th>
+                    <th>Currency</th>
                     <th>Type</th>
                     <th>Postback %</th>
                   </>
@@ -351,7 +357,8 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                   <Fragment key={row.id}>
                     <tr>
                       <td>{row.name}</td>
-                      <td>{formatMoney(row.default_cost_cents)}</td>
+                      <td>{formatMoney(row.default_cost_cents, row.currency)}</td>
+                      <td className="mono">{row.currency || "USD"}</td>
                       <td className="mono">{row.cost_type.toUpperCase()}</td>
                       <td>{row.postback_percent}%</td>
                       <td>
@@ -366,6 +373,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                           name: row.name,
                           costType: row.cost_type,
                           cost: fromCents(row.default_cost_cents),
+                          currency: row.currency || "USD",
                           postbackPercent: String(row.postback_percent),
                         }),
                       )}
@@ -456,7 +464,9 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
           </table>
         </div>
       </div>
-      {kind === "sources" && <SourceSettingsPanel sources={sources} canWrite={canWrite} />}
+      {kind === "sources" && (
+        <SourceSettingsPanel sources={sources} canWrite={canWrite} onUpdated={() => void reload()} />
+      )}
     </div>
   );
 }
@@ -486,8 +496,9 @@ function DraftFields({
             onChange={(v) => set({ costType: v as CostType })}
             options={COST_OPTIONS}
           />
+          <CurrencyField value={draft.currency} onChange={(currency) => set({ currency })} />
           <Field
-            label="Default cost (USD)"
+            label={`Default cost (${draft.currency || "USD"})`}
             type="number"
             min="0"
             step="0.01"
@@ -535,6 +546,33 @@ function DraftFields({
         </>
       )}
     </>
+  );
+}
+
+function CurrencyField({ value, onChange }: { value: string; onChange: (currency: string) => void }) {
+  const codes = CURRENCY_CODES.includes(value as (typeof CURRENCY_CODES)[number])
+    ? CURRENCY_CODES
+    : [value, ...CURRENCY_CODES];
+  return (
+    <label className="block space-y-2">
+      <span className="text-sm font-medium text-[var(--velo-muted)]">Currency</span>
+      <input
+        className="input mono"
+        list="source-currencies"
+        maxLength={3}
+        value={value}
+        onChange={(e) => onChange(e.target.value.toUpperCase())}
+        required
+      />
+      <datalist id="source-currencies">
+        {codes.map((code) => (
+          <option key={code} value={code} />
+        ))}
+      </datalist>
+      <span className="text-xs text-[var(--velo-muted)]">
+        ISO code of this source&apos;s click cost and API spend. Capve does not convert it.
+      </span>
+    </label>
   );
 }
 

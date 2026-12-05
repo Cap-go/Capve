@@ -6,6 +6,7 @@ import type {
   Offer,
   TrafficSource,
 } from "../types-entities";
+import { normalizeCurrency } from "../../shared/currency";
 import { id } from "../lib/utils";
 
 export async function listGroups(db: D1Database, userId: string): Promise<Group[]> {
@@ -42,7 +43,7 @@ export async function listTrafficSources(
 ): Promise<TrafficSource[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, user_id, name, cost_type, default_cost_cents, postback_percent, created_at
+      `SELECT id, user_id, name, cost_type, default_cost_cents, postback_percent, currency, created_at
        FROM traffic_sources WHERE user_id = ? ORDER BY name`,
     )
     .bind(userId)
@@ -58,6 +59,7 @@ export async function createTrafficSource(
     cost_type?: CostType;
     default_cost_cents?: number;
     postback_percent?: number;
+    currency?: string;
   },
 ): Promise<TrafficSource> {
   const source: TrafficSource = {
@@ -67,13 +69,14 @@ export async function createTrafficSource(
     cost_type: input.cost_type ?? "cpc",
     default_cost_cents: input.default_cost_cents ?? 0,
     postback_percent: input.postback_percent ?? 100,
+    currency: normalizeCurrency(input.currency) ?? "USD",
     created_at: Date.now(),
   };
   await db
     .prepare(
       `INSERT INTO traffic_sources
-       (id, user_id, name, cost_type, default_cost_cents, postback_percent, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       (id, user_id, name, cost_type, default_cost_cents, postback_percent, currency, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       source.id,
@@ -82,6 +85,7 @@ export async function createTrafficSource(
       source.cost_type,
       source.default_cost_cents,
       source.postback_percent,
+      source.currency,
       source.created_at,
     )
     .run();
@@ -253,7 +257,7 @@ function deleteNotesStatement(db: D1Database, userId: string, kind: EntityKind, 
 }
 
 const UPDATABLE_COLUMNS: Record<Exclude<EntityKind, "group">, readonly string[]> = {
-  traffic_source: ["name", "cost_type", "default_cost_cents", "postback_percent"],
+  traffic_source: ["name", "cost_type", "default_cost_cents", "postback_percent", "currency"],
   network: ["name"],
   lander: ["name", "url"],
   offer: ["name", "url", "network_id", "payout_cents"],
@@ -349,7 +353,7 @@ export async function updateTrafficSource(
   db: D1Database,
   userId: string,
   sourceId: string,
-  input: Partial<Pick<TrafficSource, "name" | "cost_type" | "default_cost_cents" | "postback_percent">>,
+  input: Partial<Pick<TrafficSource, "name" | "cost_type" | "default_cost_cents" | "postback_percent" | "currency">>,
 ): Promise<TrafficSource | null> {
   if (!(await updateOwned(db, "traffic_source", sourceId, userId, input))) return null;
   return (await listTrafficSources(db, userId)).find((row) => row.id === sourceId) ?? null;

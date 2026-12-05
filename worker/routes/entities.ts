@@ -22,6 +22,7 @@ import {
 import type { Env } from "../types";
 import { requireUser, requireWrite } from "../lib/access";
 import { parseHttpUrl } from "../lib/urls";
+import { normalizeCurrency } from "../../shared/currency";
 
 /** Optional money field: absent, or a finite number >= 0. */
 function isNonNegativeNumber(value: unknown): boolean {
@@ -45,6 +46,12 @@ function optionalCents(value: unknown, max = Number.MAX_SAFE_INTEGER): number | 
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= max
     ? value
     : null;
+}
+
+/** Optional ISO currency: undefined = unchanged, null = invalid. Stored uppercase. */
+function optionalCurrency(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return normalizeCurrency(value);
 }
 
 /** Optional http(s) URL: undefined = unchanged, null = invalid. */
@@ -97,6 +104,7 @@ entities.post("/traffic-sources", async (c) => {
     cost_type?: "cpc" | "cpm" | "cpa";
     default_cost_cents?: number;
     postback_percent?: number;
+    currency?: string;
   }>();
   const name = body.name?.trim();
   if (!name) return c.json({ error: "Name required" }, 400);
@@ -112,11 +120,14 @@ entities.post("/traffic-sources", async (c) => {
   ) {
     return c.json({ error: "postback_percent must be an integer from 0 to 100" }, 400);
   }
+  const currency = optionalCurrency(body.currency);
+  if (currency === null) return c.json({ error: "currency must be a 3-letter ISO code" }, 400);
   const source = await createTrafficSource(c.env.DB, session.account_id, {
     name,
     cost_type: body.cost_type,
     default_cost_cents: body.default_cost_cents,
     postback_percent: body.postback_percent,
+    currency,
   });
   return c.json({ traffic_source: source }, 201);
 });
@@ -134,11 +145,14 @@ entities.patch("/traffic-sources/:id", async (c) => {
   if (cost === null) return c.json({ error: "default_cost_cents must be a non-negative integer" }, 400);
   const percent = optionalCents(body.postback_percent, 100);
   if (percent === null) return c.json({ error: "postback_percent must be 0-100" }, 400);
+  const currency = optionalCurrency(body.currency);
+  if (currency === null) return c.json({ error: "currency must be a 3-letter ISO code" }, 400);
   const source = await updateTrafficSource(c.env.DB, session.account_id, c.req.param("id"), {
     name,
     cost_type: body.cost_type as (typeof COST_TYPES)[number] | undefined,
     default_cost_cents: cost,
     postback_percent: percent,
+    currency,
   });
   if (!source) return c.json({ error: "Not found" }, 404);
   return c.json({ traffic_source: source });

@@ -18,6 +18,16 @@ export function DocsTrafficSources() {
         Read <Link to="/docs/campaigns">multi-provider campaigns</Link> for a complete example,
         and <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link> before mapping your source's ID.
       </p>
+      <h2>Cost currency</h2>
+      <p>
+        Each traffic source has an account currency (ISO code, USD until you change it). Click cost
+        from the source&apos;s <code>{"{cost}"}</code> macro and imported API spend are amounts in that
+        currency. Set it under <strong>Traffic sources</strong>, in the source row or in{" "}
+        <strong>URL parameters → Account currency</strong>. Reports label Cost and Spend (API) with
+        that currency. A table that mixes sources shows each currency on its own, for example{" "}
+        €22.75 + $77.71. Profit and ROI combine revenue and cost only when the currencies match.
+        Capve does not convert between currencies.
+      </p>
       <h2>Named tokens</h2>
       <p>The Adcash template maps:</p>
       <table className="table">
@@ -137,7 +147,8 @@ export function DocsTrafficSources() {
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
         PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
-        The account currency is USD.
+        <code>spent</code> is the PropellerAds wallet, which is USD. Set{" "}
+        <strong>Account currency</strong> to USD so Spend (API) is labeled $. Capve does not convert it.
       </p>
 
       <h2>API and MCP</h2>
