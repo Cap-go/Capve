@@ -318,7 +318,7 @@ export function CampaignList({
                   )}
                   {visibleColumns.has("id") && <td className="mono">{program.id}</td>}
                   {visibleColumns.has("source") && <td>{source || "—"}</td>}
-                  {visibleColumns.has("created") && <td className="mono">{formatCreated(program.created_at)}</td>}
+                  {visibleColumns.has("created") && <td className="mono whitespace-nowrap">{formatCreated(program.created_at)}</td>}
                   {visibleColumns.has("clicks") && (
                     <td className="num">{metrics && !reportsLoading ? metrics.clicks : "…"}</td>
                   )}
