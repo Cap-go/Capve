@@ -76,3 +76,26 @@ Local dev uses email/password sessions (`/login`, `/register`). The local-dev `A
 - Branch: `cursor/<name>-1798`
 - Open PR → wait for CI → fix review comments → do not merge unless asked
 - Do not deploy to production yourself; document what Martin must do
+
+### Visual changes need before/after screenshots
+
+Any PR that changes what a user sees (layout, styling, spacing, copy, icons, motion, marketing pages, dashboard, docs) **must** include a before/after comparison in the PR body:
+
+- Capture the real page on `main` (before) and on your branch (after). Run `main` in a separate worktree if you already edited. Mockups, generated images and DOM dumps do not count.
+- Use the same route, viewport, data and state for both. Cover each affected width: phone (390px), tablet (820px) and desktop (1280px) when the change touches responsive layout.
+- Put them side by side (a table with **Before** / **After** columns works) and say in one line what changed in each pair.
+- Upload the images so reviewers can open them (GitHub attachments or a release asset); local paths are not evidence.
+- If a later commit changes the look again, replace the after screenshots.
+
+A visual PR without this comparison is not ready for review.
+
+### UI polish rules
+
+Follow the [aiforui.dev/polish](https://aiforui.dev/polish) checklist when touching UI. In this repo that means:
+
+- Gate hover lifts and transforms behind `@media (hover: hover) and (pointer: fine)`; plain color hovers are fine ungated.
+- Pressable controls give feedback on `:active` (`.btn` scales to 0.97 with `var(--ease-out)`). Never `transition: all`, never `ease-in` on UI, keep UI transitions under 300ms.
+- Use `dvh`/`min-h-dvh` for full-height layouts, not bare `100vh`/`min-h-screen`.
+- Form fields render at 16px on touch screens (global `@media (pointer: coarse)` rule); never fix iOS zoom with `maximum-scale` or `user-scalable=no`.
+- New motion needs a `prefers-reduced-motion: reduce` override.
+- Check new screens with worst-case data (long names, empty lists, big numbers) before shipping.

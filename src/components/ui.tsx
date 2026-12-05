@@ -11,7 +11,7 @@ export function Shell({
   cta?: ReactNode;
 }) {
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <header className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5">
         <Link to="/" className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
           <img
