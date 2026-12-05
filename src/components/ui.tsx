@@ -39,7 +39,12 @@ export function Field({
   return (
     <label className="block space-y-2">
       <span className="text-sm font-medium text-[var(--velo-muted)]">{label}</span>
-      <input className="input" {...props} />
+      <input
+        className="input"
+        // Emails: no auto-capitalised first letter or red squiggles on phones.
+        {...(props.type === "email" ? { autoCapitalize: "none", spellCheck: false } : {})}
+        {...props}
+      />
     </label>
   );
 }
