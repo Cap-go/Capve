@@ -520,7 +520,7 @@ export function CampaignPerformance({
                 <rect x="2" y="3" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
                 <path d="M2 6.5h12M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
               </svg>
-              <span>{rangeLabel(range)}</span>
+              {range.from != null && range.to != null && <span>{rangeLabel(range)}</span>}
               <select
                 aria-label="Date range"
                 value={preset}
