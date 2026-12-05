@@ -220,12 +220,18 @@ function CostApiHelp({ provider }: { provider: CostProviderInfo | undefined }) {
       </p>
     );
   }
+  const docs = provider.docs_url.startsWith("https://") ? provider.docs_url : "";
   return (
     <p className="text-sm text-[var(--velo-muted)]">
-      {provider.key_help}{" "}
-      <a className="underline" href={provider.docs_url} target="_blank" rel="noreferrer">
-        API reference
-      </a>
+      {provider.key_help}
+      {docs && (
+        <>
+          {" "}
+          <a className="underline" href={docs} target="_blank" rel="noreferrer">
+            API reference
+          </a>
+        </>
+      )}
     </p>
   );
 }

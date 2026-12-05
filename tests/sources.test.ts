@@ -853,6 +853,7 @@ describe("traffic source templates, tokens and cost", () => {
         { date_time: "2026-10-15", campaign_id: "77", zone_id: "456", money: 2, impressions: "2500" },
         { date_time: "2026-10-15", campaign_id: 8, spent_with_vat: 4, payout: 3 },
         { date_time: "not-a-day", campaign_id: 8, spent: 1 },
+        { date_time: "2026-13-40", campaign_id: 8, spent: 1 },
         { date_time: "2026-10-15", campaign_id: 8, spent: -1 },
       ]);
     });

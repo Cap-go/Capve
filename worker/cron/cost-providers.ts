@@ -64,7 +64,7 @@ export const adcashProvider: CostProvider = {
   name: "Adcash",
   key_label: "Reporting API token",
   key_help:
-    "Paste the Reporting API token from Adcash → Settings → API Tokens. Leave the field empty to keep the token already stored. Client API creates campaigns. Capve does not use it for spend.",
+    "Paste the Reporting API token from Adcash → Settings → API Tokens. Client API creates campaigns. Capve does not use it for spend.",
   docs_url: "https://support.adcash.com/en/",
   async fetchSpend(apiKey, range, fetchFn = fetch) {
     const url = new URL(ADCASH_STATS_URL);
@@ -117,6 +117,14 @@ export const adcashProvider: CostProvider = {
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
 
+function utcDay(value: string | undefined): string | undefined {
+  const day = value?.slice(0, 10);
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return undefined;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return undefined;
+  return day;
+}
+
 function statList(body: unknown): unknown[] | null {
   if (Array.isArray(body)) return body;
   if (!body || typeof body !== "object") return null;
@@ -129,7 +137,7 @@ export const propellerProvider: CostProvider = {
   id: "propellerads",
   name: "PropellerAds",
   key_label: "API token",
-  key_help: "PropellerAds API token (Profile > API Access). Leave the field empty to keep the token already stored.",
+  key_help: "PropellerAds API token (Profile > API Access).",
   docs_url: "https://ssp-api.propellerads.com/v5/docs",
   async fetchSpend(apiKey, range, fetchFn = fetch) {
     let res: Response;
@@ -169,8 +177,8 @@ export const propellerProvider: CostProvider = {
     for (const item of list) {
       if (!item || typeof item !== "object") continue;
       const row = item as Record<string, unknown>;
-      const date = firstString(row, ["date_time", "date", "day"])?.slice(0, 10);
-      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const date = utcDay(firstString(row, ["date_time", "date", "day"]));
+      if (!date) continue;
       const spend = firstNumber(row, ["spent", "money"]);
       if (spend === undefined || spend < 0) continue;
       const impressions = firstNumber(row, ["impressions", "impression", "imps", "imp"]);
