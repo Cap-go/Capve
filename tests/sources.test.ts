@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { adcashProvider } from "../worker/cron/cost-providers";
+import { adcashProvider, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
+import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../src/lib/cost-api-copy";
 import { syncSourceCost } from "../worker/cron/cost-sync";
 import { getSourceSettingsRow } from "../worker/db/sources";
 import { parseCostCents } from "../worker/lib/click-context";
@@ -174,7 +175,7 @@ describe("traffic source templates, tokens and cost", () => {
       postback: { event: string | null; url: string } | null;
       postbacks: Array<{ event: string | null; url: string }>;
     }>("POST", "/api/sources/from-template", { template_id: "propellerads", name: "Propeller one" }, 201);
-    expect(propeller.settings.api_provider).toBeNull();
+    expect(propeller.settings.api_provider).toBe("propellerads");
     expect(propeller.postbacks).toHaveLength(1);
     expect(propeller.postback?.event).toBeNull();
     expect(propeller.postback?.url).toContain("visitor_id={external_id}");
@@ -205,6 +206,7 @@ describe("traffic source templates, tokens and cost", () => {
   it("PropellerAds template defaults are the live campaign macros", () => {
     const template = SOURCE_TEMPLATES.find((item) => item.id === "propellerads");
     expect(template).toBeTruthy();
+    expect(template!.cost_api).toBe("propellerads");
     expect(propellerPairs(template!.tokens)).toEqual([
       "zoneid={zone_id}",
       "campaignid={campaign_id}",
@@ -777,6 +779,122 @@ describe("traffic source templates, tokens and cost", () => {
     await expect(
       adcashProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () => new Response("nope", { status: 401 })),
     ).rejects.toThrow("Adcash API 401");
+  });
+
+  it("publishes cost provider metadata for every registered provider", async () => {
+    const providers = publicCostProviders();
+    expect(providers.map((provider) => provider.id)).toEqual(["adcash", "propellerads"]);
+    for (const provider of providers) {
+      expect(provider.name.length).toBeGreaterThan(0);
+      expect(provider.key_label.length).toBeGreaterThan(0);
+      expect(provider.key_help.length).toBeGreaterThan(0);
+      expect(provider.docs_url).toMatch(/^https:\/\//);
+      expect(costApiKeyLabel(provider, false)).toBe(provider.key_label);
+      expect(costApiKeyLabel(provider, true)).toBe(`${provider.key_label} (stored — leave empty to keep)`);
+      expect(costApiMissingKey(provider)).toContain(provider.key_label);
+    }
+    const future: CostProviderInfo = {
+      id: "future",
+      name: "Future network",
+      key_label: "Future token",
+      key_help: "Create a Future token in the Future dashboard.",
+      docs_url: "https://example.com/future-api",
+    };
+    expect(costApiKeyLabel(future, false)).toBe("Future token");
+    expect(costApiMissingKey(undefined)).toBe("No API key saved. The import does not run until the API key is saved.");
+    expect(providers.find((provider) => provider.id === "propellerads")?.key_help).toContain("Profile > API Access");
+    for (const template of SOURCE_TEMPLATES) {
+      if (!template.cost_api) continue;
+      expect(providers.some((provider) => provider.id === template.cost_api), template.id).toBe(true);
+    }
+
+    const listed = await api<{ cost_providers: CostProviderInfo[] }>("GET", "/api/sources/templates");
+    expect(listed.cost_providers).toEqual(providers);
+  });
+
+  it("lets a custom source and any template use every cost provider", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/entities/traffic-sources",
+      { name: "Custom source" },
+      201,
+    );
+    for (const provider of publicCostProviders()) {
+      const { settings } = await api<{ settings: { api_provider: string | null; has_api_key: boolean } }>(
+        "PUT",
+        `/api/sources/${traffic_source.id}/settings`,
+        { api_provider: provider.id, api_key: `key-for-${provider.id}` },
+      );
+      expect(settings.api_provider).toBe(provider.id);
+      expect(settings.has_api_key).toBe(true);
+      expect(JSON.stringify(settings)).not.toContain(`key-for-${provider.id}`);
+    }
+
+    const facebook = await api<{
+      traffic_source: { id: string };
+      settings: { api_provider: string | null };
+    }>("POST", "/api/sources/from-template", { template_id: "facebook", name: "Meta custom" }, 201);
+    expect(facebook.settings.api_provider).toBeNull();
+    const saved = await api<{ settings: { api_provider: string | null } }>(
+      "PUT",
+      `/api/sources/${facebook.traffic_source.id}/settings`,
+      { api_provider: "propellerads", api_key: "meta-propeller-token" },
+    );
+    expect(saved.settings.api_provider).toBe("propellerads");
+  });
+
+  it("PropellerAds adapter requests UTC statistics and parses spend without leaking the token", async () => {
+    const token = "propeller-secret-token";
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const rows = await propellerProvider.fetchSpend(token, { from: "2026-10-14", to: "2026-10-15" }, async (url, init) => {
+      calls.push({ url, init });
+      return Response.json([
+        { date_time: "2026-10-14 00:00:00", campaign_id: 77, zone_id: 123, spent: "1.5", impressions: 1000, payout: 9 },
+        { date_time: "2026-10-15", campaign_id: "77", zone_id: "456", money: 2, impressions: "2500" },
+        { date_time: "2026-10-15", campaign_id: 8, spent_with_vat: 4, payout: 3 },
+        { date_time: "not-a-day", campaign_id: 8, spent: 1 },
+        { date_time: "2026-13-40", campaign_id: 8, spent: 1 },
+        { date_time: "2026-10-15", campaign_id: 8, spent: -1 },
+      ]);
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(PROPELLER_STATS_URL);
+    expect(calls[0].init?.method).toBe("POST");
+    expect(calls[0].init?.redirect).toBe("manual");
+    const headers = calls[0].init?.headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Bearer ${token}`);
+    expect(headers["Content-Type"]).toBe("application/json");
+    const body = JSON.parse(String(calls[0].init?.body));
+    expect(body).toEqual({
+      group_by: ["date_time", "campaign_id", "zone_id"],
+      day_from: "2026-10-14 00:00:00",
+      day_to: "2026-10-15 23:59:59",
+      tz: "+0000",
+    });
+    expect(JSON.stringify({ url: calls[0].url, body })).not.toContain(token);
+    expect(rows).toEqual([
+      { date: "2026-10-14", campaign_id: "77", zone_id: "123", spend_cents: 150, impressions: 1000 },
+      { date: "2026-10-15", campaign_id: "77", zone_id: "456", spend_cents: 200, impressions: 2500 },
+    ]);
+
+    const wrapped = await propellerProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () =>
+      Response.json({ items: [{ date_time: "2026-10-14T00:00:00Z", campaign_id: 9, spent: "0.10", impressions: 3 }] }),
+    );
+    expect(wrapped).toEqual([{ date: "2026-10-14", campaign_id: "9", zone_id: undefined, spend_cents: 10, impressions: 3 }]);
+
+    await expect(
+      propellerProvider.fetchSpend(token, { from: "2026-10-14", to: "2026-10-14" }, async () =>
+        new Response(`leaked ${token}`, { status: 401 }),
+      ),
+    ).rejects.toThrow("PropellerAds API 401");
+    await expect(
+      propellerProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () => new Response("nope", { status: 200 })),
+    ).rejects.toThrow("PropellerAds API: unexpected response shape");
+    await expect(
+      propellerProvider.fetchSpend(token, { from: "2026-10-14", to: "2026-10-14" }, async () => {
+        throw new Error(`connect failed for Bearer ${token}`);
+      }),
+    ).rejects.toThrow("PropellerAds API request failed");
   });
 
   it("syncs Adcash spend onto clicks by campaign and zone token", async () => {
