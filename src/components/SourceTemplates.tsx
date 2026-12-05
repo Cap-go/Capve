@@ -558,8 +558,8 @@ export function SourceSettingsPanel({
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
           Available on every traffic source. Imports the selected provider&apos;s reported spend into the Spend (API)
-          column. Per-click Cost stays the price on each visit. Link each external campaign id
-          below or that spend is not stored.
+          column, in this source&apos;s account currency. Per-click Cost stays the price on each visit. Link each
+          external campaign id below or that spend is not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>

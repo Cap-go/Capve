@@ -219,4 +219,68 @@ describe("traffic source currency on reports", () => {
     expect(eurLine).toContain("EUR");
     expect(eurLine).not.toMatch(/,22\.75,USD,/);
   });
+
+  it("labels PropellerAds imported spend with the source currency", async () => {
+    const created = await SELF.fetch("http://localhost/api/sources/from-template", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ template_id: "propellerads", name: "Propeller wallet" }),
+    });
+    expect(created.status).toBe(201);
+    const { traffic_source } = await created.json<{ traffic_source: { id: string; currency: string } }>();
+    expect(traffic_source.currency).toBe("USD");
+
+    const made = await campaign("Propeller campaign", traffic_source.id);
+    const convert = await SELF.fetch("http://localhost/api/v1/convert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Program-Secret": made.convert_secret },
+      body: JSON.stringify({
+        order_id: `prop_${Date.now()}`,
+        amount: 40,
+        currency: "USD",
+        affiliate_code: made.code,
+      }),
+    });
+    expect(convert.status).toBe(200);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const user = await env.DB.prepare("SELECT user_id FROM programs WHERE id = ?")
+      .bind(made.program.id)
+      .first<{ user_id: string }>();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+       (id, user_id, program_id, traffic_source_id, date, external_campaign_id, impressions, spend_cents, origin, created_at, updated_at)
+       VALUES ('stat_prop', ?, ?, ?, ?, 'ext', 4, 150, 'api', ?, ?)`,
+    )
+      .bind(user!.user_id, made.program.id, traffic_source.id, today, Date.now(), Date.now())
+      .run();
+
+    const report = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
+    const { campaigns } = await report.json<{
+      campaigns: Array<{
+        id: string;
+        cost_currency: string | null;
+        imported_spend_cents: number | null;
+        profit_by_currency: Record<string, number> | null;
+      }>;
+    }>();
+    const row = campaigns.find((item) => item.id === made.program.id)!;
+    expect(row.cost_currency).toBe("USD");
+    expect(row.imported_spend_cents).toBe(150);
+    expect(row.profit_by_currency).toEqual({ USD: 4000 - 150 });
+
+    const relabel = await SELF.fetch(`http://localhost/api/entities/traffic-sources/${traffic_source.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ currency: "EUR" }),
+    });
+    expect(relabel.status).toBe(200);
+    const after = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
+    const { campaigns: next } = await after.json<{
+      campaigns: Array<{ id: string; cost_currency: string | null; profit_by_currency: Record<string, number> | null }>;
+    }>();
+    const relabeled = next.find((item) => item.id === made.program.id)!;
+    expect(relabeled.cost_currency).toBe("EUR");
+    expect(relabeled.profit_by_currency).toBeNull();
+  });
 });

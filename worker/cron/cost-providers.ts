@@ -113,7 +113,8 @@ export const adcashProvider: CostProvider = {
  * PropellerAds advertiser statistics (SSP API v5).
  * POST /adv/statistics — https://ssp-api.propellerads.com/v5/docs
  * `day_from` / `day_to` are calendar bounds; `tz: "+0000"` makes those days UTC, matching Capve.
- * `spent` / `money` are the account currency (USD). Stored as cents with no FX conversion.
+ * `spent` / `money` are the PropellerAds wallet (USD). Stored as cents with no FX conversion.
+ * Reports label those cents with the traffic source's account currency. Set that source to USD.
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
 

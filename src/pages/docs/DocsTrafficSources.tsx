@@ -147,7 +147,8 @@ export function DocsTrafficSources() {
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
         PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
-        The account currency is USD.
+        <code>spent</code> is the PropellerAds wallet, which is USD. Set{" "}
+        <strong>Account currency</strong> to USD so Spend (API) is labeled $. Capve does not convert it.
       </p>
 
       <h2>API and MCP</h2>
