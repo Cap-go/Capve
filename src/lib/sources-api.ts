@@ -123,11 +123,14 @@ export const sourcesApi = {
     sourceId: string,
     patch: { tokens?: SourceToken[]; api_provider?: string | null; api_key?: string | null },
   ) => request<{ settings: SourceSettings }>(`/api/sources/${sourceId}/settings`, json("PUT", patch)),
-  syncCost: (sourceId: string, date?: string) =>
+  syncCost: (sourceId: string, range?: { date?: string; from?: string; to?: string }) =>
     request<{ result: CostSyncResult }>(
       `/api/sources/${sourceId}/sync-cost`,
-      json("POST", date ? { date } : {}),
+      json("POST", range ?? {}),
     ),
+  campaignCounts: () => request<{ counts: Record<string, number> }>("/api/sources/campaign-counts"),
+  sourceCampaigns: (sourceId: string) =>
+    request<{ campaigns: Array<{ id: string; name: string }> }>(`/api/sources/${sourceId}/campaigns`),
   campaignMappings: (sourceId: string) =>
     request<{ mappings: CampaignMapping[] }>(`/api/sources/${sourceId}/campaign-mappings`),
   createCampaignMapping: (sourceId: string, programId: string, externalCampaignId: string) =>

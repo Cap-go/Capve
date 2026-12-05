@@ -44,7 +44,7 @@ Merge only after CI and review approval. The existing deploy workflow applies mi
 
 ## API references checked
 
-- [Adcash Client API](https://support.adcash.com/en/categories/50-client-api): [authentication](https://support.adcash.com/en/articles/406-client-api-authentication), [payouts](https://support.adcash.com/en/articles/416-payouts), [budget](https://support.adcash.com/en/articles/420-budget). Complete signed-in reference: `https://adcash.myadcash.com/docs/client-api`.
+- [Adcash Client API](https://support.adcash.com/en/categories/50-client-api): [authentication](https://support.adcash.com/en/articles/406-client-api-authentication), [payouts](https://support.adcash.com/en/articles/416-payouts), [budget](https://support.adcash.com/en/articles/420-budget). Complete signed-in reference: `https://adcash.myadcash.com/docs/client-api`. Spend import uses the separate [Advertiser Reporting API v2](https://support.adcash.com/en/articles/38-advertiser-reporting-api-v-2), not this Client API token.
 - [PropellerAds OpenAPI](https://ssp-api.propellerads.com/v5/docs/adv/specs.yaml), including the referenced campaign, rates, exclusion and zone-rate schemas.
 - [RichAds advertiser OpenAPI](https://api.richads.com/public/doc/api).
 - [Zeropark API guide](https://doc.zeropark.com/article/zeropark-api-usage-guide), [public campaign read endpoint](https://doc.zeropark.com/article/commerce-media-deeplink-campaigns-api). General management reference requires account access at `https://panel.zeropark.com/api/docs`.

@@ -561,6 +561,12 @@ const campaignMapping = object({
   external_campaign_id: describe(text, "Campaign id at the traffic source, such as an Adcash campaign id."),
   created_at: timestamp,
 });
+contracts.list_traffic_source_campaigns = object({
+  campaigns: array(object({
+    id: describe(text, "Capve campaign id."),
+    name: describe(text, "Campaign name."),
+  }), "Campaigns whose traffic source is this row, excluding archived campaigns."),
+});
 contracts.list_campaign_mappings = object({
   mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),
 });

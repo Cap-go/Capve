@@ -8,6 +8,7 @@ import {
   listCampaignMappings,
   deleteCampaignMapping,
 } from "../worker/db/traffic-source-stats";
+import { mockAdcashFetch } from "./adcash-fetch";
 import { registerTestUser, BROWSER_HEADERS } from "./helpers";
 import { initSql } from "./schema";
 
@@ -120,8 +121,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
     const result = await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "459729072", impressions: 84171, spend: 98.79 },
         ]),
     });
@@ -155,8 +155,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
     await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "459729072", zone_id: "z1", impressions: 50000, spend: 60.00 },
           { date: day, campaign_id: "459729072", zone_id: "z2", impressions: 34171, spend: 38.79 },
         ]),
@@ -202,8 +201,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const settingsRow = (await getSourceSettingsRow(env.DB, source.id))!;
     await syncSourceCost(env, settingsRow, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "459729072", impressions: 9091, spend: 9.93 },
         ]),
     });
@@ -246,8 +244,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
     await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "459729072", impressions: 12842, spend: 14.15 },
         ]),
     });
@@ -308,8 +305,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
     await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "459729072", impressions: 5000, spend: 5.00 },
         ]),
     });
@@ -368,8 +364,7 @@ describe("traffic source daily stats and campaign mappings", () => {
     // Sync returns data but doesn't create daily stats without mapping
     const result = await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "unmapped-campaign", impressions: 1000, spend: 10.00 },
         ]),
     });
