@@ -21,6 +21,8 @@
   --velo-border: #e6e6e3;
   --velo-positive: #15803d;
   --velo-negative: #b42318;
+  /* Strong ease-out for UI feedback; built-in `ease` is too soft. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%235c5c5a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
@@ -28,9 +30,16 @@
   box-sizing: border-box;
 }
 
+html {
+  /* No gray flash on tap; controls give their own :active feedback. */
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   font-family: var(--font-sans);
   font-feature-settings: "cv11", "ss01";
   -webkit-font-smoothing: antialiased;
@@ -47,6 +56,32 @@ input,
 select,
 textarea {
   font: inherit;
+}
+
+/* Fire taps immediately (no double-tap-zoom wait). */
+button,
+a,
+[role="button"],
+summary,
+label {
+  touch-action: manipulation;
+}
+
+/* Long-press on a control should not select its label. Content stays selectable. */
+button,
+[role="button"],
+.btn {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* iOS zooms into any focused field under 16px and never zooms back out. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
 }
 
 :focus-visible {
@@ -75,7 +110,16 @@ textarea {
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
-  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 160ms var(--ease-out);
+}
+
+/* Press feedback on pointer-down, not on release. */
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .btn:disabled {
@@ -544,6 +588,7 @@ select:disabled:not(.status-select) {
   top: 118px;
   align-self: start;
   max-height: calc(100vh - 140px);
+  max-height: calc(100dvh - 140px);
   overflow-y: auto;
 }
 .docs-nav-group {
@@ -915,7 +960,6 @@ select:disabled:not(.status-select) {
   display: grid;
   grid-template-columns: 252px minmax(0, 1fr);
   min-height: 100dvh;
-  transition: grid-template-columns 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .app-frame:has(.impersonation-banner) .app-shell {
   min-height: calc(100dvh - 44px);
@@ -1062,24 +1106,18 @@ select:disabled:not(.status-select) {
   white-space: nowrap;
   max-width: 180px;
   opacity: 1;
-  transition:
-    max-width 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease;
 }
 .app-nav-group > p,
 .verify-note {
   overflow: hidden;
-  transition:
-    max-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease,
-    margin 240ms ease,
-    padding 240ms ease;
 }
 .app-nav-group > p {
   max-height: 28px;
 }
 .verify-note {
   max-height: 180px;
+  /* overflow: hidden drops the flex min-height, so the sidebar squeezed it. */
+  flex-shrink: 0;
 }
 .app-nav-collapse {
   position: absolute;
@@ -1096,15 +1134,15 @@ select:disabled:not(.status-select) {
   color: #3a3a38;
   box-shadow: 0 1px 3px #0000001a;
   cursor: pointer;
-  transition:
-    left 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    background 120ms ease;
+  transition: background 120ms ease;
 }
 .app-nav-collapse:hover {
   background: #f4f4f2;
 }
+/* The sidebar resizes instantly (animating grid columns reflows every table);
+   only the chevron turns, to show which way the toggle now points. */
 .app-nav-collapse svg {
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 200ms var(--ease-out);
 }
 @media (min-width: 900px) {
   .app-shell.is-nav-collapsed {
@@ -1177,12 +1215,7 @@ select:disabled:not(.status-select) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .app-shell,
-  .app-nav-collapse,
-  .app-nav-collapse svg,
-  .nav-label,
-  .verify-note,
-  .app-nav-group > p {
+  .app-nav-collapse svg {
     transition: none;
   }
 }
@@ -1524,11 +1557,6 @@ select:disabled:not(.status-select) {
   font-weight: 500;
   color: var(--velo-muted);
 }
-.campaign-create {
-  padding: 16px;
-  border-bottom: 1px solid var(--velo-border);
-  background: #fbfbfa;
-}
 .campaign-filter {
   display: block;
   width: calc(100% - 24px);
@@ -1722,7 +1750,8 @@ a.campaign-item {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='white' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 .status-select.is-active {
-  background-color: #3cbe6a;
+  /* White on the old #3cbe6a was 2.4:1; this green is 5:1 (WCAG AA). */
+  background-color: var(--velo-positive);
   color: white;
 }
 .status-select.is-paused {
@@ -1810,8 +1839,9 @@ a.campaign-item {
   width: 220px;
 }
 .campaign-create {
-  padding: 4px 0 16px;
-  max-width: 640px;
+  /* Line the form up with the toolbar's 16px inset. */
+  padding: 4px 16px 16px;
+  max-width: 672px;
 }
 .table-wrap {
   overflow-x: auto;
@@ -1844,7 +1874,7 @@ a.campaign-item {
   text-transform: capitalize;
 }
 .list-status.is-active {
-  background: #3cbe6a;
+  background: var(--velo-positive);
   color: white;
 }
 .list-status.is-paused {
@@ -2521,10 +2551,12 @@ a.campaign-item {
   text-decoration: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
-.docs-audience > a:hover {
-  border-color: #a3a3a0;
-  box-shadow: 0 6px 20px #00000012;
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  .docs-audience > a:hover {
+    border-color: #a3a3a0;
+    box-shadow: 0 6px 20px #00000012;
+    transform: translateY(-1px);
+  }
 }
 .docs-audience .icon {
   width: 36px;
@@ -2602,11 +2634,6 @@ a.campaign-item {
   }
   .account-menu {
     width: 300px;
-  }
-}
-@media (max-width: 639px) {
-  .input {
-    font-size: 16px;
   }
 }
 
@@ -2943,10 +2970,12 @@ a.mk-card {
   text-decoration: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
-a.mk-card:hover {
-  border-color: #c9c9c6;
-  box-shadow: 0 10px 28px -14px #00000040;
-  transform: translateY(-1px);
+@media (hover: hover) and (pointer: fine) {
+  a.mk-card:hover {
+    border-color: #c9c9c6;
+    box-shadow: 0 10px 28px -14px #00000040;
+    transform: translateY(-1px);
+  }
 }
 .mk-dark .mk-card {
   background: #151517;
@@ -3315,4 +3344,74 @@ a.mk-card:hover {
 @media (max-width: 600px) {
   .assistant-dialog { inset: 8px; width: calc(100vw - 16px); height: calc(100dvh - 16px); max-height: none; }
   .assistant-launcher { right: 16px; bottom: 16px; }
+}
+
+/* Getting started: native <progress> styled as a calm track + ink fill. */
+.setup-progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 8px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--velo-accent-soft);
+  color: var(--velo-ink);
+}
+.setup-progress::-webkit-progress-bar {
+  background: var(--velo-accent-soft);
+  border-radius: 999px;
+}
+.setup-progress::-webkit-progress-value {
+  background: var(--velo-ink);
+  border-radius: 999px;
+}
+.setup-progress::-moz-progress-bar {
+  background: var(--velo-ink);
+  border-radius: 999px;
+}
+
+/* Touch screens: every control is at least 44px tall so fingers hit it.
+   Desktop (fine pointer) keeps the dense 34-36px dashboard rhythm. */
+@media (pointer: coarse) {
+  .btn,
+  .input,
+  select.input,
+  select:not(.status-select),
+  .settings-field-row .input,
+  .settings-field-row > .btn,
+  .campaign-index-filters input {
+    min-height: 44px;
+  }
+  .settings-field-row .input,
+  .settings-field-row > .btn,
+  .campaign-index-filters select,
+  .campaign-index-filters input {
+    height: 44px;
+  }
+  select.input {
+    height: 44px;
+    line-height: 42px;
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+  }
+  .app-menu-toggle {
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* Keep last: same-specificity hover/press transforms above would otherwise win. */
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled),
+  .docs-audience > a:hover,
+  a.mk-card:hover {
+    transform: none;
+  }
 }

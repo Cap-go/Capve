@@ -11,7 +11,7 @@ export function Shell({
   cta?: ReactNode;
 }) {
   return (
-    <div className="min-h-screen">
+    <div className="min-h-dvh">
       <header className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5">
         <Link to="/" className="flex items-center gap-2.5 text-lg font-semibold tracking-tight">
           <img
@@ -39,7 +39,12 @@ export function Field({
   return (
     <label className="block space-y-2">
       <span className="text-sm font-medium text-[var(--velo-muted)]">{label}</span>
-      <input className="input" {...props} />
+      <input
+        className="input"
+        // Emails: no auto-capitalised first letter or red squiggles on phones.
+        {...(props.type === "email" ? { autoCapitalize: "none", spellCheck: false } : {})}
+        {...props}
+      />
     </label>
   );
 }
