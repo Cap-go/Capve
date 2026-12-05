@@ -960,7 +960,6 @@ select:disabled:not(.status-select) {
   display: grid;
   grid-template-columns: 252px minmax(0, 1fr);
   min-height: 100dvh;
-  transition: grid-template-columns 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .app-frame:has(.impersonation-banner) .app-shell {
   min-height: calc(100dvh - 44px);
@@ -1107,18 +1106,10 @@ select:disabled:not(.status-select) {
   white-space: nowrap;
   max-width: 180px;
   opacity: 1;
-  transition:
-    max-width 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease;
 }
 .app-nav-group > p,
 .verify-note {
   overflow: hidden;
-  transition:
-    max-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease,
-    margin 240ms ease,
-    padding 240ms ease;
 }
 .app-nav-group > p {
   max-height: 28px;
@@ -1143,15 +1134,15 @@ select:disabled:not(.status-select) {
   color: #3a3a38;
   box-shadow: 0 1px 3px #0000001a;
   cursor: pointer;
-  transition:
-    left 240ms cubic-bezier(0.22, 1, 0.36, 1),
-    background 120ms ease;
+  transition: background 120ms ease;
 }
 .app-nav-collapse:hover {
   background: #f4f4f2;
 }
+/* The sidebar resizes instantly (animating grid columns reflows every table);
+   only the chevron turns, to show which way the toggle now points. */
 .app-nav-collapse svg {
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 200ms var(--ease-out);
 }
 @media (min-width: 900px) {
   .app-shell.is-nav-collapsed {
@@ -1224,12 +1215,7 @@ select:disabled:not(.status-select) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .app-shell,
-  .app-nav-collapse,
-  .app-nav-collapse svg,
-  .nav-label,
-  .verify-note,
-  .app-nav-group > p {
+  .app-nav-collapse svg {
     transition: none;
   }
   .btn:active:not(:disabled),
