@@ -2,7 +2,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Cap-go/Capve)
 
-Open-source, self-hosted affiliate tracking for indie and SaaS founders. Deploy on your Cloudflare account — no SaaS signup, no pricing tiers.
+One tracking dashboard for casino affiliates. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $74.50/month (1M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source: self-host it from this repo on your own Cloudflare account for free (you pay Cloudflare for usage).
 
 **Repo:** https://github.com/Cap-go/Capve · **Requirements:** [REQUIREMENTS.md](./REQUIREMENTS.md) · **Agents:** [AGENTS.md](./AGENTS.md)
 
