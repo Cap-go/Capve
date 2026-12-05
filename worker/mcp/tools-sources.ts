@@ -118,7 +118,7 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
       {
         traffic_source_id: str("Source whose integration settings or cost data to use; take its id from list_traffic_sources."),
         tokens: tokenSchema,
-        api_provider: nullableStr("Cost API provider (adcash) or null."),
+        api_provider: nullableStr("Cost API provider id from list_source_templates cost_providers, or null. Any traffic source can use any registered provider."),
         api_key: nullableStr("Cost API key; stored encrypted, never returned. null clears it."),
       },
       ["traffic_source_id"],

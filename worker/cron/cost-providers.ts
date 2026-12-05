@@ -12,10 +12,23 @@ export type SpendRow = {
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
-export interface CostProvider {
+/**
+ * Fields the dashboard renders for every registered provider. Adding a network is this object
+ * plus a `COST_PROVIDERS` entry: the UI does not branch on provider id.
+ */
+export type CostProviderInfo = {
   id: string;
   name: string;
-  /** Spend for each day in [from, to] (YYYY-MM-DD, inclusive). Throws on API errors. */
+  /** API key field label, e.g. "Reporting API token". */
+  key_label: string;
+  /** Help under the key field. Must not include a token or a response body. */
+  key_help: string;
+  /** Where the advertiser creates the token or reads the API. */
+  docs_url: string;
+};
+
+export interface CostProvider extends CostProviderInfo {
+  /** Spend for each day in [from, to] (YYYY-MM-DD, inclusive, UTC). Throws on API errors. */
   fetchSpend(apiKey: string, range: { from: string; to: string }, fetchFn?: FetchFn): Promise<SpendRow[]>;
 }
 
@@ -49,6 +62,10 @@ export const ADCASH_STATS_URL = "https://api.adcash.com/v2/advertiser/statistics
 export const adcashProvider: CostProvider = {
   id: "adcash",
   name: "Adcash",
+  key_label: "Reporting API token",
+  key_help:
+    "Paste the Reporting API token from Adcash → Settings → API Tokens. Client API creates campaigns. Capve does not use it for spend.",
+  docs_url: "https://support.adcash.com/en/",
   async fetchSpend(apiKey, range, fetchFn = fetch) {
     const url = new URL(ADCASH_STATS_URL);
     url.searchParams.set("date_from", range.from);
@@ -92,6 +109,103 @@ export const adcashProvider: CostProvider = {
   },
 };
 
+/**
+ * PropellerAds advertiser statistics (SSP API v5).
+ * POST /adv/statistics — https://ssp-api.propellerads.com/v5/docs
+ * `day_from` / `day_to` are calendar bounds; `tz: "+0000"` makes those days UTC, matching Capve.
+ * `spent` / `money` are the account currency (USD). Stored as cents with no FX conversion.
+ */
+export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
+
+function utcDay(value: string | undefined): string | undefined {
+  const day = value?.slice(0, 10);
+  if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return undefined;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return undefined;
+  return day;
+}
+
+function statList(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) return body;
+  if (!body || typeof body !== "object") return null;
+  const record = body as Record<string, unknown>;
+  const list = record.data ?? record.rows ?? record.items;
+  return Array.isArray(list) ? list : null;
+}
+
+export const propellerProvider: CostProvider = {
+  id: "propellerads",
+  name: "PropellerAds",
+  key_label: "API token",
+  key_help: "PropellerAds API token (Profile > API Access).",
+  docs_url: "https://ssp-api.propellerads.com/v5/docs",
+  async fetchSpend(apiKey, range, fetchFn = fetch) {
+    let res: Response;
+    try {
+      res = await fetchFn(PROPELLER_STATS_URL, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          group_by: ["date_time", "campaign_id", "zone_id"],
+          day_from: `${range.from} 00:00:00`,
+          day_to: `${range.to} 23:59:59`,
+          tz: "+0000",
+        }),
+      });
+    } catch {
+      throw new Error("PropellerAds API request failed");
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`PropellerAds API ${res.status}`);
+    }
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      throw new Error("PropellerAds API: unexpected response shape");
+    }
+    const list = statList(body);
+    if (!list) throw new Error("PropellerAds API: unexpected response shape");
+
+    const rows: SpendRow[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const date = utcDay(firstString(row, ["date_time", "date", "day"]));
+      if (!date) continue;
+      const spend = firstNumber(row, ["spent", "money"]);
+      if (spend === undefined || spend < 0) continue;
+      const impressions = firstNumber(row, ["impressions", "impression", "imps", "imp"]);
+      rows.push({
+        date,
+        campaign_id: firstString(row, ["campaign_id", "campaignId", "campaign"]),
+        zone_id: firstString(row, ["zone_id", "zoneId", "zone"]),
+        spend_cents: Math.round(spend * 100),
+        impressions: impressions !== undefined && impressions >= 0 ? Math.round(impressions) : undefined,
+      });
+    }
+    return rows;
+  },
+};
+
 export const COST_PROVIDERS: Record<string, CostProvider> = {
   [adcashProvider.id]: adcashProvider,
+  [propellerProvider.id]: propellerProvider,
 };
+
+/** Dashboard/API view of every cost provider. Order is registration order. */
+export function publicCostProviders(): CostProviderInfo[] {
+  return Object.values(COST_PROVIDERS).map(({ id, name, key_label, key_help, docs_url }) => ({
+    id,
+    name,
+    key_label,
+    key_help,
+    docs_url,
+  }));
+}

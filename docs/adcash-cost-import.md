@@ -159,67 +159,15 @@ CREATE TABLE traffic_source_campaign_mapping (
 - `POST /api/sources/:id/sync-cost` — trigger a manual sync
   - Body: `{ "date": "2026-11-16" }` (optional; defaults to yesterday and today)
 
-## Adding new traffic sources
+## Adding a cost provider
 
-To add support for another source (PropellerAds, RichAds, etc.):
+Spend import is not tied to one network. Register one provider in `worker/cron/cost-providers.ts` (`COST_PROVIDERS`). Set `id`, `name`, `key_label`, `key_help`, `docs_url`, and `fetchSpend`. The Traffic sources → Spending API form, on every source, renders the dropdown, key label, help text, and docs link from that list. The hourly cron and manual sync use the same registry. See the README section “Adding a cost API provider”.
 
-1. Add a provider in `worker/cron/cost-providers.ts`:
+`fetchSpend` returns one row per UTC day (and campaign or zone when the API provides them). `spend_cents` is the account currency with no FX conversion. Errors must not include the token or the response body.
 
-```typescript
-export const propelleradsProvider: CostProvider = {
-  id: "propellerads",
-  name: "PropellerAds",
-  async fetchSpend(apiKey, range, fetchFn = fetch) {
-    const url = new URL("https://api.propellerads.com/v1/stats");
-    url.searchParams.set("date_from", range.from);
-    url.searchParams.set("date_to", range.to);
-    url.searchParams.set("group_by", "date,campaign,zone");
-    
-    const res = await fetchFn(url.toString(), {
-      headers: { Authorization: `Bearer ${apiKey}` },
-    });
-    if (!res.ok) throw new Error(`PropellerAds API ${res.status}`);
-    
-    const { data } = await res.json();
-    return data.map((row: any) => ({
-      date: row.date,
-      campaign_id: row.campaign_id,
-      zone_id: row.zone_id,
-      spend_cents: Math.round(row.cost * 100),
-      impressions: row.impressions,
-    }));
-  },
-};
-```
+PropellerAds (`propellerProvider`, id `propellerads`) is the second provider. It POSTs `https://ssp-api.propellerads.com/v5/adv/statistics` with `Authorization: Bearer`, `group_by: ["date_time", "campaign_id", "zone_id"]`, `day_from` / `day_to` as `YYYY-MM-DD hh:mm:ss`, and `tz: "+0000"`. Spend is `spent`, or `money` when `spent` is absent (USD).
 
-2. Register it in `COST_PROVIDERS`:
-
-```typescript
-export const COST_PROVIDERS: Record<string, CostProvider> = {
-  [adcashProvider.id]: adcashProvider,
-  [propelleradsProvider.id]: propelleradsProvider,
-};
-```
-
-3. Update the source template in `worker/lib/source-templates.ts`:
-
-```typescript
-{
-  id: "propellerads",
-  name: "PropellerAds",
-  cost_type: "cpm",
-  cost_api: "propellerads",
-  tokens: [
-    { param: "zoneid", name: "Zone", slot: "sub1", macro: "{zone_id}", kind: "zone" },
-    { param: "campaignid", name: "Campaign", slot: "sub2", macro: "{campaign_id}", kind: "campaign" },
-    { param: "country", name: "Country", slot: "sub4", macro: "{country}" },
-    { param: "cost", name: "Cost", slot: "cost", macro: "{cost}" },
-    { param: "clickid", name: "Click ID", slot: "external_id", macro: "${SUBID}" },
-  ],
-}
-```
-
-The `kind: "campaign"` and `kind: "zone"` tokens tell the sync which token carries the campaign/zone ID for matching spend rows to clicks.
+Set `cost_api` on a source template only to pre-select a provider. Any source can still choose any registered provider. Tokens with `kind: "campaign"` and `kind: "zone"` tell the sync which click fields match rows that have no campaign-id mapping.
 
 ## Limitations
 

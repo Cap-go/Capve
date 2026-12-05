@@ -4,6 +4,7 @@ import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
 import { CURRENCY_CODES } from "../../shared/currency";
 import { api, formatMoney, type Program, type TrafficSource } from "../lib/api";
+import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../lib/cost-api-copy";
 import {
   sourcesApi,
   TOKEN_SLOTS,
@@ -29,7 +30,7 @@ function postbackLabel(event: string | null) {
 /** "Create from template" for traffic sources (Adcash, PropellerAds, ...). */
 export function SourceTemplatePicker({ onCreated }: { onCreated: () => void }) {
   const [templates, setTemplates] = useState<SourceTemplate[]>([]);
-  const [costProviders, setCostProviders] = useState<Array<{ id: string; name: string }>>([]);
+  const [costProviders, setCostProviders] = useState<CostProviderInfo[]>([]);
   const [templateId, setTemplateId] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -211,6 +212,76 @@ export function NetworkTemplatePicker({ onCreated }: { onCreated: () => void }) 
 
 const EMPTY_TOKEN: SourceToken = { param: "", name: "", slot: "sub1" };
 
+/** Help for the selected cost provider. None is the only special case; provider copy comes from the API. */
+function CostApiHelp({ provider }: { provider: CostProviderInfo | undefined }) {
+  if (!provider) {
+    return (
+      <p className="text-sm text-[var(--velo-muted)]">
+        With None selected, Capve never calls the source. Visit prices still arrive on the URL.
+      </p>
+    );
+  }
+  const docs = provider.docs_url.startsWith("https://") ? provider.docs_url : "";
+  return (
+    <p className="text-sm text-[var(--velo-muted)]">
+      {provider.key_help}
+      {docs && (
+        <>
+          {" "}
+          <a className="underline" href={docs} target="_blank" rel="noreferrer">
+            API reference
+          </a>
+        </>
+      )}
+    </p>
+  );
+}
+
+function CostApiFields({
+  providers,
+  apiProvider,
+  hasApiKey,
+  canWrite,
+  apiKey,
+  onProvider,
+  onKey,
+}: {
+  providers: CostProviderInfo[];
+  apiProvider: string;
+  hasApiKey: boolean;
+  canWrite: boolean;
+  apiKey: string;
+  onProvider: (id: string) => void;
+  onKey: (value: string) => void;
+}) {
+  const provider = providers.find((item) => item.id === apiProvider);
+  return (
+    <>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block space-y-2">
+          <span className="text-sm font-medium text-[var(--velo-muted)]">Cost API</span>
+          <select className="input" value={apiProvider} disabled={!canWrite} onChange={(e) => onProvider(e.target.value)}>
+            <option value="">None</option>
+            {providers.map((item) => (
+              <option key={item.id} value={item.id}>{item.name}</option>
+            ))}
+          </select>
+        </label>
+        <Field
+          label={costApiKeyLabel(provider, hasApiKey)}
+          type="password"
+          autoComplete="off"
+          value={apiKey}
+          disabled={!canWrite}
+          onChange={(e) => onKey(e.target.value)}
+        />
+      </div>
+      <CostApiHelp provider={provider} />
+      {!hasApiKey && <p className="text-sm">{costApiMissingKey(provider)}</p>}
+    </>
+  );
+}
+
 /** Named tokens and cost API of one traffic source. */
 export function SourceSettingsPanel({
   sources,
@@ -227,7 +298,7 @@ export function SourceSettingsPanel({
   const [tokens, setTokens] = useState<SourceToken[]>([]);
   const [apiProvider, setApiProvider] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [providers, setProviders] = useState<Array<{ id: string; name: string }>>([]);
+  const [providers, setProviders] = useState<CostProviderInfo[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorScope, setErrorScope] = useState<"tokens" | "api" | "">("");
@@ -486,57 +557,29 @@ export function SourceSettingsPanel({
           <span className="text-sm font-normal text-[var(--velo-muted)]">optional</span>
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Imports the source&apos;s reported spend into the Spend (API) column. Per-click Cost
-          stays the price on each visit. Link each external campaign id below or that spend is
-          not stored.
+          Available on every traffic source. Imports the selected provider&apos;s reported spend into the Spend (API)
+          column. Per-click Cost stays the price on each visit. Link each external campaign id
+          below or that spend is not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>
         )}
         {settings && (
           <form className="mt-4 space-y-4" onSubmit={onSaveApi}>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block space-y-2">
-                <span className="text-sm font-medium text-[var(--velo-muted)]">Cost API</span>
-                <select className="input" value={apiProvider} disabled={!canWrite}
-                  onChange={(e) => setApiProvider(e.target.value)}>
-                  <option value="">None</option>
-                  {providers.map((p) => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
-              </label>
-              <Field
-                label={settings.has_api_key ? "API key (stored — leave empty to keep)" : "API key"}
-                type="password"
-                autoComplete="off"
-                value={apiKey}
-                disabled={!canWrite}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-            </div>
-            {apiProvider === "adcash" ? (
-              <p className="text-sm text-[var(--velo-muted)]">
-                Only for copying Adcash&apos;s spending total. Paste the{" "}
-                <strong>Reporting API</strong> token from Adcash → Settings → API Tokens. Leave
-                the key empty to keep the one already stored. Client API creates campaigns. Capve
-                does not use it.
-              </p>
-            ) : (
-              <p className="text-sm text-[var(--velo-muted)]">
-                With None selected, Capve never calls the source. Visit prices still arrive on the URL.
-              </p>
-            )}
+            <CostApiFields
+              providers={providers}
+              apiProvider={apiProvider}
+              hasApiKey={settings.has_api_key}
+              canWrite={canWrite}
+              apiKey={apiKey}
+              onProvider={setApiProvider}
+              onKey={setApiKey}
+            />
             <p className="text-sm text-[var(--velo-muted)]">
               {settings.last_sync_at
                 ? `Last sync ${new Date(settings.last_sync_at).toLocaleString()}${settings.last_sync_error ? ` — ${settings.last_sync_error}` : " — ok"}`
                 : "Never synced. The hourly job imports yesterday and today (UTC) at minute 17, after an API key is saved."}
             </p>
-            {!settings.has_api_key && (
-              <p className="text-sm">
-                No API key saved. The import does not run until the Reporting API token is saved.
-              </p>
-            )}
             {errorScope === "api" && <ErrorBox message={error} />}
             {noticeScope === "api" && notice && <p className="text-sm">{notice}</p>}
             {canWrite && (
@@ -619,11 +662,11 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
     <div className="mt-6 border-t border-[var(--velo-border)] pt-4">
       <h3 className="font-semibold">Campaign IDs</h3>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
-        Link each traffic-source campaign id (for Adcash, the number on the campaign, e.g.
-        459729072) to the Capve campaign that uses this source. Without a link, sync cannot store
-        Spend (API) for that campaign. The hourly sync only covers yesterday and today in UTC; use
-        Sync cost now with a date for older days. Profit and ROI use imported spend on days that
-        have it, and click cost on the other days.
+        Link each external campaign id (the id the network reports, for example 459729072) to the
+        Capve campaign that uses this source. Without a link, sync cannot store Spend (API) for
+        that campaign. The hourly sync only covers yesterday and today in UTC; use Sync cost now
+        with a date for older days. Profit and ROI use imported spend on days that have it, and
+        click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
       {mappings.length === 0 && (

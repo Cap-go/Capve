@@ -496,7 +496,13 @@ const contracts: Record<string, Schema> = {
       incoming_postback_urls: describe(postbackUrls, "Network-specific incoming conversion URL templates."),
       offer_url_suffix: describe(text, "Query parameter suffix to append to offer URLs for click attribution."),
     }), "Built-in affiliate-network presets."),
-    cost_providers: array(object({ id: describe(text, "Provider id accepted by update_traffic_source_settings."), name: describe(text, "Cost API provider display name.") }), "Supported cost-sync integrations."),
+    cost_providers: array(object({
+      id: describe(text, "Provider id accepted by update_traffic_source_settings."),
+      name: describe(text, "Cost API provider display name."),
+      key_label: describe(text, "API key field label for this provider."),
+      key_help: describe(text, "Help text for the API key field."),
+      docs_url: describe(text, "Documentation URL for creating the token or reading the API."),
+    }), "Supported cost-sync integrations. The same list is offered on every traffic source."),
   }),
   create_traffic_source_from_template: object({
     traffic_source: source,

@@ -40,8 +40,12 @@ export type SourceTemplate = {
    * Adcash uses one conversion key per event and omits payout unless the advertiser adds it.
    */
   postbacks?: SourceTemplatePostback[];
-  /** Cost API adapter that can pull spend for this source. */
-  cost_api?: "adcash";
+  /**
+   * Cost API pre-selected when a source is created from this template.
+   * Any registered provider can still be chosen later. Omit when there is no preferred provider.
+   * The id must be a key of COST_PROVIDERS.
+   */
+  cost_api?: string;
   /** false = macro names come from public docs we could not verify; edit after creating. */
   verified: boolean;
   notes?: string;
@@ -106,6 +110,7 @@ export const SOURCE_TEMPLATES: SourceTemplate[] = [
     ],
     postback_url:
       "https://ad.propellerads.com/conversion.php?aid=YOUR_AID&pid=&tid=YOUR_TID&visitor_id={external_id}&payout={payout}",
+    cost_api: "propellerads",
     verified: true,
     notes: "Replace YOUR_AID / YOUR_TID with the values from PropellerAds → Tracking.",
   },

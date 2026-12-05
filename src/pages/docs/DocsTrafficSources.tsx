@@ -125,24 +125,29 @@ export function DocsTrafficSources() {
 
       <h2>Cost from the traffic source API</h2>
       <p>
-        The API key is optional. It copies Adcash's reported spending onto the clicks, which is
-        the campaign total rather than the per-visit price.
+        Spending API is on every traffic source, including custom sources and sources created from
+        any template. The Cost API dropdown lists every registered provider. Pick one, paste its
+        token, and link each external campaign id under Campaign IDs. The key is encrypted with{" "}
+        <code>AUTH_SECRET</code> and never returned; after rotating <code>AUTH_SECRET</code>, enter
+        it again. An hourly cron imports yesterday and today (UTC). <strong>Sync cost now</strong>{" "}
+        (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand.
       </p>
       <p>
-        In Adcash, open <strong>Settings → API Tokens</strong>. Turn on <strong>Reporting API</strong>,
-        the row labeled “Get your campaign data through the Reporting API,” and copy that token.{" "}
-        <strong>Client API</strong>, “Create and manage campaigns with our Client API,” creates and
-        edits campaigns inside Adcash. Capve does not call it.
+        Linked campaign ids are stored as daily spend and impressions and do not replace the
+        per-click price. Unlinked ids are spread onto matching clicks, using the tokens marked{" "}
+        <em>Source campaign id</em> and <em>Zone id</em>. Spend is the account currency, stored in
+        cents, with no conversion.
       </p>
       <p>
-        Creating a source from the Adcash template pre-selects Cost API → Adcash. In{" "}
-        <strong>Traffic sources → Spending API</strong>, paste
-        the Reporting API token. The key is encrypted with <code>AUTH_SECRET</code> and never
-        returned; after rotating <code>AUTH_SECRET</code>, enter it again. An hourly cron pulls
-        yesterday's and today's spend and writes it onto the clicks of every campaign using that
-        source, matched by the tokens marked <em>Source campaign id</em> and <em>Zone id</em>. Use{" "}
-        <strong>Sync cost now</strong> (or <code>POST /api/sources/:id/sync-cost</code>) to run it
-        on demand.
+        Adcash: open <strong>Settings → API Tokens</strong>, turn on <strong>Reporting API</strong>{" "}
+        (“Get your campaign data through the Reporting API”), and paste that token. Client API
+        creates campaigns; Capve does not call it for spend. The Adcash template pre-selects Cost
+        API → Adcash.
+      </p>
+      <p>
+        PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
+        PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
+        The account currency is USD.
       </p>
 
       <h2>API and MCP</h2>

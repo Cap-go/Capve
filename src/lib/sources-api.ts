@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { request, type AffiliateNetwork, type Postback, type TrafficSource } from "./api";
+import type { CostProviderInfo } from "./cost-api-copy";
 
 export type TokenSlot =
   | "sub1" | "sub2" | "sub3" | "sub4" | "sub5" | "sub6" | "sub7" | "sub8" | "sub9" | "sub10"
@@ -98,7 +99,7 @@ export const sourcesApi = {
     request<{
       traffic_sources: SourceTemplate[];
       networks: NetworkTemplate[];
-      cost_providers: Array<{ id: string; name: string }>;
+      cost_providers: CostProviderInfo[];
     }>("/api/sources/templates"),
   createSourceFromTemplate: (template_id: string, name?: string) =>
     request<{
