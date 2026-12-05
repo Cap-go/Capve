@@ -3351,3 +3351,27 @@ a.mk-card {
   .assistant-launcher { right: 16px; bottom: 16px; }
 }
 
+/* Getting started: native <progress> styled as a calm track + ink fill. */
+.setup-progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 8px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--velo-accent-soft);
+  color: var(--velo-ink);
+}
+.setup-progress::-webkit-progress-bar {
+  background: var(--velo-accent-soft);
+  border-radius: 999px;
+}
+.setup-progress::-webkit-progress-value {
+  background: var(--velo-ink);
+  border-radius: 999px;
+}
+.setup-progress::-moz-progress-bar {
+  background: var(--velo-ink);
+  border-radius: 999px;
+}
