@@ -1,8 +1,8 @@
 import { PlatformIntegration } from "./PlatformIntegration";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
-import { api, formatMoney, type Program, type TrafficSource } from "../lib/api";
+import { formatMoney, type TrafficSource } from "../lib/api";
 import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../lib/cost-api-copy";
 import {
   sourcesApi,
@@ -285,11 +285,23 @@ function CostApiFields({
 export function SourceSettingsPanel({
   sources,
   canWrite,
+  sourceId: controlledId,
+  onSourceId,
 }: {
   sources: TrafficSource[];
   canWrite: boolean;
+  sourceId?: string;
+  onSourceId?: (id: string) => void;
 }) {
-  const [sourceId, setSourceId] = useState("");
+  const [internalId, setInternalId] = useState("");
+  const sourceId = controlledId ?? internalId;
+  const setSourceId = (id: string) => {
+    onSourceId?.(id);
+    if (controlledId === undefined) setInternalId(id);
+  };
+  const [syncFrom, setSyncFrom] = useState("");
+  const [syncTo, setSyncTo] = useState("");
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
   const [settings, setSettings] = useState<SourceSettings | null>(null);
   const [tokens, setTokens] = useState<SourceToken[]>([]);
   const [apiProvider, setApiProvider] = useState("");
@@ -304,6 +316,19 @@ export function SourceSettingsPanel({
   useEffect(() => {
     sourcesApi.templates().then((data) => setProviders(data.cost_providers)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    sourcesApi
+      .campaignCounts()
+      .then(({ counts: next }) => {
+        if (!cancelled) setCounts(next);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sources]);
 
   useEffect(() => {
     setSettings(null);
@@ -370,7 +395,11 @@ export function SourceSettingsPanel({
 
   const onSync = () =>
     run("api", async () => {
-      const { result } = await sourcesApi.syncCost(sourceId);
+      const range =
+        syncFrom || syncTo
+          ? { ...(syncFrom ? { from: syncFrom } : {}), ...(syncTo ? { to: syncTo } : {}) }
+          : undefined;
+      const { result } = await sourcesApi.syncCost(sourceId, range);
       setNotice(
         `Synced ${formatMoney(result.total_cents)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
       );
@@ -399,11 +428,16 @@ export function SourceSettingsPanel({
           <span className="text-sm font-medium text-[var(--velo-muted)]">Traffic source</span>
           <select className="input" value={sourceId} onChange={(e) => setSourceId(e.target.value)}>
             <option value="">Choose…</option>
-            {sources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
+            {sources.map((s) => {
+              const count = counts?.[s.id] ?? 0;
+              const sharedName = sources.filter((other) => other.name === s.name).length > 1;
+              const label = counts && (sharedName || count > 0) ? `${s.name} (${count})` : s.name;
+              return (
+                <option key={s.id} value={s.id}>
+                  {label}
+                </option>
+              );
+            })}
           </select>
         </label>
 
@@ -536,6 +570,21 @@ export function SourceSettingsPanel({
                 ? `Last sync ${new Date(settings.last_sync_at).toLocaleString()}${settings.last_sync_error ? ` — ${settings.last_sync_error}` : " — ok"}`
                 : "Never synced. The hourly job imports yesterday and today (UTC) at minute 17, after an API key is saved."}
             </p>
+            <div className="flex flex-wrap items-end gap-3">
+              <label className="block space-y-2">
+                <span className="text-sm font-medium text-[var(--velo-muted)]">From</span>
+                <input className="input min-w-44" type="date" value={syncFrom} disabled={!canWrite}
+                  onChange={(e) => setSyncFrom(e.target.value)} />
+              </label>
+              <label className="block space-y-2">
+                <span className="text-sm font-medium text-[var(--velo-muted)]">To</span>
+                <input className="input min-w-44" type="date" value={syncTo} disabled={!canWrite}
+                  onChange={(e) => setSyncTo(e.target.value)} />
+              </label>
+            </div>
+            <p className="text-sm text-[var(--velo-muted)]">
+              Leave both empty to sync yesterday and today (UTC). A from/to range backfills every day in between, up to 366 days.
+            </p>
             {errorScope === "api" && <ErrorBox message={error} />}
             {noticeScope === "api" && notice && <p className="text-sm">{notice}</p>}
             {canWrite && (
@@ -560,21 +609,23 @@ export function SourceSettingsPanel({
 /** External campaign id → Capve campaign. Required before API spend is stored. */
 function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: boolean }) {
   const [mappings, setMappings] = useState<CampaignMapping[]>([]);
-  const [programs, setPrograms] = useState<Program[]>([]);
+  const [programs, setPrograms] = useState<Array<{ id: string; name: string }>>([]);
   const [programId, setProgramId] = useState("");
   const [externalId, setExternalId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const request = useRef(0);
 
   async function reload(id: string) {
-    const [listed, { programs: all }] = await Promise.all([
+    const ticket = ++request.current;
+    const [listed, mine] = await Promise.all([
       sourcesApi.campaignMappings(id),
-      api.programs(),
+      sourcesApi.sourceCampaigns(id),
     ]);
+    if (ticket !== request.current) return;
     setMappings(listed.mappings);
-    const mine = all.filter((program) => program.traffic_source_id === id && program.status !== "archived");
-    setPrograms(mine);
-    setProgramId((current) => (mine.some((program) => program.id === current) ? current : (mine[0]?.id ?? "")));
+    setPrograms(mine.campaigns);
+    setProgramId((current) => (mine.campaigns.some((program) => program.id === current) ? current : (mine.campaigns[0]?.id ?? "")));
   }
 
   useEffect(() => {
@@ -620,8 +671,8 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Link each external campaign id (the id the network reports, for example 459729072) to the
         Capve campaign that uses this source. Without a link, sync cannot store Spend (API) for
-        that campaign. The hourly sync only covers yesterday and today in UTC; use Sync cost now
-        with a date for older days. Profit and ROI use imported spend on days that have it, and
+        that campaign. The hourly sync only covers yesterday and today in UTC. Use From and To
+        above to backfill a range. Profit and ROI use imported spend on days that have it, and
         click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}

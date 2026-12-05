@@ -142,7 +142,7 @@ describe("MCP server", () => {
     const list = await rpc("tools/list");
     const names = list.result?.tools?.map((t) => t.name) ?? [];
     // Landing page and README advertise the tool count.
-    expect(names).toHaveLength(108);
+    expect(names).toHaveLength(109);
     expect(names).toContain("list_activity");
     expect(names).toContain("get_billing_status");
     expect(names).toContain("get_stripe_setup_status");

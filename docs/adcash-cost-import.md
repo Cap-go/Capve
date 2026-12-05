@@ -15,7 +15,7 @@ The per-unit cost matches (~€0.0011), but the gap comes from impressions that 
 
 Capve now:
 
-1. **Imports daily stats** from the Adcash API (or other sources): impressions and spend per campaign/zone per day
+1. **Imports daily stats** from the Adcash Advertiser Reporting API (or other sources): impressions and spend per campaign per day
 2. **Shows both figures.** `metrics.cost_cents` stays the sum of per-click costs (`[redirection_cost]` and similar). `imported_spend_cents` is the API spend for the range, or null when no daily-stats row exists. Impressions are returned the same way.
 3. **Profit, ROI, CPC and event CPA use the imported spend** when `imported_spend_cents` is not null, including a reported zero. They use the click cost otherwise. The two amounts are never added together.
 4. **The performance chart uses the same rule, per day.** A day with an imported row uses that spend (including zero). A day with no row keeps its click cost. One imported day does not drop the click cost of the others.
@@ -26,7 +26,7 @@ Capve now:
 
 1. Go to **Traffic Sources** → select your Adcash source. Creating it from the Adcash template pre-selects **Adcash**
 2. Under **Cost API**, confirm **Adcash** is selected
-3. Paste your Adcash API key (get it from your Adcash advertiser account)
+3. Paste the **Reporting API token** from Adcash → Settings → API Tokens (the advertiser panel is [adcash.myadcash.com](https://adcash.myadcash.com)). Capve exchanges that long-lived token for a 15-minute access token. A Client API token is not used for spend.
 4. Save
 
 The API key is encrypted with `AUTH_SECRET` and never returned by the API.
@@ -63,16 +63,18 @@ The hourly cron (`worker/cron/`) automatically pulls spend from sources with a c
 curl -X POST https://capve.app/api/sources/{source_id}/sync-cost \
   -H "Cookie: capve_session=..." \
   -H "Content-Type: application/json" \
-  -d '{"date": "2026-11-16"}'
+  -d '{"from": "2026-11-01", "to": "2026-11-16"}'
 ```
+
+`date` still syncs one day. Omit the body to sync yesterday and today. `from` and `to` are inclusive and both required together. A range cannot exceed 366 days.
 
 **Manual sync (via MCP):**
 
 ```
-Please sync Adcash costs for today
+Please sync Adcash costs from 2026-11-01 to 2026-11-16
 ```
 
-Omit `date` to sync yesterday and today (default).
+Omit `date`, `from` and `to` to sync yesterday and today (default).
 
 ## How it works
 
@@ -82,7 +84,7 @@ Omit `date` to sync yesterday and today (default).
 
 Profit, ROI, CPC and per-event CPA replace click cost only on days that have an imported row. Other days in the range keep their click cost. The two amounts are never added for the same day. The chart's `cost_cents` follows that same per-day rule, so a partial import (the hourly job only fills yesterday and today) does not zero the rest of the range.
 
-The hourly cron imports yesterday and today in UTC only. Older days keep showing click cost until a manual sync for that date.
+The hourly cron imports yesterday and today in UTC only. Older days keep showing click cost until a manual sync for that date or an inclusive `from`/`to` range.
 
 ### Impressions
 
@@ -93,15 +95,12 @@ When daily stats exist, reports show:
 
 ### Timezone handling
 
-- Adcash reports stats in **UTC**
-- Capve stores daily stats by **UTC calendar day** (YYYY-MM-DD)
-- Reports group by the account's timezone offset
+- Adcash Reporting API v2 buckets a `date` group in the **account timezone**. The published example reports `meta.timezone` as `Europe/Paris`. There is no documented timezone parameter.
+- Capve stores that `date` value as the daily-stats day (`YYYY-MM-DD`) so the total matches Adcash's own daily report.
+- The hourly job still asks for yesterday and today in **UTC**. Near midnight those UTC dates can differ from the account's calendar day.
+- Capve reports group clicks by the account's timezone offset.
 
-If your account timezone is CET (UTC+1) and you view Nov 16 in your reports, Capve will include:
-- Nov 15 23:00 UTC – Nov 16 22:59 UTC (clicks)
-- Nov 16 UTC (daily stats)
-
-For campaigns with high traffic near midnight, this can cause a small mismatch between clicks and imported stats.
+For campaigns with high traffic near midnight, clicks and imported stats can disagree by the account-timezone offset.
 
 ### Campaign mapping
 
@@ -157,13 +156,18 @@ CREATE TABLE traffic_source_campaign_mapping (
 - `DELETE /api/sources/:id/campaign-mappings/:mappingId` — delete a mapping
 
 - `POST /api/sources/:id/sync-cost` — trigger a manual sync
-  - Body: `{ "date": "2026-11-16" }` (optional; defaults to yesterday and today)
+  - Body: `{ "date": "2026-11-16" }` for one day, `{ "from": "2026-11-01", "to": "2026-11-16" }` for an inclusive range, or `{}` for yesterday and today (UTC)
+
+- `GET /api/sources/:id/campaigns` — Capve campaigns assigned to this source (the Spending API campaign picker)
+- `GET /api/sources/campaign-counts` — campaign counts keyed by traffic source id
 
 ## Adding a cost provider
 
 Spend import is not tied to one network. Register one provider in `worker/cron/cost-providers.ts` (`COST_PROVIDERS`). Set `id`, `name`, `key_label`, `key_help`, `docs_url`, and `fetchSpend`. The Traffic sources → Spending API form, on every source, renders the dropdown, key label, help text, and docs link from that list. The hourly cron and manual sync use the same registry. See the README section “Adding a cost API provider”.
 
-`fetchSpend` returns one row per UTC day (and campaign or zone when the API provides them). `spend_cents` is the account currency with no FX conversion. Errors must not include the token or the response body.
+`fetchSpend` returns one row per day (and campaign or zone when the API provides them). `spend_cents` is the account currency with no FX conversion. Errors must not include the token or the response body.
+
+Adcash (`adcashProvider`) calls [Advertiser Reporting API v2](https://support.adcash.com/en/articles/38-advertiser-reporting-api-v-2). It POSTs the stored Reporting API token to `https://adcash.myadcash.com/api/v2/auth/token` as `{ "api_token" }`, then GETs `https://adcash.myadcash.com/api/v2/advertisers/reports` with `Authorization: Bearer` set to the returned access token. Query params are `start_date`, `end_date` and `group_by=date,campaign` (at most two dimensions, so there is no zone breakdown). `spending` is major units in the account currency (EUR or USD). A request covers at most 60 days; longer ranges are split. The signed-in reference is `https://adcash.myadcash.com/docs/advertiser-reporting-api`.
 
 PropellerAds (`propellerProvider`, id `propellerads`) is the second provider. It POSTs `https://ssp-api.propellerads.com/v5/adv/statistics` with `Authorization: Bearer`, `group_by: ["date_time", "campaign_id", "zone_id"]`, `day_from` / `day_to` as `YYYY-MM-DD hh:mm:ss`, and `tz: "+0000"`. Spend is `spent`, or `money` when `spent` is absent (USD).
 
@@ -173,7 +177,8 @@ Set `cost_api` on a source template only to pre-select a provider. Any source ca
 
 - **Revenue is out of scope**: this feature only imports costs, not conversions or revenue
 - **Manual imports**: no UI for uploading a CSV of daily stats (API only)
-- **Adcash timezone**: Adcash reports in UTC; if your account timezone differs, there may be a small mismatch for clicks near midnight
+- **Adcash timezone**: report days follow the Adcash account timezone (the published example is Europe/Paris), not UTC
+- **Adcash grouping**: one request can group by two fields, so imported rows are per campaign per day and not per zone
 - **Campaign splitting**: if you split one external campaign across multiple Capve campaigns (via routing rules), daily stats won't work at the per-campaign level
 
 ## Configuration

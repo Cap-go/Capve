@@ -314,6 +314,14 @@ select:disabled:not(.status-select) {
   background: #fafaf8;
 }
 
+.table tbody tr.is-selected > td {
+  background: #eef3e4;
+}
+
+.table tbody tr.is-selected > td:first-child {
+  box-shadow: inset 3px 0 0 var(--color-brand-deep);
+}
+
 .table tbody tr:last-child > td {
   border-bottom: 0;
 }

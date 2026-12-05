@@ -120,7 +120,8 @@ export function DocsTrafficSources() {
         token, and link each external campaign id under Campaign IDs. The key is encrypted with{" "}
         <code>AUTH_SECRET</code> and never returned; after rotating <code>AUTH_SECRET</code>, enter
         it again. An hourly cron imports yesterday and today (UTC). <strong>Sync cost now</strong>{" "}
-        (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand.
+        (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand. Leave
+        From and To empty for that default window, or set both to backfill an inclusive range.
       </p>
       <p>
         Linked campaign ids are stored as daily spend and impressions and do not replace the
@@ -130,9 +131,10 @@ export function DocsTrafficSources() {
       </p>
       <p>
         Adcash: open <strong>Settings → API Tokens</strong>, turn on <strong>Reporting API</strong>{" "}
-        (“Get your campaign data through the Reporting API”), and paste that token. Client API
-        creates campaigns; Capve does not call it for spend. The Adcash template pre-selects Cost
-        API → Adcash.
+        (“Get your campaign data through the Reporting API”), and paste that token. Capve exchanges
+        it for a short-lived access token and reads <code>spending</code> per campaign per day.
+        Client API creates campaigns; Capve does not call it for spend. The Adcash template
+        pre-selects Cost API → Adcash.
       </p>
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
@@ -146,7 +148,8 @@ export function DocsTrafficSources() {
         <li><code>POST /api/sources/from-template</code> — <code>create_traffic_source_from_template</code></li>
         <li><code>POST /api/sources/networks/from-template</code> — <code>create_network_from_template</code></li>
         <li><code>GET|PUT /api/sources/:id/settings</code> — <code>get_traffic_source_settings</code>, <code>update_traffic_source_settings</code></li>
-        <li><code>POST /api/sources/:id/sync-cost</code> — <code>sync_traffic_source_cost</code></li>
+        <li><code>POST /api/sources/:id/sync-cost</code> — <code>sync_traffic_source_cost</code> (<code>date</code>, or <code>from</code> and <code>to</code>)</li>
+        <li><code>GET /api/sources/:id/campaigns</code> — <code>list_traffic_source_campaigns</code></li>
         <li><code>GET /api/campaigns/:id/source-link</code> — <code>get_campaign_source_link</code></li>
         <li><code>GET|POST /api/campaigns/:id/costs</code> — <code>list_cost_updates</code>, <code>update_campaign_cost</code></li>
       </ul>

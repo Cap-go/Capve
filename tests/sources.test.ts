@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { adcashProvider, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
+import { adcashProvider, ADCASH_STATS_URL, ADCASH_TOKEN_URL, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
 import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../src/lib/cost-api-copy";
 import { syncSourceCost } from "../worker/cron/cost-sync";
 import { getSourceSettingsRow } from "../worker/db/sources";
@@ -15,6 +15,7 @@ import {
   trackingUrlWithMacros,
   type SourceToken,
 } from "../worker/lib/source-templates";
+import { mockAdcashFetch } from "./adcash-fetch";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 import propellerMigration from "../migrations/0035_fix_propellerads_macros.sql?raw";
@@ -757,28 +758,135 @@ describe("traffic source templates, tokens and cost", () => {
     await api("PUT", `/api/sources/${source.id}/settings`, { api_provider: "nope" }, 400);
   });
 
-  it("Adcash adapter parses spend rows with impressions from a mocked API", async () => {
-    const calls: string[] = [];
-    const rows = await adcashProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-15" }, async (url, init) => {
-      calls.push(url);
-      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer k");
+  it("Adcash adapter exchanges the Reporting API token and parses campaign spend", async () => {
+    const secret = "reporting-token-value";
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const rows = await adcashProvider.fetchSpend(secret, { from: "2026-10-14", to: "2026-10-15" }, async (url, init) => {
+      calls.push({ url, init });
+      expect(url).not.toContain(secret);
+      if (url === ADCASH_TOKEN_URL) {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toEqual({ api_token: secret });
+        return Response.json({
+          data: { access_token: "short-lived", token_type: "Bearer", issued_at: 1, expires_in: 900 },
+        });
+      }
+      const report = new URL(url);
+      expect(report.origin + report.pathname).toBe(ADCASH_STATS_URL);
+      expect(report.searchParams.get("start_date")).toBe("2026-10-14");
+      expect(report.searchParams.get("end_date")).toBe("2026-10-15");
+      expect(report.searchParams.get("group_by")).toBe("date,campaign");
+      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer short-lived");
       return Response.json({
-        data: [
-          { date: "2026-10-14", campaign_id: 77, zone_id: "123", spend: "1.5", impressions: 1000 },
-          { day: "2026-10-15", campaign: "77", zone: "456", cost: 2, imps: 2500 },
-          { date: "2026-10-15", spend: "oops" },
-        ],
+        data: {
+          rows: [
+            { date: "2026-10-14", campaign: 459708398, spending: 12.5, impressions: 1000 },
+            { date: "2026-10-15", campaign: 459673120, spending: 0, impressions: 0, zone: 88 },
+            { date: "not-a-day", campaign: 1, spending: 3 },
+          ],
+        },
+        meta: { currency: "EUR", timezone: "Europe/Paris", pagination: { limit: 200, offset: 0, total: 3 } },
       });
     });
-    expect(calls[0]).toContain("date_from=2026-10-14");
+    expect(calls).toHaveLength(2);
     expect(rows).toEqual([
-      { date: "2026-10-14", campaign_id: "77", zone_id: "123", spend_cents: 150, impressions: 1000 },
-      { date: "2026-10-15", campaign_id: "77", zone_id: "456", spend_cents: 200, impressions: 2500 },
+      { date: "2026-10-14", campaign_id: "459708398", zone_id: undefined, spend_cents: 1250, impressions: 1000 },
+      { date: "2026-10-15", campaign_id: "459673120", zone_id: "88", spend_cents: 0, impressions: 0 },
     ]);
 
     await expect(
-      adcashProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () => new Response("nope", { status: 401 })),
-    ).rejects.toThrow("Adcash API 401");
+      adcashProvider.fetchSpend(secret, { from: "2026-10-14", to: "2026-10-14" }, async () =>
+        Response.json({ error: { message: `bad ${secret}`, code: 5 } }, { status: 401 }),
+      ),
+    ).rejects.toThrow("Adcash rejected the Reporting API token (401)");
+    await expect(
+      adcashProvider.fetchSpend(secret, { from: "2026-10-14", to: "2026-10-14" }, async () =>
+        Response.json({ error: { message: `bad ${secret}`, code: 5 } }, { status: 401 }),
+      ),
+    ).rejects.not.toThrow(secret);
+
+    await expect(
+      adcashProvider.fetchSpend(secret, { from: "2026-10-14", to: "2026-10-14" }, async () => new Response("down", { status: 530 })),
+    ).rejects.toThrow("Adcash API host error (HTTP 530)");
+
+    await expect(
+      adcashProvider.fetchSpend(secret, { from: "2026-10-14", to: "2026-10-14" }, async () => {
+        throw new Error(`connect failed ${secret}`);
+      }),
+    ).rejects.toThrow("Could not reach adcash.myadcash.com");
+  });
+
+  it("pages Adcash reports and splits ranges longer than 60 days", async () => {
+    const reportUrls: string[] = [];
+    const page = await adcashProvider.fetchSpend("k", { from: "2026-10-01", to: "2026-10-02" }, async (url) => {
+      if (url === ADCASH_TOKEN_URL) {
+        return Response.json({ data: { access_token: "access-token", token_type: "Bearer", expires_in: 900 } });
+      }
+      reportUrls.push(url);
+      const offset = Number(new URL(url).searchParams.get("offset"));
+      const rows = offset === 0
+        ? Array.from({ length: 200 }, () => ({ date: "2026-10-01", campaign: 459708398, spending: 1, impressions: 1 }))
+        : [{ date: "2026-10-02", campaign: 459673120, spending: 2.5, impressions: 4 }];
+      return Response.json({
+        data: { rows },
+        meta: { currency: "EUR", timezone: "Europe/Paris", pagination: { limit: 200, offset, total: 201 } },
+      });
+    });
+    expect(reportUrls).toHaveLength(2);
+    expect(page).toHaveLength(201);
+    expect(page[200]).toMatchObject({ date: "2026-10-02", campaign_id: "459673120", spend_cents: 250 });
+
+    const chunks: string[] = [];
+    await adcashProvider.fetchSpend("k", { from: "2026-01-01", to: "2026-03-02" }, async (url) => {
+      if (url === ADCASH_TOKEN_URL) {
+        return Response.json({ data: { access_token: "access-token", token_type: "Bearer", expires_in: 900 } });
+      }
+      const query = new URL(url).searchParams;
+      chunks.push(`${query.get("start_date")}..${query.get("end_date")}`);
+      return Response.json({ data: { rows: [] }, meta: { pagination: { limit: 200, offset: 0, total: 0 } } });
+    });
+    expect(chunks).toEqual(["2026-01-01..2026-03-01", "2026-03-02..2026-03-02"]);
+  });
+
+  it("lists only the campaigns assigned to the selected traffic source", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds" },
+      201,
+    );
+    const names = ["YesPlay AND", "YesPlay IOS", "YesPlay DSK"];
+    for (const name of names) {
+      await api("POST", "/api/programs", { name, destination_url: MERCHANT, traffic_source_id: traffic_source.id }, 201);
+    }
+    const extra = await api<{ program: { id: string } }>("POST", "/api/programs", {
+      name: "Archived YesPlay",
+      destination_url: MERCHANT,
+      traffic_source_id: traffic_source.id,
+    }, 201);
+    await api("DELETE", `/api/programs/${extra.program.id}`);
+    const { campaigns } = await api<{ campaigns: Array<{ name: string }> }>(
+      "GET",
+      `/api/sources/${traffic_source.id}/campaigns`,
+    );
+    expect(campaigns.map((campaign) => campaign.name)).toEqual(["YesPlay AND", "YesPlay DSK", "YesPlay IOS"]);
+
+    const adcash = await adcashCampaign();
+    const adcashList = await api<{ campaigns: Array<{ id: string }> }>("GET", `/api/sources/${adcash.source.id}/campaigns`);
+    expect(adcashList.campaigns.map((campaign) => campaign.id)).toEqual([adcash.program.id]);
+    const { counts } = await api<{ counts: Record<string, number> }>("GET", "/api/sources/campaign-counts");
+    expect(counts[traffic_source.id]).toBe(3);
+    expect(counts[adcash.source.id]).toBe(1);
+  });
+
+  it("rejects an incomplete or oversized cost sync range", async () => {
+    const { source } = await adcashCampaign();
+    await api("PUT", `/api/sources/${source.id}/settings`, { api_provider: "adcash", api_key: "k" });
+    await api("POST", `/api/sources/${source.id}/sync-cost`, { from: "2026-11-01" }, 400);
+    await api("POST", `/api/sources/${source.id}/sync-cost`, { from: "2026-11-02", to: "2026-11-01" }, 400);
+    await api("POST", `/api/sources/${source.id}/sync-cost`, { date: "2026-11-01", from: "2026-11-01", to: "2026-11-02" }, 400);
+    await api("POST", `/api/sources/${source.id}/sync-cost`, { from: "2026-11-31", to: "2026-12-01" }, 400);
+    await api("POST", `/api/sources/${source.id}/sync-cost`, { from: "2025-01-01", to: "2026-01-03" }, 400);
   });
 
   it("publishes cost provider metadata for every registered provider", async () => {
@@ -907,8 +1015,7 @@ describe("traffic source templates, tokens and cost", () => {
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
     const result = await syncSourceCost(env, row, {
       days: [day],
-      fetchFn: async () =>
-        Response.json([
+      fetchFn: mockAdcashFetch([
           { date: day, campaign_id: "77", zone_id: "123", spend: 3, impressions: 5000 },
           { date: day, campaign_id: "77", zone_id: "456", spend: 1.25, impressions: 2000 },
           { date: "2000-01-01", campaign_id: "77", zone_id: "123", spend: 99 },
