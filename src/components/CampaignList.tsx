@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
+import { combinedRoi } from "../../shared/currency";
 import { campaignHref } from "../lib/campaign-route";
 import {
   PeriodSelector,
@@ -197,10 +198,7 @@ export function CampaignList({
         profit = null;
       }
     }
-    const costCodes = Object.entries(cost).filter(([, cents]) => cents > 0);
-    const roi =
-      profit && costCodes.length === 1 ? ((profit[costCodes[0][0]] ?? 0) / costCodes[0][1]) * 100 : null;
-    return { cost, spend, revenue, profit, roi };
+    return { cost, spend, revenue, profit, roi: combinedRoi(profit, revenue) };
   }, [rows, reportById]);
 
   return (

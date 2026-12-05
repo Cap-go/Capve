@@ -18,6 +18,7 @@ import { ErrorBox } from "./ui";
 import { DrilldownPanel } from "./Drilldown";
 import { useReportRowActions } from "./ReportRowActions";
 import { eventLabel, sortEvents } from "../lib/events";
+import { combinedRoi } from "../../shared/currency";
 import { useSubLabels, withSubLabels } from "../lib/sources-api";
 import { REPORT_DIMENSIONS, groupOptions } from "../lib/report-dimensions";
 
@@ -638,9 +639,7 @@ function summed(rows: Array<{ revenue_by_currency?: Record<string, number>; cost
       for (const [code, cents] of Object.entries(row.profit_by_currency)) profit[code] = (profit[code] ?? 0) + cents;
     } else profit = null;
   }
-  const costCodes = Object.entries(cost).filter(([, cents]) => cents > 0);
-  const roi = profit && costCodes.length === 1 ? ((profit[costCodes[0][0]] ?? 0) / costCodes[0][1]) * 100 : null;
-  return { revenue, cost, profit, roi };
+  return { revenue, cost, profit, roi: combinedRoi(profit, revenue) };
 }
 
 /** Total row for a grouped report. Cost and profit stay split by currency. */

@@ -135,6 +135,27 @@ export function likeCurrencyProfit(
   return { profitBy, roi: null };
 }
 
+/**
+ * One ROI from per-currency profit and revenue.
+ * Accounting cost is revenue minus profit in that currency, so imported spend
+ * is included and click cost is not used as the denominator.
+ * Several profit currencies, or a null profit, have no single ROI.
+ */
+export function combinedRoi(
+  profitBy: Record<string, number> | null,
+  revenueBy: Record<string, number>,
+): number | null {
+  if (!profitBy) return null;
+  const codes = moneyEntries(profitBy).map(([code]) => code);
+  if (codes.length > 1) return null;
+  const code = codes[0] ?? Object.keys(profitBy)[0];
+  if (!code) return null;
+  const profit = profitBy[code] ?? 0;
+  const accounting = (revenueBy[code] ?? 0) - profit;
+  if (!(accounting > 0)) return null;
+  return round2((profit / accounting) * 100);
+}
+
 export function profitCents(profitBy: Record<string, number> | null): number | null {
   if (!profitBy) return null;
   const entries = moneyEntries(profitBy);

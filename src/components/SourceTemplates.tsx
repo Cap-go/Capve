@@ -239,6 +239,11 @@ export function SourceSettingsPanel({
   }, []);
 
   useEffect(() => {
+    const source = sources.find((item) => item.id === sourceId);
+    if (source) setCurrency(source.currency || "USD");
+  }, [sourceId, sources]);
+
+  useEffect(() => {
     setSettings(null);
     setNotice("");
     if (!sourceId) return;
@@ -249,14 +254,12 @@ export function SourceSettingsPanel({
         setTokens(s.tokens);
         setApiProvider(s.api_provider ?? "");
         setApiKey("");
-        const source = sources.find((item) => item.id === sourceId);
-        setCurrency(source?.currency || "USD");
       })
       .catch((err) => {
         setErrorScope("tokens");
         setError(message(err));
       });
-  }, [sourceId, sources]);
+  }, [sourceId]);
 
   async function run(scope: "tokens" | "api", action: () => Promise<void>) {
     setBusy(true);

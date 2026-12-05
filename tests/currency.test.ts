@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   finalizeCost,
   formatMoneyTotalsPlain,
+  combinedRoi,
   likeCurrencyProfit,
   normalizeCurrency,
   singleCurrencyCode,
@@ -55,6 +56,10 @@ describe("currency labels", () => {
       profitBy: { EUR: 3000, USD: 600 },
       roi: null,
     });
+    // Imported spend can differ from click cost. ROI uses revenue minus profit.
+    expect(combinedRoi({ USD: 6500 }, { USD: 8000 })).toBe(433.33);
+    expect(combinedRoi({ EUR: 3000, USD: 600 }, { EUR: 5000, USD: 1000 })).toBeNull();
+    expect(combinedRoi(null, { USD: 8000 })).toBeNull();
   });
 
   it("migration defaults an existing traffic source to USD", async () => {
