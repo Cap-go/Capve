@@ -46,7 +46,7 @@ function AppAssistant() {
   if (!pathname.startsWith("/app")) return null;
   return (
     <Suspense fallback={null}>
-      <AppAssistant />
+      <AssistantChat />
     </Suspense>
   );
 }
@@ -56,7 +56,7 @@ export function App() {
     <AuthProvider>
       <BrowserRouter>
         <AppRoutes />
-        <AssistantChat />
+        <AppAssistant />
       </BrowserRouter>
     </AuthProvider>
   );
