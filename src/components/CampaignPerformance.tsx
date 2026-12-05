@@ -3,6 +3,8 @@ import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
   formatMoney,
+  formatMoneyTotals,
+  formatProfit,
   formatPercent,
   type GroupedReportRow,
   type TrendPoint,
@@ -157,12 +159,12 @@ function DualAxisChart({
   points,
   leftKey,
   rightKey,
-  currency,
+  currencyFor,
 }: {
   points: TrendPoint[];
   leftKey: SeriesKey;
   rightKey: SeriesKey;
-  currency: string;
+  currencyFor: (key: SeriesKey) => string;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
@@ -217,10 +219,10 @@ function DualAxisChart({
           <g key={tick}>
             <line x1={pad.l} x2={width - pad.r} y1={y} y2={y} stroke="#ecece8" />
             <text x={pad.l - 8} y={y + 4} textAnchor="end" fill={LEFT_COLOR} fontSize="11">
-              {axisLabel(tick * leftScale, isMoney(leftKey), currency)}
+              {axisLabel(tick * leftScale, isMoney(leftKey), currencyFor(leftKey))}
             </text>
             <text x={width - pad.r + 8} y={y + 4} textAnchor="start" fill={rightIsMoney ? FTD_COLOR : RIGHT_COLOR} fontSize="11">
-              {axisLabel(tick * (rightIsMoney ? ftdScale : rightScale), rightIsMoney ? false : isMoney(rightKey), currency)}
+              {axisLabel(tick * (rightIsMoney ? ftdScale : rightScale), rightIsMoney ? false : isMoney(rightKey), currencyFor(rightKey))}
             </text>
           </g>
         );
@@ -281,8 +283,8 @@ function DualAxisChart({
         const right = seriesValue(point, rightKey);
         const ftd = seriesValue(point, "ftd");
         const dateStr = formatDay(new Date(`${point.date}T00:00:00`).getTime(), true);
-        const leftLabel = `${seriesName(leftKey)}: ${isMoney(leftKey) ? formatMoney(left, currency) : left}`;
-        const rightLabel = `${seriesName(rightKey)}: ${isMoney(rightKey) ? formatMoney(right, currency) : right}`;
+        const leftLabel = `${seriesName(leftKey)}: ${isMoney(leftKey) ? formatMoney(left, currencyFor(leftKey)) : left}`;
+        const rightLabel = `${seriesName(rightKey)}: ${isMoney(rightKey) ? formatMoney(right, currencyFor(rightKey)) : right}`;
         const ftdLabel = `FTD: ${ftd}`;
         
         const tooltipLines = [dateStr, leftLabel, rightLabel, ftdLabel];
@@ -387,6 +389,7 @@ export function CampaignPerformance({
   const [seriesId, setSeriesId] = useState(SERIES[0].id);
   const [dimension, setDimension] = useState("country");
   const [points, setPoints] = useState<TrendPoint[] | null>(null);
+  const [costCurrency, setCostCurrency] = useState(currency);
   const [rows, setRows] = useState<GroupedReportRow[]>([]);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -405,8 +408,11 @@ export function CampaignPerformance({
     setPoints(null);
     api
       .campaignTrends(programId, range)
-      .then(({ trends }) => {
-        if (!cancelled) setPoints(trends);
+      .then(({ trends, cost_currency }) => {
+        if (!cancelled) {
+          setPoints(trends);
+          if (cost_currency) setCostCurrency(cost_currency);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -453,7 +459,8 @@ export function CampaignPerformance({
     const spend = hasImport ? list.reduce((sum, point) => sum + (point.imported_spend_cents ?? 0), 0) : null;
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
-    const profit = revenue - accounting;
+    const sameCurrency = costCurrency === currency;
+    const profit = sameCurrency ? revenue - accounting : null;
     return {
       clicks,
       leads,
@@ -464,9 +471,9 @@ export function CampaignPerformance({
       profit,
       cr: clicks > 0 ? (leads / clicks) * 100 : 0,
       epc: clicks > 0 ? revenue / clicks : 0,
-      roi: accounting > 0 ? (profit / accounting) * 100 : null,
+      roi: sameCurrency && accounting > 0 && profit != null ? (profit / accounting) * 100 : null,
     };
-  }, [points]);
+  }, [points, costCurrency, currency]);
 
   const events = sortEvents([...new Set(rows.flatMap((row) => Object.keys(row.events)))]);
   const showActions = canWrite && actions.hasActions;
@@ -482,6 +489,11 @@ export function CampaignPerformance({
       {totals.spend != null && (
         <p className="perf-note" role="status">
           Profit and ROI use Spend (API) on days that have an import, and click cost on the other days. Cost is still the per-click sum.
+        </p>
+      )}
+      {points != null && costCurrency !== currency && (
+        <p className="perf-note" role="status">
+          Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Capve does not convert currencies.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -565,9 +577,9 @@ export function CampaignPerformance({
             <Kpi label="Conversions" value={points ? String(totals.leads) : "…"} />
             <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
             <Kpi label="Revenue" value={points ? formatMoney(totals.revenue, currency) : "…"} />
-            <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, currency) : "…"} />
-            <Kpi label="Spend (API)" value={points ? (totals.spend == null ? "–" : formatMoney(totals.spend, currency)) : "…"} />
-            <Kpi label="Profit" value={points ? formatMoney(totals.profit, currency) : "…"} />
+            <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
+            <Kpi label="Spend (API)" value={points ? (totals.spend == null ? "–" : formatMoney(totals.spend, costCurrency)) : "…"} />
+            <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, currency)) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>
           {points == null ? (
@@ -577,7 +589,7 @@ export function CampaignPerformance({
               points={withZeros(points, range)}
               leftKey={series.left}
               rightKey={series.right}
-              currency={currency}
+              currencyFor={(key) => (key === "cost" ? costCurrency : currency)}
             />
           )}
           <div className="perf-table-wrap">
@@ -621,9 +633,9 @@ export function CampaignPerformance({
                     ))}
                     <td>{formatPercent(row.metrics.cr)}</td>
                     <td>{formatMoney(row.metrics.revenue_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.cost_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.profit_cents, row.currency)}</td>
-                    <td>{formatPercent(row.metrics.roi)}</td>
+                    <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? costCurrency)}</td>
+                    <td>{formatProfit(row.profit_by_currency, row.cost_currency ?? costCurrency)}</td>
+                    <td>{row.metrics.roi == null ? "n/a" : formatPercent(row.metrics.roi)}</td>
                     {showActions && <td className="whitespace-nowrap">{actions.render(row)}</td>}
                   </tr>
                 ))}

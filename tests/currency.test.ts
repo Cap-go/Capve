@@ -1,0 +1,217 @@
+import { env, SELF } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import {
+  finalizeCost,
+  formatMoneyTotalsPlain,
+  likeCurrencyProfit,
+  normalizeCurrency,
+  singleCurrencyCode,
+} from "../shared/currency";
+import { formatMoney, formatMoneyTotals } from "../src/lib/api";
+import { BROWSER_HEADERS, registerTestUser } from "./helpers";
+import migration from "../migrations/0038_traffic_source_currency.sql?raw";
+import { initSql } from "./schema";
+
+describe("currency labels", () => {
+  it("accepts ISO codes and rejects everything else", () => {
+    expect(normalizeCurrency("eur")).toBe("EUR");
+    expect(normalizeCurrency(" USD ")).toBe("USD");
+    expect(normalizeCurrency("US")).toBeNull();
+    expect(normalizeCurrency("EURO")).toBeNull();
+    expect(normalizeCurrency(840)).toBeNull();
+  });
+
+  it("does not add different currencies into one total", () => {
+    const mixed = finalizeCost({ EUR: 2275.4, USD: 7771.2 });
+    expect(mixed.cost_currency).toBeNull();
+    expect(mixed.cost_cents).toBe(0);
+    expect(mixed.cost_by_currency).toEqual({ EUR: 2275, USD: 7771 });
+    expect(formatMoneyTotalsPlain(mixed.cost_by_currency)).toBe("22.75 EUR + 77.71 USD");
+    expect(singleCurrencyCode(mixed.cost_by_currency)).toBe("");
+
+    const one = finalizeCost({ EUR: 2275 });
+    expect(one.cost_currency).toBe("EUR");
+    expect(one.cost_cents).toBe(2275);
+    expect(formatMoneyTotalsPlain(one.cost_by_currency)).toBe("22.75");
+    expect(singleCurrencyCode(one.cost_by_currency)).toBe("EUR");
+  });
+
+  it("formats mixed totals with each currency's symbol", () => {
+    const by = { EUR: 2275, USD: 7771 };
+    expect(formatMoneyTotals(by)).toBe(`${formatMoney(2275, "EUR")} + ${formatMoney(7771, "USD")}`);
+    expect(formatMoneyTotals({ EUR: 2275 })).toBe(formatMoney(2275, "EUR"));
+  });
+
+  it("combines profit only when the currencies match", () => {
+    expect(likeCurrencyProfit({ USD: 10000 }, { USD: 2500 }, "USD")).toEqual({
+      profitBy: { USD: 7500 },
+      roi: 300,
+    });
+    expect(likeCurrencyProfit({ USD: 10000 }, { EUR: 2500 }, "EUR")).toEqual({
+      profitBy: null,
+      roi: null,
+    });
+    expect(likeCurrencyProfit({ EUR: 5000, USD: 1000 }, { EUR: 2000, USD: 400 }, "USD")).toEqual({
+      profitBy: { EUR: 3000, USD: 600 },
+      roi: null,
+    });
+  });
+
+  it("migration defaults an existing traffic source to USD", async () => {
+    expect(migration).toContain("ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'");
+    await env.DB.exec(`
+      DROP TABLE IF EXISTS traffic_sources_currency_probe;
+      CREATE TABLE traffic_sources_currency_probe (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+      INSERT INTO traffic_sources_currency_probe (id, name) VALUES ('old', 'Adcash');
+    `);
+    const sql = migration
+      .replaceAll("traffic_sources", "traffic_sources_currency_probe")
+      .split("\n")
+      .filter((line) => line.trim() && !line.trim().startsWith("--"))
+      .join("\n");
+    await env.DB.exec(sql);
+    const row = await env.DB.prepare(
+      "SELECT currency FROM traffic_sources_currency_probe WHERE id = 'old'",
+    ).first<{ currency: string }>();
+    expect(row?.currency).toBe("USD");
+    await env.DB.exec("DROP TABLE traffic_sources_currency_probe");
+  });
+});
+
+describe("traffic source currency on reports", () => {
+  let headers: Record<string, string>;
+
+  beforeAll(async () => {
+    for (const statement of initSql.split(";").map((part) => part.trim()).filter(Boolean)) {
+      await env.DB.prepare(statement).run();
+    }
+    ({ authHeaders: headers } = await registerTestUser());
+  });
+
+  async function source(name: string, currency: string, defaultCost: number) {
+    const res = await SELF.fetch("http://localhost/api/entities/traffic-sources", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name, cost_type: "cpc", default_cost_cents: defaultCost, currency }),
+    });
+    expect(res.status).toBe(201);
+    return (await res.json<{ traffic_source: { id: string; currency: string } }>()).traffic_source;
+  }
+
+  async function campaign(name: string, sourceId: string) {
+    const res = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name,
+        destination_url: "https://merchant.example/offer",
+        traffic_source_id: sourceId,
+      }),
+    });
+    expect(res.status).toBe(201);
+    const body = await res.json<{ program: { id: string }; convert_secret: string }>();
+    const affiliateRes = await SELF.fetch(`http://localhost/api/programs/${body.program.id}/affiliates`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: `${name} affiliate` }),
+    });
+    expect(affiliateRes.status).toBe(201);
+    const affiliate = await affiliateRes.json<{ affiliate: { code: string } }>();
+    const click = await SELF.fetch(`http://localhost/r/${affiliate.affiliate.code}`, {
+      redirect: "manual",
+      headers: BROWSER_HEADERS,
+    });
+    expect(click.status).toBe(302);
+    return { ...body, code: affiliate.affiliate.code };
+  }
+
+  it("stores the source currency and labels cost and spend with it", async () => {
+    const omitted = await SELF.fetch("http://localhost/api/entities/traffic-sources", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Default currency" }),
+    });
+    expect(omitted.status).toBe(201);
+    expect((await omitted.json<{ traffic_source: { currency: string } }>()).traffic_source.currency).toBe("USD");
+
+    const invalid = await SELF.fetch("http://localhost/api/entities/traffic-sources", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Bad currency", currency: "euro" }),
+    });
+    expect(invalid.status).toBe(400);
+
+    const eur = await source("Adcash", "eur", 2275);
+    expect(eur.currency).toBe("EUR");
+    const usd = await source("PropellerAds", "USD", 7771);
+    const eurCampaign = await campaign("EUR campaign", eur.id);
+    const usdCampaign = await campaign("USD campaign", usd.id);
+
+    const eurConvert = await SELF.fetch("http://localhost/api/v1/convert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Program-Secret": eurCampaign.convert_secret },
+      body: JSON.stringify({ order_id: `eur_${Date.now()}`, amount: 50, currency: "USD", affiliate_code: eurCampaign.code }),
+    });
+    expect(eurConvert.status).toBe(200);
+    const usdConvert = await SELF.fetch("http://localhost/api/v1/convert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Program-Secret": usdCampaign.convert_secret },
+      body: JSON.stringify({ order_id: `usd_${Date.now()}`, amount: 80, currency: "USD", affiliate_code: usdCampaign.code }),
+    });
+    expect(usdConvert.status).toBe(200);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const user = await env.DB.prepare("SELECT user_id FROM programs WHERE id = ?").bind(eurCampaign.program.id).first<{ user_id: string }>();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+       (id, user_id, program_id, traffic_source_id, date, external_campaign_id, impressions, spend_cents, origin, created_at, updated_at)
+       VALUES ('stat_eur', ?, ?, ?, ?, 'ext', 10, 1500, 'api', ?, ?)`,
+    )
+      .bind(user!.user_id, eurCampaign.program.id, eur.id, today, Date.now(), Date.now())
+      .run();
+
+    const report = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
+    expect(report.status).toBe(200);
+    const { campaigns } = await report.json<{
+      campaigns: Array<{
+        id: string;
+        cost_currency: string | null;
+        cost_by_currency: Record<string, number>;
+        profit_by_currency: Record<string, number> | null;
+        imported_spend_cents: number | null;
+        metrics: { cost_cents: number; profit_cents: number | null; roi: number | null };
+      }>;
+    }>();
+    const eurRow = campaigns.find((row) => row.id === eurCampaign.program.id)!;
+    const usdRow = campaigns.find((row) => row.id === usdCampaign.program.id)!;
+    expect(eurRow.cost_currency).toBe("EUR");
+    expect(eurRow.cost_by_currency).toEqual({ EUR: 2275 });
+    expect(eurRow.metrics.cost_cents).toBe(2275);
+    expect(eurRow.imported_spend_cents).toBe(1500);
+    expect(eurRow.profit_by_currency).toBeNull();
+    expect(eurRow.metrics.profit_cents).toBeNull();
+    expect(eurRow.metrics.roi).toBeNull();
+    expect(usdRow.cost_currency).toBe("USD");
+    expect(usdRow.cost_by_currency).toEqual({ USD: 7771 });
+    expect(usdRow.metrics.profit_cents).toBe(8000 - 7771);
+    expect(usdRow.metrics.roi).not.toBeNull();
+
+    const grouped = await SELF.fetch("http://localhost/api/reports/grouped?by=bot", { headers });
+    const { rows } = await grouped.json<{
+      rows: Array<{ cost_currency: string | null; cost_by_currency: Record<string, number>; metrics: { cost_cents: number } }>;
+    }>();
+    const mixed = rows.find((row) => row.cost_by_currency.EUR && row.cost_by_currency.USD);
+    expect(mixed?.cost_currency).toBeNull();
+    expect(mixed?.metrics.cost_cents).toBe(0);
+    expect(mixed?.cost_by_currency.EUR).toBe(2275);
+    expect(mixed?.cost_by_currency.USD).toBe(7771);
+
+    const csvRes = await SELF.fetch("http://localhost/api/reports/campaigns.csv", { headers });
+    const csv = await csvRes.text();
+    expect(csv).toContain("Cost currency");
+    expect(csv).toContain("Spend currency");
+    const eurLine = csv.split("\n").find((line) => line.includes("EUR campaign"));
+    expect(eurLine).toContain("EUR");
+    expect(eurLine).not.toMatch(/,22\.75,USD,/);
+  });
+});

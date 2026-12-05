@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { formatMoney, formatPercent } from "../lib/api";
+import { formatMoney, formatMoneyTotals, formatPercent, formatProfit } from "../lib/api";
 import { automationApi, type DrilldownNode } from "../lib/api-automation";
 import { eventLabel, sortEvents } from "../lib/events";
 import { ErrorBox } from "./ui";
@@ -103,10 +103,10 @@ export function DrilldownPanel({
             <td key={name}>{node.events[name] ?? 0}</td>
           ))}
           <td>{formatPercent(node.metrics.cr)}</td>
-          <td>{formatMoney(node.metrics.revenue_cents)}</td>
-          <td>{formatMoney(node.metrics.cost_cents)}</td>
-          <td>{formatMoney(node.metrics.profit_cents)}</td>
-          <td>{formatPercent(node.metrics.roi)}</td>
+          <td>{formatMoney(node.metrics.revenue_cents, node.currency)}</td>
+          <td>{formatMoneyTotals(node.cost_by_currency, node.cost_currency ?? node.currency)}</td>
+          <td>{formatProfit(node.profit_by_currency, node.cost_currency ?? node.currency)}</td>
+          <td>{node.metrics.roi == null ? "n/a" : formatPercent(node.metrics.roi)}</td>
         </tr>
       );
       return open ? [row, ...renderRows(node.children, depth + 1)] : [row];

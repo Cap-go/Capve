@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { api, formatMoney, type GroupedReportRow, type Path } from "../lib/api";
+import { api, formatMoneyTotals, type GroupedReportRow, type Path } from "../lib/api";
 import { automationApi, type ZoneBlacklistEntry } from "../lib/api-automation";
 import { sourcesApi } from "../lib/sources-api";
 
@@ -144,7 +144,7 @@ export function useReportRowActions({ campaignId, groupBy, from, to, onChanged, 
             setCostKey(key);
             setCostValue((row.metrics.cost_cents / 100).toFixed(2));
           }}
-          title={`Spread a total cost over this row's clicks in the selected period (now ${formatMoney(row.metrics.cost_cents, row.currency)})`}
+          title={`Spread a total cost over this row's clicks in the selected period (now ${formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? row.currency)})`}
           type="button"
         >
           Set cost

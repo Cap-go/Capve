@@ -188,6 +188,7 @@ CREATE TABLE IF NOT EXISTS traffic_sources (
   cost_type TEXT NOT NULL DEFAULT 'cpc',
   default_cost_cents INTEGER NOT NULL DEFAULT 0,
   postback_percent INTEGER NOT NULL DEFAULT 100,
+  currency TEXT NOT NULL DEFAULT 'USD',
   created_at INTEGER NOT NULL
 );
 

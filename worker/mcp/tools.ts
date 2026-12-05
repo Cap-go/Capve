@@ -605,7 +605,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   ...(
     [
       ["groups", "groups", "campaign groups", "Read this account’s campaign organization groups, with ids and display names to use when assigning campaigns or filtering reports."],
-      ["traffic_sources", "traffic-sources", "traffic sources (cost model, postback share)", "Read this account’s traffic-source records, including ids, display names, cost models, fallback costs and the share of conversions sent to their postbacks."],
+      ["traffic_sources", "traffic-sources", "traffic sources (cost model, currency, postback share)", "Read this account’s traffic-source records, including ids, display names, cost models, fallback costs, the ISO currency of click cost and API spend, and the share of conversions sent to their postbacks."],
       ["networks", "networks", "affiliate networks", "Read the affiliate-network records in this account, with ids and display names used to group offers and network postbacks."],
       ["landers", "landers", "landing pages", "Read the reusable landing pages in this account, including ids, display names and destination URLs to use in campaign paths."],
       ["offers", "offers", "offers (URL, payout, network)", "Read the reusable offers in this account, including ids, display names, destination URLs, network assignments and base payouts in cents."],
@@ -646,6 +646,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         cost_type: enumOf(["cpc", "cpm", "cpa"], "How traffic is charged: CPC per click, CPM per thousand clicks, or CPA once per converted click."),
         default_cost_cents: { ...int("Fallback charge in cents: per click for CPC, per thousand clicks for CPM, or once per converted click for CPA."), minimum: 0 },
         postback_percent: { ...int("Percentage of approved conversions to send to this source’s outgoing postbacks."), minimum: 0, maximum: 100 },
+        currency: str("ISO 4217 code of this source’s click cost and imported API spend, for example EUR. Defaults to USD. Capve does not convert it."),
       },
       ["name"],
     ),
@@ -653,7 +654,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: "/api/entities/traffic-sources",
-      body: pick(a, ["name", "cost_type", "default_cost_cents", "postback_percent"]),
+      body: pick(a, ["name", "cost_type", "default_cost_cents", "postback_percent", "currency"]),
     }),
   },
   {
@@ -716,7 +717,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "update_traffic_source",
     title: "Update traffic source",
-    description: "Change a traffic source's name, cost model or postback share.",
+    description: "Change a traffic source's name, cost model, account currency or postback share.",
     inputSchema: schema(
       {
         traffic_source_id: str("Source to change or remove; take its id from list_traffic_sources."),
@@ -724,6 +725,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         cost_type: enumOf(["cpc", "cpm", "cpa"], "How traffic is charged: CPC per click, CPM per thousand clicks, or CPA once per converted click."),
         default_cost_cents: { ...int("Fallback charge in cents according to the source cost model: per click (CPC), per thousand clicks (CPM), or once per converted click (CPA)."), minimum: 0 },
         postback_percent: { ...int("Percentage of approved conversions to send to this source’s outgoing postbacks."), minimum: 0, maximum: 100 },
+        currency: str("ISO 4217 code of this source’s click cost and imported API spend, for example EUR. Capve does not convert it."),
       },
       ["traffic_source_id"],
     ),
@@ -731,7 +733,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "PATCH",
       path: `/api/entities/traffic-sources/${id(a, "traffic_source_id")}`,
-      body: pick(a, ["name", "cost_type", "default_cost_cents", "postback_percent"]),
+      body: pick(a, ["name", "cost_type", "default_cost_cents", "postback_percent", "currency"]),
     }),
   },
   {
@@ -893,7 +895,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_campaigns",
     title: "Campaign report",
     description:
-      `Metrics per campaign. metrics.cost_cents is the click-based cost and is not replaced. imported_spend_cents is traffic-source API spend for the range, or null when none was imported; impressions matches it. Profit, ROI, CPC and event CPA use imported spend on days that have a daily-stats row (including a reported zero) and click cost on the other days. ${METRICS_NOTE}`,
+      `Metrics per campaign. metrics.cost_cents is the click-based cost in the campaign traffic source’s currency (cost_currency / cost_by_currency) and is not replaced. imported_spend_cents is that same currency. Profit and ROI combine revenue and cost only when the currencies match; otherwise profit_cents and roi are null and profit_by_currency is per currency or null. CPC and event CPA use imported spend on days that have a daily-stats row (including a reported zero) and click cost on the other days. ${METRICS_NOTE}`,
     inputSchema: schema(reportFilters),
     annotations: read,
     call: (a) => ({ method: "GET", path: "/api/reports/campaigns", query: filters(a) }),
