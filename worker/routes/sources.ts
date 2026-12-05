@@ -19,7 +19,7 @@ import {
   upsertSourceSettings,
   type CostFilter,
 } from "../db/sources";
-import { COST_PROVIDERS } from "../cron/cost-providers";
+import { COST_PROVIDERS, publicCostProviders } from "../cron/cost-providers";
 import { syncSourceCost } from "../cron/cost-sync";
 import { requireUser, requireWrite } from "../lib/access";
 import { sealSecret } from "../lib/secret-box";
@@ -54,7 +54,7 @@ sources.get("/templates", async (c) => {
       incoming_postback_urls: networkPostbackUrls(c.env.APP_URL, t),
       offer_url_suffix: `${t.offer_param}={click_id}`,
     })),
-    cost_providers: Object.values(COST_PROVIDERS).map(({ id, name }) => ({ id, name })),
+    cost_providers: publicCostProviders(),
   });
 });
 
