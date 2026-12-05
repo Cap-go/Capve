@@ -1218,11 +1218,6 @@ select:disabled:not(.status-select) {
   .app-nav-collapse svg {
     transition: none;
   }
-  .btn:active:not(:disabled),
-  .docs-audience > a:hover,
-  a.mk-card:hover {
-    transform: none;
-  }
 }
 .app-main {
   min-width: 0;
@@ -3374,4 +3369,49 @@ a.mk-card {
 .setup-progress::-moz-progress-bar {
   background: var(--velo-ink);
   border-radius: 999px;
+}
+
+/* Touch screens: every control is at least 44px tall so fingers hit it.
+   Desktop (fine pointer) keeps the dense 34-36px dashboard rhythm. */
+@media (pointer: coarse) {
+  .btn,
+  .input,
+  select.input,
+  select:not(.status-select),
+  .settings-field-row .input,
+  .settings-field-row > .btn,
+  .campaign-index-filters input {
+    min-height: 44px;
+  }
+  .settings-field-row .input,
+  .settings-field-row > .btn,
+  .campaign-index-filters select,
+  .campaign-index-filters input {
+    height: 44px;
+  }
+  select.input {
+    height: 44px;
+    line-height: 42px;
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+  }
+  .app-menu-toggle {
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* Keep last: same-specificity hover/press transforms above would otherwise win. */
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled),
+  .docs-audience > a:hover,
+  a.mk-card:hover {
+    transform: none;
+  }
 }
