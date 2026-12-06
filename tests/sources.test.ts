@@ -1,7 +1,14 @@
-import { env, SELF } from "cloudflare:test";
+import { env, fetchMock, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { adcashProvider, ADCASH_STATS_URL, ADCASH_TOKEN_URL, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
-import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../src/lib/cost-api-copy";
+import {
+  costApiKeyLabel,
+  costApiMissingKey,
+  spendingApiCanSave,
+  spendingApiCanSync,
+  type CostProviderInfo,
+  type SpendingApiForm,
+} from "../src/lib/cost-api-copy";
 import { syncSourceCost } from "../worker/cron/cost-sync";
 import { getSourceSettingsRow } from "../worker/db/sources";
 import { parseCostCents } from "../worker/lib/click-context";
@@ -910,6 +917,25 @@ describe("traffic source templates, tokens and cost", () => {
     };
     expect(costApiKeyLabel(future, false)).toBe("Future token");
     expect(costApiMissingKey(undefined)).toBe("No API key saved. The import does not run until the API key is saved.");
+
+    const stored: SpendingApiForm = {
+      busy: false,
+      provider: "propellerads",
+      savedProvider: "propellerads",
+      apiKey: "",
+      hasStoredKey: true,
+      linkedCampaigns: 1,
+    };
+    expect(spendingApiCanSave(stored)).toBe(true);
+    expect(spendingApiCanSync(stored)).toBe(true);
+    expect(spendingApiCanSave({ ...stored, provider: "adcash", savedProvider: "propellerads" })).toBe(true);
+    expect(spendingApiCanSync({ ...stored, hasStoredKey: false, apiKey: "typed-token" })).toBe(true);
+    expect(spendingApiCanSync({ ...stored, hasStoredKey: false, apiKey: "" })).toBe(false);
+    expect(spendingApiCanSync({ ...stored, provider: "" })).toBe(false);
+    expect(spendingApiCanSync({ ...stored, linkedCampaigns: 0 })).toBe(false);
+    expect(spendingApiCanSave({ ...stored, busy: true })).toBe(false);
+    expect(spendingApiCanSync({ ...stored, busy: true })).toBe(false);
+    expect(spendingApiCanSave({ ...stored, hasStoredKey: false, apiKey: "", provider: "", savedProvider: null })).toBe(false);
     expect(providers.find((provider) => provider.id === "propellerads")?.key_help).toContain("Profile > API Access");
     for (const template of SOURCE_TEMPLATES) {
       if (!template.cost_api) continue;
@@ -1003,6 +1029,152 @@ describe("traffic source templates, tokens and cost", () => {
         throw new Error(`connect failed for Bearer ${token}`);
       }),
     ).rejects.toThrow("PropellerAds API request failed");
+    await expect(
+      propellerProvider.fetchSpend(token, { from: "2026-10-14", to: "2026-10-14" }, async () => {
+        throw Object.assign(new Error("aborted"), { name: "TimeoutError" });
+      }),
+    ).rejects.toThrow("PropellerAds API request timed out.");
+  });
+
+  it("syncs a stored PropellerAds token across an inclusive date range and records the result", async () => {
+    const token = "test-propeller-token";
+    const days = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"];
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds spend" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay range", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    const saved = await api<{ settings: { has_api_key: boolean; api_provider: string | null } }>(
+      "PUT",
+      `/api/sources/${traffic_source.id}/settings`,
+      { api_provider: "propellerads", api_key: token },
+    );
+    expect(saved.settings.has_api_key).toBe(true);
+    expect(saved.settings.api_provider).toBe("propellerads");
+    const kept = await api<{ settings: { has_api_key: boolean } }>(
+      "PUT",
+      `/api/sources/${traffic_source.id}/settings`,
+      { api_provider: "propellerads" },
+    );
+    expect(kept.settings.has_api_key).toBe(true);
+    expect(JSON.stringify(kept)).not.toContain(token);
+
+    await api(
+      "POST",
+      `/api/sources/${traffic_source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "459729072" },
+      201,
+    );
+
+    const fxRates: Record<string, { USD: number }> = {};
+    for (let day = Date.parse("2026-11-20T00:00:00Z"); day <= Date.parse("2026-12-06T00:00:00Z"); day += 86_400_000) {
+      fxRates[new Date(day).toISOString().slice(0, 10)] = { USD: 1.16 };
+    }
+    let authorization = "";
+    fetchMock.activate();
+    fetchMock.disableNetConnect();
+    try {
+      fetchMock
+        .get("https://api.frankfurter.app")
+        .intercept({ path: () => true })
+        .reply(200, { rates: fxRates })
+        .persist();
+      fetchMock
+        .get("https://ssp-api.propellerads.com")
+        .intercept({
+          path: "/v5/adv/statistics",
+          method: "POST",
+          headers: (incoming) => {
+            authorization = incoming.authorization ?? "";
+            return true;
+          },
+          body: (body) => {
+            expect(JSON.parse(body)).toEqual({
+              group_by: ["date_time", "campaign_id", "zone_id"],
+              day_from: "2026-12-01 00:00:00",
+              day_to: "2026-12-06 23:59:59",
+              tz: "+0000",
+            });
+            expect(body).not.toContain(token);
+            return true;
+          },
+        })
+        .reply(
+          200,
+          days.map((date, index) => ({
+            date_time: `${date} 00:00:00`,
+            campaign_id: 459729072,
+            zone_id: 9,
+            spent: index + 1,
+            impressions: 10,
+          })),
+        );
+
+      const synced = await api<{
+        result: { days: string[]; daily_stats_created: number; total_cents: number; warning: string | null };
+        settings: { last_sync_at: number | null; last_sync_error: string | null; has_api_key: boolean };
+      }>("POST", `/api/sources/${traffic_source.id}/sync-cost`, { from: "2026-12-01", to: "2026-12-06" });
+      expect(authorization).toBe(`Bearer ${token}`);
+      expect(synced.result.days).toEqual(days);
+      expect(synced.result.daily_stats_created).toBe(6);
+      expect(synced.result.total_cents).toBe(2100);
+      expect(synced.result.warning).toBeNull();
+      expect(synced.settings.last_sync_at).toEqual(expect.any(Number));
+      expect(synced.settings.last_sync_error).toBeNull();
+      expect(synced.settings.has_api_key).toBe(true);
+      expect(JSON.stringify(synced)).not.toContain(token);
+
+      const stored = await env.DB.prepare(
+        "SELECT date, spend_cents FROM traffic_source_daily_stats WHERE program_id = ? ORDER BY date",
+      )
+        .bind(program.id)
+        .all<{ date: string; spend_cents: number }>();
+      expect((stored.results ?? []).map((row) => row.date)).toEqual(days);
+      expect((stored.results ?? []).map((row) => row.spend_cents)).toEqual([100, 200, 300, 400, 500, 600]);
+    } finally {
+      fetchMock.deactivate();
+    }
+  });
+
+  it("records a PropellerAds sync failure instead of leaving the source never synced", async () => {
+    const token = "test-propeller-token";
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds fail" },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: token });
+    fetchMock.activate();
+    fetchMock.disableNetConnect();
+    try {
+      fetchMock
+        .get("https://ssp-api.propellerads.com")
+        .intercept({ path: "/v5/adv/statistics", method: "POST" })
+        .reply(401, `unauthorized ${token}`);
+      const res = await SELF.fetch(`http://localhost/api/sources/${traffic_source.id}/sync-cost`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ from: "2026-12-01", to: "2026-12-06" }),
+      });
+      const body = await res.json<{ error?: string; settings?: { last_sync_at: number | null; last_sync_error: string | null; has_api_key: boolean } }>();
+      expect(res.status).toBe(502);
+      expect(body.error).toBe("PropellerAds API 401");
+      expect(body.error).not.toContain(token);
+      expect(body.settings?.last_sync_at).toEqual(expect.any(Number));
+      expect(body.settings?.last_sync_error).toBe("PropellerAds API 401");
+      expect(body.settings?.has_api_key).toBe(true);
+      expect(JSON.stringify(body)).not.toContain(token);
+    } finally {
+      fetchMock.deactivate();
+    }
   });
 
   it("syncs Adcash spend onto clicks by campaign and zone token", async () => {

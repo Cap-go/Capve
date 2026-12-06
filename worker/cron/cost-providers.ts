@@ -280,6 +280,7 @@ export const propellerProvider: CostProvider = {
       res = await fetchFn(PROPELLER_STATS_URL, {
         method: "POST",
         redirect: "manual",
+        signal: AbortSignal.timeout(20_000),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: "application/json",
@@ -292,8 +293,9 @@ export const propellerProvider: CostProvider = {
           tz: "+0000",
         }),
       });
-    } catch {
-      throw new Error("PropellerAds API request failed");
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      throw new Error(timedOut ? "PropellerAds API request timed out." : "PropellerAds API request failed");
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});

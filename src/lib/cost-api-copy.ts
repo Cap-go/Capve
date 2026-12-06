@@ -18,3 +18,46 @@ export function costApiMissingKey(provider: CostProviderInfo | undefined): strin
   const name = provider?.key_label ?? "API key";
   return `No API key saved. The import does not run until the ${name} is saved.`;
 }
+
+export type SpendingApiForm = {
+  busy: boolean;
+  /** Cost API chosen in the form. Empty string is None. */
+  provider: string;
+  /** Provider last saved. Null when none is saved. */
+  savedProvider: string | null;
+  /** Token field. Empty means keep the stored token. */
+  apiKey: string;
+  hasStoredKey: boolean;
+  linkedCampaigns: number;
+};
+
+/**
+ * Save stays available when a token is already stored or another field changed.
+ * An empty token field keeps the stored token; it does not block the save.
+ */
+export function spendingApiCanSave(form: SpendingApiForm): boolean {
+  if (form.busy) return false;
+  if (form.provider !== (form.savedProvider ?? "")) return true;
+  if (form.apiKey.trim()) return true;
+  return form.hasStoredKey;
+}
+
+/**
+ * Sync reads the stored token. A typed token is saved first, so either one is enough.
+ * The cost API must be selected and at least one external campaign id linked.
+ */
+export function spendingApiCanSync(form: SpendingApiForm): boolean {
+  if (form.busy) return false;
+  const tokenReady = form.hasStoredKey || form.apiKey.trim().length > 0;
+  return form.provider !== "" && tokenReady && form.linkedCampaigns > 0;
+}
+
+/** Why Sync cost now is unavailable. Empty when it can run or the form is busy. */
+export function spendingApiSyncBlockReason(form: SpendingApiForm): string {
+  if (form.busy || spendingApiCanSync(form)) return "";
+  if (!form.provider) return "Choose a cost API before syncing.";
+  if (!form.hasStoredKey && !form.apiKey.trim()) {
+    return "Save an API token before syncing. After that, leave the field empty to keep the stored token.";
+  }
+  return "Link at least one campaign id below before syncing.";
+}

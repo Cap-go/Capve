@@ -383,6 +383,69 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(row2.impressions).toBeNull();
   });
 
+  it("links an external campaign on the first request and keeps a duplicate from failing", async () => {
+    const { source, program } = await adcashCampaign();
+    const { program: other } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      {
+        name: `Casino ${crypto.randomUUID().slice(0, 6)}`,
+        destination_url: MERCHANT,
+        traffic_source_id: source.id,
+      },
+      201,
+    );
+
+    const first = await api<{ mapping: { id: string; program_id: string; external_campaign_id: string } }>(
+      "POST",
+      `/api/sources/${source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "459729072" },
+      201,
+    );
+    const again = await api<{ mapping: { id: string; program_id: string } }>(
+      "POST",
+      `/api/sources/${source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "459729072" },
+      201,
+    );
+    expect(again.mapping.id).toBe(first.mapping.id);
+
+    const moved = await api<{ mapping: { id: string; program_id: string } }>(
+      "POST",
+      `/api/sources/${source.id}/campaign-mappings`,
+      { program_id: other.id, external_campaign_id: "459729072" },
+      201,
+    );
+    expect(moved.mapping.id).toBe(first.mapping.id);
+    expect(moved.mapping.program_id).toBe(other.id);
+
+    const { mappings } = await api<{ mappings: Array<{ id: string; program_id: string; external_campaign_id: string }> }>(
+      "GET",
+      `/api/sources/${source.id}/campaign-mappings`,
+    );
+    expect(mappings).toHaveLength(1);
+    expect(mappings[0]).toMatchObject({
+      id: first.mapping.id,
+      program_id: other.id,
+      external_campaign_id: "459729072",
+    });
+  });
+
+  it("accepts two simultaneous first links for the same external campaign id", async () => {
+    const { source, program } = await adcashCampaign();
+    const body = JSON.stringify({ program_id: program.id, external_campaign_id: "race-459729072" });
+    const [left, right] = await Promise.all([
+      SELF.fetch(`http://localhost/api/sources/${source.id}/campaign-mappings`, { method: "POST", headers: authHeaders, body }),
+      SELF.fetch(`http://localhost/api/sources/${source.id}/campaign-mappings`, { method: "POST", headers: authHeaders, body }),
+    ]);
+    const leftBody = await left.json();
+    const rightBody = await right.json();
+    expect(left.status, JSON.stringify(leftBody)).toBe(201);
+    expect(right.status, JSON.stringify(rightBody)).toBe(201);
+    const { mappings } = await api<{ mappings: unknown[] }>("GET", `/api/sources/${source.id}/campaign-mappings`);
+    expect(mappings).toHaveLength(1);
+  });
+
   it("deletes campaign mapping", async () => {
     const { source, program } = await adcashCampaign();
 

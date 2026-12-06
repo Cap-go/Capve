@@ -228,11 +228,13 @@ sources.post("/:id/sync-cost", async (c) => {
   try {
     const result = await syncSourceCost(c.env, row, days ? { days } : {});
     await recordSyncResult(c.env.DB, sourceId, result.warning?.slice(0, 500) ?? null);
-    return c.json({ result });
+    const fresh = await getSourceSettingsRow(c.env.DB, sourceId);
+    return c.json({ result, ...(fresh ? { settings: publicSettings(fresh, sourceId) } : {}) });
   } catch (err) {
     const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
     await recordSyncResult(c.env.DB, sourceId, message);
-    return c.json({ error: message }, 502);
+    const fresh = await getSourceSettingsRow(c.env.DB, sourceId);
+    return c.json({ error: message, ...(fresh ? { settings: publicSettings(fresh, sourceId) } : {}) }, 502);
   }
 });
 
