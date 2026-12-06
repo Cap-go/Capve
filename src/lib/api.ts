@@ -357,6 +357,14 @@ export type CampaignReportRow = Program & {
   events: EventCounts;
   /** API spend for the range, or null when nothing was imported. */
   imported_spend_cents: number | null;
+  /** Euro cents of API spend. Original when the source is EUR, converted otherwise. */
+  spend_eur_cents: number | null;
+  /** Dollar cents of API spend. Original when the source is USD, converted otherwise. */
+  spend_usd_cents: number | null;
+  /** Currency the network sent, when it is EUR or USD. */
+  spend_native: "EUR" | "USD" | null;
+  /** ECB rates used to fill the converted column. */
+  spend_rates: { date: string; source_date: string; rate: number }[];
   /** Imported impressions, or null when nothing was imported. */
   impressions: number | null;
   cost_source: "daily_stats" | "clicks";
@@ -373,6 +381,10 @@ export type TrendPoint = {
   events: EventCounts;
   click_cost_cents?: number;
   imported_spend_cents?: number | null;
+  spend_eur_cents: number | null;
+  spend_usd_cents: number | null;
+  spend_native: "EUR" | "USD" | null;
+  spend_rates: { date: string; source_date: string; rate: number }[];
   impressions?: number | null;
   cost_source?: "daily_stats" | "clicks";
 };

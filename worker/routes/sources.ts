@@ -168,6 +168,30 @@ sources.put("/:id/settings", async (c) => {
   return c.json({ settings });
 });
 
+const MAX_SYNC_DAYS = 366;
+
+function parseDay(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const day = value.trim();
+  if (!day) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return null;
+  return day;
+}
+
+function eachUtcDay(from: string, to: string): string[] {
+  const days: string[] = [];
+  let cursor = Date.parse(`${from}T00:00:00Z`);
+  const end = Date.parse(`${to}T00:00:00Z`);
+  while (cursor <= end) {
+    days.push(new Date(cursor).toISOString().slice(0, 10));
+    cursor += 86_400_000;
+    if (days.length > MAX_SYNC_DAYS) return days;
+  }
+  return days;
+}
+
 sources.post("/:id/sync-cost", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
@@ -179,13 +203,30 @@ sources.post("/:id/sync-cost", async (c) => {
   if (!row?.api_provider || !row.api_key_sealed) {
     return c.json({ error: "Set api_provider and api_key first" }, 400);
   }
-  const body = await c.req.json<{ date?: string }>().catch(() => ({}) as { date?: string });
-  const date = body.date?.trim();
-  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    return c.json({ error: "date must be YYYY-MM-DD" }, 400);
+  const body = await c.req
+    .json<{ date?: string; from?: string; to?: string }>()
+    .catch(() => ({}) as { date?: string; from?: string; to?: string });
+  const date = parseDay(body.date);
+  const from = parseDay(body.from);
+  const to = parseDay(body.to);
+  if ((body.date && !date) || (body.from && !from) || (body.to && !to)) {
+    return c.json({ error: "Dates must be YYYY-MM-DD" }, 400);
+  }
+  if ((from && !to) || (!from && to)) {
+    return c.json({ error: "Give both from and to, or neither" }, 400);
+  }
+  if (date && (from || to)) {
+    return c.json({ error: "Give date or from/to, not both" }, 400);
+  }
+  if (from && to && from > to) {
+    return c.json({ error: "from must be on or before to" }, 400);
+  }
+  const days = from && to ? eachUtcDay(from, to) : date ? [date] : undefined;
+  if (days && days.length > MAX_SYNC_DAYS) {
+    return c.json({ error: `Date range cannot exceed ${MAX_SYNC_DAYS} days` }, 400);
   }
   try {
-    const result = await syncSourceCost(c.env, row, date ? { days: [date] } : {});
+    const result = await syncSourceCost(c.env, row, days ? { days } : {});
     await recordSyncResult(c.env.DB, sourceId, result.warning?.slice(0, 500) ?? null);
     return c.json({ result });
   } catch (err) {
@@ -193,6 +234,40 @@ sources.post("/:id/sync-cost", async (c) => {
     await recordSyncResult(c.env.DB, sourceId, message);
     return c.json({ error: message }, 502);
   }
+});
+
+/** Campaigns whose traffic source is this row. Used by the Spending API campaign picker. */
+sources.get("/campaign-counts", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const { results } = await c.env.DB.prepare(
+    `SELECT traffic_source_id AS id, COUNT(*) AS n
+     FROM programs
+     WHERE user_id = ? AND traffic_source_id IS NOT NULL AND IFNULL(status, '') != 'archived'
+     GROUP BY traffic_source_id`,
+  )
+    .bind(session.account_id)
+    .all<{ id: string; n: number }>();
+  const counts: Record<string, number> = {};
+  for (const row of results ?? []) counts[row.id] = row.n;
+  return c.json({ counts });
+});
+
+sources.get("/:id/campaigns", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const sourceId = c.req.param("id");
+  if (!(await entityBelongsTo(c.env.DB, "traffic_source", sourceId, session.account_id))) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, name FROM programs
+     WHERE user_id = ? AND traffic_source_id = ? AND IFNULL(status, '') != 'archived'
+     ORDER BY name COLLATE NOCASE`,
+  )
+    .bind(session.account_id, sourceId)
+    .all<{ id: string; name: string }>();
+  return c.json({ campaigns: results ?? [] });
 });
 
 /** `/api/campaigns/:id/*`: source tracking link and cost updates for one campaign. */

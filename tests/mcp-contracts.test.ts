@@ -82,6 +82,9 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     for (const name of ["list_groups", "list_traffic_sources", "list_networks", "list_landers", "list_offers"]) await call(name);
     const campaign = item(await call("create_campaign", { name: "Contract campaign", destination_url: "https://merchant.example.com/", group_id: group.id, traffic_source_id: source.id }), "program");
     const campaign_id = campaign.id;
+    expect(await call("list_traffic_source_campaigns", { traffic_source_id: source.id })).toMatchObject({
+      campaigns: [expect.objectContaining({ id: campaign_id, name: "Contract campaign" })],
+    });
     expect((await call("get_bidding_settings", { campaign_id })).config).toMatchObject({ enabled: false });
     expect((await call("get_bid_recommendations", { campaign_id })).run).toBeNull();
     await call("set_bidding_settings", { campaign_id, enabled: true });
@@ -178,11 +181,28 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("create_network_from_template", { template_id: "generic" });
     await call("get_traffic_source_settings", { traffic_source_id: source.id });
     await call("update_traffic_source_settings", { traffic_source_id: source.id, tokens: [], api_provider: "adcash", api_key: "test-only-cost-key" });
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      expect(String(input)).toMatch(/^https:\/\/api\.adcash\.com\//);
-      return Response.json({ data: [] });
+    const syncedRanges: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      expect(url).not.toContain("test-only-cost-key");
+      if (url === "https://adcash.myadcash.com/api/v2/auth/token") {
+        expect(JSON.parse(String(init?.body))).toEqual({ api_token: "test-only-cost-key" });
+        return Response.json({ data: { access_token: "access-token", token_type: "Bearer", expires_in: 900 } });
+      }
+      expect(url).toMatch(/^https:\/\/adcash\.myadcash\.com\/api\/v2\/advertisers\/reports\?/);
+      const headers = new Headers(init?.headers);
+      expect(headers.get("authorization")).toBe("Bearer access-token");
+      const query = new URL(url).searchParams;
+      syncedRanges.push(`${query.get("start_date")}..${query.get("end_date")}`);
+      expect(query.get("group_by")).toBe("date,campaign");
+      return Response.json({
+        data: { rows: [] },
+        meta: { currency: "EUR", timezone: "Europe/Paris", pagination: { limit: 200, offset: 0, total: 0 } },
+      });
     });
     await call("sync_traffic_source_cost", { traffic_source_id: source.id });
+    await call("sync_traffic_source_cost", { traffic_source_id: source.id, from: "2026-11-01", to: "2026-11-03" });
+    expect(syncedRanges).toContain("2026-11-01..2026-11-03");
     vi.restoreAllMocks();
     const mapping = item(
       await call("create_campaign_mapping", { traffic_source_id: source.id, campaign_id, external_campaign_id: "459729072" }),

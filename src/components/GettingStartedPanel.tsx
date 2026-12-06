@@ -76,7 +76,7 @@ export function GettingStartedPanel({ user }: { user: User }) {
             {status.complete ? "View campaign report" : "Explore dashboard"}
           </Link>
         </div>
-        <progress className="w-full h-2 accent-[var(--velo-accent)]" aria-label="Account setup progress" max={4} value={completed} />
+        <progress className="setup-progress" aria-label="Account setup progress" max={4} value={completed} />
       </section>
       <ol className="space-y-3">
         {ONBOARDING_STEPS.map((step, index) => {

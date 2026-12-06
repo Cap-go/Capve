@@ -7,7 +7,7 @@ This first beta generates **review-only Adcash zone bid-change recommendations**
 ## Setup and use
 
 1. Map Adcash's `[zone]` token to a sub1–sub10 parameter in the campaign's traffic source. Select that same parameter in the assistant.
-2. Ensure tracked costs are current. The existing Adcash cost-provider adapter is still marked unverified; do not assume imported spend is correct. The assistant uses persisted per-click costs, including manual cost updates, not a fresh ad-network spend pull.
+2. Ensure tracked costs are current. Adcash spend import calls Advertiser Reporting API v2, but a live account response was not confirmed here; do not assume imported spend is correct until a sync succeeds. The assistant uses persisted per-click costs, including manual cost updates, not a fresh ad-network spend pull.
 3. Confirm the spend currency (USD/EUR). Click costs have no currency column: this setting is an explicit operator assertion, not automatic currency detection. Revenue in another currency forces a hold; no FX conversion is attempted.
 4. Set minimum clicks/spend, minimum converted clicks for an increase, target ROI and maximum adjustment (1–20%). Choose a 1–720-hour analysis window and a 1–168-hour conversion delay. Defaults are 72h of traffic ending 24h ago, 100 clicks, 1,000 cents, 5 converted clicks, 20% target ROI and a maximum 10% change.
 5. Enable the beta and select **Analyze zones**. It runs on demand, at most once every 15 minutes per campaign, including failed attempts. Changing settings cannot reset this limit. No background AI calls occur.

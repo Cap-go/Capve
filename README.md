@@ -2,7 +2,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Cap-go/Capve)
 
-Open-source, self-hosted affiliate tracking for indie and SaaS founders. Deploy on your Cloudflare account — no SaaS signup, no pricing tiers.
+One tracking dashboard for casino affiliates. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $74.50/month (1M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source: self-host it from this repo on your own Cloudflare account for free (you pay Cloudflare for usage).
 
 **Repo:** https://github.com/Cap-go/Capve · **Requirements:** [REQUIREMENTS.md](./REQUIREMENTS.md) · **Agents:** [AGENTS.md](./AGENTS.md)
 
@@ -71,7 +71,7 @@ Cursor / VS Code / Windsurf (`mcp.json`):
 { "mcpServers": { "capve": { "url": "https://capve.app/mcp", "headers": { "Authorization": "Bearer capve_YOUR_TOKEN" } } } }
 ```
 
-108 tools cover campaigns, affiliates, paths and rotation, routing rules, anti-fraud blocklists, postbacks, traffic sources (templates, tokens, cost sync, opt-in platform management), networks, offers, landers, groups, cost updates, reports (incl. drilldown), triggers, zone blacklist rules and alerts, settings, tracking domains, notes, team, getting-started progress, and activity. Each tool replays the matching `/api` route with the token, so validation and team roles are identical to the dashboard. Full docs: `/docs/mcp`. Code: `worker/mcp/`.
+109 tools cover campaigns, affiliates, paths and rotation, routing rules, anti-fraud blocklists, postbacks, traffic sources (templates, tokens, cost sync, opt-in platform management), networks, offers, landers, groups, cost updates, reports (incl. drilldown), triggers, zone blacklist rules and alerts, settings, tracking domains, notes, team, getting-started progress, and activity. Each tool replays the matching `/api` route with the token, so validation and team roles are identical to the dashboard. Full docs: `/docs/mcp`. Code: `worker/mcp/`.
 
 Tokens act as the user who created them, can be revoked from the dashboard, and cannot create more tokens. Only a SHA-256 hash is stored.
 
@@ -95,7 +95,7 @@ See [MCP testing](docs/mcp-testing.md) for Inspector, Manufact, Cloudflare, MCPJ
 
 **Automation:** per-campaign zone blacklist rules (≥ N clicks and 0 conversions / 0 of an event such as `ftd` in the last H hours → blacklist the `sub1` zone; export as TXT/CSV to paste into Adcash) and ROI/spend alerts by email (`EMAIL` binding) or webhook. A cron trigger (`*/15 * * * *`, `worker/cron/`) evaluates them.
 
-**Adding a cost API provider:** spend import is on every traffic source, not only template presets. Add one object in `worker/cron/cost-providers.ts` and register it on `COST_PROVIDERS`. It needs `id`, `name`, `key_label`, `key_help`, `docs_url`, and `fetchSpend` (UTC `YYYY-MM-DD` rows, `spend_cents` in the account currency, no FX). The Spending API dropdown, key label, help text, and docs link are rendered from that list, so the UI has no per-network branch. The hourly cost cron and `POST /api/sources/:id/sync-cost` pick it up from the same registry. Optionally set `cost_api` on a template in `worker/lib/source-templates.ts` to pre-select it. Adcash and PropellerAds are registered. PropellerAds is `POST https://ssp-api.propellerads.com/v5/adv/statistics` with `Authorization: Bearer`, `group_by` `date_time` + `campaign_id` + `zone_id`, `tz: "+0000"`, and spend from `spent` or `money` (USD cents). Do not log the token or response bodies.
+**Adding a cost API provider:** spend import is on every traffic source, not only template presets. Add one object in `worker/cron/cost-providers.ts` and register it on `COST_PROVIDERS`. It needs `id`, `name`, `key_label`, `key_help`, `docs_url`, and `fetchSpend` (UTC `YYYY-MM-DD` rows, `spend_cents` in the account currency, no FX). The Spending API dropdown, key label, help text, and docs link are rendered from that list, so the UI has no per-network branch. The hourly cost cron and `POST /api/sources/:id/sync-cost` pick it up from the same registry. Optionally set `cost_api` on a template in `worker/lib/source-templates.ts` to pre-select it. Adcash and PropellerAds are registered. Adcash is Advertiser Reporting API v2: POST `https://adcash.myadcash.com/api/v2/auth/token` with the Reporting API token, then GET `https://adcash.myadcash.com/api/v2/advertisers/reports` with the Bearer access token, `group_by=date,campaign`, and spend from `spending` (account currency). PropellerAds is `POST https://ssp-api.propellerads.com/v5/adv/statistics` with `Authorization: Bearer`, `group_by` `date_time` + `campaign_id` + `zone_id`, `tz: "+0000"`, and spend from `spent` or `money` (USD cents). Do not log the token or response bodies.
 
 **Important:** Do not put Cloudflare Access in front of this Worker. It intercepts `/api/auth/*` and breaks login. If an old Access app exists, run `bun run remove-access`. Also, `/r/*`, `/api/v1/convert`, `/api/v1/snippet`, and `/api/health` must stay public.
 

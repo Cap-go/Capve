@@ -407,7 +407,15 @@ const contracts: Record<string, Schema> = {
   }), "Recent attempts for the selected outgoing postback, newest first.") }),
   report_campaigns: object({ campaigns: array(object({
     ...programFields, metrics: object(metricFields), currency: text, ...eventFields, ...costCurrencyFields,
-    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
+    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range, in the source currency. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
+    spend_eur_cents: describe(nullableNumber, "API spend in euro cents. The network amount when the source currency is EUR; otherwise converted at the ECB EUR/USD rate for each stats day. Null when nothing was imported, the source currency is neither EUR nor USD, or a rate is missing."),
+    spend_usd_cents: describe(nullableNumber, "API spend in US dollar cents. The network amount when the source currency is USD; otherwise converted at the ECB EUR/USD rate for each stats day. Null when nothing was imported, the source currency is neither EUR nor USD, or a rate is missing."),
+    spend_native: describe(nullableText, "EUR or USD when imported spend is stored in that currency. Null when nothing was imported or the source currency is neither."),
+    spend_rates: array(object({
+      date: describe(text, "Stats day, YYYY-MM-DD."),
+      source_date: describe(text, "ECB business day the rate was published. Earlier than date on weekends and holidays."),
+      rate: describe(number, "US dollars for 1 euro."),
+    }), "Rates used to fill the converted spend column. Empty when nothing was converted."),
     impressions: describe(nullableNumber, "Imported impressions for the report range. Null when no daily stats were imported."),
     cost_source: describe(text, "daily_stats when imported_spend_cents is not null; clicks when the row is click cost only."),
   })) }),
@@ -418,7 +426,15 @@ const contracts: Record<string, Schema> = {
     revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."),
     cost_cents: describe(cents, "Chart cost in cents for this day. Imported spend when the day has a daily-stats row, otherwise the click cost. One imported day does not zero the others, so the series sums to the campaign accounting cost."),
     click_cost_cents: describe(cents, "Per-click cost summed for this day. Not replaced by imported spend."),
-    imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, or null when the day has no daily-stats row."),
+    imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, in the source currency, or null when the day has no daily-stats row."),
+    spend_eur_cents: describe(nullableNumber, "This day's API spend in euro cents. Original when the source is EUR; otherwise converted at that day's ECB rate. Null when the day has no import or the rate is missing."),
+    spend_usd_cents: describe(nullableNumber, "This day's API spend in US dollar cents. Original when the source is USD; otherwise converted at that day's ECB rate. Null when the day has no import or the rate is missing."),
+    spend_native: describe(nullableText, "EUR or USD when this day's imported spend is stored in that currency. Null when the day has no import."),
+    spend_rates: array(object({
+      date: describe(text, "Stats day, YYYY-MM-DD."),
+      source_date: describe(text, "ECB business day the rate was published. Earlier than date on weekends and holidays."),
+      rate: describe(number, "US dollars for 1 euro."),
+    }), "The rate used when this day's other spend column was converted. Empty when nothing was converted."),
     impressions: describe(nullableNumber, "Imported impressions for this day, or null when the day has no daily-stats row."),
     cost_source: describe(text, "daily_stats when this day has an imported row; clicks otherwise."),
     events: eventFields.events,
@@ -568,6 +584,12 @@ const campaignMapping = object({
   program_id: describe(text, "Capve campaign that receives this external campaign's imported spend and impressions."),
   external_campaign_id: describe(text, "Campaign id at the traffic source, such as an Adcash campaign id."),
   created_at: timestamp,
+});
+contracts.list_traffic_source_campaigns = object({
+  campaigns: array(object({
+    id: describe(text, "Capve campaign id."),
+    name: describe(text, "Campaign name."),
+  }), "Campaigns whose traffic source is this row, excluding archived campaigns."),
 });
 contracts.list_campaign_mappings = object({
   mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),

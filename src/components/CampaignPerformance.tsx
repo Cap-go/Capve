@@ -13,6 +13,7 @@ import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
 import { useReportRowActions } from "./ReportRowActions";
+import { conversionTitle, type SpendRateNote } from "../../shared/spend-fx";
 
 type Preset = "7d" | "14d" | "30d" | "this_month" | "custom";
 type SeriesKey = "clicks" | "leads" | "cost" | "revenue" | "registration" | "ftd";
@@ -100,7 +101,19 @@ function isoLocal(ms: number): string {
 }
 
 function blankPoint(date: string): TrendPoint {
-  return { date, clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0, events: {} };
+  return {
+    date,
+    clicks: 0,
+    lp_clicks: 0,
+    leads: 0,
+    revenue_cents: 0,
+    cost_cents: 0,
+    events: {},
+    spend_eur_cents: null,
+    spend_usd_cents: null,
+    spend_native: null,
+    spend_rates: [],
+  };
 }
 
 /** One point per calendar day in the range, so quiet days still draw on the axis. */
@@ -455,8 +468,15 @@ export function CampaignPerformance({
     const leads = list.reduce((sum, point) => sum + point.leads, 0);
     const revenue = list.reduce((sum, point) => sum + point.revenue_cents, 0);
     const clickCost = list.reduce((sum, point) => sum + (point.click_cost_cents ?? point.cost_cents), 0);
-    const hasImport = list.some((point) => point.imported_spend_cents != null);
-    const spend = hasImport ? list.reduce((sum, point) => sum + (point.imported_spend_cents ?? 0), 0) : null;
+    const imported = list.filter((point) => point.imported_spend_cents != null);
+    const spendEur = imported.length === 0 || imported.some((point) => point.spend_eur_cents == null)
+      ? null
+      : imported.reduce((sum, point) => sum + (point.spend_eur_cents ?? 0), 0);
+    const spendUsd = imported.length === 0 || imported.some((point) => point.spend_usd_cents == null)
+      ? null
+      : imported.reduce((sum, point) => sum + (point.spend_usd_cents ?? 0), 0);
+    const eurNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "EUR").flatMap((point) => point.spend_rates ?? []);
+    const usdNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "USD").flatMap((point) => point.spend_rates ?? []);
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
     const sameCurrency = costCurrency === currency;
@@ -466,7 +486,11 @@ export function CampaignPerformance({
       leads,
       revenue,
       clickCost,
-      spend,
+      spendEur,
+      spendUsd,
+      eurTitle: conversionTitle(eurNotes),
+      usdTitle: conversionTitle(usdNotes),
+      hasImport: imported.length > 0,
       accounting,
       profit,
       cr: clicks > 0 ? (leads / clicks) * 100 : 0,
@@ -486,14 +510,14 @@ export function CampaignPerformance({
           ROI is n/a until this campaign has a cost. Set it on the Budget tab, or send cost on the click.
         </p>
       )}
-      {totals.spend != null && (
+      {totals.hasImport && (
         <p className="perf-note" role="status">
-          Profit and ROI use Spend (API) on days that have an import, and click cost on the other days. Cost is still the per-click sum.
+          Profit and ROI use imported API spend on days that have an import, and click cost on the other days. Cost is still the per-click sum.
         </p>
       )}
       {points != null && costCurrency !== currency && (
         <p className="perf-note" role="status">
-          Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Capve does not convert currencies.
+          Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Click cost is not converted.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -532,7 +556,7 @@ export function CampaignPerformance({
                 <rect x="2" y="3" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
                 <path d="M2 6.5h12M5 2v2.5M11 2v2.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
               </svg>
-              <span>{rangeLabel(range)}</span>
+              {range.from != null && range.to != null && <span>{rangeLabel(range)}</span>}
               <select
                 aria-label="Date range"
                 value={preset}
@@ -578,7 +602,8 @@ export function CampaignPerformance({
             <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
             <Kpi label="Revenue" value={points ? formatMoney(totals.revenue, currency) : "…"} />
             <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
-            <Kpi label="Spend (API)" value={points ? (totals.spend == null ? "–" : formatMoney(totals.spend, costCurrency)) : "…"} />
+            <Kpi label="Spend € (EUR)" value={points ? (totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR")) : "…"} title={totals.eurTitle} />
+            <Kpi label="Spend $ (USD)" value={points ? (totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD")) : "…"} title={totals.usdTitle} />
             <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, currency)) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>
@@ -648,11 +673,13 @@ export function CampaignPerformance({
   );
 }
 
-function Kpi({ label, value }: { label: string; value: string }) {
+function Kpi({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
     <div className="perf-kpi">
       <span>{label}</span>
-      <strong>{value}</strong>
+      <strong className={title ? "underline decoration-dotted underline-offset-2" : undefined} title={title || undefined}>
+        {value}
+      </strong>
     </div>
   );
 }

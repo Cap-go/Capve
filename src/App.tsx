@@ -1,13 +1,10 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api } from "./lib/api";
 import { useAuth } from "./lib/auth";
-import { AssistantChat } from "./components/AssistantChat";
-import { OAuthConsentPage } from "./pages/OAuthConsent";
 import { DOC_CONTENT } from "./lib/docs-content";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { DocsLayout } from "./components/DocsLayout";
 import { AuthProvider } from "./lib/auth";
-import { DashboardPage } from "./pages/Dashboard";
 import { DASHBOARD_PATHS, dashboardEntryHref, legacyDashboardRedirect, type DashboardView } from "./lib/dashboard-route";
 import {
   ForgotPasswordPage,
@@ -35,12 +32,31 @@ import { PricingPage } from "./marketing/pages/PricingPage";
 import { SecurityPage } from "./marketing/pages/SecurityPage";
 import { RouteMeta } from "./marketing/RouteMeta";
 
+// The dashboard, its assistant and the OAuth consent screen are split out so the
+// prerendered marketing and docs pages don't download and parse them.
+const DashboardPage = lazy(() => import("./pages/Dashboard").then((m) => ({ default: m.DashboardPage })));
+const OAuthConsentPage = lazy(() => import("./pages/OAuthConsent").then((m) => ({ default: m.OAuthConsentPage })));
+const AssistantChat = lazy(() => import("./components/AssistantChat").then((m) => ({ default: m.AssistantChat })));
+
+/** Blank app background while a split chunk loads (usually well under 300ms, so no spinner). */
+const appFallback = <div className="app-frame" aria-busy="true" />;
+
+function AppAssistant() {
+  const { pathname } = useLocation();
+  if (!pathname.startsWith("/app")) return null;
+  return (
+    <Suspense fallback={null}>
+      <AssistantChat />
+    </Suspense>
+  );
+}
+
 export function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
         <AppRoutes />
-        <AssistantChat />
+        <AppAssistant />
       </BrowserRouter>
     </AuthProvider>
   );
@@ -66,7 +82,7 @@ export function AppRoutes() {
         <Route path="/imprint" element={<ImprintPage />} />
         <Route path="/privacy" element={<PrivacyPage />} />
         <Route path="/terms" element={<TermsPage />} />
-        <Route path="/oauth/consent" element={<OAuthConsentPage />} />
+        <Route path="/oauth/consent" element={<Suspense fallback={appFallback}><OAuthConsentPage /></Suspense>} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
@@ -74,9 +90,9 @@ export function AppRoutes() {
         <Route path="/verify-email" element={<VerifyEmailPage />} />
         <Route path="/app" element={<LegacyDashboardRedirect />} />
         <Route path="/app/campaign/:section" element={<LegacyDashboardRedirect />} />
-        <Route path="/app/campaigns/:campaignId/:section?" element={<DashboardPage page="campaigns" />} />
+        <Route path="/app/campaigns/:campaignId/:section?" element={<Suspense fallback={appFallback}><DashboardPage page="campaigns" /></Suspense>} />
         {Object.entries(DASHBOARD_PATHS).map(([page, path]) => (
-          <Route key={page} path={path} element={<DashboardPage page={page as DashboardView} />} />
+          <Route key={page} path={path} element={<Suspense fallback={appFallback}><DashboardPage page={page as DashboardView} /></Suspense>} />
         ))}
         <Route path="/docs" element={<DocsLayout />}>
           {Object.entries(DOC_CONTENT).map(([slug, Page]) =>

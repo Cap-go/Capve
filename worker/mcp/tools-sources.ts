@@ -136,15 +136,29 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     description:
       "Fetch spend using this source’s configured cost provider and stored API key. External campaign ids linked with create_campaign_mapping are stored as daily spend and impressions and do not replace per-click costs. Unlinked ids are spread onto matching non-bot clicks (or every click that day when the source has no campaign/zone token). Returns totals plus a warning when spend could not be stored.",
     inputSchema: schema(
-      { traffic_source_id: str("Source whose integration settings or cost data to use; take its id from list_traffic_sources."), date: str("UTC spend day to synchronize, as YYYY-MM-DD. Omit to synchronize yesterday and today in UTC.") },
+      {
+        traffic_source_id: str("Source whose integration settings or cost data to use; take its id from list_traffic_sources."),
+        date: str("Single UTC spend day, YYYY-MM-DD. Omit date, from and to to synchronize yesterday and today."),
+        from: str("First UTC day of a backfill range, YYYY-MM-DD. Requires to."),
+        to: str("Last UTC day of a backfill range, YYYY-MM-DD, inclusive. Requires from."),
+      },
       ["traffic_source_id"],
     ),
     annotations: overwrite,
     call: (a) => ({
       method: "POST",
       path: `/api/sources/${id(a, "traffic_source_id")}/sync-cost`,
-      body: pick(a, ["date"]),
+      body: pick(a, ["date", "from", "to"]),
     }),
+  },
+  {
+    name: "list_traffic_source_campaigns",
+    title: "List campaigns on a traffic source",
+    description:
+      "List Capve campaigns assigned to this traffic source. Use these ids when linking an external campaign id. Archived campaigns are omitted.",
+    inputSchema: schema({ traffic_source_id: str("Source whose Capve campaigns to list; take its id from list_traffic_sources.") }, ["traffic_source_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/sources/${id(a, "traffic_source_id")}/campaigns` }),
   },
   {
     name: "list_campaign_mappings",

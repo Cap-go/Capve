@@ -174,6 +174,12 @@ describe("traffic source currency on reports", () => {
     )
       .bind(user!.user_id, eurCampaign.program.id, eur.id, today, Date.now(), Date.now())
       .run();
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.1, ?, ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+    )
+      .bind(today, today, Date.now())
+      .run();
 
     const report = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
     expect(report.status).toBe(200);
@@ -184,6 +190,9 @@ describe("traffic source currency on reports", () => {
         cost_by_currency: Record<string, number>;
         profit_by_currency: Record<string, number> | null;
         imported_spend_cents: number | null;
+        spend_eur_cents: number | null;
+        spend_usd_cents: number | null;
+        spend_native: string | null;
         metrics: { cost_cents: number; profit_cents: number | null; roi: number | null };
       }>;
     }>();
@@ -193,6 +202,11 @@ describe("traffic source currency on reports", () => {
     expect(eurRow.cost_by_currency).toEqual({ EUR: 2275 });
     expect(eurRow.metrics.cost_cents).toBe(2275);
     expect(eurRow.imported_spend_cents).toBe(1500);
+    expect(eurRow.spend_native).toBe("EUR");
+    expect(eurRow.spend_eur_cents).toBe(1500);
+    expect(eurRow.spend_usd_cents).toBe(1650);
+    expect(usdRow.spend_eur_cents).toBeNull();
+    expect(usdRow.spend_usd_cents).toBeNull();
     expect(eurRow.profit_by_currency).toBeNull();
     expect(eurRow.metrics.profit_cents).toBeNull();
     expect(eurRow.metrics.roi).toBeNull();
@@ -214,8 +228,11 @@ describe("traffic source currency on reports", () => {
     const csvRes = await SELF.fetch("http://localhost/api/reports/campaigns.csv", { headers });
     const csv = await csvRes.text();
     expect(csv).toContain("Cost currency");
-    expect(csv).toContain("Spend currency");
+    expect(csv).toContain("Spend EUR");
+    expect(csv).toContain("Spend USD");
     const eurLine = csv.split("\n").find((line) => line.includes("EUR campaign"));
+    expect(eurLine).toContain("15.00");
+    expect(eurLine).toContain("16.50");
     expect(eurLine).toContain("EUR");
     expect(eurLine).not.toMatch(/,22\.75,USD,/);
   });
@@ -254,6 +271,12 @@ describe("traffic source currency on reports", () => {
     )
       .bind(user!.user_id, made.program.id, traffic_source.id, today, Date.now(), Date.now())
       .run();
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.25, ?, ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+    )
+      .bind(today, today, Date.now())
+      .run();
 
     const report = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
     const { campaigns } = await report.json<{
@@ -261,12 +284,18 @@ describe("traffic source currency on reports", () => {
         id: string;
         cost_currency: string | null;
         imported_spend_cents: number | null;
+        spend_eur_cents: number | null;
+        spend_usd_cents: number | null;
+        spend_native: string | null;
         profit_by_currency: Record<string, number> | null;
       }>;
     }>();
     const row = campaigns.find((item) => item.id === made.program.id)!;
     expect(row.cost_currency).toBe("USD");
     expect(row.imported_spend_cents).toBe(150);
+    expect(row.spend_native).toBe("USD");
+    expect(row.spend_usd_cents).toBe(150);
+    expect(row.spend_eur_cents).toBe(120);
     expect(row.profit_by_currency).toEqual({ USD: 4000 - 150 });
 
     const relabel = await SELF.fetch(`http://localhost/api/entities/traffic-sources/${traffic_source.id}`, {
@@ -277,10 +306,20 @@ describe("traffic source currency on reports", () => {
     expect(relabel.status).toBe(200);
     const after = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
     const { campaigns: next } = await after.json<{
-      campaigns: Array<{ id: string; cost_currency: string | null; profit_by_currency: Record<string, number> | null }>;
+      campaigns: Array<{
+        id: string;
+        cost_currency: string | null;
+        profit_by_currency: Record<string, number> | null;
+        spend_eur_cents: number | null;
+        spend_usd_cents: number | null;
+        spend_native: string | null;
+      }>;
     }>();
     const relabeled = next.find((item) => item.id === made.program.id)!;
     expect(relabeled.cost_currency).toBe("EUR");
     expect(relabeled.profit_by_currency).toBeNull();
+    expect(relabeled.spend_native).toBe("EUR");
+    expect(relabeled.spend_eur_cents).toBe(150);
+    expect(relabeled.spend_usd_cents).toBe(188);
   });
 });

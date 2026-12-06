@@ -66,7 +66,7 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
   }, []);
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-dvh flex-col">
       <a className="docs-skip" href="#main">
         Skip to content
       </a>

@@ -21,12 +21,14 @@ export function DocsTrafficSources() {
       <h2>Cost currency</h2>
       <p>
         Each traffic source has an account currency (ISO code, USD until you change it). Click cost
-        from the source&apos;s <code>{"{cost}"}</code> macro and imported API spend are amounts in that
-        currency. Set it under <strong>Traffic sources</strong>, in the source row or in{" "}
-        <strong>URL parameters → Account currency</strong>. Reports label Cost and Spend (API) with
-        that currency. A table that mixes sources shows each currency on its own, for example{" "}
-        €22.75 + $77.71. Profit and ROI combine revenue and cost only when the currencies match.
-        Capve does not convert between currencies.
+        from the source&apos;s <code>{"{cost}"}</code> macro stays in that currency. Set it under{" "}
+        <strong>Traffic sources</strong>, in the source row or in{" "}
+        <strong>URL parameters → Account currency</strong>. A table that mixes sources shows each
+        cost on its own, for example €22.75 + $77.71. Profit and ROI combine revenue and cost only
+        when the currencies match. Click cost is not converted. Imported API spend is stored in the
+        source currency and shown as Spend € (EUR) and Spend $ (USD). The column that matches the
+        source is the amount the network sent. The other column is converted at the ECB euro/dollar
+        rate for that stats day, or the previous business day when the market was closed.
       </p>
       <h2>Named tokens</h2>
       <p>The Adcash template maps:</p>
@@ -130,25 +132,30 @@ export function DocsTrafficSources() {
         token, and link each external campaign id under Campaign IDs. The key is encrypted with{" "}
         <code>AUTH_SECRET</code> and never returned; after rotating <code>AUTH_SECRET</code>, enter
         it again. An hourly cron imports yesterday and today (UTC). <strong>Sync cost now</strong>{" "}
-        (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand.
+        (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand. Leave
+        From and To empty for that default window, or set both to backfill an inclusive range.
       </p>
       <p>
         Linked campaign ids are stored as daily spend and impressions and do not replace the
         per-click price. Unlinked ids are spread onto matching clicks, using the tokens marked{" "}
-        <em>Source campaign id</em> and <em>Zone id</em>. Spend is the account currency, stored in
-        cents, with no conversion.
+        <em>Source campaign id</em> and <em>Zone id</em>. Spend is stored in the account currency,
+        in cents. Reports then fill Spend € and Spend $ from that amount, converting the other
+        currency at the ECB rate for each stats day.
       </p>
       <p>
         Adcash: open <strong>Settings → API Tokens</strong>, turn on <strong>Reporting API</strong>{" "}
-        (“Get your campaign data through the Reporting API”), and paste that token. Client API
-        creates campaigns; Capve does not call it for spend. The Adcash template pre-selects Cost
-        API → Adcash.
+        (“Get your campaign data through the Reporting API”), and paste that token. Capve exchanges
+        it for a short-lived access token and reads <code>spending</code> per campaign per day.
+        Client API creates campaigns; Capve does not call it for spend. The Adcash template
+        pre-selects Cost API → Adcash.
       </p>
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
         PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
         <code>spent</code> is the PropellerAds wallet, which is USD. Set{" "}
-        <strong>Account currency</strong> to USD so Spend (API) is labeled $. Capve does not convert it.
+        <strong>Account currency</strong> to USD so Spend $ is the amount PropellerAds sent and
+        Spend € is the ECB conversion for each stats day. Adcash spend is the advertiser wallet;
+        set that source to EUR when the wallet is euros.
       </p>
 
       <h2>API and MCP</h2>
@@ -157,7 +164,8 @@ export function DocsTrafficSources() {
         <li><code>POST /api/sources/from-template</code> — <code>create_traffic_source_from_template</code></li>
         <li><code>POST /api/sources/networks/from-template</code> — <code>create_network_from_template</code></li>
         <li><code>GET|PUT /api/sources/:id/settings</code> — <code>get_traffic_source_settings</code>, <code>update_traffic_source_settings</code></li>
-        <li><code>POST /api/sources/:id/sync-cost</code> — <code>sync_traffic_source_cost</code></li>
+        <li><code>POST /api/sources/:id/sync-cost</code> — <code>sync_traffic_source_cost</code> (<code>date</code>, or <code>from</code> and <code>to</code>)</li>
+        <li><code>GET /api/sources/:id/campaigns</code> — <code>list_traffic_source_campaigns</code></li>
         <li><code>GET /api/campaigns/:id/source-link</code> — <code>get_campaign_source_link</code></li>
         <li><code>GET|POST /api/campaigns/:id/costs</code> — <code>list_cost_updates</code>, <code>update_campaign_cost</code></li>
       </ul>

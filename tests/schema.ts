@@ -599,4 +599,13 @@ CREATE INDEX IF NOT EXISTS idx_traffic_source_campaign_mapping_source
   ON traffic_source_campaign_mapping(traffic_source_id, external_campaign_id);
 CREATE INDEX IF NOT EXISTS idx_traffic_source_campaign_mapping_program 
   ON traffic_source_campaign_mapping(program_id);
+
+CREATE TABLE IF NOT EXISTS fx_rates (
+  rate_date TEXT NOT NULL,
+  pair TEXT NOT NULL,
+  rate REAL NOT NULL,
+  source_date TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL,
+  PRIMARY KEY (rate_date, pair)
+);
 `;

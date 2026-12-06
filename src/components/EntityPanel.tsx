@@ -75,6 +75,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   const [postbackCounts, setPostbackCounts] = useState<Record<string, number>>({});
   const [openId, setOpenId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; draft: Draft } | null>(null);
+  const [selectedSourceId, setSelectedSourceId] = useState("");
   const save = useSaveState();
 
   async function reloadPostbackCounts() {
@@ -355,7 +356,11 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
               {kind === "sources" &&
                 sources.map((row) => (
                   <Fragment key={row.id}>
-                    <tr>
+                    <tr
+                      className={selectedSourceId === row.id ? "is-selected cursor-pointer" : "cursor-pointer"}
+                      data-source-id={row.id}
+                      onClick={() => setSelectedSourceId(row.id)}
+                    >
                       <td>{row.name}</td>
                       <td>{formatMoney(row.default_cost_cents, row.currency)}</td>
                       <td className="mono">{row.currency || "USD"}</td>
@@ -465,7 +470,13 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
         </div>
       </div>
       {kind === "sources" && (
-        <SourceSettingsPanel sources={sources} canWrite={canWrite} onUpdated={() => void reload()} />
+        <SourceSettingsPanel
+          sources={sources}
+          canWrite={canWrite}
+          sourceId={selectedSourceId}
+          onSourceId={setSelectedSourceId}
+          onUpdated={() => void reload()}
+        />
       )}
     </div>
   );
