@@ -10,6 +10,8 @@ export type TrafficSourceDailyStats = {
   external_zone_id: string | null;
   impressions: number;
   spend_cents: number;
+  /** Wallet currency of `spend_cents`. Null on rows imported before that was stored. */
+  currency: string | null;
   origin: "api" | "manual";
   created_at: number;
   updated_at: number;
@@ -40,6 +42,8 @@ export async function upsertDailyStats(
     externalZoneId?: string;
     impressions: number;
     spendCents: number;
+    /** Wallet currency of `spendCents` (Adcash EUR, PropellerAds USD). */
+    currency: string;
     origin?: "api" | "manual";
   },
 ): Promise<TrafficSourceDailyStats> {
@@ -64,15 +68,16 @@ export async function upsertDailyStats(
       ...existing,
       impressions: input.impressions,
       spend_cents: input.spendCents,
+      currency: input.currency,
       updated_at: now,
     };
     await db
       .prepare(
         `UPDATE traffic_source_daily_stats 
-         SET impressions = ?, spend_cents = ?, updated_at = ? 
+         SET impressions = ?, spend_cents = ?, currency = ?, updated_at = ? 
          WHERE id = ?`,
       )
-      .bind(updated.impressions, updated.spend_cents, updated.updated_at, updated.id)
+      .bind(updated.impressions, updated.spend_cents, updated.currency, updated.updated_at, updated.id)
       .run();
     return updated;
   }
@@ -87,6 +92,7 @@ export async function upsertDailyStats(
     external_zone_id: input.externalZoneId ?? null,
     impressions: input.impressions,
     spend_cents: input.spendCents,
+    currency: input.currency,
     origin: input.origin ?? "api",
     created_at: now,
     updated_at: now,
@@ -96,8 +102,8 @@ export async function upsertDailyStats(
     .prepare(
       `INSERT INTO traffic_source_daily_stats 
        (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id, 
-        impressions, spend_cents, origin, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       stats.id,
@@ -109,6 +115,7 @@ export async function upsertDailyStats(
       stats.external_zone_id,
       stats.impressions,
       stats.spend_cents,
+      stats.currency,
       stats.origin,
       stats.created_at,
       stats.updated_at,

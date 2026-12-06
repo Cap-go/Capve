@@ -38,7 +38,7 @@ import {
 } from "../lib/source-templates";
 import { buildCampaignUrl } from "../lib/urls";
 import type { Env } from "../types";
-import { normalizeCurrency } from "../../shared/currency";
+import { normalizeCurrency, providerSpendCurrency } from "../../shared/currency";
 
 type AppEnv = { Bindings: Env };
 
@@ -67,7 +67,8 @@ sources.post("/from-template", async (c) => {
     .catch(() => ({}) as { template_id?: string; name?: string; default_cost_cents?: number; currency?: string });
   const template = body.template_id ? findSourceTemplate(body.template_id) : undefined;
   if (!template) return c.json({ error: "Unknown template_id" }, 400);
-  const currency = body.currency === undefined ? "USD" : normalizeCurrency(body.currency);
+  const wallet = providerSpendCurrency(template.cost_api);
+  const currency = body.currency === undefined ? (wallet ?? "USD") : normalizeCurrency(body.currency);
   if (!currency) return c.json({ error: "currency must be a 3-letter ISO code" }, 400);
 
   const source = await createTrafficSource(c.env.DB, session.account_id, {

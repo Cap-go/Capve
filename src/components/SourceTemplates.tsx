@@ -2,7 +2,7 @@ import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
-import { CURRENCY_CODES } from "../../shared/currency";
+import { CURRENCY_CODES, providerSpendCurrency } from "../../shared/currency";
 import { api, formatMoney, type TrafficSource } from "../lib/api";
 import {
   costApiKeyLabel,
@@ -449,7 +449,8 @@ export function SourceSettingsPanel({
         const fresh = next ?? (await sourcesApi.settings(sourceId)).settings;
         setSettings(fresh);
         setApiProvider(fresh.api_provider ?? "");
-        const summary = `Synced ${formatMoney(result.total_cents, currency)} for ${result.days?.length ? result.days[0] + (result.days.length > 1 ? ` – ${result.days[result.days.length - 1]}` : "") : "the requested days"} (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).`;
+        const spendCurrency = providerSpendCurrency(fresh.api_provider) ?? currency;
+        const summary = `Synced ${formatMoney(result.total_cents, spendCurrency)} for ${result.days?.length ? result.days[0] + (result.days.length > 1 ? ` – ${result.days[result.days.length - 1]}` : "") : "the requested days"} (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).`;
         setNotice(result.warning ? `${summary} ${result.warning}` : summary);
       } catch (err) {
         const fresh = await sourcesApi.settings(sourceId).catch(() => null);
@@ -526,7 +527,7 @@ export function SourceSettingsPanel({
                   onClick={() =>
                     run("tokens", async () => {
                       await api.updateTrafficSource(sourceId, { currency });
-                      setNotice(`Cost and API spend use ${currency}.`);
+                      setNotice(`Click cost uses ${currency}.`);
                       onUpdated?.();
                     })
                   }
@@ -540,7 +541,7 @@ export function SourceSettingsPanel({
                 ))}
               </datalist>
               <span className="text-xs text-[var(--velo-muted)]">
-                The currency this network charges. Click cost stays in it. API spend is stored in it and also shown converted between EUR and USD.
+                Click cost stays in this currency. Adcash API spend is stored as EUR and PropellerAds API spend as USD. Those amounts are not converted into this currency.
               </span>
             </label>
             {(costToken || adcashCost) && (
@@ -647,10 +648,10 @@ export function SourceSettingsPanel({
           <span className="text-sm font-normal text-[var(--velo-muted)]">optional</span>
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Available on every traffic source. Imports the selected provider&apos;s reported spend in this
-          source&apos;s account currency. Reports show it as Spend € and Spend $, converting the other
-          currency at that day&apos;s ECB rate. Per-click Cost stays the price on each visit. Link each
-          external campaign id below or that spend is not stored.
+          Available on every traffic source. Adcash spend is stored as EUR (Spend €) and PropellerAds
+          spend as USD (Spend $). The other column is that day&apos;s ECB rate. Click cost stays in the
+          account currency and is not added to a different currency. Link each external campaign id
+          below or that spend is not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>

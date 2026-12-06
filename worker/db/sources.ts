@@ -133,12 +133,23 @@ export async function recordSyncResult(
     .run();
 }
 
-/** Sources with a cost API configured (for the scheduled sync). */
+/**
+ * Sources the hourly job should sync: a cost provider, a stored key, and at least
+ * one campaign link. No user filter and no “already synced” filter — a source that
+ * has never synced is included. Sources with no link are skipped so an empty
+ * account does not call the network.
+ */
 export async function listCostApiSources(db: D1Database) {
   const { results } = await db
     .prepare(
-      `SELECT * FROM traffic_source_settings
-       WHERE api_provider IS NOT NULL AND api_key_sealed IS NOT NULL`,
+      `SELECT s.* FROM traffic_source_settings s
+       WHERE s.api_provider IS NOT NULL AND TRIM(s.api_provider) != ''
+         AND s.api_key_sealed IS NOT NULL AND TRIM(s.api_key_sealed) != ''
+         AND EXISTS (
+           SELECT 1 FROM traffic_source_campaign_mapping m
+           WHERE m.traffic_source_id = s.traffic_source_id
+         )
+       ORDER BY s.traffic_source_id`,
     )
     .all<SourceSettingsRow>();
   return results ?? [];

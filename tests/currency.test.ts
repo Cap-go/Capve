@@ -11,6 +11,7 @@ import {
 import { formatMoney, formatMoneyTotals } from "../src/lib/api";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import migration from "../migrations/0038_traffic_source_currency.sql?raw";
+import spendCurrencyMigration from "../migrations/0040_daily_stats_currency.sql?raw";
 import { initSql } from "./schema";
 
 describe("currency labels", () => {
@@ -321,5 +322,129 @@ describe("traffic source currency on reports", () => {
     expect(relabeled.spend_native).toBe("EUR");
     expect(relabeled.spend_eur_cents).toBe(150);
     expect(relabeled.spend_usd_cents).toBe(188);
+  });
+
+  it("shows Adcash spend in EUR and PropellerAds spend in USD without adding them", async () => {
+    const usd = await source("Adcash account still USD", "USD", 0);
+    const eur = await source("Propeller account set to EUR", "EUR", 0);
+    const adcashCampaign = await campaign("Adcash YesPlay AND", usd.id);
+    const propellerCampaign = await campaign("Propeller YesPlay IOS", eur.id);
+    const mixedCampaign = await campaign("Mixed wallets", usd.id);
+    const day = "2026-12-05";
+    const owner = await env.DB.prepare("SELECT user_id FROM programs WHERE id = ?")
+      .bind(adcashCampaign.program.id)
+      .first<{ user_id: string }>();
+    const insert = async (
+      id: string,
+      programId: string,
+      sourceId: string,
+      externalId: string,
+      cents: number,
+      currency: string,
+    ) => {
+      await env.DB.prepare(
+        `INSERT INTO traffic_source_daily_stats
+         (id, user_id, program_id, traffic_source_id, date, external_campaign_id, impressions, spend_cents, currency, origin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 'api', 1, 1)`,
+      )
+        .bind(id, owner!.user_id, programId, sourceId, day, externalId, cents, currency)
+        .run();
+    };
+    await insert("ad_yesplay", adcashCampaign.program.id, usd.id, "ad-1", 5059, "EUR");
+    await insert("pp_yesplay", propellerCampaign.program.id, eur.id, "pp-1", 1624, "USD");
+    await insert("mix_eur", mixedCampaign.program.id, usd.id, "mix-eur", 5059, "EUR");
+    await insert("mix_usd", mixedCampaign.program.id, usd.id, "mix-usd", 1624, "USD");
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.16, ?, ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+    )
+      .bind(day, day, Date.now())
+      .run();
+
+    const report = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
+    expect(report.status).toBe(200);
+    const { campaigns } = await report.json<{
+      campaigns: Array<{
+        id: string;
+        cost_by_currency: Record<string, number>;
+        imported_spend_cents: number | null;
+        spend_eur_cents: number | null;
+        spend_usd_cents: number | null;
+        spend_native: string | null;
+        spend_rates: unknown[];
+      }>;
+    }>();
+    const adcash = campaigns.find((row) => row.id === adcashCampaign.program.id)!;
+    const propeller = campaigns.find((row) => row.id === propellerCampaign.program.id)!;
+    const mixed = campaigns.find((row) => row.id === mixedCampaign.program.id)!;
+
+    expect(adcash.spend_native).toBe("EUR");
+    expect(adcash.spend_eur_cents).toBe(5059);
+    expect(adcash.spend_usd_cents).toBe(Math.round(5059 * 1.16));
+    expect(adcash.spend_usd_cents).not.toBe(5059);
+    expect(adcash.imported_spend_cents).toBe(5059);
+    expect(adcash.cost_by_currency).toEqual({ USD: 0 });
+
+    expect(propeller.spend_native).toBe("USD");
+    expect(propeller.spend_usd_cents).toBe(1624);
+    expect(propeller.spend_eur_cents).toBe(Math.round(1624 / 1.16));
+    expect(propeller.cost_by_currency).toEqual({ EUR: 0 });
+
+    expect(mixed.spend_native).toBeNull();
+    expect(mixed.spend_rates).toEqual([]);
+    expect(mixed.spend_eur_cents).toBe(5059);
+    expect(mixed.spend_usd_cents).toBe(1624);
+    expect(mixed.imported_spend_cents).toBeNull();
+    expect(mixed.cost_by_currency).toEqual({ USD: 0 });
+    expect((mixed.spend_eur_cents ?? 0) + (mixed.spend_usd_cents ?? 0)).not.toBe(mixed.cost_by_currency.USD);
+  });
+
+  it("backfills the wallet currency and leaves the stored cents unchanged", async () => {
+    expect(spendCurrencyMigration).toContain("ADD COLUMN currency TEXT");
+    expect(spendCurrencyMigration).not.toMatch(/spend_cents\s*=/);
+    const adcash = await source("Backfill Adcash", "USD", 0);
+    const propeller = await source("Backfill Propeller", "EUR", 0);
+    const adcashCampaign = await campaign("Backfill AND", adcash.id);
+    const propellerCampaign = await campaign("Backfill IOS", propeller.id);
+    const owner = await env.DB.prepare("SELECT user_id FROM programs WHERE id = ?")
+      .bind(adcashCampaign.program.id)
+      .first<{ user_id: string }>();
+    const settings = async (sourceId: string, provider: string) => {
+      await env.DB.prepare(
+        `INSERT INTO traffic_source_settings
+         (traffic_source_id, user_id, template, tokens, api_provider, api_key_sealed, updated_at)
+         VALUES (?, ?, ?, '[]', ?, 'sealed', 1)`,
+      )
+        .bind(sourceId, owner!.user_id, provider, provider)
+        .run();
+    };
+    await settings(adcash.id, "adcash");
+    await settings(propeller.id, "propellerads");
+    const stats = async (id: string, programId: string, sourceId: string, cents: number) => {
+      await env.DB.prepare(
+        `INSERT INTO traffic_source_daily_stats
+         (id, user_id, program_id, traffic_source_id, date, external_campaign_id, impressions, spend_cents, origin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '2026-12-05', 'ext', 1, ?, 'api', 1, 1)`,
+      )
+        .bind(id, owner!.user_id, programId, sourceId, cents)
+        .run();
+    };
+    await stats("bf_ad", adcashCampaign.program.id, adcash.id, 5059);
+    await stats("bf_pp", propellerCampaign.program.id, propeller.id, 1624);
+
+    for (const statement of spendCurrencyMigration
+      .split(";")
+      .map((part) => part.trim())
+      .filter((part) => part.startsWith("UPDATE"))) {
+      await env.DB.prepare(statement).run();
+    }
+
+    const rows = await env.DB.prepare(
+      "SELECT id, spend_cents, currency FROM traffic_source_daily_stats WHERE id IN ('bf_ad', 'bf_pp') ORDER BY id",
+    ).all<{ id: string; spend_cents: number; currency: string }>();
+    expect(rows.results).toEqual([
+      { id: "bf_ad", spend_cents: 5059, currency: "EUR" },
+      { id: "bf_pp", spend_cents: 1624, currency: "USD" },
+    ]);
   });
 });
