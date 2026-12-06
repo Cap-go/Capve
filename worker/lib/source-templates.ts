@@ -84,6 +84,7 @@ export const SOURCE_TEMPLATES: SourceTemplate[] = [
       { param: "zoneid", name: "Zone", slot: "sub1", macro: "[zone]", kind: "zone" },
       { param: "campaignid", name: "Campaign", slot: "sub2", macro: "[campaign]", kind: "campaign" },
       { param: "country", name: "Country", slot: "sub3", macro: "[country]" },
+      { param: "creativeid", name: "Creative", slot: "sub4", macro: "[ban]" },
       { param: "cost", name: "Cost", slot: "cost", macro: "[redirection_cost]" },
       { param: "clickid", name: "Click ID", slot: "external_id", macro: "[clickid]" },
     ],
@@ -95,7 +96,7 @@ export const SOURCE_TEMPLATES: SourceTemplate[] = [
     cost_api: "adcash",
     verified: true,
     notes:
-      "Click URL macros are verified live. Replace YOUR_KEY on each postback with that event's conversion key from Adcash → Conversion tracking. Append &payout={payout} only when sending revenue.",
+      "Click URL macros are verified live. creativeid=[ban] is the creative id (Adcash Campaign URL Macros, https://support.adcash.com/en/articles/41-campaign-url-macros). If a format does not replace [ban], give each creative its own landing URL with creative=A, creative=B or creative=C. Replace YOUR_KEY on each postback with that event's conversion key from Adcash → Conversion tracking. Append &payout={payout} only when sending revenue.",
   },
   {
     id: "propellerads",
@@ -104,6 +105,7 @@ export const SOURCE_TEMPLATES: SourceTemplate[] = [
     tokens: [
       { param: "zoneid", name: "Zone", slot: "sub1", macro: "{zone_id}", kind: "zone" },
       { param: "campaignid", name: "Campaign", slot: "sub2", macro: "{campaign_id}", kind: "campaign" },
+      { param: "creativeid", name: "Creative", slot: "sub3", macro: "{bannerid}" },
       { param: "country", name: "Country", slot: "sub4", macro: "{country}" },
       { param: "cost", name: "Cost", slot: "cost", macro: "{cost}" },
       { param: "clickid", name: "Click ID", slot: "external_id", macro: "${SUBID}" },
@@ -112,7 +114,8 @@ export const SOURCE_TEMPLATES: SourceTemplate[] = [
       "https://ad.propellerads.com/conversion.php?aid=YOUR_AID&pid=&tid=YOUR_TID&visitor_id={external_id}&payout={payout}",
     cost_api: "propellerads",
     verified: true,
-    notes: "Replace YOUR_AID / YOUR_TID with the values from PropellerAds → Tracking.",
+    notes:
+      "Replace YOUR_AID / YOUR_TID with the values from PropellerAds → Tracking. creativeid={bannerid} is the creative id ({bannerid} = unique ID of the creative, https://help.propellerads.com/en/articles/1954809-how-to-integrate-propellerads-s2s-conversion-tracking). The tokens for a format are listed under the Target URL field. If {bannerid} is not offered, give each creative its own landing URL with creative=A, creative=B or creative=C.",
   },
   {
     id: "richads",
@@ -351,12 +354,13 @@ function rewritePropellerToken(token: SourceToken): RewrittenPropellerToken | nu
 
 /**
  * PropellerAds creatives must use
- * `zoneid={zone_id}&campaignid={campaign_id}&country={country}&cost={cost}&clickid=${SUBID}`.
- * Click ID is the only `$` macro (`${SUBID}`). Older presets stored `${zoneid}`, `${campaignid}`,
- * `${geo}` and `${cost}` in any letter case, which PropellerAds leaves unreplaced. This rewrites
- * only those macros, drops the old `bannerid` token and renames a `geo` country parameter to
- * `country`. When that rename would duplicate an existing `country` param, the pre-existing
- * country token is kept. Other tokens stay as stored.
+ * `zoneid={zone_id}&campaignid={campaign_id}&creativeid={bannerid}&country={country}&cost={cost}&clickid=${SUBID}`.
+ * Click ID is the only `$` macro (`${SUBID}`). `{bannerid}` is the creative id and is kept.
+ * Older presets stored `${zoneid}`, `${campaignid}`, `${geo}`, `${cost}` and `${bannerid}` in any
+ * letter case, which PropellerAds leaves unreplaced. This rewrites only those macros, drops the
+ * old `bannerid=${bannerid}` token and renames a `geo` country parameter to `country`. When that
+ * rename would duplicate an existing `country` param, the pre-existing country token is kept.
+ * Other tokens stay as stored.
  */
 export function normalizePropellerTokens(tokens: SourceToken[]): SourceToken[] {
   const rewritten: RewrittenPropellerToken[] = [];
@@ -440,9 +444,52 @@ export function parseTokens(raw: unknown): SourceToken[] | string {
   return tokens;
 }
 
+const CREATIVE_PRESETS: Record<string, { macro: string; slot: SubKey }> = {
+  // [ban] = Creative ID. https://support.adcash.com/en/articles/41-campaign-url-macros
+  adcash: { macro: "[ban]", slot: "sub4" },
+  // {bannerid} = unique ID of the creative (banner).
+  // https://help.propellerads.com/en/articles/1954809-how-to-integrate-propellerads-s2s-conversion-tracking
+  propellerads: { macro: "{bannerid}", slot: "sub3" },
+};
+
+function tokenRank(token: SourceToken): number {
+  const param = token.param.toLowerCase();
+  const macro = token.macro?.toLowerCase();
+  if (param === "creativeid") return 0;
+  if (param === "creative") return 1;
+  if (macro === "[ban]" || macro === "{bannerid}") return 2;
+  if (param === "bannerid") return 3;
+  if (token.name === "Creative") return 4;
+  return 99;
+}
+
+/** Token that stores the creative id, preferring `creativeid` over a legacy banner param. */
+export function creativeToken(tokens: SourceToken[]): SourceToken | undefined {
+  return tokens
+    .filter((token) => tokenRank(token) < 99 && token.slot !== "cost" && token.slot !== "external_id")
+    .sort((a, b) => tokenRank(a) - tokenRank(b))[0];
+}
+
+/**
+ * Adds the template's Creative token when the source does not already track a creative.
+ * Existing params and slots stay put, so old links and stored subs keep their meaning.
+ * The new param lands on the template's slot when it is free, otherwise the first free sub.
+ * Returns the same array when every sub slot is taken or the source already has a creative token.
+ */
+export function withCreativeToken(tokens: SourceToken[], template: string | null | undefined): SourceToken[] {
+  const preset = template ? CREATIVE_PRESETS[template] : undefined;
+  if (!preset || creativeToken(tokens)) return tokens;
+  const used = new Set(tokens.map((token) => token.slot));
+  const slot = !used.has(preset.slot) ? preset.slot : (SUB_KEYS.find((key) => !used.has(key)) ?? null);
+  if (!slot) return tokens;
+  return [...tokens, { param: "creativeid", name: "Creative", slot, macro: preset.macro }];
+}
+
 /**
  * Copies the source's named query params into the click's slots. A mapped value wins over the
  * built-in `sub1`..`sub10` / `clickid` / `cost` params for the same slot.
+ * A manual `creative=A` value fills the Creative slot when the network macro param is absent,
+ * so each creative can use its own landing URL.
  */
 export function applySourceTokens<T extends Pick<ClickContext, SubKey | "external_id" | "cost_cents">>(
   url: URL,
@@ -458,6 +505,14 @@ export function applySourceTokens<T extends Pick<ClickContext, SubKey | "externa
       if (cents != null) next.cost_cents = cents;
     } else {
       next[token.slot] = value;
+    }
+  }
+  const creative = creativeToken(tokens);
+  if (creative && creative.slot !== "cost" && creative.slot !== "external_id" && creative.param.toLowerCase() !== "creative") {
+    const direct = url.searchParams.get(creative.param)?.trim();
+    if (!direct) {
+      const manual = url.searchParams.get("creative")?.trim().slice(0, 255);
+      if (manual) next[creative.slot] = manual;
     }
   }
   return next;

@@ -47,6 +47,7 @@ export function DocsTrafficSources() {
           <tr><td className="mono">zoneid</td><td>Zone</td><td className="mono">sub1</td></tr>
           <tr><td className="mono">campaignid</td><td>Campaign</td><td className="mono">sub2</td></tr>
           <tr><td className="mono">country</td><td>Country</td><td className="mono">sub3</td></tr>
+          <tr><td className="mono">creativeid</td><td>Creative</td><td className="mono">sub4</td></tr>
           <tr><td className="mono">cost</td><td>Cost</td><td className="mono">cost</td></tr>
           <tr><td className="mono">clickid</td><td>Click ID</td><td className="mono">external_id</td></tr>
         </tbody>
@@ -55,7 +56,27 @@ export function DocsTrafficSources() {
         Campaigns using the source get a tracking URL with the source's macros appended (campaign
         view → <em>Traffic source link</em>):
       </p>
-      <CodeBlock>{`${base}/c/casino_ab12cd34?zoneid=[zone]&campaignid=[campaign]&country=[country]&cost=[redirection_cost]&clickid=[clickid]`}</CodeBlock>
+      <CodeBlock>{`${base}/c/casino_ab12cd34?zoneid=[zone]&campaignid=[campaign]&country=[country]&creativeid=[ban]&cost=[redirection_cost]&clickid=[clickid]`}</CodeBlock>
+      <p>
+        <code>creativeid</code> is the ad creative. Adcash fills <code>[ban]</code> (Creative ID in{" "}
+        <a href="https://support.adcash.com/en/articles/41-campaign-url-macros" target="_blank" rel="noreferrer">Campaign URL Macros</a>
+        ). PropellerAds fills <code>{"{bannerid}"}</code> (unique ID of the creative in{" "}
+        <a href="https://help.propellerads.com/en/articles/1954809-how-to-integrate-propellerads-s2s-conversion-tracking" target="_blank" rel="noreferrer">
+          S2S conversion tracking
+        </a>
+        ). Existing sources pick the token up on the next load: it is appended on a free sub id, and
+        the parameters already in the link stay where they are. Regenerate the tracking link and
+        paste it into the network. Old links keep working; those clicks show as{" "}
+        <em>No creative id</em> until the new link is live.
+      </p>
+      <p>
+        If a format does not offer that macro (PropellerAds lists the tokens for the format under
+        the Target URL field), give each creative its own landing URL and set{" "}
+        <code>creative=A</code>, <code>creative=B</code> or <code>creative=C</code>. Capve stores
+        that value in the same Creative slot when <code>creativeid</code> is empty. The campaign{" "}
+        <strong>Creatives</strong> tab compares clicks, registrations, FTDs, both conversion rates
+        and cost, and marks the leader with a two-proportion z-test hint.
+      </p>
       <p>
         On each click the mapped params are copied into their slot, so <code>Group by → Zone (sub1)</code>{" "}
         works in reports and <code>{"{external_id}"}</code> in the outgoing postback returns the

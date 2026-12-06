@@ -1804,6 +1804,24 @@ a.campaign-item {
   background: #2a2a2a;
   color: white;
 }
+.creative-leader {
+  background: #f3faf4;
+}
+.creative-leader td:first-child {
+  box-shadow: inset 3px 0 0 var(--velo-positive);
+}
+.creative-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--velo-positive);
+  color: white;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  vertical-align: 1px;
+}
 .campaign-index-toolbar,
 .campaign-index-filters {
   display: flex;

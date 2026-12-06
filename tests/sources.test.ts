@@ -20,6 +20,7 @@ import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 import propellerMigration from "../migrations/0035_fix_propellerads_macros.sql?raw";
 import propellerLiveMigration from "../migrations/0037_fix_propellerads_live_macros.sql?raw";
+import creativeMigration from "../migrations/0040_creative_tokens.sql?raw";
 
 const MERCHANT = "https://merchant.example.com/casino";
 const UA =
@@ -76,7 +77,7 @@ function clickRow(clickId: string) {
 const today = () => new Date().toISOString().slice(0, 10);
 
 const PROPELLER_QUERY =
-  "zoneid={zone_id}&campaignid={campaign_id}&country={country}&cost={cost}&clickid=${SUBID}";
+  "zoneid={zone_id}&campaignid={campaign_id}&creativeid={bannerid}&country={country}&cost={cost}&clickid=${SUBID}";
 
 function propellerPairs(tokens: Array<{ param: string; macro?: string }>) {
   return tokens.map((token) => `${token.param}=${token.macro}`);
@@ -158,6 +159,7 @@ describe("traffic source templates, tokens and cost", () => {
       "zoneid=[zone]",
       "campaignid=[campaign]",
       "country=[country]",
+      "creativeid=[ban]",
       "cost=[redirection_cost]",
       "clickid=[clickid]",
     ]);
@@ -199,6 +201,7 @@ describe("traffic source templates, tokens and cost", () => {
     expect(data.tracking_url).toContain("?zoneid=[zone]");
     expect(data.tracking_url).toContain("campaignid=[campaign]");
     expect(data.tracking_url).toContain("country=[country]");
+    expect(data.tracking_url).toContain("creativeid=[ban]");
     expect(data.tracking_url).toContain("cost=[redirection_cost]");
     expect(data.tracking_url).toContain("clickid=[clickid]");
     expect(data.tokens.length).toBeGreaterThan(0);
@@ -211,6 +214,7 @@ describe("traffic source templates, tokens and cost", () => {
     expect(propellerPairs(template!.tokens)).toEqual([
       "zoneid={zone_id}",
       "campaignid={campaign_id}",
+      "creativeid={bannerid}",
       "country={country}",
       "cost={cost}",
       "clickid=${SUBID}",
@@ -323,6 +327,7 @@ describe("traffic source templates, tokens and cost", () => {
     expect(propellerPairs(data.tokens)).toEqual([
       "zoneid={zone_id}",
       "campaignid={campaign_id}",
+      "creativeid={bannerid}",
       "country={country}",
       "cost={cost}",
       "clickid=${SUBID}",
@@ -382,7 +387,9 @@ describe("traffic source templates, tokens and cost", () => {
       201,
     );
     const data = await api<{ tracking_url: string | null }>("GET", `/api/campaigns/${program.id}/source-link`);
-    expect(data.tracking_url?.split("?")[1]).toBe(`${PROPELLER_QUERY}&os={os}`);
+    expect(data.tracking_url?.split("?")[1]).toBe(
+      "zoneid={zone_id}&campaignid={campaign_id}&country={country}&cost={cost}&clickid=${SUBID}&os={os}&creativeid={bannerid}",
+    );
 
     const { traffic_source: bannerLast } = await api<{ traffic_source: { id: string } }>(
       "POST",
@@ -646,6 +653,94 @@ describe("traffic source templates, tokens and cost", () => {
     const data = await api<{ tracking_url: string | null }>("GET", `/api/campaigns/${program.id}/source-link`);
     expect(data.tracking_url).toContain("zoneid=${ZONEID}");
     expect(data.tracking_url).toContain("bannerid=${BANNERID}");
+  });
+
+  it("keeps {bannerid} and drops only the unreplaced ${bannerid} token", () => {
+    const tokens = normalizePropellerTokens([
+      { param: "creativeid", name: "Creative", slot: "sub3", macro: "{bannerid}" },
+      { param: "bannerid", name: "Creative", slot: "sub9", macro: "${bannerid}" },
+      { param: "zoneid", name: "Zone", slot: "sub1", macro: "{zone_id}", kind: "zone" },
+    ]);
+    expect(tokens.map((token) => token.param)).toEqual(["creativeid", "zoneid"]);
+  });
+
+  it("shows Creative on an existing source and appends it without moving other tokens", async () => {
+    const { source, program } = await adcashCampaign();
+    const legacy = JSON.stringify([
+      { param: "zoneid", name: "Zone", slot: "sub1", macro: "[zone]", kind: "zone" },
+      { param: "campaignid", name: "Campaign", slot: "sub2", macro: "[campaign]", kind: "campaign" },
+      { param: "country", name: "Country", slot: "sub3", macro: "[country]" },
+      { param: "note", name: "Note", slot: "sub4", macro: "keep" },
+      { param: "cost", name: "Cost", slot: "cost", macro: "[redirection_cost]" },
+      { param: "clickid", name: "Click ID", slot: "external_id", macro: "[clickid]" },
+    ]);
+    await env.DB.prepare(
+      "UPDATE traffic_source_settings SET tokens = ?, updated_at = ? WHERE traffic_source_id = ?",
+    )
+      .bind(legacy, 333, source.id)
+      .run();
+
+    const shown = await api<{
+      settings: { tokens: Array<{ param: string; name: string; slot: string; macro?: string }> };
+    }>("GET", `/api/sources/${source.id}/settings`);
+    expect(shown.settings.tokens.find((token) => token.param === "creativeid")).toMatchObject({
+      name: "Creative",
+      slot: "sub5",
+      macro: "[ban]",
+    });
+    const link = await api<{ tracking_url: string }>("GET", `/api/campaigns/${program.id}/source-link`);
+    expect(link.tracking_url).toContain("zoneid=[zone]");
+    expect(link.tracking_url).toContain("creativeid=[ban]");
+    expect((await settingsRow(source.id))!.tokens).toBe(legacy);
+    expect((await settingsRow(source.id))!.updated_at).toBe(333);
+
+    await runSql(creativeMigration);
+    const migrated = (await settingsRow(source.id))!;
+    const parsed = JSON.parse(migrated.tokens) as Array<{ param: string; slot: string; macro?: string }>;
+    expect(parsed.slice(0, -1)).toEqual(JSON.parse(legacy));
+    expect(parsed.at(-1)).toMatchObject({ param: "creativeid", name: "Creative", slot: "sub5", macro: "[ban]" });
+    expect(migrated.updated_at).toBe(333);
+    const once = migrated.tokens;
+    await runSql(creativeMigration);
+    expect((await settingsRow(source.id))!.tokens).toBe(once);
+
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "Propeller creative slot" },
+      201,
+    );
+    const propellerLegacy = JSON.stringify([
+      { param: "zoneid", name: "Zone", slot: "sub1", macro: "{zone_id}", kind: "zone" },
+      { param: "os", name: "OS", slot: "sub3", macro: "{os}" },
+    ]);
+    await env.DB.prepare(
+      "UPDATE traffic_source_settings SET tokens = ?, updated_at = ? WHERE traffic_source_id = ?",
+    )
+      .bind(propellerLegacy, 444, traffic_source.id)
+      .run();
+    await runSql(creativeMigration);
+    const propeller = JSON.parse((await settingsRow(traffic_source.id))!.tokens) as Array<{
+      param: string;
+      slot: string;
+      macro?: string;
+    }>;
+    expect(propeller.at(-1)).toMatchObject({ param: "creativeid", slot: "sub2", macro: "{bannerid}" });
+    expect((await settingsRow(traffic_source.id))!.updated_at).toBe(444);
+  });
+
+  it("maps creativeid and a manual creative label, and lets creativeid win", async () => {
+    const { program } = await adcashCampaign();
+    const fromMacro = await click(program.campaign_key, "creativeid=banner-9&creative=A&cost=0.05");
+    const fromManual = await click(program.campaign_key, "creative=B");
+    const macroRow = await env.DB.prepare("SELECT sub4, cost_cents FROM clicks WHERE id = ?")
+      .bind(fromMacro)
+      .first<{ sub4: string; cost_cents: number }>();
+    const manualRow = await env.DB.prepare("SELECT sub4 FROM clicks WHERE id = ?")
+      .bind(fromManual)
+      .first<{ sub4: string }>();
+    expect(macroRow).toMatchObject({ sub4: "banner-9", cost_cents: 5 });
+    expect(manualRow?.sub4).toBe("B");
   });
 
   it("creates a network from a template with incoming postback URLs", async () => {

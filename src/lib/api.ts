@@ -389,6 +389,41 @@ export type TrendPoint = {
   cost_source?: "daily_stats" | "clicks";
 };
 
+export type CreativeReport = {
+  campaign_id: string;
+  slot: string | null;
+  param: string | null;
+  macro: string | null;
+  manual_param: "creative";
+  /** Traffic-source currency shared by every row. Null when costs must not share one label. */
+  currency: string | null;
+  compared: "ftd_per_click" | "reg_per_click" | null;
+  verdict: {
+    leader: string | null;
+    status: string;
+    z: number | null;
+    min_clicks: number;
+    threshold: number;
+    label: string;
+  };
+  rows: Array<{
+    creative: string | null;
+    label: string;
+    clicks: number;
+    bot_clicks: number;
+    registrations: number;
+    ftds: number;
+    reg_cr: number | null;
+    ftd_cr: number | null;
+    cost_cents: number;
+    /** Traffic-source currency of cost_cents. Null when cost_by_currency is set. */
+    currency: string | null;
+    /** Click cost by currency. Null when this row has one currency. Do not sum the values. */
+    cost_by_currency: Record<string, number> | null;
+    leader: boolean;
+  }>;
+};
+
 export type GroupedReportRow = {
   key: string | null;
   label: string;
@@ -805,6 +840,12 @@ export const api = {
       if (value != null && value !== "") params.set(key, String(value));
     }
     return request<{ by: string; rows: GroupedReportRow[] }>(`/api/reports/grouped?${params}`);
+  },
+  creativeReport: (campaignId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
+    const params = new URLSearchParams({ campaign_id: campaignId });
+    if (filters.from != null) params.set("from", String(filters.from));
+    if (filters.to != null) params.set("to", String(filters.to));
+    return request<CreativeReport>(`/api/reports/creatives?${params}`);
   },
   team: () =>
     request<{ members: TeamMember[]; role: TeamRole; account_id: string }>("/api/ops/team"),

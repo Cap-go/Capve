@@ -1,5 +1,5 @@
 import { SUB_KEYS } from "../lib/click-context";
-import { normalizePropellerTokens, type SourceToken } from "../lib/source-templates";
+import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
 import { id } from "../lib/utils";
 
 export type SourceSettingsRow = {
@@ -29,8 +29,9 @@ export function parseTokenJson(raw: string | null | undefined, template?: string
   try {
     const value = JSON.parse(raw ?? "[]");
     if (!Array.isArray(value)) return [];
-    const tokens = value as SourceToken[];
-    return template === "propellerads" ? normalizePropellerTokens(tokens) : tokens;
+    const parsed = value as SourceToken[];
+    const tokens = template === "propellerads" ? normalizePropellerTokens(parsed) : parsed;
+    return withCreativeToken(tokens, template);
   } catch {
     return [];
   }
