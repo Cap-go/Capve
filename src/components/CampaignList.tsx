@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { formatMoney, formatPercent, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
+import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
+import { combinedRoi } from "../../shared/currency";
+import { SpendAmount } from "./SpendAmount";
 import { campaignHref } from "../lib/campaign-route";
 import {
   PeriodSelector,
@@ -26,7 +28,8 @@ type ColumnKey =
   | "conversions"
   | "revenue"
   | "cost"
-  | "spend"
+  | "spendEur"
+  | "spendUsd"
   | "impressions"
   | "profit"
   | "roi";
@@ -50,7 +53,8 @@ const ALL_COLUMNS: ColumnConfig[] = [
   { key: "conversions", label: "Conversions", className: "num", defaultVisible: true },
   { key: "revenue", label: "Revenue", className: "num", defaultVisible: true },
   { key: "cost", label: "Cost", className: "num", defaultVisible: true },
-  { key: "spend", label: "Spend (API)", className: "num", defaultVisible: true },
+  { key: "spendEur", label: "Spend € (EUR)", className: "num", defaultVisible: true },
+  { key: "spendUsd", label: "Spend $ (USD)", className: "num", defaultVisible: true },
   { key: "impressions", label: "Impressions", className: "num", defaultVisible: false },
   { key: "profit", label: "Profit", className: "num", defaultVisible: true },
   { key: "roi", label: "ROI", className: "num", defaultVisible: true },
@@ -62,14 +66,18 @@ function loadColumnVisibility(): Set<ColumnKey> {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
     if (stored) {
-      const parsed = JSON.parse(stored) as ColumnKey[] | { columns?: ColumnKey[] };
-      // Older saves were a bare list and predate Spend (API). Turn that column on once.
-      if (Array.isArray(parsed)) {
-        const visible = new Set(parsed);
-        visible.add("spend");
-        return visible;
+      const parsed = JSON.parse(stored) as string[] | { columns?: string[] };
+      // Older saves stored one "spend" column. Turn on both currency columns once.
+      const raw = Array.isArray(parsed) ? parsed : parsed.columns;
+      if (Array.isArray(raw)) {
+        const visible = new Set(raw);
+        if (Array.isArray(parsed) || visible.has("spend")) {
+          visible.delete("spend");
+          visible.add("spendEur");
+          visible.add("spendUsd");
+        }
+        return new Set([...visible].filter((key): key is ColumnKey => ALL_COLUMNS.some((col) => col.key === key)));
       }
-      if (Array.isArray(parsed.columns)) return new Set(parsed.columns);
     }
   } catch {
     // fall through
@@ -176,6 +184,29 @@ export function CampaignList({
   const visible = rows.slice(start, start + pageSize);
 
   const displayColumns = ALL_COLUMNS.filter((col) => visibleColumns.has(col.key));
+  const totals = useMemo(() => {
+    const cost: Record<string, number> = {};
+    let spendEur: number | null = null;
+    let spendUsd: number | null = null;
+    const revenue: Record<string, number> = {};
+    let profit: Record<string, number> | null = {};
+    for (const program of rows) {
+      const report = reportById.get(program.id);
+      if (!report?.cost_by_currency) continue;
+      for (const [code, cents] of Object.entries(report.cost_by_currency)) cost[code] = (cost[code] ?? 0) + cents;
+      for (const [code, cents] of Object.entries(report.revenue_by_currency)) revenue[code] = (revenue[code] ?? 0) + cents;
+      if (report.spend_eur_cents != null) spendEur = (spendEur ?? 0) + report.spend_eur_cents;
+      if (report.spend_usd_cents != null) spendUsd = (spendUsd ?? 0) + report.spend_usd_cents;
+      if (profit && report.profit_by_currency) {
+        for (const [code, cents] of Object.entries(report.profit_by_currency)) {
+          profit[code] = (profit[code] ?? 0) + cents;
+        }
+      } else {
+        profit = null;
+      }
+    }
+    return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue) };
+  }, [rows, reportById]);
 
   return (
     <section className="card campaign-index">
@@ -296,6 +327,7 @@ export function CampaignList({
               const report = reportById.get(program.id);
               const metrics = report?.metrics;
               const currency = report?.currency ?? "USD";
+              const costCurrency = report?.cost_currency ?? currency;
               const source =
                 report?.traffic_source_name ??
                 (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : null);
@@ -335,15 +367,22 @@ export function CampaignList({
                     <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.revenue_cents, currency) : "…"}</td>
                   )}
                   {visibleColumns.has("cost") && (
-                    <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.cost_cents, currency) : "…"}</td>
-                  )}
-                  {visibleColumns.has("spend") && (
                     <td className="num">
-                      {metrics && !reportsLoading
-                        ? report?.imported_spend_cents == null
-                          ? "–"
-                          : formatMoney(report.imported_spend_cents, currency)
-                        : "…"}
+                      {metrics && !reportsLoading ? formatMoneyTotals(report?.cost_by_currency, costCurrency) : "…"}
+                    </td>
+                  )}
+                  {visibleColumns.has("spendEur") && (
+                    <td className="num">
+                      {metrics && !reportsLoading ? (
+                        <SpendAmount cents={report?.spend_eur_cents} currency="EUR" native={report?.spend_native} rates={report?.spend_rates} />
+                      ) : "…"}
+                    </td>
+                  )}
+                  {visibleColumns.has("spendUsd") && (
+                    <td className="num">
+                      {metrics && !reportsLoading ? (
+                        <SpendAmount cents={report?.spend_usd_cents} currency="USD" native={report?.spend_native} rates={report?.spend_rates} />
+                      ) : "…"}
                     </td>
                   )}
                   {visibleColumns.has("impressions") && (
@@ -356,7 +395,9 @@ export function CampaignList({
                     </td>
                   )}
                   {visibleColumns.has("profit") && (
-                    <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.profit_cents, currency) : "…"}</td>
+                    <td className="num">
+                      {metrics && !reportsLoading ? formatProfit(report?.profit_by_currency, costCurrency) : "…"}
+                    </td>
                   )}
                   {visibleColumns.has("roi") && (
                     <td className="num">{metrics && !reportsLoading ? (metrics.roi == null ? "n/a" : formatPercent(metrics.roi)) : "…"}</td>
@@ -365,6 +406,30 @@ export function CampaignList({
               );
             })}
           </tbody>
+          {rows.length > 0 && (
+            <tfoot>
+              <tr>
+                {displayColumns.map((col) => {
+                  const value = (() => {
+                    if (reportsLoading || !reports) return "…";
+                    if (col.key === "campaign") return "Total";
+                    if (col.key === "revenue") return formatMoneyTotals(totals.revenue);
+                    if (col.key === "cost") return formatMoneyTotals(totals.cost);
+                    if (col.key === "spendEur") return totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR");
+                    if (col.key === "spendUsd") return totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD");
+                    if (col.key === "profit") return formatProfit(totals.profit);
+                    if (col.key === "roi") return totals.roi == null ? "n/a" : formatPercent(totals.roi);
+                    return "";
+                  })();
+                  return (
+                    <td key={col.key} className={col.className}>
+                      {value}
+                    </td>
+                  );
+                })}
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
       {pageCount > 1 && (

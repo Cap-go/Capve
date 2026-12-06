@@ -1,10 +1,14 @@
 import type { Program } from "../types";
+import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
+import { aggregateSpend, type SpendRateNote } from "../../shared/spend-fx";
+import { ensureEurUsdRates } from "../lib/fx";
 import {
   accountingCostCents,
   approvedStatusSql,
   computeEventMetrics,
   computeMetrics,
   primaryCurrency,
+  type CampaignMetrics,
   type EventMetrics,
   type ReportFilters,
 } from "../lib/metrics";
@@ -19,6 +23,12 @@ export type CampaignReportRow = Program & {
   event_metrics: Record<string, EventMetrics>;
   currency: string;
   revenue_by_currency: Record<string, number>;
+  /** Traffic-source currency of click cost and imported spend. */
+  cost_currency: string | null;
+  /** Click cost in cents by traffic-source currency. */
+  cost_by_currency: Record<string, number>;
+  /** Profit by currency, or null when revenue and cost currencies differ. */
+  profit_by_currency: Record<string, number> | null;
   /**
    * Sum of `traffic_source_daily_stats.spend_cents` for the range.
    * Null when no imported row exists. Profit, ROI, CPC and event CPA replace
@@ -26,6 +36,14 @@ export type CampaignReportRow = Program & {
    * that day). Other days keep their click cost.
    */
   imported_spend_cents: number | null;
+  /** API spend in euro cents. The network amount when the source is EUR; otherwise converted. Null when unknown. */
+  spend_eur_cents: number | null;
+  /** API spend in US dollar cents. The network amount when the source is USD; otherwise converted. Null when unknown. */
+  spend_usd_cents: number | null;
+  /** EUR or USD when the stored spend is in that currency. */
+  spend_native: "EUR" | "USD" | null;
+  /** Rates used for the converted column. Empty when nothing was converted. */
+  spend_rates: SpendRateNote[];
   /** Sum of imported impressions for the range. Null when no imported row exists. */
   impressions: number | null;
   /** `daily_stats` when `imported_spend_cents` is not null, otherwise `clicks`. */
@@ -53,6 +71,10 @@ export type TrendPoint = {
   click_cost_cents: number;
   /** That day's imported spend, or null when the day has no daily-stats row. */
   imported_spend_cents: number | null;
+  spend_eur_cents: number | null;
+  spend_usd_cents: number | null;
+  spend_native: "EUR" | "USD" | null;
+  spend_rates: SpendRateNote[];
   impressions: number | null;
   /** `daily_stats` when this day has an imported row, otherwise `clicks`. */
   cost_source: "daily_stats" | "clicks";
@@ -63,6 +85,7 @@ type ProgramRow = Program & {
   traffic_source_name: string | null;
   cost_type: "cpc" | "cpm" | "cpa" | null;
   default_cost_cents: number | null;
+  cost_currency: string | null;
 };
 
 /**
@@ -341,6 +364,12 @@ export type GroupedReportRow = {
   currency: string;
   /** Approved revenue per currency (cents); currencies are never summed together. */
   revenue_by_currency: Record<string, number>;
+  /** Traffic-source currency of `metrics.cost_cents`. Null when the row mixes sources. */
+  cost_currency: string | null;
+  /** Click cost in cents by traffic-source currency. Never sum these. */
+  cost_by_currency: Record<string, number>;
+  /** Profit by currency. Null when this row's revenue and cost currencies differ. */
+  profit_by_currency: Record<string, number> | null;
   impressions?: number;
   cost_source?: "daily_stats" | "clicks";
 };
@@ -532,7 +561,46 @@ async function programClickBounds(
  * URL param) plus `cpa_cost_cents` once per converted click. Click-less conversions are
  * charged the campaign's current CPA rate. Bot clicks (`is_bot`) are counted in `clicks`
  * and `bot_clicks` but carry no cost and are left out of CR / EPC / CPC denominators.
+ * Each amount stays in its campaign's traffic-source currency.
  */
+
+function addCost(acc: { cost_by_currency: Record<string, number> }, currency: string, amount: number) {
+  const code = currency || "USD";
+  acc.cost_by_currency[code] = (acc.cost_by_currency[code] ?? 0) + amount;
+}
+
+/** Profit uses the accounting cost map. `metrics.cost_cents` stays the click-cost total. */
+function withProfit(
+  metrics: CampaignMetrics,
+  revenueBy: Record<string, number>,
+  accountingBy: Record<string, number>,
+  fallback: string,
+): { metrics: CampaignMetrics; profit_by_currency: Record<string, number> | null } {
+  const profit = likeCurrencyProfit(revenueBy, accountingBy, fallback);
+  return {
+    profit_by_currency: profit.profitBy,
+    metrics: { ...metrics, profit_cents: profitCents(profit.profitBy), roi: profit.roi },
+  };
+}
+
+async function programCostCurrencies(db: D1Database, programIds: string[]): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  for (let offset = 0; offset < programIds.length; offset += D1_BIND_CHUNK) {
+    const ids = programIds.slice(offset, offset + D1_BIND_CHUNK);
+    if (ids.length === 0) continue;
+    const { results } = await db
+      .prepare(
+        `SELECT p.id AS id, UPPER(COALESCE(ts.currency, 'USD')) AS currency
+         FROM programs p
+         LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+         WHERE p.id IN (${ids.map(() => "?").join(",")})`,
+      )
+      .bind(...ids)
+      .all<{ id: string; currency: string }>();
+    for (const row of results ?? []) map.set(row.id, row.currency || "USD");
+  }
+  return map;
+}
 export async function getGroupedReport(
   db: D1Database,
   userId: string,
@@ -564,15 +632,15 @@ export async function getGroupedReport(
       : [],
   );
 
-  const [clickParts, convertedParts, convRows] = await Promise.all([
-    mapPool(windows, REPORT_QUERY_CONCURRENCY, (window) => {
+  const [clickParts, convertedParts, convRows, costCurrencies] = await Promise.all([
+    mapPool(windows, REPORT_QUERY_CONCURRENCY, async (window) => {
       const scan = groupedClickQuery(
         userId,
         by,
         { ...options, from: window.from, to: window.to },
         window.programId,
       );
-      return db.prepare(scan.sql).bind(...scan.binds).all<{
+      const result = await db.prepare(scan.sql).bind(...scan.binds).all<{
         k: string | null;
         label: string | null;
         clicks: number;
@@ -581,19 +649,22 @@ export async function getGroupedReport(
         lp_clicks: number;
         cost: number;
       }>();
+      return { programId: window.programId, rows: result.results ?? [] };
     }),
-    mapPool(programIds, REPORT_QUERY_CONCURRENCY, (programId) => {
+    mapPool(programIds, REPORT_QUERY_CONCURRENCY, async (programId) => {
       const scan = groupedConvertedQuery(userId, by, options, programId);
-      return db.prepare(scan.sql).bind(...scan.binds).all<{
+      const result = await db.prepare(scan.sql).bind(...scan.binds).all<{
         k: string | null;
         label: string | null;
         converted_clicks: number;
         cpa_cost: number;
       }>();
+      return { programId, rows: result.results ?? [] };
     }),
     db
       .prepare(
-        `SELECT ${dim.conv} AS k, cv.event AS ev, UPPER(cv.currency) AS cur, MAX(${label}) AS label,
+        `SELECT ${dim.conv} AS k, cv.event AS ev, UPPER(cv.currency) AS cur,
+          UPPER(COALESCE(ts.currency, 'USD')) AS cost_cur, MAX(${label}) AS label,
           COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
           SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
           COALESCE(SUM(cv.amount_cents), 0) AS revenue,
@@ -606,7 +677,7 @@ export async function getGroupedReport(
          LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
          ${dim.convJoin ?? ""}
          WHERE ${where.sql}${campaignSql} AND ${approvedStatusSql("cv")}${convTime.sql}
-         GROUP BY k, ev, cur`,
+         GROUP BY k, ev, cur, cost_cur`,
       )
       .bind(...where.binds, ...campaignBinds, ...convTime.binds)
       .all<{
@@ -618,7 +689,9 @@ export async function getGroupedReport(
         clickless: number;
         revenue: number;
         cpa_cost: number;
+        cost_cur: string | null;
       }>(),
+    programCostCurrencies(db, programIds),
   ]);
 
   type Acc = {
@@ -629,7 +702,7 @@ export async function getGroupedReport(
     bot_clicks: number;
     lp_clicks: number;
     leads: number;
-    cost: number;
+    cost_by_currency: Record<string, number>;
     revenue_by_currency: Record<string, number>;
     events: Record<string, { count: number; revenue_by_currency: Record<string, number> }>;
   };
@@ -646,7 +719,7 @@ export async function getGroupedReport(
         bot_clicks: 0,
         lp_clicks: 0,
         leads: 0,
-        cost: 0,
+        cost_by_currency: {},
         revenue_by_currency: {},
         events: {},
       };
@@ -659,22 +732,24 @@ export async function getGroupedReport(
   const isTimeDimension = TIME_DIMENSIONS.has(by);
   
   for (const part of clickParts) {
-    for (const row of part.results ?? []) {
+    const sourceCurrency = costCurrencies.get(part.programId) ?? "USD";
+    for (const row of part.rows) {
       const acc = get(row.k, row.label);
       acc.clicks += row.clicks;
       acc.unique_clicks += row.unique_clicks;
       acc.bot_clicks += row.bot_clicks;
       acc.lp_clicks += row.lp_clicks;
-      acc.cost += row.cost;
+      addCost(acc, sourceCurrency, row.cost);
     }
   }
   for (const part of convertedParts) {
-    for (const row of part.results ?? []) {
+    const sourceCurrency = costCurrencies.get(part.programId) ?? "USD";
+    for (const row of part.rows) {
       const acc = get(row.k, row.label);
       // Time buckets count leads from the postback day (convRows). Other dimensions
       // count each in-range click once, however many approved postbacks it has.
       if (!isTimeDimension) acc.leads += row.converted_clicks;
-      acc.cost += row.cpa_cost;
+      addCost(acc, sourceCurrency, row.cpa_cost);
     }
   }
   const currencyCounts = new Map<string, number>();
@@ -684,7 +759,7 @@ export async function getGroupedReport(
     // For time dimensions, ALL leads come from conversion rows (click-attached + clickless).
     // For other dimensions, only clickless conversions are added here.
     acc.leads += isTimeDimension ? row.units : row.clickless;
-    acc.cost += row.cpa_cost;
+    addCost(acc, row.cost_cur || "USD", row.cpa_cost);
     acc.revenue_by_currency[cur] = (acc.revenue_by_currency[cur] ?? 0) + row.revenue;
     currencyCounts.set(cur, (currencyCounts.get(cur) ?? 0) + row.units);
     if (row.ev) {
@@ -696,20 +771,22 @@ export async function getGroupedReport(
   const currency = primaryCurrency(currencyCounts);
 
   const rows = [...groups.values()].map((acc) => {
-    const cost_cents = Math.round(acc.cost);
+    const cost = finalizeCost(acc.cost_by_currency);
+    const base = computeMetrics({
+      clicks: acc.clicks,
+      bot_clicks: acc.bot_clicks,
+      lp_clicks: acc.lp_clicks,
+      leads: acc.leads,
+      revenue_cents: acc.revenue_by_currency[currency] ?? 0,
+      cost_cents: cost.cost_cents,
+    });
+    const profit = withProfit(base, acc.revenue_by_currency, cost.cost_by_currency, cost.cost_currency ?? "USD");
     return {
       key: acc.key,
       label: acc.label ?? acc.key ?? "(none)",
       unique_clicks: acc.unique_clicks,
       bot_clicks: acc.bot_clicks,
-      metrics: computeMetrics({
-        clicks: acc.clicks,
-        bot_clicks: acc.bot_clicks,
-        lp_clicks: acc.lp_clicks,
-        leads: acc.leads,
-        revenue_cents: acc.revenue_by_currency[currency] ?? 0,
-        cost_cents,
-      }),
+      metrics: profit.metrics,
       events: Object.fromEntries(Object.entries(acc.events).map(([ev, e]) => [ev, e.count])),
       event_metrics: computeEventMetrics(
         Object.fromEntries(
@@ -719,10 +796,13 @@ export async function getGroupedReport(
           ]),
         ),
         acc.clicks - acc.bot_clicks,
-        cost_cents,
+        cost.cost_cents,
       ),
       currency,
       revenue_by_currency: acc.revenue_by_currency,
+      cost_currency: cost.cost_currency,
+      cost_by_currency: cost.cost_by_currency,
+      profit_by_currency: profit.profit_by_currency,
     };
   });
 
@@ -840,7 +920,8 @@ export async function listCampaignReports(
           g.name AS group_name,
           ts.name AS traffic_source_name,
           ts.cost_type,
-          ts.default_cost_cents
+          ts.default_cost_cents,
+          UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency
          FROM programs p
          LEFT JOIN groups g ON g.id = p.group_id
          LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
@@ -859,6 +940,9 @@ export async function listCampaignReports(
   const programIds = (results ?? []).map((p) => p.id);
   const dailyStatsMap = await loadDailyStats(db, programIds, filters);
   const replacedClickCost = await clickCostOnImportedDays(db, dailyStatsMap, filters);
+  const rateDates: string[] = [];
+  for (const stats of dailyStatsMap.values()) for (const date of stats.days.keys()) rateDates.push(date);
+  const fxRates = await ensureEurUsdRates(db, rateDates);
 
   return (results ?? []).map((program) => {
     const groupedRow = byCampaign.get(program.id);
@@ -901,18 +985,30 @@ export async function listCampaignReports(
             accounting,
           );
 
+    const costCurrency = (program.cost_currency || "USD").toUpperCase();
+    const spend = aggregateSpend(dailyStats?.days, costCurrency, fxRates);
+    const revenueBy = groupedRow?.revenue_by_currency ?? {};
+    const profit = withProfit(metrics, revenueBy, { [costCurrency]: accounting }, costCurrency);
+
     const result: CampaignReportRow = {
       ...program,
       group_name: program.group_name,
       traffic_source_name: program.traffic_source_name,
       cost_type: program.cost_type,
       default_cost_cents: program.default_cost_cents ?? 0,
-      metrics,
+      metrics: profit.metrics,
       events: groupedRow?.events ?? {},
       event_metrics,
       currency,
-      revenue_by_currency: groupedRow?.revenue_by_currency ?? {},
+      revenue_by_currency: revenueBy,
+      cost_currency: costCurrency,
+      cost_by_currency: { [costCurrency]: clickMetrics.cost_cents },
+      profit_by_currency: profit.profit_by_currency,
       imported_spend_cents,
+      spend_eur_cents: spend.eur_cents,
+      spend_usd_cents: spend.usd_cents,
+      spend_native: spend.native,
+      spend_rates: spend.rates,
       impressions,
       cost_source: imported_spend_cents == null ? "clicks" : "daily_stats",
     };
@@ -960,6 +1056,20 @@ export async function getCampaignTrends(
     }
   }
 
+  const source = await db
+    .prepare(
+      `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
+       FROM programs p
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+       WHERE p.id = ? AND p.user_id = ?`,
+    )
+    .bind(programId, userId)
+    .first<{ currency: string }>();
+  const costCurrency = source?.currency || "USD";
+  const fxRates = await ensureEurUsdRates(db, [...dailyStatsMap.keys()]);
+  const spendFor = (date: string, cents: number | null) =>
+    cents == null ? aggregateSpend(null, costCurrency, fxRates) : aggregateSpend([[date, cents]], costCurrency, fxRates);
+
   const points: TrendPoint[] = rows
     .filter((row) => row.key)
     .map((row) => {
@@ -967,6 +1077,7 @@ export async function getCampaignTrends(
       const dailyStats = dailyStatsMap.get(date);
       const imported_spend_cents = dailyStats !== undefined ? dailyStats.cost_cents : null;
       const click_cost_cents = row.metrics.cost_cents;
+      const spend = spendFor(date, imported_spend_cents);
       return {
         date,
         clicks: row.metrics.clicks,
@@ -978,6 +1089,10 @@ export async function getCampaignTrends(
         events: row.events,
         click_cost_cents,
         imported_spend_cents,
+        spend_eur_cents: spend.eur_cents,
+        spend_usd_cents: spend.usd_cents,
+        spend_native: spend.native,
+        spend_rates: spend.rates,
         impressions: dailyStats !== undefined ? dailyStats.impressions : null,
         cost_source: imported_spend_cents == null ? "clicks" : "daily_stats",
       };
@@ -986,6 +1101,7 @@ export async function getCampaignTrends(
   const seen = new Set(points.map((point) => point.date));
   for (const [date, stats] of dailyStatsMap) {
     if (seen.has(date)) continue;
+    const spend = spendFor(date, stats.cost_cents);
     points.push({
       date,
       clicks: 0,
@@ -996,6 +1112,10 @@ export async function getCampaignTrends(
       events: {},
       click_cost_cents: 0,
       imported_spend_cents: stats.cost_cents,
+      spend_eur_cents: spend.eur_cents,
+      spend_usd_cents: spend.usd_cents,
+      spend_native: spend.native,
+      spend_rates: spend.rates,
       impressions: stats.impressions,
       cost_source: "daily_stats",
     });

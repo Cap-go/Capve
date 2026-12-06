@@ -3,7 +3,9 @@ import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
   formatMoney,
+  formatMoneyTotals,
   formatPercent,
+  formatProfit,
   otherCurrencies,
   type CampaignReportRow,
   type EventMetrics,
@@ -13,9 +15,11 @@ import {
   type TrendPoint,
 } from "../lib/api";
 import { ErrorBox } from "./ui";
+import { SpendAmount } from "./SpendAmount";
 import { DrilldownPanel } from "./Drilldown";
 import { useReportRowActions } from "./ReportRowActions";
 import { eventLabel, sortEvents } from "../lib/events";
+import { combinedRoi } from "../../shared/currency";
 import { useSubLabels, withSubLabels } from "../lib/sources-api";
 import { REPORT_DIMENSIONS, groupOptions } from "../lib/report-dimensions";
 
@@ -377,7 +381,8 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                   <th>CPC</th>
                   <th>Revenue</th>
                   <th>Cost</th>
-                  <th>Spend (API)</th>
+                  <th>Spend € (EUR)</th>
+                  <th>Spend $ (USD)</th>
                   <th>Profit</th>
                   <th>ROI</th>
                 </tr>
@@ -385,7 +390,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
               <tbody>
                 {campaigns.length === 0 && (
                   <tr>
-                    <td colSpan={(canWrite ? 14 : 13) + campaignEvents.length} className="text-[var(--velo-muted)]">
+                    <td colSpan={(canWrite ? 15 : 14) + campaignEvents.length} className="text-[var(--velo-muted)]">
                       No campaigns match these filters.
                     </td>
                   </tr>
@@ -427,18 +432,24 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                     <td>{row.metrics.lp_clicks}</td>
                     <td>{row.metrics.leads}</td>
                     {campaignEvents.map((name) => (
-                      <EventCell currency={row.currency} key={name} metrics={row.event_metrics[name]} />
+                      <EventCell currency={row.cost_currency ?? row.currency} key={name} metrics={row.event_metrics[name]} />
                     ))}
                     <td>{formatMoney(row.metrics.epc_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.cpc_cents, row.currency)}</td>
+                    <td>{row.cost_currency ? formatMoney(row.metrics.cpc_cents, row.cost_currency) : "n/a"}</td>
                     <RevenueCell row={row} />
-                    <td>{formatMoney(row.metrics.cost_cents, row.currency)}</td>
-                    <td>{row.imported_spend_cents == null ? "–" : formatMoney(row.imported_spend_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.profit_cents, row.currency)}</td>
-                    <td>{formatPercent(row.metrics.roi)}</td>
+                    <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? row.currency)}</td>
+                    <td>
+                      <SpendAmount cents={row.spend_eur_cents} currency="EUR" native={row.spend_native} rates={row.spend_rates} />
+                    </td>
+                    <td>
+                      <SpendAmount cents={row.spend_usd_cents} currency="USD" native={row.spend_native} rates={row.spend_rates} />
+                    </td>
+                    <td>{formatProfit(row.profit_by_currency, row.cost_currency ?? row.currency)}</td>
+                    <td>{row.metrics.roi == null ? "n/a" : formatPercent(row.metrics.roi)}</td>
                   </tr>
                 ))}
               </tbody>
+              {campaigns.length > 0 && <MoneyFooter rows={campaigns} leadColumns={canWrite ? 2 : 1} />}
             </table>
           </div>
         )}
@@ -595,20 +606,102 @@ function GroupedTable({
               <td>{row.metrics.lp_clicks}</td>
               <td>{row.metrics.leads}</td>
               {events.map((name) => (
-                <EventCell currency={row.currency} key={name} metrics={row.event_metrics[name]} />
+                <EventCell currency={row.cost_currency ?? row.currency} key={name} metrics={row.event_metrics[name]} />
               ))}
               <td>{formatPercent(row.metrics.cr)}</td>
               <td>{formatMoney(row.metrics.epc_cents, row.currency)}</td>
               <RevenueCell row={row} />
-              <td>{formatMoney(row.metrics.cost_cents, row.currency)}</td>
-              <td>{formatMoney(row.metrics.profit_cents, row.currency)}</td>
-              <td>{formatPercent(row.metrics.roi)}</td>
+              <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? row.currency)}</td>
+              <td>{formatProfit(row.profit_by_currency, row.cost_currency ?? row.currency)}</td>
+              <td>{row.metrics.roi == null ? "n/a" : formatPercent(row.metrics.roi)}</td>
               {actions && <td className="whitespace-nowrap">{actions(row)}</td>}
             </tr>
           ))}
         </tbody>
+        {rows.length > 0 && (
+          <tfoot>
+            <tr>
+              <MoneyTotalCells rows={rows} />
+              {actions && <td />}
+            </tr>
+          </tfoot>
+        )}
       </table>
     </div>
+  );
+}
+
+function summed(rows: Array<{ revenue_by_currency?: Record<string, number>; cost_by_currency?: Record<string, number>; profit_by_currency?: Record<string, number> | null }>) {
+  const revenue: Record<string, number> = {};
+  const cost: Record<string, number> = {};
+  let profit: Record<string, number> | null = {};
+  for (const row of rows) {
+    for (const [code, cents] of Object.entries(row.revenue_by_currency ?? {})) revenue[code] = (revenue[code] ?? 0) + cents;
+    for (const [code, cents] of Object.entries(row.cost_by_currency ?? {})) cost[code] = (cost[code] ?? 0) + cents;
+    if (profit && row.profit_by_currency) {
+      for (const [code, cents] of Object.entries(row.profit_by_currency)) profit[code] = (profit[code] ?? 0) + cents;
+    } else profit = null;
+  }
+  return { revenue, cost, profit, roi: combinedRoi(profit, revenue) };
+}
+
+/** Total row for a grouped report. Cost and profit stay split by currency. */
+function MoneyTotalCells({ rows }: { rows: GroupedReportRow[] }) {
+  const totals = summed(rows);
+  return (
+    <>
+      <td>Total</td>
+      <td />
+      <td />
+      <td />
+      <td />
+      <td />
+      {eventColumns(rows).map((name) => (
+        <td key={name} />
+      ))}
+      <td />
+      <td />
+      <td>{formatMoneyTotals(totals.revenue)}</td>
+      <td>{formatMoneyTotals(totals.cost)}</td>
+      <td>{formatProfit(totals.profit)}</td>
+      <td>{totals.roi == null ? "n/a" : formatPercent(totals.roi)}</td>
+    </>
+  );
+}
+
+function MoneyFooter({ rows, leadColumns }: { rows: CampaignReportRow[]; leadColumns: number }) {
+  const totals = summed(rows);
+  let spendEur: number | null = null;
+  let spendUsd: number | null = null;
+  for (const row of rows) {
+    if (row.spend_eur_cents != null) spendEur = (spendEur ?? 0) + row.spend_eur_cents;
+    if (row.spend_usd_cents != null) spendUsd = (spendUsd ?? 0) + row.spend_usd_cents;
+  }
+  const events = eventColumns(rows);
+  return (
+    <tfoot>
+      <tr>
+        {Array.from({ length: leadColumns }, (_, index) => (
+          <td key={index}>{index === leadColumns - 1 ? "Total" : ""}</td>
+        ))}
+        <td />
+        <td />
+        <td />
+        <td />
+        <td />
+        {events.map((name) => (
+          <td key={name} />
+        ))}
+        <td />
+        <td />
+        <td>{formatMoneyTotals(totals.revenue)}</td>
+        <td>{formatMoneyTotals(totals.cost)}</td>
+        <td>{spendEur == null ? "–" : formatMoney(spendEur, "EUR")}</td>
+        <td>{spendUsd == null ? "–" : formatMoney(spendUsd, "USD")}</td>
+        <td>{formatProfit(totals.profit)}</td>
+        <td>{totals.roi == null ? "n/a" : formatPercent(totals.roi)}</td>
+      </tr>
+    </tfoot>
   );
 }
 

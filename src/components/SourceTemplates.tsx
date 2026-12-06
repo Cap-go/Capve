@@ -2,7 +2,8 @@ import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
-import { formatMoney, type TrafficSource } from "../lib/api";
+import { CURRENCY_CODES } from "../../shared/currency";
+import { api, formatMoney, type TrafficSource } from "../lib/api";
 import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../lib/cost-api-copy";
 import {
   sourcesApi,
@@ -287,11 +288,13 @@ export function SourceSettingsPanel({
   canWrite,
   sourceId: controlledId,
   onSourceId,
+  onUpdated,
 }: {
   sources: TrafficSource[];
   canWrite: boolean;
   sourceId?: string;
   onSourceId?: (id: string) => void;
+  onUpdated?: () => void;
 }) {
   const [internalId, setInternalId] = useState("");
   const sourceId = controlledId ?? internalId;
@@ -299,6 +302,7 @@ export function SourceSettingsPanel({
     onSourceId?.(id);
     if (controlledId === undefined) setInternalId(id);
   };
+  const [currency, setCurrency] = useState("USD");
   const [syncFrom, setSyncFrom] = useState("");
   const [syncTo, setSyncTo] = useState("");
   const [counts, setCounts] = useState<Record<string, number> | null>(null);
@@ -316,6 +320,11 @@ export function SourceSettingsPanel({
   useEffect(() => {
     sourcesApi.templates().then((data) => setProviders(data.cost_providers)).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const source = sources.find((item) => item.id === sourceId);
+    if (source) setCurrency(source.currency || "USD");
+  }, [sourceId, sources]);
 
   useEffect(() => {
     let cancelled = false;
@@ -401,7 +410,7 @@ export function SourceSettingsPanel({
           : undefined;
       const { result } = await sourcesApi.syncCost(sourceId, range);
       setNotice(
-        `Synced ${formatMoney(result.total_cents)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
+        `Synced ${formatMoney(result.total_cents, currency)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
       );
       setSettings((await sourcesApi.settings(sourceId)).settings);
     });
@@ -443,6 +452,41 @@ export function SourceSettingsPanel({
 
         {settings && (
           <form className="mt-4 space-y-4" onSubmit={onSaveTokens}>
+            <label className="block space-y-2">
+              <span className="text-sm font-medium text-[var(--velo-muted)]">Account currency</span>
+              <span className="flex flex-wrap items-center gap-2">
+                <input
+                  className="input mono max-w-28"
+                  list="source-settings-currencies"
+                  maxLength={3}
+                  value={currency}
+                  disabled={!canWrite}
+                  onChange={(e) => setCurrency(e.target.value.toUpperCase())}
+                />
+                <button
+                  className="btn btn-secondary"
+                  disabled={!canWrite || busy}
+                  type="button"
+                  onClick={() =>
+                    run("tokens", async () => {
+                      await api.updateTrafficSource(sourceId, { currency });
+                      setNotice(`Cost and API spend use ${currency}.`);
+                      onUpdated?.();
+                    })
+                  }
+                >
+                  Save currency
+                </button>
+              </span>
+              <datalist id="source-settings-currencies">
+                {((CURRENCY_CODES as readonly string[]).includes(currency) ? CURRENCY_CODES : [currency, ...CURRENCY_CODES]).map((code) => (
+                  <option key={code} value={code} />
+                ))}
+              </datalist>
+              <span className="text-xs text-[var(--velo-muted)]">
+                The currency this network charges. Click cost stays in it. API spend is stored in it and also shown converted between EUR and USD.
+              </span>
+            </label>
             {(costToken || adcashCost) && (
               <div className="rounded-md border border-[var(--velo-border)] px-4 py-3 text-sm">
                 <p className="font-medium">Visit price is the Cost row.</p>
@@ -547,9 +591,10 @@ export function SourceSettingsPanel({
           <span className="text-sm font-normal text-[var(--velo-muted)]">optional</span>
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Available on every traffic source. Imports the selected provider&apos;s reported spend into the Spend (API)
-          column. Per-click Cost stays the price on each visit. Link each external campaign id
-          below or that spend is not stored.
+          Available on every traffic source. Imports the selected provider&apos;s reported spend in this
+          source&apos;s account currency. Reports show it as Spend € and Spend $, converting the other
+          currency at that day&apos;s ECB rate. Per-click Cost stays the price on each visit. Link each
+          external campaign id below or that spend is not stored.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>
@@ -670,14 +715,14 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
       <h3 className="font-semibold">Campaign IDs</h3>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Link each external campaign id (the id the network reports, for example 459729072) to the
-        Capve campaign that uses this source. Without a link, sync cannot store Spend (API) for
+        Capve campaign that uses this source. Without a link, sync cannot store API spend for
         that campaign. The hourly sync only covers yesterday and today in UTC. Use From and To
         above to backfill a range. Profit and ROI use imported spend on days that have it, and
         click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
       {mappings.length === 0 && (
-        <p className="mt-3 text-sm">No campaign ids linked. Spend (API) will stay empty for this source.</p>
+        <p className="mt-3 text-sm">No campaign ids linked. Spend € and Spend $ will stay empty for this source.</p>
       )}
       {mappings.length > 0 && (
         <div className="mt-3 overflow-x-auto">

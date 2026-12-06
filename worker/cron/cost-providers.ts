@@ -53,7 +53,7 @@ function firstNumber(row: Record<string, unknown>, keys: string[]): number | und
  * Adcash Advertiser Reporting API v2.
  * https://support.adcash.com/en/articles/38-advertiser-reporting-api-v-2
  * The saved key is the long-lived Reporting API token (Settings → API Tokens). It is exchanged
- * for a 15-minute Bearer access token. Spend (`spending`) is the account currency (EUR here).
+ * for a 15-minute Bearer access token. Spend (`spending`) is stored in the advertiser wallet currency.
  * `group_by` allows at most two dimensions, so rows are per day and campaign, not per zone.
  * A request covers at most 60 days. `meta.timezone` is the account zone (the published example
  * is Europe/Paris); the `date` value is that calendar day.
@@ -170,7 +170,7 @@ function parseAdcashRows(list: unknown[]): SpendRow[] {
       date,
       campaign_id: firstString(row, ["campaign", "campaign_id", "campaignId"]),
       zone_id: firstString(row, ["zone", "zone_id", "zoneId"]),
-      // `spending` is major units in the advertiser wallet (EUR or USD). No FX.
+      // `spending` is major units in the advertiser wallet. Stored as cents; EUR/USD display conversion is separate.
       spend_cents: Math.round(spend * 100),
       impressions: impressions !== undefined && impressions >= 0 ? Math.round(impressions) : undefined,
     });
@@ -247,7 +247,8 @@ export const adcashProvider: CostProvider = {
  * PropellerAds advertiser statistics (SSP API v5).
  * POST /adv/statistics — https://ssp-api.propellerads.com/v5/docs
  * `day_from` / `day_to` are calendar bounds; `tz: "+0000"` makes those days UTC, matching Capve.
- * `spent` / `money` are the account currency (USD). Stored as cents with no FX conversion.
+ * `spent` / `money` are the PropellerAds wallet (USD). Stored as cents with no conversion in this provider.
+ * Set the traffic source currency to USD so Spend $ is the original amount and Spend € is converted.
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
 

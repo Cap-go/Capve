@@ -8,7 +8,8 @@ export type CampaignMetrics = {
   leads: number;
   revenue_cents: number;
   cost_cents: number;
-  profit_cents: number;
+  /** Null when revenue and cost are different currencies and were not combined. */
+  profit_cents: number | null;
   lp_ctr: number;
   cr: number;
   epc_cents: number;

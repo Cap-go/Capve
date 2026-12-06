@@ -3,6 +3,8 @@ import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
   formatMoney,
+  formatMoneyTotals,
+  formatProfit,
   formatPercent,
   type GroupedReportRow,
   type TrendPoint,
@@ -11,6 +13,7 @@ import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
 import { useReportRowActions } from "./ReportRowActions";
+import { conversionTitle, type SpendRateNote } from "../../shared/spend-fx";
 
 type Preset = "7d" | "14d" | "30d" | "this_month" | "custom";
 type SeriesKey = "clicks" | "leads" | "cost" | "revenue" | "registration" | "ftd";
@@ -98,7 +101,19 @@ function isoLocal(ms: number): string {
 }
 
 function blankPoint(date: string): TrendPoint {
-  return { date, clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0, events: {} };
+  return {
+    date,
+    clicks: 0,
+    lp_clicks: 0,
+    leads: 0,
+    revenue_cents: 0,
+    cost_cents: 0,
+    events: {},
+    spend_eur_cents: null,
+    spend_usd_cents: null,
+    spend_native: null,
+    spend_rates: [],
+  };
 }
 
 /** One point per calendar day in the range, so quiet days still draw on the axis. */
@@ -157,12 +172,12 @@ function DualAxisChart({
   points,
   leftKey,
   rightKey,
-  currency,
+  currencyFor,
 }: {
   points: TrendPoint[];
   leftKey: SeriesKey;
   rightKey: SeriesKey;
-  currency: string;
+  currencyFor: (key: SeriesKey) => string;
 }) {
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
@@ -217,10 +232,10 @@ function DualAxisChart({
           <g key={tick}>
             <line x1={pad.l} x2={width - pad.r} y1={y} y2={y} stroke="#ecece8" />
             <text x={pad.l - 8} y={y + 4} textAnchor="end" fill={LEFT_COLOR} fontSize="11">
-              {axisLabel(tick * leftScale, isMoney(leftKey), currency)}
+              {axisLabel(tick * leftScale, isMoney(leftKey), currencyFor(leftKey))}
             </text>
             <text x={width - pad.r + 8} y={y + 4} textAnchor="start" fill={rightIsMoney ? FTD_COLOR : RIGHT_COLOR} fontSize="11">
-              {axisLabel(tick * (rightIsMoney ? ftdScale : rightScale), rightIsMoney ? false : isMoney(rightKey), currency)}
+              {axisLabel(tick * (rightIsMoney ? ftdScale : rightScale), rightIsMoney ? false : isMoney(rightKey), currencyFor(rightKey))}
             </text>
           </g>
         );
@@ -281,8 +296,8 @@ function DualAxisChart({
         const right = seriesValue(point, rightKey);
         const ftd = seriesValue(point, "ftd");
         const dateStr = formatDay(new Date(`${point.date}T00:00:00`).getTime(), true);
-        const leftLabel = `${seriesName(leftKey)}: ${isMoney(leftKey) ? formatMoney(left, currency) : left}`;
-        const rightLabel = `${seriesName(rightKey)}: ${isMoney(rightKey) ? formatMoney(right, currency) : right}`;
+        const leftLabel = `${seriesName(leftKey)}: ${isMoney(leftKey) ? formatMoney(left, currencyFor(leftKey)) : left}`;
+        const rightLabel = `${seriesName(rightKey)}: ${isMoney(rightKey) ? formatMoney(right, currencyFor(rightKey)) : right}`;
         const ftdLabel = `FTD: ${ftd}`;
         
         const tooltipLines = [dateStr, leftLabel, rightLabel, ftdLabel];
@@ -387,6 +402,7 @@ export function CampaignPerformance({
   const [seriesId, setSeriesId] = useState(SERIES[0].id);
   const [dimension, setDimension] = useState("country");
   const [points, setPoints] = useState<TrendPoint[] | null>(null);
+  const [costCurrency, setCostCurrency] = useState(currency);
   const [rows, setRows] = useState<GroupedReportRow[]>([]);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -405,8 +421,11 @@ export function CampaignPerformance({
     setPoints(null);
     api
       .campaignTrends(programId, range)
-      .then(({ trends }) => {
-        if (!cancelled) setPoints(trends);
+      .then(({ trends, cost_currency }) => {
+        if (!cancelled) {
+          setPoints(trends);
+          if (cost_currency) setCostCurrency(cost_currency);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -449,24 +468,36 @@ export function CampaignPerformance({
     const leads = list.reduce((sum, point) => sum + point.leads, 0);
     const revenue = list.reduce((sum, point) => sum + point.revenue_cents, 0);
     const clickCost = list.reduce((sum, point) => sum + (point.click_cost_cents ?? point.cost_cents), 0);
-    const hasImport = list.some((point) => point.imported_spend_cents != null);
-    const spend = hasImport ? list.reduce((sum, point) => sum + (point.imported_spend_cents ?? 0), 0) : null;
+    const imported = list.filter((point) => point.imported_spend_cents != null);
+    const spendEur = imported.length === 0 || imported.some((point) => point.spend_eur_cents == null)
+      ? null
+      : imported.reduce((sum, point) => sum + (point.spend_eur_cents ?? 0), 0);
+    const spendUsd = imported.length === 0 || imported.some((point) => point.spend_usd_cents == null)
+      ? null
+      : imported.reduce((sum, point) => sum + (point.spend_usd_cents ?? 0), 0);
+    const eurNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "EUR").flatMap((point) => point.spend_rates ?? []);
+    const usdNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "USD").flatMap((point) => point.spend_rates ?? []);
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
-    const profit = revenue - accounting;
+    const sameCurrency = costCurrency === currency;
+    const profit = sameCurrency ? revenue - accounting : null;
     return {
       clicks,
       leads,
       revenue,
       clickCost,
-      spend,
+      spendEur,
+      spendUsd,
+      eurTitle: conversionTitle(eurNotes),
+      usdTitle: conversionTitle(usdNotes),
+      hasImport: imported.length > 0,
       accounting,
       profit,
       cr: clicks > 0 ? (leads / clicks) * 100 : 0,
       epc: clicks > 0 ? revenue / clicks : 0,
-      roi: accounting > 0 ? (profit / accounting) * 100 : null,
+      roi: sameCurrency && accounting > 0 && profit != null ? (profit / accounting) * 100 : null,
     };
-  }, [points]);
+  }, [points, costCurrency, currency]);
 
   const events = sortEvents([...new Set(rows.flatMap((row) => Object.keys(row.events)))]);
   const showActions = canWrite && actions.hasActions;
@@ -479,9 +510,14 @@ export function CampaignPerformance({
           ROI is n/a until this campaign has a cost. Set it on the Budget tab, or send cost on the click.
         </p>
       )}
-      {totals.spend != null && (
+      {totals.hasImport && (
         <p className="perf-note" role="status">
-          Profit and ROI use Spend (API) on days that have an import, and click cost on the other days. Cost is still the per-click sum.
+          Profit and ROI use imported API spend on days that have an import, and click cost on the other days. Cost is still the per-click sum.
+        </p>
+      )}
+      {points != null && costCurrency !== currency && (
+        <p className="perf-note" role="status">
+          Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Click cost is not converted.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -565,9 +601,10 @@ export function CampaignPerformance({
             <Kpi label="Conversions" value={points ? String(totals.leads) : "…"} />
             <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
             <Kpi label="Revenue" value={points ? formatMoney(totals.revenue, currency) : "…"} />
-            <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, currency) : "…"} />
-            <Kpi label="Spend (API)" value={points ? (totals.spend == null ? "–" : formatMoney(totals.spend, currency)) : "…"} />
-            <Kpi label="Profit" value={points ? formatMoney(totals.profit, currency) : "…"} />
+            <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
+            <Kpi label="Spend € (EUR)" value={points ? (totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR")) : "…"} title={totals.eurTitle} />
+            <Kpi label="Spend $ (USD)" value={points ? (totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD")) : "…"} title={totals.usdTitle} />
+            <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, currency)) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>
           {points == null ? (
@@ -577,7 +614,7 @@ export function CampaignPerformance({
               points={withZeros(points, range)}
               leftKey={series.left}
               rightKey={series.right}
-              currency={currency}
+              currencyFor={(key) => (key === "cost" ? costCurrency : currency)}
             />
           )}
           <div className="perf-table-wrap">
@@ -621,9 +658,9 @@ export function CampaignPerformance({
                     ))}
                     <td>{formatPercent(row.metrics.cr)}</td>
                     <td>{formatMoney(row.metrics.revenue_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.cost_cents, row.currency)}</td>
-                    <td>{formatMoney(row.metrics.profit_cents, row.currency)}</td>
-                    <td>{formatPercent(row.metrics.roi)}</td>
+                    <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? costCurrency)}</td>
+                    <td>{formatProfit(row.profit_by_currency, row.cost_currency ?? costCurrency)}</td>
+                    <td>{row.metrics.roi == null ? "n/a" : formatPercent(row.metrics.roi)}</td>
                     {showActions && <td className="whitespace-nowrap">{actions.render(row)}</td>}
                   </tr>
                 ))}
@@ -636,11 +673,13 @@ export function CampaignPerformance({
   );
 }
 
-function Kpi({ label, value }: { label: string; value: string }) {
+function Kpi({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
     <div className="perf-kpi">
       <span>{label}</span>
-      <strong>{value}</strong>
+      <strong className={title ? "underline decoration-dotted underline-offset-2" : undefined} title={title || undefined}>
+        {value}
+      </strong>
     </div>
   );
 }

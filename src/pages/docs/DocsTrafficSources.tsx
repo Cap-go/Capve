@@ -18,6 +18,18 @@ export function DocsTrafficSources() {
         Read <Link to="/docs/campaigns">multi-provider campaigns</Link> for a complete example,
         and <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link> before mapping your source's ID.
       </p>
+      <h2>Cost currency</h2>
+      <p>
+        Each traffic source has an account currency (ISO code, USD until you change it). Click cost
+        from the source&apos;s <code>{"{cost}"}</code> macro stays in that currency. Set it under{" "}
+        <strong>Traffic sources</strong>, in the source row or in{" "}
+        <strong>URL parameters → Account currency</strong>. A table that mixes sources shows each
+        cost on its own, for example €22.75 + $77.71. Profit and ROI combine revenue and cost only
+        when the currencies match. Click cost is not converted. Imported API spend is stored in the
+        source currency and shown as Spend € (EUR) and Spend $ (USD). The column that matches the
+        source is the amount the network sent. The other column is converted at the ECB euro/dollar
+        rate for that stats day, or the previous business day when the market was closed.
+      </p>
       <h2>Named tokens</h2>
       <p>The Adcash template maps:</p>
       <table className="table">
@@ -126,8 +138,9 @@ export function DocsTrafficSources() {
       <p>
         Linked campaign ids are stored as daily spend and impressions and do not replace the
         per-click price. Unlinked ids are spread onto matching clicks, using the tokens marked{" "}
-        <em>Source campaign id</em> and <em>Zone id</em>. Spend is the account currency, stored in
-        cents, with no conversion.
+        <em>Source campaign id</em> and <em>Zone id</em>. Spend is stored in the account currency,
+        in cents. Reports then fill Spend € and Spend $ from that amount, converting the other
+        currency at the ECB rate for each stats day.
       </p>
       <p>
         Adcash: open <strong>Settings → API Tokens</strong>, turn on <strong>Reporting API</strong>{" "}
@@ -139,7 +152,10 @@ export function DocsTrafficSources() {
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
         PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
-        The account currency is USD.
+        <code>spent</code> is the PropellerAds wallet, which is USD. Set{" "}
+        <strong>Account currency</strong> to USD so Spend $ is the amount PropellerAds sent and
+        Spend € is the ECB conversion for each stats day. Adcash spend is the advertiser wallet;
+        set that source to EUR when the wallet is euros.
       </p>
 
       <h2>API and MCP</h2>

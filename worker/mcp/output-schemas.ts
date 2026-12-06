@@ -39,6 +39,7 @@ const source = describe(object({
   cost_type: describe(text, "Charging model: CPC per click, CPM per thousand clicks, or CPA once per converted click."),
   default_cost_cents: describe(cents, "Fallback charge in cents for one unit of the cost model; may contain fractional cents."),
   postback_percent: describe(number, "Percentage of approved conversions sent to the source’s outgoing postbacks."),
+  currency: describe(text, "ISO 4217 code of this source’s click cost and imported API spend. Capve does not convert it."),
 }), "Stored traffic-source configuration.");
 const lander = describe(object({ ...entityFields, url: describe(text, "Landing-page destination URL used by campaign paths.") }), "Reusable landing-page record.");
 const offer = describe(object({
@@ -59,8 +60,8 @@ const metricFields = {
   lp_clicks: describe(integer, "Tracked clicks from landing pages to offers."),
   leads: describe(integer, "Distinct converted clicks plus conversions without a click; multiple events on one click count once."),
   revenue_cents: describe(cents, "Approved revenue in cents in the accompanying report currency."),
-  cost_cents: describe(cents, "Click-based traffic cost in cents (sum of per-click costs, including fractional cents). On campaign reports this is not replaced by imported API spend."),
-  profit_cents: describe(cents, "Revenue minus the accounting cost, in cents. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
+  cost_cents: describe(cents, "Click-based traffic cost in cents in cost_currency. Zero when cost_by_currency has more than one currency; do not add this across rows. On campaign reports this is not replaced by imported API spend."),
+  profit_cents: describe(nullableNumber, "Revenue minus the accounting cost, in cents, when both share one currency. Null when they differ or the row mixes currencies; use profit_by_currency. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
   lp_ctr: describe(number, "Landing-page clicks divided by non-bot clicks, as a percentage."),
   cr: describe(number, "Conversions divided by non-bot clicks, as a percentage capped at 100."),
   epc_cents: describe(cents, "Revenue per non-bot click in cents."),
@@ -77,9 +78,14 @@ const eventFields = {
   }), "Metrics keyed by conversion event name."),
   revenue_by_currency: dictionary(cents, "Revenue by currency code; never sum different currencies."),
 };
+const costCurrencyFields = {
+  cost_currency: describe(nullableText, "ISO code of click cost and imported spend. Null when the row mixes traffic sources that use different currencies."),
+  cost_by_currency: dictionary(cents, "Click cost in cents by traffic-source currency. Never sum different currencies into one total."),
+  profit_by_currency: describe(nullable(dictionary(cents, "Profit in cents for one currency.")), "Profit by currency, subtracting only matching revenue and cost codes. Null when the row’s revenue currency and cost currency differ."),
+};
 const groupedFields = {
   key: nullableText, label: text, unique_clicks: integer, bot_clicks: integer,
-  metrics: object(metricFields), currency: text, ...eventFields,
+  metrics: object(metricFields), currency: text, ...eventFields, ...costCurrencyFields,
 };
 const statsFields = {
   clicks: integer, bots: integer, conversions: integer, revenue_cents: cents, conversion_rate: number, ...eventFields,
@@ -400,8 +406,16 @@ const contracts: Record<string, Schema> = {
     ok: describe(boolean, "Whether the delivery received a successful HTTP response."), created_at: timestamp,
   }), "Recent attempts for the selected outgoing postback, newest first.") }),
   report_campaigns: object({ campaigns: array(object({
-    ...programFields, metrics: object(metricFields), currency: text, ...eventFields,
-    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
+    ...programFields, metrics: object(metricFields), currency: text, ...eventFields, ...costCurrencyFields,
+    imported_spend_cents: describe(nullableNumber, "Sum of traffic-source API spend in cents for the report range, in the source currency. Null when no daily stats were imported. Profit, ROI, CPC and event CPA use this instead of click cost only on the days that have a row."),
+    spend_eur_cents: describe(nullableNumber, "API spend in euro cents. The network amount when the source currency is EUR; otherwise converted at the ECB EUR/USD rate for each stats day. Null when nothing was imported, the source currency is neither EUR nor USD, or a rate is missing."),
+    spend_usd_cents: describe(nullableNumber, "API spend in US dollar cents. The network amount when the source currency is USD; otherwise converted at the ECB EUR/USD rate for each stats day. Null when nothing was imported, the source currency is neither EUR nor USD, or a rate is missing."),
+    spend_native: describe(nullableText, "EUR or USD when imported spend is stored in that currency. Null when nothing was imported or the source currency is neither."),
+    spend_rates: array(object({
+      date: describe(text, "Stats day, YYYY-MM-DD."),
+      source_date: describe(text, "ECB business day the rate was published. Earlier than date on weekends and holidays."),
+      rate: describe(number, "US dollars for 1 euro."),
+    }), "Rates used to fill the converted spend column. Empty when nothing was converted."),
     impressions: describe(nullableNumber, "Imported impressions for the report range. Null when no daily stats were imported."),
     cost_source: describe(text, "daily_stats when imported_spend_cents is not null; clicks when the row is click cost only."),
   })) }),
@@ -412,11 +426,21 @@ const contracts: Record<string, Schema> = {
     revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."),
     cost_cents: describe(cents, "Chart cost in cents for this day. Imported spend when the day has a daily-stats row, otherwise the click cost. One imported day does not zero the others, so the series sums to the campaign accounting cost."),
     click_cost_cents: describe(cents, "Per-click cost summed for this day. Not replaced by imported spend."),
-    imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, or null when the day has no daily-stats row."),
+    imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, in the source currency, or null when the day has no daily-stats row."),
+    spend_eur_cents: describe(nullableNumber, "This day's API spend in euro cents. Original when the source is EUR; otherwise converted at that day's ECB rate. Null when the day has no import or the rate is missing."),
+    spend_usd_cents: describe(nullableNumber, "This day's API spend in US dollar cents. Original when the source is USD; otherwise converted at that day's ECB rate. Null when the day has no import or the rate is missing."),
+    spend_native: describe(nullableText, "EUR or USD when this day's imported spend is stored in that currency. Null when the day has no import."),
+    spend_rates: array(object({
+      date: describe(text, "Stats day, YYYY-MM-DD."),
+      source_date: describe(text, "ECB business day the rate was published. Earlier than date on weekends and holidays."),
+      rate: describe(number, "US dollars for 1 euro."),
+    }), "The rate used when this day's other spend column was converted. Empty when nothing was converted."),
     impressions: describe(nullableNumber, "Imported impressions for this day, or null when the day has no daily-stats row."),
     cost_source: describe(text, "daily_stats when this day has an imported row; clicks otherwise."),
     events: eventFields.events,
-  }), "Daily campaign aggregates for the requested window.") }),
+  }), "Daily campaign aggregates for the requested window."),
+  cost_currency: describe(text, "ISO code of this campaign’s click cost and imported spend, from its traffic source. USD when the campaign has no source."),
+}),
   report_drilldown: {
     ...object({ by: array(text), timezone: text, rows: array({ $ref: "#/$defs/row" }) }),
     $defs: { row: object({ ...groupedFields, dimension: text, children: array({ $ref: "#/$defs/row" }) }, Object.keys(groupedFields)) },

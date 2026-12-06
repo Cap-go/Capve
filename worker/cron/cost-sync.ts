@@ -13,6 +13,7 @@ import {
 import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
 import type { Env } from "../types";
+import { ensureEurUsdRates } from "../lib/fx";
 import { COST_PROVIDERS, type FetchFn, type SpendRow } from "./cost-providers";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -186,6 +187,8 @@ export async function syncSourceCost(
     result.updates += 1;
     result.clicks_updated += update.clicks_updated;
   }
+  // Warm the EUR/USD cache for these stats days. A failed rate fetch does not fail the import.
+  await ensureEurUsdRates(env.DB, days).catch(() => undefined);
   return result;
 }
 

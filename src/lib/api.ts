@@ -1,6 +1,7 @@
 import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboarding";
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
 import type { BillingStatus, PlanId } from "../../shared/billing";
+import { moneyEntries } from "../../shared/currency";
 export type TeamRole = "owner" | "admin" | "viewer";
 
 export type User = {
@@ -107,6 +108,8 @@ export type TrafficSource = {
   cost_type: "cpc" | "cpm" | "cpa";
   default_cost_cents: number;
   postback_percent: number;
+  /** ISO code of this source's click cost and imported API spend. */
+  currency: string;
   created_at: number;
 };
 
@@ -307,8 +310,11 @@ export type CampaignMetrics = {
   revenue_cents: number;
   /** Click-based cost. Not replaced by imported API spend. */
   cost_cents: number;
-  /** Revenue minus imported spend when that exists, otherwise minus cost_cents. */
-  profit_cents: number;
+  /**
+   * Revenue minus cost when both are the same currency.
+   * Null when they differ, or when the row mixes several currencies (see profit_by_currency).
+   */
+  profit_cents: number | null;
   lp_ctr: number;
   cr: number;
   epc_cents: number;
@@ -328,9 +334,18 @@ export type EventMetrics = {
 
 type CurrencyFields = {
   event_metrics: Record<string, EventMetrics>;
-  /** Currency of `revenue_cents`. */
+  /** Currency of `revenue_cents` (most-used conversion currency). */
   currency: string;
   revenue_by_currency: Record<string, number>;
+  /** Traffic-source currency of click cost and API spend. Null when the row mixes sources. */
+  cost_currency: string | null;
+  /** Click cost in cents by traffic-source currency. Never add these together. */
+  cost_by_currency: Record<string, number>;
+  /**
+   * Profit in cents by currency. Null when the row's revenue currency and cost currency
+   * differ and there is no per-currency pair to subtract.
+   */
+  profit_by_currency: Record<string, number> | null;
 };
 
 export type CampaignReportRow = Program & {
@@ -342,6 +357,14 @@ export type CampaignReportRow = Program & {
   events: EventCounts;
   /** API spend for the range, or null when nothing was imported. */
   imported_spend_cents: number | null;
+  /** Euro cents of API spend. Original when the source is EUR, converted otherwise. */
+  spend_eur_cents: number | null;
+  /** Dollar cents of API spend. Original when the source is USD, converted otherwise. */
+  spend_usd_cents: number | null;
+  /** Currency the network sent, when it is EUR or USD. */
+  spend_native: "EUR" | "USD" | null;
+  /** ECB rates used to fill the converted column. */
+  spend_rates: { date: string; source_date: string; rate: number }[];
   /** Imported impressions, or null when nothing was imported. */
   impressions: number | null;
   cost_source: "daily_stats" | "clicks";
@@ -358,6 +381,10 @@ export type TrendPoint = {
   events: EventCounts;
   click_cost_cents?: number;
   imported_spend_cents?: number | null;
+  spend_eur_cents: number | null;
+  spend_usd_cents: number | null;
+  spend_native: "EUR" | "USD" | null;
+  spend_rates: { date: string; source_date: string; rate: number }[];
   impressions?: number | null;
   cost_source?: "daily_stats" | "clicks";
 };
@@ -564,6 +591,7 @@ export const api = {
     name: string;
     cost_type?: "cpc" | "cpm" | "cpa";
     default_cost_cents?: number;
+    currency?: string;
   }) =>
     request<{ traffic_source: TrafficSource }>("/api/entities/traffic-sources", {
       method: "POST",
@@ -571,7 +599,7 @@ export const api = {
     }),
   updateTrafficSource: (
     sourceId: string,
-    data: Partial<Pick<TrafficSource, "name" | "cost_type" | "default_cost_cents" | "postback_percent">>,
+    data: Partial<Pick<TrafficSource, "name" | "cost_type" | "default_cost_cents" | "postback_percent" | "currency">>,
   ) =>
     request<{ traffic_source: TrafficSource }>(`/api/entities/traffic-sources/${sourceId}`, {
       method: "PATCH",
@@ -764,7 +792,7 @@ export const api = {
     if (filters.from != null) params.set("from", String(filters.from));
     if (filters.to != null) params.set("to", String(filters.to));
     const qs = params.toString();
-    return request<{ trends: TrendPoint[] }>(
+    return request<{ trends: TrendPoint[]; cost_currency: string }>(
       `/api/reports/campaigns/${programId}/trends${qs ? `?${qs}` : ""}`,
     );
   },
@@ -858,6 +886,23 @@ export function otherCurrencies(byCurrency: Record<string, number>, currency: st
     .filter(([cur, cents]) => cur !== currency && cents !== 0)
     .map(([cur, cents]) => `+ ${formatMoney(cents, cur)}`)
     .join(" ");
+}
+
+/** Every non-zero currency, e.g. "€22.75 + $77.71". Never adds the amounts together. */
+export function formatMoneyTotals(byCurrency: Record<string, number> | null | undefined, fallback = "USD"): string {
+  if (!byCurrency) return "n/a";
+  const entries = moneyEntries(byCurrency);
+  if (entries.length === 0) {
+    const code = Object.keys(byCurrency)[0] ?? fallback;
+    return formatMoney(0, code);
+  }
+  return entries.map(([code, cents]) => formatMoney(cents, code)).join(" + ");
+}
+
+/** Profit for a row. `n/a` when revenue and cost currencies were not combined. */
+export function formatProfit(profitBy: Record<string, number> | null | undefined, fallback = "USD"): string {
+  if (profitBy == null) return "n/a";
+  return formatMoneyTotals(profitBy, fallback);
 }
 
 export function formatPercent(value: number | null): string {

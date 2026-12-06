@@ -1,0 +1,185 @@
+import { ecbRate, type EurUsdRate } from "../../shared/spend-fx";
+
+const PAIR = "EURUSD";
+const FRANKFURTER = "https://api.frankfurter.app";
+const LOOKBACK_DAYS = 10;
+/**
+ * A weekday synced before the ECB rate exists (~16:00 CET) is stored with the
+ * previous business day's rate. Keep refetching that row only while the stats
+ * day is still this recent. Older weekdays are holidays whose fallback is final.
+ */
+const PROVISIONAL_WEEKDAY_DAYS = 3;
+
+type FetchLike = (input: RequestInfo, init?: RequestInit) => Promise<Response>;
+
+export function previousIsoDay(iso: string): string {
+  const ms = Date.parse(`${iso}T00:00:00Z`);
+  return new Date(ms - 86_400_000).toISOString().slice(0, 10);
+}
+
+function isIsoDay(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function isoDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function isWeekday(iso: string): boolean {
+  const day = new Date(`${iso}T00:00:00Z`).getUTCDay();
+  return day >= 1 && day <= 5;
+}
+
+function dayDistance(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/**
+ * True when this cached row is a weekday still waiting for its own ECB rate.
+ * Weekend and holiday fallbacks (and any weekday older than the window) stay cached.
+ */
+function provisionalWeekday(rateDate: string, sourceDate: string, now: number): boolean {
+  if (!(sourceDate < rateDate) || !isWeekday(rateDate)) return false;
+  const age = dayDistance(rateDate, isoDay(now));
+  return age >= 0 && age <= PROVISIONAL_WEEKDAY_DAYS;
+}
+
+function parseSingle(body: unknown, requested: string): EurUsdRate | null {
+  if (!body || typeof body !== "object") return null;
+  const record = body as { date?: unknown; rates?: { USD?: unknown } };
+  const rate = record.rates?.USD;
+  const sourceDate = record.date;
+  if (typeof rate !== "number" || !(rate > 0) || typeof sourceDate !== "string" || !isIsoDay(sourceDate)) return null;
+  if (sourceDate > requested) return null;
+  const snapped = ecbRate(rate);
+  if (!(snapped > 0)) return null;
+  return { rate: snapped, sourceDate };
+}
+
+function parseRange(body: unknown): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!body || typeof body !== "object") return out;
+  const rates = (body as { rates?: unknown }).rates;
+  if (!rates || typeof rates !== "object" || Array.isArray(rates)) return out;
+  for (const [date, value] of Object.entries(rates)) {
+    const usd = (value as { USD?: unknown })?.USD;
+    if (isIsoDay(date) && typeof usd === "number" && usd > 0) {
+      const snapped = ecbRate(usd);
+      if (snapped > 0) out.set(date, snapped);
+    }
+  }
+  return out;
+}
+
+function rateOnOrBefore(series: Map<string, number>, date: string): EurUsdRate | null {
+  let sourceDate = "";
+  for (const day of series.keys()) {
+    if (day <= date && day > sourceDate) sourceDate = day;
+  }
+  if (!sourceDate) return null;
+  const rate = series.get(sourceDate);
+  return rate ? { rate, sourceDate } : null;
+}
+
+async function readCached(db: D1Database, dates: string[]): Promise<Map<string, EurUsdRate>> {
+  const out = new Map<string, EurUsdRate>();
+  for (let offset = 0; offset < dates.length; offset += 80) {
+    const chunk = dates.slice(offset, offset + 80);
+    const { results } = await db
+      .prepare(
+        `SELECT rate_date, rate, source_date FROM fx_rates
+         WHERE pair = ? AND rate_date IN (${chunk.map(() => "?").join(",")})`,
+      )
+      .bind(PAIR, ...chunk)
+      .all<{ rate_date: string; rate: number; source_date: string }>();
+    for (const row of results ?? []) {
+      if (row.rate > 0) out.set(row.rate_date, { rate: row.rate, sourceDate: row.source_date });
+    }
+  }
+  return out;
+}
+
+async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, overwrite: boolean): Promise<void> {
+  const sql = overwrite
+    ? `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET
+         rate = excluded.rate, source_date = excluded.source_date, fetched_at = excluded.fetched_at`
+    : `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(rate_date, pair) DO NOTHING`;
+  await db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, Date.now()).run();
+}
+
+async function remember(db: D1Database, rateDate: string, rate: EurUsdRate): Promise<void> {
+  await storeRate(db, rateDate, rate, true);
+  if (rate.sourceDate !== rateDate) await storeRate(db, rate.sourceDate, { rate: rate.rate, sourceDate: rate.sourceDate }, false);
+}
+
+async function fetchSingle(fetchFn: FetchLike, date: string): Promise<EurUsdRate | null> {
+  let cursor = date;
+  for (let step = 0; step < LOOKBACK_DAYS; step++) {
+    let res: Response;
+    try {
+      res = await fetchFn(`${FRANKFURTER}/${cursor}?from=EUR&to=USD`, { signal: AbortSignal.timeout(8000) });
+    } catch {
+      return null;
+    }
+    if (res.ok) {
+      const parsed = parseSingle(await res.json().catch(() => null), cursor);
+      if (parsed) return parsed;
+    } else {
+      await res.body?.cancel().catch(() => {});
+    }
+    cursor = previousIsoDay(cursor);
+  }
+  return null;
+}
+
+async function fetchRange(fetchFn: FetchLike, from: string, to: string): Promise<Map<string, number>> {
+  let cursor = from;
+  for (let step = 0; step < 7; step++) cursor = previousIsoDay(cursor);
+  let res: Response;
+  try {
+    res = await fetchFn(`${FRANKFURTER}/${cursor}..${to}?from=EUR&to=USD`, { signal: AbortSignal.timeout(8000) });
+  } catch {
+    return new Map();
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return new Map();
+  }
+  return parseRange(await res.json().catch(() => null));
+}
+
+/**
+ * ECB euro/dollar reference rates via Frankfurter, one row per stats day.
+ * A weekend or holiday stores the latest earlier business-day rate.
+ * A weekday row that still points at an earlier day is refetched while that
+ * day is recent, so a sync before the ECB publishes does not stick forever.
+ * A failed fetch leaves the previous cached rate in place.
+ */
+export async function ensureEurUsdRates(
+  db: D1Database,
+  dates: string[],
+  fetchFn: FetchLike = fetch,
+  now = Date.now(),
+): Promise<Map<string, EurUsdRate>> {
+  const wanted = [...new Set(dates.filter(isIsoDay))].sort();
+  const out = await readCached(db, wanted);
+  const missing = wanted.filter((date) => {
+    const cached = out.get(date);
+    return !cached || provisionalWeekday(date, cached.sourceDate, now);
+  });
+  if (missing.length === 0) return out;
+
+  const series = missing.length > 1 ? await fetchRange(fetchFn, missing[0]!, missing[missing.length - 1]!) : new Map<string, number>();
+  for (const date of missing) {
+    let rate = rateOnOrBefore(series, date);
+    if (!rate) rate = await fetchSingle(fetchFn, date);
+    if (!rate) continue;
+    await remember(db, date, rate);
+    out.set(date, rate);
+  }
+  return out;
+}
