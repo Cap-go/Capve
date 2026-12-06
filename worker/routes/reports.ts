@@ -11,8 +11,12 @@ import {
 } from "../db/reports";
 import type { Env } from "../types";
 import { csvEscape, toCsv, type EventMetrics } from "../lib/metrics";
+import { buildCreativeReport, statsFromGrouped } from "../lib/creative-report";
+import { creativeToken } from "../lib/source-templates";
 import { zonedReportFilters } from "../lib/report-range";
 import { requireUser } from "../lib/access";
+import { getProgram } from "../db/queries";
+import { getSourceTokens } from "../db/sources";
 
 const reports = new Hono<{ Bindings: Env }>();
 
@@ -235,6 +239,31 @@ reports.get("/grouped.csv", async (c) => {
       "Content-Disposition": `attachment; filename="report-${result.by}.csv"`,
     },
   });
+});
+
+/** Per-creative clicks, registrations, FTDs, rates and a two-proportion z-test hint. */
+reports.get("/creatives", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const campaignId = c.req.query("campaign_id")?.trim();
+  if (!campaignId) return c.json({ error: "campaign_id is required" }, 400);
+  const program = await getProgram(c.env.DB, campaignId, session.account_id);
+  if (!program) return c.json({ error: "Not found" }, 404);
+
+  const tokens = program.traffic_source_id
+    ? await getSourceTokens(c.env.DB, program.traffic_source_id)
+    : [];
+  const token = creativeToken(tokens);
+  const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
+  if (!token || !isGroupDimension(token.slot)) {
+    return c.json(buildCreativeReport({ campaignId, token: undefined, stats: [], currency: "USD" }));
+  }
+  const grouped = await getGroupedReport(c.env.DB, session.account_id, token.slot, {
+    ...filters,
+    campaign_id: campaignId,
+  });
+  const { stats, currency } = statsFromGrouped(grouped);
+  return c.json(buildCreativeReport({ campaignId, token, stats, currency }));
 });
 
 reports.get("/campaigns/:id/trends", async (c) => {

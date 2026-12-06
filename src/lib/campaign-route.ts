@@ -10,10 +10,11 @@ export const CAMPAIGN_SECTIONS = [
 ] as const;
 
 export type CampaignStep = (typeof CAMPAIGN_SECTIONS)[number]["key"];
-export type CampaignSection = CampaignStep | "clicklog" | "conversions";
+export type CampaignSection = CampaignStep | "creatives" | "clicklog" | "conversions";
 
 const SECTIONS = new Set<string>([
   ...CAMPAIGN_SECTIONS.map((section) => section.key),
+  "creatives",
   "clicklog",
   "conversions",
 ]);

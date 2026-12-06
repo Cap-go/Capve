@@ -57,6 +57,7 @@ import { CampaignSourcePanel } from "../components/SourceTemplates";
 import { CampaignList } from "../components/CampaignList";
 import { initialCampaignRange, type PeriodRange } from "../components/PeriodSelector";
 import { CampaignPerformance } from "../components/CampaignPerformance";
+import { CampaignCreatives } from "../components/CampaignCreatives";
 import {
   CAMPAIGN_SECTIONS,
   CAMPAIGNS_LIST_PATH,
@@ -744,6 +745,13 @@ function OverviewPanel({
             </Link>
           ))}
           <Link
+            to={campaignHref(selectedId, "creatives")}
+            className={section === "creatives" ? "is-active" : undefined}
+            aria-current={section === "creatives" ? "page" : undefined}
+          >
+            Creatives
+          </Link>
+          <Link
             to={campaignHref(selectedId, "clicklog")}
             className={section === "clicklog" ? "is-active" : undefined}
             aria-current={section === "clicklog" ? "page" : undefined}
@@ -960,6 +968,16 @@ function OverviewPanel({
                       <strong>Paste this into {trafficSourceName || "your traffic source"}</strong> (e.g. Adcash, PropellerAds creative):
                     </p>
                     <CodeBlock>{sourceLink.tracking_url}</CodeBlock>
+                    {sourceLink.tokens.some((token) => token.param === "creativeid") && (
+                      <p className="text-sm text-[var(--velo-muted)]">
+                        Creative id is the <span className="mono">creativeid</span> parameter. Adcash replaces{" "}
+                        <span className="mono">[ban]</span>, PropellerAds replaces{" "}
+                        <span className="mono">{"{bannerid}"}</span>. If the format has no creative macro, give
+                        each creative its own copy of this URL with <span className="mono">creative=A</span>,{" "}
+                        <span className="mono">creative=B</span> or <span className="mono">creative=C</span>.
+                        Compare them on the Creatives tab.
+                      </p>
+                    )}
                   </>
                 )}
                 {sourceLink && sourceLink.traffic_source_id && !sourceLink.tokens.some((token) => token.macro) && (
@@ -1076,6 +1094,7 @@ function OverviewPanel({
         </>
       )}
       {section === "budget" && <CampaignSourcePanel programId={selectedId} canWrite={canWrite} />}
+      {section === "creatives" && !reportsLocked && <CampaignCreatives key={selectedId} programId={selectedId} />}
       {section === "clicklog" && !reportsLocked && <ClicklogTable programId={selectedId} onError={onError} />}
       {section === "conversions" && !reportsLocked && <ConversionsTable programId={selectedId} onError={onError} />}
     </div>

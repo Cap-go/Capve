@@ -211,6 +211,7 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("list_campaign_mappings", { traffic_source_id: source.id });
     await call("delete_campaign_mapping", { traffic_source_id: source.id, mapping_id: mapping.id });
     await call("get_campaign_source_link", { campaign_id });
+    await call("report_creatives", { campaign_id });
     await call("update_campaign_cost", { campaign_id, date: new Date().toISOString().slice(0, 10), total_cents: 25 });
     await call("list_cost_updates", { campaign_id });
     await call("delete_rule", { campaign_id, rule_id: rule.id });
