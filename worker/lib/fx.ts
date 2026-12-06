@@ -1,4 +1,4 @@
-import type { EurUsdRate } from "../../shared/spend-fx";
+import { ecbRate, type EurUsdRate } from "../../shared/spend-fx";
 
 const PAIR = "EURUSD";
 const FRANKFURTER = "https://api.frankfurter.app";
@@ -22,7 +22,9 @@ function parseSingle(body: unknown, requested: string): EurUsdRate | null {
   const sourceDate = record.date;
   if (typeof rate !== "number" || !(rate > 0) || typeof sourceDate !== "string" || !isIsoDay(sourceDate)) return null;
   if (sourceDate > requested) return null;
-  return { rate, sourceDate };
+  const snapped = ecbRate(rate);
+  if (!(snapped > 0)) return null;
+  return { rate: snapped, sourceDate };
 }
 
 function parseRange(body: unknown): Map<string, number> {
@@ -32,7 +34,10 @@ function parseRange(body: unknown): Map<string, number> {
   if (!rates || typeof rates !== "object" || Array.isArray(rates)) return out;
   for (const [date, value] of Object.entries(rates)) {
     const usd = (value as { USD?: unknown })?.USD;
-    if (isIsoDay(date) && typeof usd === "number" && usd > 0) out.set(date, usd);
+    if (isIsoDay(date) && typeof usd === "number" && usd > 0) {
+      const snapped = ecbRate(usd);
+      if (snapped > 0) out.set(date, snapped);
+    }
   }
   return out;
 }

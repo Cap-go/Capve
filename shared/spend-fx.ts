@@ -16,6 +16,11 @@ export type SpendPair = {
 
 export const EMPTY_SPEND: SpendPair = { eur_cents: null, usd_cents: null, native: null, rates: [] };
 
+/** ECB reference rates are published to 4 decimal places. Conversion uses that same rate. */
+export function ecbRate(rate: number): number {
+  return Math.round(rate * 10_000) / 10_000;
+}
+
 function nativeCode(currency: string): "EUR" | "USD" | null {
   const code = currency.trim().toUpperCase();
   return code === "EUR" || code === "USD" ? code : null;
@@ -44,13 +49,15 @@ export function aggregateSpend(
   for (const [date, cents] of list) {
     nativeSum += cents;
     const rate = rates.get(date);
-    if (!rate || !(rate.rate > 0)) {
+    const snapped = rate ? ecbRate(rate.rate) : 0;
+    if (!rate || !(snapped > 0)) {
       missing = true;
       continue;
     }
-    converted += native === "EUR" ? Math.round(cents * rate.rate) : Math.round(cents / rate.rate);
-    notes.push({ date, source_date: rate.sourceDate, rate: rate.rate });
+    converted += native === "EUR" ? Math.round(cents * snapped) : Math.round(cents / snapped);
+    notes.push({ date, source_date: rate.sourceDate, rate: snapped });
   }
+  notes.sort((a, b) => a.date.localeCompare(b.date));
   if (missing) {
     return native === "EUR"
       ? { eur_cents: nativeSum, usd_cents: null, native, rates: [] }

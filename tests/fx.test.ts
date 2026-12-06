@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { aggregateSpend, conversionTitle, EMPTY_SPEND } from "../shared/spend-fx";
+import { aggregateSpend, conversionTitle, ecbRate, EMPTY_SPEND } from "../shared/spend-fx";
 import { ensureEurUsdRates, previousIsoDay } from "../worker/lib/fx";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
@@ -39,6 +39,25 @@ describe("EUR/USD spend conversion", () => {
     expect(conversionTitle(eur.rates)).toContain("2026-12-05: 1 EUR = 1.16 USD (latest rate before that day, 2026-12-04)");
     expect(conversionTitle([eur.rates[1]!])).toBe("Converted at the ECB rate on 2026-12-04 (latest rate before 2026-12-05): 1 EUR = 1.16 USD.");
     expect(conversionTitle([])).toBe("");
+  });
+
+  it("converts at the 4-decimal rate shown in the tooltip, in date order", () => {
+    expect(ecbRate(1.08015)).toBe(1.0802);
+    const pair = aggregateSpend(
+      [
+        [SATURDAY, 50],
+        ["2026-12-01", 100],
+      ],
+      "EUR",
+      new Map([
+        [SATURDAY, { rate: 1.08014, sourceDate: FRIDAY }],
+        ["2026-12-01", { rate: 1.08015, sourceDate: "2026-12-01" }],
+      ]),
+    );
+    expect(pair.rates.map((note) => note.date)).toEqual(["2026-12-01", SATURDAY]);
+    expect(pair.rates.every((note) => note.rate === 1.0801 || note.rate === 1.0802)).toBe(true);
+    expect(pair.usd_cents).toBe(Math.round(100 * 1.0802) + Math.round(50 * 1.0801));
+    expect(conversionTitle([pair.rates[0]!])).toContain("1 EUR = 1.0802 USD");
   });
 
   it("keeps the native sum when a day has no rate and ignores other currencies", () => {
