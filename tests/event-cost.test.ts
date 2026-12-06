@@ -9,7 +9,7 @@ import {
   COLUMN_PREFS_VERSION,
   visibleColumnsFromStorage,
 } from "../src/lib/campaign-columns";
-import { compareCampaignRows, type CampaignSortRow } from "../src/lib/campaign-sort";
+import { compareCampaignRows, sortableCostAndProfit, type CampaignSortRow } from "../src/lib/campaign-sort";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -83,6 +83,22 @@ describe("campaign column sort and picker", () => {
         .map((row) => row.name);
     expect(names("desc")).toEqual(["Alpha", "Beta", "Gamma"]);
     expect(names("asc")).toEqual(["Beta", "Alpha", "Gamma"]);
+  });
+
+  it("does not add euros to dollars when sorting cost or profit", () => {
+    expect(sortableCostAndProfit(undefined)).toEqual({ costCents: null, profitCents: null });
+    expect(
+      sortableCostAndProfit({
+        cost_currency: null,
+        metrics: { cost_cents: 0, profit_cents: null },
+      }),
+    ).toEqual({ costCents: null, profitCents: null });
+    expect(
+      sortableCostAndProfit({
+        cost_currency: "EUR",
+        metrics: { cost_cents: 10_000, profit_cents: 100 },
+      }),
+    ).toEqual({ costCents: 10_000, profitCents: 100 });
   });
 
   it("sorts FTD cost from Spend € and leaves a zero FTD last", () => {

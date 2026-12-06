@@ -23,6 +23,24 @@ export type CampaignSortRow = {
   roi: number | null;
 };
 
+/**
+ * Cost and profit that can be sorted as one number.
+ * A mixed-currency cost has no single currency, so it sorts as missing.
+ * Mixed-currency profit is already null on metrics.profit_cents.
+ */
+export function sortableCostAndProfit(
+  report: {
+    cost_currency: string | null;
+    metrics: { cost_cents: number; profit_cents: number | null };
+  } | null | undefined,
+): { costCents: number | null; profitCents: number | null } {
+  if (!report) return { costCents: null, profitCents: null };
+  return {
+    costCents: report.cost_currency == null ? null : report.metrics.cost_cents,
+    profitCents: report.metrics.profit_cents,
+  };
+}
+
 const NUMERIC = new Set<CampaignColumnKey>([
   "created",
   "clicks",

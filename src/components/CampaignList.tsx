@@ -15,6 +15,7 @@ import {
 import {
   compareCampaignRows,
   defaultSortDirection,
+  sortableCostAndProfit,
   type CampaignSortRow,
   type SortDirection,
 } from "../lib/campaign-sort";
@@ -58,7 +59,7 @@ function sourceLabel(
 }
 
 function toSortRow(program: Program, report: CampaignReportRow | undefined, source: string): CampaignSortRow {
-  const costValues = report ? Object.values(report.cost_by_currency) : [];
+  const money = sortableCostAndProfit(report);
   return {
     id: program.id,
     name: program.name,
@@ -70,13 +71,11 @@ function toSortRow(program: Program, report: CampaignReportRow | undefined, sour
     ftd: report ? (report.events.ftd ?? 0) : null,
     conversions: report ? report.metrics.leads : null,
     revenueCents: report ? report.metrics.revenue_cents : null,
-    costCents: report ? costValues.reduce((sum, cents) => sum + cents, 0) : null,
+    costCents: money.costCents,
     spendEurCents: report ? report.spend_eur_cents : null,
     spendUsdCents: report ? report.spend_usd_cents : null,
     impressions: report ? report.impressions : null,
-    profitCents: report?.profit_by_currency
-      ? Object.values(report.profit_by_currency).reduce((sum, cents) => sum + cents, 0)
-      : null,
+    profitCents: money.profitCents,
     roi: report ? report.metrics.roi : null,
   };
 }
