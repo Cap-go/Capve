@@ -73,6 +73,17 @@ describe("EUR/USD spend conversion", () => {
     expect(aggregateSpend([["2026-12-01", 1000]], "GBP", rates)).toEqual(EMPTY_SPEND);
     expect(aggregateSpend(null, "EUR", rates)).toEqual(EMPTY_SPEND);
   });
+
+  it("sums the same cents per day that the CSV row and the KPI total add up", () => {
+    const days: Array<[string, number]> = [
+      ["2026-12-01", 1000],
+      [SATURDAY, 2000],
+    ];
+    const together = aggregateSpend(days, "EUR", rates);
+    const perDay = days.map(([date, cents]) => aggregateSpend([[date, cents]], "EUR", rates));
+    expect(perDay.reduce((sum, pair) => sum + (pair.eur_cents ?? 0), 0)).toBe(together.eur_cents);
+    expect(perDay.reduce((sum, pair) => sum + (pair.usd_cents ?? 0), 0)).toBe(together.usd_cents);
+  });
 });
 
 describe("Frankfurter rate cache", () => {
@@ -155,6 +166,67 @@ describe("Frankfurter rate cache", () => {
     expect(rates.get("2026-11-20")).toEqual({ rate: 1.154, sourceDate: "2026-11-20" });
     expect(rates.get("2026-11-21")).toEqual({ rate: 1.154, sourceDate: "2026-11-20" });
     expect(rates.get("2026-11-22")).toEqual({ rate: 1.154, sourceDate: "2026-11-20" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("replaces a weekday rate cached before the ECB published", async () => {
+    const friday = "2026-12-11";
+    const thursday = "2026-12-10";
+    const morning = Date.parse("2026-12-11T09:00:00Z");
+    const afternoon = Date.parse("2026-12-11T16:00:00Z");
+    let published = false;
+    const calls: string[] = [];
+    const fetchFn = async (input: RequestInfo) => {
+      calls.push(String(input));
+      return jsonResponse(
+        published
+          ? { date: friday, rates: { USD: 1.17 } }
+          : { date: thursday, rates: { USD: 1.16 } },
+      );
+    };
+    const early = await ensureEurUsdRates(env.DB, [friday], fetchFn, morning);
+    expect(early.get(friday)).toEqual({ rate: 1.16, sourceDate: thursday });
+    published = true;
+    const later = await ensureEurUsdRates(env.DB, [friday], fetchFn, afternoon);
+    expect(later.get(friday)).toEqual({ rate: 1.17, sourceDate: friday });
+    expect(calls).toHaveLength(2);
+    const stored = await env.DB.prepare("SELECT source_date, rate FROM fx_rates WHERE pair = 'EURUSD' AND rate_date = ?")
+      .bind(friday)
+      .first<{ source_date: string; rate: number }>();
+    expect(stored).toEqual({ source_date: friday, rate: 1.17 });
+  });
+
+  it("keeps a Saturday fallback on the following Monday", async () => {
+    const saturday = "2026-12-12";
+    const friday = "2026-12-11";
+    const calls: string[] = [];
+    const fetchFn = async () => {
+      calls.push("fetch");
+      return jsonResponse({ date: friday, rates: { USD: 1.171 } });
+    };
+    const first = await ensureEurUsdRates(env.DB, [saturday], fetchFn, Date.parse("2026-12-12T10:00:00Z"));
+    expect(first.get(saturday)).toEqual({ rate: 1.171, sourceDate: friday });
+    const monday = await ensureEurUsdRates(env.DB, [saturday], async () => {
+      throw new Error("Saturday fallback is final");
+    }, Date.parse("2026-12-14T10:00:00Z"));
+    expect(monday.get(saturday)).toEqual({ rate: 1.171, sourceDate: friday });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("stops refetching an old weekday that never received its own rate", async () => {
+    const friday = "2026-11-06";
+    const thursday = "2026-11-05";
+    const calls: string[] = [];
+    const fetchFn = async () => {
+      calls.push("fetch");
+      return jsonResponse({ date: thursday, rates: { USD: 1.155 } });
+    };
+    const early = await ensureEurUsdRates(env.DB, [friday], fetchFn, Date.parse("2026-11-06T09:00:00Z"));
+    expect(early.get(friday)).toEqual({ rate: 1.155, sourceDate: thursday });
+    const later = await ensureEurUsdRates(env.DB, [friday], async () => {
+      throw new Error("an old weekday fallback is final");
+    }, Date.parse("2026-11-12T09:00:00Z"));
+    expect(later.get(friday)).toEqual({ rate: 1.155, sourceDate: thursday });
     expect(calls).toHaveLength(1);
   });
 });

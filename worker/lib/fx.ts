@@ -3,6 +3,12 @@ import { ecbRate, type EurUsdRate } from "../../shared/spend-fx";
 const PAIR = "EURUSD";
 const FRANKFURTER = "https://api.frankfurter.app";
 const LOOKBACK_DAYS = 10;
+/**
+ * A weekday synced before the ECB rate exists (~16:00 CET) is stored with the
+ * previous business day's rate. Keep refetching that row only while the stats
+ * day is still this recent. Older weekdays are holidays whose fallback is final.
+ */
+const PROVISIONAL_WEEKDAY_DAYS = 3;
 
 type FetchLike = (input: RequestInfo, init?: RequestInit) => Promise<Response>;
 
@@ -13,6 +19,29 @@ export function previousIsoDay(iso: string): string {
 
 function isIsoDay(value: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function isoDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function isWeekday(iso: string): boolean {
+  const day = new Date(`${iso}T00:00:00Z`).getUTCDay();
+  return day >= 1 && day <= 5;
+}
+
+function dayDistance(from: string, to: string): number {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+
+/**
+ * True when this cached row is a weekday still waiting for its own ECB rate.
+ * Weekend and holiday fallbacks (and any weekday older than the window) stay cached.
+ */
+function provisionalWeekday(rateDate: string, sourceDate: string, now: number): boolean {
+  if (!(sourceDate < rateDate) || !isWeekday(rateDate)) return false;
+  const age = dayDistance(rateDate, isoDay(now));
+  return age >= 0 && age <= PROVISIONAL_WEEKDAY_DAYS;
 }
 
 function parseSingle(body: unknown, requested: string): EurUsdRate | null {
@@ -126,16 +155,22 @@ async function fetchRange(fetchFn: FetchLike, from: string, to: string): Promise
 /**
  * ECB euro/dollar reference rates via Frankfurter, one row per stats day.
  * A weekend or holiday stores the latest earlier business-day rate.
- * A failed fetch leaves those dates out of the map; callers keep the native amount.
+ * A weekday row that still points at an earlier day is refetched while that
+ * day is recent, so a sync before the ECB publishes does not stick forever.
+ * A failed fetch leaves the previous cached rate in place.
  */
 export async function ensureEurUsdRates(
   db: D1Database,
   dates: string[],
   fetchFn: FetchLike = fetch,
+  now = Date.now(),
 ): Promise<Map<string, EurUsdRate>> {
   const wanted = [...new Set(dates.filter(isIsoDay))].sort();
   const out = await readCached(db, wanted);
-  const missing = wanted.filter((date) => !out.has(date));
+  const missing = wanted.filter((date) => {
+    const cached = out.get(date);
+    return !cached || provisionalWeekday(date, cached.sourceDate, now);
+  });
   if (missing.length === 0) return out;
 
   const series = missing.length > 1 ? await fetchRange(fetchFn, missing[0]!, missing[missing.length - 1]!) : new Map<string, number>();
