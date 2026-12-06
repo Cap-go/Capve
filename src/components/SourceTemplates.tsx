@@ -423,6 +423,17 @@ export function SourceSettingsPanel({
           Values the traffic source adds to the campaign link. The Cost row is the price of that
           visit. Leave the Spending API card alone.
         </p>
+        {tokens.some((token) => token.param === "creativeid") && (
+          <p className="mt-2 text-sm text-[var(--velo-muted)]">
+            Creative is stored as <span className="mono">creativeid</span>
+            {tokens.find((token) => token.param === "creativeid")?.macro
+              ? ` (${tokens.find((token) => token.param === "creativeid")?.macro})`
+              : ""}
+            . Save, then regenerate the campaign tracking link. A manual A/B test can use{" "}
+            <span className="mono">creative=A</span>, <span className="mono">creative=B</span> and{" "}
+            <span className="mono">creative=C</span> on separate landing URLs instead of the macro.
+          </p>
+        )}
         {errorScope === "tokens" && <ErrorBox message={error} />}
         <label className="mt-4 block space-y-2">
           <span className="text-sm font-medium text-[var(--velo-muted)]">Traffic source</span>

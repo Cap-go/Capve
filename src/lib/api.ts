@@ -362,6 +362,36 @@ export type TrendPoint = {
   cost_source?: "daily_stats" | "clicks";
 };
 
+export type CreativeReport = {
+  campaign_id: string;
+  slot: string | null;
+  param: string | null;
+  macro: string | null;
+  manual_param: "creative";
+  currency: string;
+  compared: "ftd_per_click" | "reg_per_click" | null;
+  verdict: {
+    leader: string | null;
+    status: string;
+    z: number | null;
+    min_clicks: number;
+    threshold: number;
+    label: string;
+  };
+  rows: Array<{
+    creative: string | null;
+    label: string;
+    clicks: number;
+    bot_clicks: number;
+    registrations: number;
+    ftds: number;
+    reg_cr: number | null;
+    ftd_cr: number | null;
+    cost_cents: number;
+    leader: boolean;
+  }>;
+};
+
 export type GroupedReportRow = {
   key: string | null;
   label: string;
@@ -777,6 +807,12 @@ export const api = {
       if (value != null && value !== "") params.set(key, String(value));
     }
     return request<{ by: string; rows: GroupedReportRow[] }>(`/api/reports/grouped?${params}`);
+  },
+  creativeReport: (campaignId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
+    const params = new URLSearchParams({ campaign_id: campaignId });
+    if (filters.from != null) params.set("from", String(filters.from));
+    if (filters.to != null) params.set("to", String(filters.to));
+    return request<CreativeReport>(`/api/reports/creatives?${params}`);
   },
   team: () =>
     request<{ members: TeamMember[]; role: TeamRole; account_id: string }>("/api/ops/team"),
