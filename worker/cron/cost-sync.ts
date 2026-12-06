@@ -196,7 +196,7 @@ export async function syncSourceCost(
 }
 
 /**
- * Sync every source that has a provider, a stored key, and a campaign link.
+ * Sync every source that has a provider and a stored key, mapped or not.
  * Each source records success or the error before the next one starts, so one
  * failure cannot leave that source on “Never synced” or skip the rest of the run.
  */

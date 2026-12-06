@@ -651,7 +651,7 @@ export function SourceSettingsPanel({
           Available on every traffic source. Adcash spend is stored as EUR (Spend €) and PropellerAds
           spend as USD (Spend $). The other column is that day&apos;s ECB rate. Click cost stays in the
           account currency and is not added to a different currency. Link each external campaign id
-          below or that spend is not stored.
+          below to show that spend in Spend € or Spend $. With no link, spend is only spread onto clicks.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>
@@ -796,14 +796,14 @@ function CampaignMappings({
       <h3 className="font-semibold">Campaign IDs</h3>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Link each external campaign id (the id the network reports, for example 459729072) to the
-        Capve campaign that uses this source. Without a link, sync cannot store API spend for
-        that campaign. The hourly sync only covers yesterday and today in UTC. Use From and To
+        Capve campaign that uses this source. Without a link, that spend is only spread onto clicks.
+        The hourly sync only covers yesterday and today in UTC. Use From and To
         above to backfill a range. Profit and ROI use imported spend on days that have it, and
         click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
       {mappings.length === 0 && (
-        <p className="mt-3 text-sm">No campaign ids linked. Spend € and Spend $ will stay empty for this source.</p>
+        <p className="mt-3 text-sm">No campaign ids linked: spend is only spread onto clicks.</p>
       )}
       {mappings.length > 0 && (
         <div className="mt-3 overflow-x-auto">

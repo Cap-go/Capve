@@ -135,7 +135,9 @@ export function DocsTrafficSources() {
         any template. The Cost API dropdown lists every registered provider. Pick one, paste its
         token, and link each external campaign id under Campaign IDs. The key is encrypted with{" "}
         <code>AUTH_SECRET</code> and never returned; after rotating <code>AUTH_SECRET</code>, enter
-        it again. An hourly cron imports yesterday and today (UTC). <strong>Sync cost now</strong>{" "}
+        it again. An hourly cron imports yesterday and today (UTC) for every source with a cost
+        provider and a stored key, including sources with no campaign id linked.{" "}
+        <strong>Sync cost now</strong>{" "}
         (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand. Leave
         From and To empty for that default window, or set both to backfill an inclusive range.
       </p>

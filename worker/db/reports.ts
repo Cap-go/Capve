@@ -857,6 +857,8 @@ function spendFromDaily(
   for (const [currency, days] of stats.byCurrency) {
     let sum = 0;
     for (const cents of days.values()) sum += cents;
+    // The campaigns list only has Spend € and Spend $. Any other code is left out
+    // of both columns: it is not converted into EUR or USD and not added to them.
     if (currency === "EUR") eur = (eur ?? 0) + sum;
     else if (currency === "USD") usd = (usd ?? 0) + sum;
   }

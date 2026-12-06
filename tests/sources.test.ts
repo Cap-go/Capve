@@ -6,6 +6,7 @@ import {
   costApiMissingKey,
   spendingApiCanSave,
   spendingApiCanSync,
+  spendingApiSyncBlockReason,
   type CostProviderInfo,
   type SpendingApiForm,
 } from "../src/lib/cost-api-copy";
@@ -933,7 +934,8 @@ describe("traffic source templates, tokens and cost", () => {
     expect(spendingApiCanSync({ ...stored, hasStoredKey: false, apiKey: "typed-token" })).toBe(true);
     expect(spendingApiCanSync({ ...stored, hasStoredKey: false, apiKey: "" })).toBe(false);
     expect(spendingApiCanSync({ ...stored, provider: "" })).toBe(false);
-    expect(spendingApiCanSync({ ...stored, linkedCampaigns: 0 })).toBe(false);
+    expect(spendingApiCanSync({ ...stored, linkedCampaigns: 0 })).toBe(true);
+    expect(spendingApiSyncBlockReason({ ...stored, linkedCampaigns: 0 })).toBe("");
     expect(spendingApiCanSave({ ...stored, busy: true })).toBe(false);
     expect(spendingApiCanSync({ ...stored, busy: true })).toBe(false);
     expect(spendingApiCanSave({ ...stored, hasStoredKey: false, apiKey: "", provider: "", savedProvider: null })).toBe(false);
@@ -1210,7 +1212,7 @@ describe("traffic source templates, tokens and cost", () => {
     expect(cost_updates.every((u) => u.origin === "api")).toBe(true);
   });
 
-  it("hourly cost sync imports every mapped source and records a provider error", async () => {
+  it("hourly cost sync imports mapped and unmapped sources and records a provider error", async () => {
     const token = "test-propeller-token";
     const failToken = "test-propeller-fail-token";
     const now = Date.parse("2026-12-06T17:17:00Z");
@@ -1323,8 +1325,10 @@ describe("traffic source templates, tokens and cost", () => {
     expect(failedSettings?.last_sync_error).toBe("PropellerAds API 401");
     expect(failedSettings?.last_sync_error).not.toContain(failToken);
 
-    const skipped = await settingsRow(unmapped.id);
-    expect(skipped?.last_sync_at).toBeNull();
+    const spread = results.find((row) => row.traffic_source_id === unmapped.id);
+    expect(spread?.updates).toBeGreaterThan(0);
+    const spreadSettings = await settingsRow(unmapped.id);
+    expect(spreadSettings?.last_sync_at).toEqual(expect.any(Number));
     const blank = await settingsRow(emptyKey.id);
     expect(blank?.last_sync_at).toBeNull();
   });
