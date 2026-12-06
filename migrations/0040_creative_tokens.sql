@@ -1,4 +1,8 @@
 -- Add the Creative token to existing Adcash and PropellerAds sources.
+-- Numbered 0040 because 0038_traffic_source_currency.sql and 0039_fx_rates.sql
+-- belong to the traffic-source currency PR. This statement only updates
+-- traffic_source_settings.tokens. It does not read traffic_sources.currency
+-- or fx_rates, so it applies when those migrations are not present yet.
 -- Appends one object. Does not rewrite existing params, slots, or click rows.
 -- Adcash macro [ban] prefers sub4. PropellerAds macro {bannerid} prefers sub3.
 -- A taken preferred slot uses the first free sub1–sub10. Rows that already track a

@@ -20,7 +20,7 @@ import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 import propellerMigration from "../migrations/0035_fix_propellerads_macros.sql?raw";
 import propellerLiveMigration from "../migrations/0037_fix_propellerads_live_macros.sql?raw";
-import creativeMigration from "../migrations/0038_creative_tokens.sql?raw";
+import creativeMigration from "../migrations/0040_creative_tokens.sql?raw";
 
 const MERCHANT = "https://merchant.example.com/casino";
 const UA =
