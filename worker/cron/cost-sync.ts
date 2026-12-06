@@ -14,6 +14,7 @@ import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
 import type { Env } from "../types";
 import { ensureEurUsdRates } from "../lib/fx";
+import { providerSpendCurrency } from "../../shared/currency";
 import { COST_PROVIDERS, type FetchFn, type SpendRow } from "./cost-providers";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -142,7 +143,8 @@ export async function syncSourceCost(
   }
   result.warning = notes.length > 0 ? notes.join(" ") : null;
 
-  // Store daily stats
+  // Store daily stats in the provider wallet currency. The cents are the raw amount.
+  const spendCurrency = providerSpendCurrency(provider.id) ?? "USD";
   for (const stats of dailyStatsMap.values()) {
     await upsertDailyStats(env.DB, {
       userId: settings.user_id,
@@ -153,6 +155,7 @@ export async function syncSourceCost(
       externalZoneId: stats.externalZoneId,
       impressions: stats.impressions,
       spendCents: stats.cents,
+      currency: spendCurrency,
       origin: "api",
     });
     result.daily_stats_created += 1;
@@ -192,20 +195,29 @@ export async function syncSourceCost(
   return result;
 }
 
-/** Sync every source with a cost API. Errors are stored per source and do not stop the run. */
+/**
+ * Sync every source that has a provider and a stored key, mapped or not.
+ * Each source records success or the error before the next one starts, so one
+ * failure cannot leave that source on “Never synced” or skip the rest of the run.
+ */
 export async function syncAllSourceCosts(
   env: Pick<Env, "DB" | "AUTH_SECRET">,
   options: { fetchFn?: FetchFn; now?: number } = {},
 ): Promise<CostSyncResult[]> {
   const results: CostSyncResult[] = [];
   for (const settings of await listCostApiSources(env.DB)) {
+    let error: string | null = null;
     try {
       const result = await syncSourceCost(env, settings, options);
       results.push(result);
-      await recordSyncResult(env.DB, settings.traffic_source_id, result.warning?.slice(0, 500) ?? null);
+      error = result.warning?.slice(0, 500) ?? null;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await recordSyncResult(env.DB, settings.traffic_source_id, message.slice(0, 500));
+      error = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    }
+    try {
+      await recordSyncResult(env.DB, settings.traffic_source_id, error);
+    } catch (err) {
+      console.error(`[cost-sync] could not record result for ${settings.traffic_source_id}`, err);
     }
   }
   return results;

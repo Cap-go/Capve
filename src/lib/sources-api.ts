@@ -71,6 +71,7 @@ export type CampaignMapping = {
 };
 
 export type CostSyncResult = {
+  days?: string[];
   updates: number;
   clicks_updated: number;
   total_cents: number;
@@ -124,7 +125,7 @@ export const sourcesApi = {
     patch: { tokens?: SourceToken[]; api_provider?: string | null; api_key?: string | null },
   ) => request<{ settings: SourceSettings }>(`/api/sources/${sourceId}/settings`, json("PUT", patch)),
   syncCost: (sourceId: string, range?: { date?: string; from?: string; to?: string }) =>
-    request<{ result: CostSyncResult }>(
+    request<{ result: CostSyncResult; settings?: SourceSettings }>(
       `/api/sources/${sourceId}/sync-cost`,
       json("POST", range ?? {}),
     ),

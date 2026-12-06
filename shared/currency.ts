@@ -27,6 +27,17 @@ export const CURRENCY_CODES = [
 
 const ISO_CODE = /^[A-Z]{3}$/;
 
+/**
+ * Currency the cost API reports, which is the currency stored on imported spend.
+ * Adcash wallets used here are EUR. PropellerAds `spent` is USD. Other providers
+ * have no wallet currency here, so the caller keeps the source account currency.
+ */
+export function providerSpendCurrency(providerId: string | null | undefined): "EUR" | "USD" | null {
+  if (providerId === "adcash") return "EUR";
+  if (providerId === "propellerads") return "USD";
+  return null;
+}
+
 /** Uppercase ISO code Intl can format, or null when the value is not a currency. */
 export function normalizeCurrency(value: unknown): string | null {
   if (typeof value !== "string") return null;

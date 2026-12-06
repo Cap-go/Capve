@@ -26,9 +26,10 @@ export function DocsTrafficSources() {
         <strong>URL parameters → Account currency</strong>. A table that mixes sources shows each
         cost on its own, for example €22.75 + $77.71. Profit and ROI combine revenue and cost only
         when the currencies match. Click cost is not converted. Imported API spend is stored in the
-        source currency and shown as Spend € (EUR) and Spend $ (USD). The column that matches the
-        source is the amount the network sent. The other column is converted at the ECB euro/dollar
-        rate for that stats day, or the previous business day when the market was closed.
+        network wallet currency (Adcash EUR, PropellerAds USD) and shown as Spend € or Spend $.
+        The matching column is the amount the network sent. The other column is converted at the
+        ECB euro/dollar rate for that stats day, or the previous business day when the market was
+        closed. EUR and USD are never added together.
         Reg cost is Spend € divided by registrations, and FTD cost is Spend € divided by
         first-time deposits. Each is blank when that count is 0 or Spend € is missing. The
         total row divides the Spend € total by the count total.
@@ -155,16 +156,19 @@ export function DocsTrafficSources() {
         any template. The Cost API dropdown lists every registered provider. Pick one, paste its
         token, and link each external campaign id under Campaign IDs. The key is encrypted with{" "}
         <code>AUTH_SECRET</code> and never returned; after rotating <code>AUTH_SECRET</code>, enter
-        it again. An hourly cron imports yesterday and today (UTC). <strong>Sync cost now</strong>{" "}
+        it again. An hourly cron imports yesterday and today (UTC) for every source with a cost
+        provider and a stored key, including sources with no campaign id linked.{" "}
+        <strong>Sync cost now</strong>{" "}
         (or <code>POST /api/sources/:id/sync-cost</code>) runs the same import on demand. Leave
         From and To empty for that default window, or set both to backfill an inclusive range.
       </p>
       <p>
         Linked campaign ids are stored as daily spend and impressions and do not replace the
         per-click price. Unlinked ids are spread onto matching clicks, using the tokens marked{" "}
-        <em>Source campaign id</em> and <em>Zone id</em>. Spend is stored in the account currency,
-        in cents. Reports then fill Spend € and Spend $ from that amount, converting the other
-        currency at the ECB rate for each stats day.
+        <em>Source campaign id</em> and <em>Zone id</em>. Spend is stored in cents in the
+        network&apos;s currency: Adcash as EUR, PropellerAds as USD. Reports put that amount in
+        Spend € or Spend $ and convert only the other column at the ECB rate for each stats day.
+        EUR and USD are never added together.
       </p>
       <p>
         Adcash: open <strong>Settings → API Tokens</strong>, turn on <strong>Reporting API</strong>{" "}
@@ -175,11 +179,12 @@ export function DocsTrafficSources() {
       </p>
       <p>
         PropellerAds: create a token in <strong>Profile → API Access</strong> and paste it. The
-        PropellerAds template pre-selects Cost API → PropellerAds. Statistics are requested in UTC.
-        <code>spent</code> is the PropellerAds wallet, which is USD. Set{" "}
-        <strong>Account currency</strong> to USD so Spend $ is the amount PropellerAds sent and
-        Spend € is the ECB conversion for each stats day. Adcash spend is the advertiser wallet;
-        set that source to EUR when the wallet is euros.
+        PropellerAds template pre-selects Cost API → PropellerAds and account currency USD.
+        Statistics are requested in UTC. <code>spent</code> is stored as USD, so Spend $ is the
+        amount PropellerAds sent and Spend € is the ECB conversion. The Adcash template
+        pre-selects account currency EUR. Adcash <code>spending</code> is stored as EUR, so
+        Spend € is the amount Adcash sent. Changing account currency does not relabel rows
+        already imported.
       </p>
 
       <h2>API and MCP</h2>

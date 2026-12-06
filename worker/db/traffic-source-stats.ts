@@ -1,4 +1,4 @@
-import { id } from "../lib/utils";
+import { id, isUniqueConstraintError } from "../lib/utils";
 
 export type TrafficSourceDailyStats = {
   id: string;
@@ -10,6 +10,8 @@ export type TrafficSourceDailyStats = {
   external_zone_id: string | null;
   impressions: number;
   spend_cents: number;
+  /** Wallet currency of `spend_cents`. Null on rows imported before that was stored. */
+  currency: string | null;
   origin: "api" | "manual";
   created_at: number;
   updated_at: number;
@@ -40,6 +42,8 @@ export async function upsertDailyStats(
     externalZoneId?: string;
     impressions: number;
     spendCents: number;
+    /** Wallet currency of `spendCents` (Adcash EUR, PropellerAds USD). */
+    currency: string;
     origin?: "api" | "manual";
   },
 ): Promise<TrafficSourceDailyStats> {
@@ -64,15 +68,16 @@ export async function upsertDailyStats(
       ...existing,
       impressions: input.impressions,
       spend_cents: input.spendCents,
+      currency: input.currency,
       updated_at: now,
     };
     await db
       .prepare(
         `UPDATE traffic_source_daily_stats 
-         SET impressions = ?, spend_cents = ?, updated_at = ? 
+         SET impressions = ?, spend_cents = ?, currency = ?, updated_at = ? 
          WHERE id = ?`,
       )
-      .bind(updated.impressions, updated.spend_cents, updated.updated_at, updated.id)
+      .bind(updated.impressions, updated.spend_cents, updated.currency, updated.updated_at, updated.id)
       .run();
     return updated;
   }
@@ -87,6 +92,7 @@ export async function upsertDailyStats(
     external_zone_id: input.externalZoneId ?? null,
     impressions: input.impressions,
     spend_cents: input.spendCents,
+    currency: input.currency,
     origin: input.origin ?? "api",
     created_at: now,
     updated_at: now,
@@ -96,8 +102,8 @@ export async function upsertDailyStats(
     .prepare(
       `INSERT INTO traffic_source_daily_stats 
        (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id, 
-        impressions, spend_cents, origin, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       stats.id,
@@ -109,6 +115,7 @@ export async function upsertDailyStats(
       stats.external_zone_id,
       stats.impressions,
       stats.spend_cents,
+      stats.currency,
       stats.origin,
       stats.created_at,
       stats.updated_at,
@@ -156,8 +163,14 @@ export async function getCampaignMapping(
   return row?.program_id ?? null;
 }
 
+const MAPPING_COLUMNS =
+  "id, user_id, traffic_source_id, program_id, external_campaign_id, created_at";
+
 /**
- * Set the mapping from an external campaign ID to a Capve campaign.
+ * Link an external campaign id to a Capve campaign.
+ * One statement: a check-then-insert raced the UNIQUE(traffic_source_id, external_campaign_id)
+ * constraint, so the first of two simultaneous links returned 500 and the retry found the row.
+ * A repeat of the same external id updates the Capve campaign instead of failing.
  */
 export async function upsertCampaignMapping(
   db: D1Database,
@@ -168,54 +181,38 @@ export async function upsertCampaignMapping(
     externalCampaignId: string;
   },
 ): Promise<TrafficSourceCampaignMapping> {
+  const now = Date.now();
+  try {
+    const row = await db
+      .prepare(
+        `INSERT INTO traffic_source_campaign_mapping
+           (id, user_id, traffic_source_id, program_id, external_campaign_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(traffic_source_id, external_campaign_id) DO UPDATE SET
+           program_id = excluded.program_id
+         RETURNING ${MAPPING_COLUMNS}`,
+      )
+      .bind(id("tsm"), input.userId, input.trafficSourceId, input.programId, input.externalCampaignId, now)
+      .first<TrafficSourceCampaignMapping>();
+    if (row) return row;
+  } catch (error) {
+    if (!isUniqueConstraintError(error)) throw error;
+  }
+
   const existing = await db
     .prepare(
-      `SELECT * FROM traffic_source_campaign_mapping 
+      `SELECT ${MAPPING_COLUMNS} FROM traffic_source_campaign_mapping
        WHERE traffic_source_id = ? AND external_campaign_id = ?`,
     )
     .bind(input.trafficSourceId, input.externalCampaignId)
     .first<TrafficSourceCampaignMapping>();
-
-  if (existing) {
-    if (existing.program_id !== input.programId) {
-      await db
-        .prepare(
-          `UPDATE traffic_source_campaign_mapping 
-           SET program_id = ? WHERE id = ?`,
-        )
-        .bind(input.programId, existing.id)
-        .run();
-      return { ...existing, program_id: input.programId };
-    }
-    return existing;
-  }
-
-  const mapping: TrafficSourceCampaignMapping = {
-    id: id("tsm"),
-    user_id: input.userId,
-    traffic_source_id: input.trafficSourceId,
-    program_id: input.programId,
-    external_campaign_id: input.externalCampaignId,
-    created_at: Date.now(),
-  };
-
+  if (!existing) throw new Error("Could not store the campaign link");
+  if (existing.program_id === input.programId) return existing;
   await db
-    .prepare(
-      `INSERT INTO traffic_source_campaign_mapping 
-       (id, user_id, traffic_source_id, program_id, external_campaign_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .bind(
-      mapping.id,
-      mapping.user_id,
-      mapping.traffic_source_id,
-      mapping.program_id,
-      mapping.external_campaign_id,
-      mapping.created_at,
-    )
+    .prepare("UPDATE traffic_source_campaign_mapping SET program_id = ? WHERE id = ?")
+    .bind(input.programId, existing.id)
     .run();
-
-  return mapping;
+  return { ...existing, program_id: input.programId };
 }
 
 /**

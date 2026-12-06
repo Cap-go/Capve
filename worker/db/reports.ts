@@ -1,6 +1,6 @@
 import type { Program } from "../types";
 import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
-import { aggregateSpend, type SpendRateNote } from "../../shared/spend-fx";
+import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
 import { ensureEurUsdRates } from "../lib/fx";
 import {
   accountingCostCents,
@@ -815,7 +815,59 @@ export async function getGroupedReport(
 /** D1 rejects a statement with more than 100 bound parameters. */
 const D1_BIND_CHUNK = 80;
 
-type DailyStats = { impressions: number; spend: number; days: Map<string, number> };
+type DailyStats = {
+  impressions: number;
+  dates: Set<string>;
+  /** Wallet currency → UTC date → cents. Currencies are not added together. */
+  byCurrency: Map<string, Map<string, number>>;
+};
+
+function emptyDaily(): DailyStats {
+  return { impressions: 0, dates: new Set(), byCurrency: new Map() };
+}
+
+function addSpend(stats: DailyStats, date: string, currency: string, impressions: number, spend: number) {
+  const code = currency.trim().toUpperCase() || "USD";
+  stats.impressions += impressions;
+  stats.dates.add(date);
+  const days = stats.byCurrency.get(code) ?? new Map<string, number>();
+  days.set(date, (days.get(date) ?? 0) + spend);
+  stats.byCurrency.set(code, days);
+}
+
+/**
+ * One currency: the wallet amount in its column, the other column converted.
+ * Two currencies: each column is only its own cents. Nothing is converted or added.
+ */
+function spendFromDaily(
+  stats: DailyStats | undefined,
+  fxRates: ReadonlyMap<string, { rate: number; sourceDate: string }>,
+): { spend: SpendPair; imported: number | null; currency: string | null } {
+  if (!stats || stats.byCurrency.size === 0) {
+    return { spend: EMPTY_SPEND, imported: null, currency: null };
+  }
+  if (stats.byCurrency.size === 1) {
+    const [currency, days] = [...stats.byCurrency.entries()][0]!;
+    let imported = 0;
+    for (const cents of days.values()) imported += cents;
+    return { spend: aggregateSpend(days, currency, fxRates), imported, currency };
+  }
+  let eur: number | null = null;
+  let usd: number | null = null;
+  for (const [currency, days] of stats.byCurrency) {
+    let sum = 0;
+    for (const cents of days.values()) sum += cents;
+    // The campaigns list only has Spend € and Spend $. Any other code is left out
+    // of both columns: it is not converted into EUR or USD and not added to them.
+    if (currency === "EUR") eur = (eur ?? 0) + sum;
+    else if (currency === "USD") usd = (usd ?? 0) + sum;
+  }
+  return {
+    spend: { eur_cents: eur, usd_cents: usd, native: null, rates: [] },
+    imported: null,
+    currency: null,
+  };
+}
 
 /** Imported spend by campaign and UTC day. Days with a row count even when spend is 0. */
 async function loadDailyStats(
@@ -830,28 +882,28 @@ async function loadDailyStats(
     const dateSql: string[] = [];
     // All-time reports omit from/to. A bounded range uses the UTC dates of those instants.
     if (filters.from != null) {
-      dateSql.push("date >= ?");
+      dateSql.push("ds.date >= ?");
       binds.push(new Date(filters.from).toISOString().slice(0, 10));
     }
     if (filters.to != null) {
-      dateSql.push("date <= ?");
+      dateSql.push("ds.date <= ?");
       binds.push(new Date(filters.to).toISOString().slice(0, 10));
     }
     const { results } = await db
       .prepare(
-        `SELECT program_id, date, SUM(impressions) AS impressions, SUM(spend_cents) AS cost_cents
-         FROM traffic_source_daily_stats
-         WHERE program_id IN (${ids.map(() => "?").join(",")})${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
-         GROUP BY program_id, date`,
+        `SELECT ds.program_id AS program_id, ds.date AS date,
+           UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD')) AS currency,
+           SUM(ds.impressions) AS impressions, SUM(ds.spend_cents) AS spend_cents
+         FROM traffic_source_daily_stats ds
+         LEFT JOIN traffic_sources ts ON ts.id = ds.traffic_source_id
+         WHERE ds.program_id IN (${ids.map(() => "?").join(",")})${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
+         GROUP BY ds.program_id, ds.date, UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD'))`,
       )
       .bind(...binds)
-      .all<{ program_id: string; date: string; impressions: number | null; cost_cents: number | null }>();
+      .all<{ program_id: string; date: string; currency: string | null; impressions: number | null; spend_cents: number | null }>();
     for (const row of results ?? []) {
-      const stats = byProgram.get(row.program_id) ?? { impressions: 0, spend: 0, days: new Map() };
-      const spend = row.cost_cents ?? 0;
-      stats.impressions += row.impressions ?? 0;
-      stats.spend += spend;
-      stats.days.set(row.date, (stats.days.get(row.date) ?? 0) + spend);
+      const stats = byProgram.get(row.program_id) ?? emptyDaily();
+      addSpend(stats, row.date, row.currency || "USD", row.impressions ?? 0, row.spend_cents ?? 0);
       byProgram.set(row.program_id, stats);
     }
   }
@@ -886,7 +938,7 @@ async function clickCostOnImportedDays(
       .bind(...chunk, ...time.binds)
       .all<{ program_id: string; day: string | null; cost: number }>();
     for (const row of results ?? []) {
-      if (!row.day || !stats.get(row.program_id)?.days.has(row.day)) continue;
+      if (!row.day || !stats.get(row.program_id)?.dates.has(row.day)) continue;
       replaced.set(row.program_id, (replaced.get(row.program_id) ?? 0) + row.cost);
     }
   }
@@ -941,21 +993,23 @@ export async function listCampaignReports(
   const dailyStatsMap = await loadDailyStats(db, programIds, filters);
   const replacedClickCost = await clickCostOnImportedDays(db, dailyStatsMap, filters);
   const rateDates: string[] = [];
-  for (const stats of dailyStatsMap.values()) for (const date of stats.days.keys()) rateDates.push(date);
+  for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
   const fxRates = await ensureEurUsdRates(db, rateDates);
 
   return (results ?? []).map((program) => {
     const groupedRow = byCampaign.get(program.id);
     const clickMetrics = groupedRow?.metrics ?? empty;
     const dailyStats = dailyStatsMap.get(program.id);
+    const costCurrency = (program.cost_currency || "USD").toUpperCase();
+    const view = spendFromDaily(dailyStats, fxRates);
     // A row with a zero spend still counts: the API reported the day.
-    const imported_spend_cents = dailyStats !== undefined ? dailyStats.spend : null;
+    const imported_spend_cents = view.imported;
     const impressions = dailyStats !== undefined ? dailyStats.impressions : null;
-    // Replace click cost only on days the API returned. Other days keep it,
-    // so a two-day sync does not drop the rest of an all-time range.
-    const replaced = Math.min(clickMetrics.cost_cents, Math.round(replacedClickCost.get(program.id) ?? 0));
-    const accounting =
-      imported_spend_cents == null ? clickMetrics.cost_cents : clickMetrics.cost_cents - replaced + imported_spend_cents;
+    // Fold imported spend into click cost only when they are the same currency.
+    // EUR and USD are never added. Days the API did not return keep click cost.
+    const folded = view.currency === costCurrency ? imported_spend_cents : null;
+    const replaced = folded == null ? 0 : Math.min(clickMetrics.cost_cents, Math.round(replacedClickCost.get(program.id) ?? 0));
+    const accounting = folded == null ? clickMetrics.cost_cents : clickMetrics.cost_cents - replaced + folded;
     const metrics =
       imported_spend_cents == null
         ? clickMetrics
@@ -985,8 +1039,7 @@ export async function listCampaignReports(
             accounting,
           );
 
-    const costCurrency = (program.cost_currency || "USD").toUpperCase();
-    const spend = aggregateSpend(dailyStats?.days, costCurrency, fxRates);
+    const spend = view.spend;
     const revenueBy = groupedRow?.revenue_by_currency ?? {};
     const profit = withProfit(metrics, revenueBy, { [costCurrency]: accounting }, costCurrency);
 
@@ -1029,30 +1082,35 @@ export async function getCampaignTrends(
     tz_offset_minutes: filters.tz_offset_minutes,
   });
 
-  // Fetch daily stats for each date
-  const dailyStatsMap = new Map<string, { impressions: number; cost_cents: number }>();
+  // Fetch daily stats for each date, in the wallet currency stored on the row.
+  const dailyStatsMap = new Map<string, DailyStats>();
   {
     const binds: Array<string | number> = [programId];
     const dateSql: string[] = [];
     if (filters.from != null) {
-      dateSql.push("date >= ?");
+      dateSql.push("ds.date >= ?");
       binds.push(new Date(filters.from).toISOString().slice(0, 10));
     }
     if (filters.to != null) {
-      dateSql.push("date <= ?");
+      dateSql.push("ds.date <= ?");
       binds.push(new Date(filters.to).toISOString().slice(0, 10));
     }
     const { results: statsRows } = await db
       .prepare(
-        `SELECT date, SUM(impressions) AS impressions, SUM(spend_cents) AS cost_cents
-         FROM traffic_source_daily_stats
-         WHERE program_id = ?${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
-         GROUP BY date`,
+        `SELECT ds.date AS date,
+           UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD')) AS currency,
+           SUM(ds.impressions) AS impressions, SUM(ds.spend_cents) AS spend_cents
+         FROM traffic_source_daily_stats ds
+         LEFT JOIN traffic_sources ts ON ts.id = ds.traffic_source_id
+         WHERE ds.program_id = ?${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
+         GROUP BY ds.date, UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD'))`,
       )
       .bind(...binds)
-      .all<{ date: string; impressions: number; cost_cents: number }>();
+      .all<{ date: string; currency: string | null; impressions: number | null; spend_cents: number | null }>();
     for (const row of statsRows ?? []) {
-      dailyStatsMap.set(row.date, { impressions: row.impressions, cost_cents: row.cost_cents });
+      const stats = dailyStatsMap.get(row.date) ?? emptyDaily();
+      addSpend(stats, row.date, row.currency || "USD", row.impressions ?? 0, row.spend_cents ?? 0);
+      dailyStatsMap.set(row.date, stats);
     }
   }
 
@@ -1067,17 +1125,17 @@ export async function getCampaignTrends(
     .first<{ currency: string }>();
   const costCurrency = source?.currency || "USD";
   const fxRates = await ensureEurUsdRates(db, [...dailyStatsMap.keys()]);
-  const spendFor = (date: string, cents: number | null) =>
-    cents == null ? aggregateSpend(null, costCurrency, fxRates) : aggregateSpend([[date, cents]], costCurrency, fxRates);
+  const dayView = (stats: DailyStats | undefined) => spendFromDaily(stats, fxRates);
 
   const points: TrendPoint[] = rows
     .filter((row) => row.key)
     .map((row) => {
       const date = row.key as string;
       const dailyStats = dailyStatsMap.get(date);
-      const imported_spend_cents = dailyStats !== undefined ? dailyStats.cost_cents : null;
+      const view = dayView(dailyStats);
+      const imported_spend_cents = view.imported;
       const click_cost_cents = row.metrics.cost_cents;
-      const spend = spendFor(date, imported_spend_cents);
+      const folded = view.currency === costCurrency ? imported_spend_cents : null;
       return {
         date,
         clicks: row.metrics.clicks,
@@ -1085,14 +1143,15 @@ export async function getCampaignTrends(
         leads: row.metrics.leads,
         revenue_cents: row.metrics.revenue_cents,
         // This day only. A neighbouring imported day does not zero this click cost.
-        cost_cents: accountingCostCents(click_cost_cents, imported_spend_cents),
+        // A different currency is not substituted for the click cost.
+        cost_cents: accountingCostCents(click_cost_cents, folded),
         events: row.events,
         click_cost_cents,
         imported_spend_cents,
-        spend_eur_cents: spend.eur_cents,
-        spend_usd_cents: spend.usd_cents,
-        spend_native: spend.native,
-        spend_rates: spend.rates,
+        spend_eur_cents: view.spend.eur_cents,
+        spend_usd_cents: view.spend.usd_cents,
+        spend_native: view.spend.native,
+        spend_rates: view.spend.rates,
         impressions: dailyStats !== undefined ? dailyStats.impressions : null,
         cost_source: imported_spend_cents == null ? "clicks" : "daily_stats",
       };
@@ -1101,21 +1160,22 @@ export async function getCampaignTrends(
   const seen = new Set(points.map((point) => point.date));
   for (const [date, stats] of dailyStatsMap) {
     if (seen.has(date)) continue;
-    const spend = spendFor(date, stats.cost_cents);
+    const view = dayView(stats);
+    const folded = view.currency === costCurrency ? view.imported : null;
     points.push({
       date,
       clicks: 0,
       lp_clicks: 0,
       leads: 0,
       revenue_cents: 0,
-      cost_cents: stats.cost_cents,
+      cost_cents: folded ?? 0,
       events: {},
       click_cost_cents: 0,
-      imported_spend_cents: stats.cost_cents,
-      spend_eur_cents: spend.eur_cents,
-      spend_usd_cents: spend.usd_cents,
-      spend_native: spend.native,
-      spend_rates: spend.rates,
+      imported_spend_cents: view.imported,
+      spend_eur_cents: view.spend.eur_cents,
+      spend_usd_cents: view.spend.usd_cents,
+      spend_native: view.spend.native,
+      spend_rates: view.spend.rates,
       impressions: stats.impressions,
       cost_source: "daily_stats",
     });

@@ -2,9 +2,17 @@ import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
-import { CURRENCY_CODES } from "../../shared/currency";
+import { CURRENCY_CODES, providerSpendCurrency } from "../../shared/currency";
 import { api, formatMoney, type TrafficSource } from "../lib/api";
-import { costApiKeyLabel, costApiMissingKey, type CostProviderInfo } from "../lib/cost-api-copy";
+import {
+  costApiKeyLabel,
+  costApiMissingKey,
+  spendingApiCanSave,
+  spendingApiCanSync,
+  spendingApiSyncBlockReason,
+  type CostProviderInfo,
+  type SpendingApiForm,
+} from "../lib/cost-api-copy";
 import {
   sourcesApi,
   TOKEN_SLOTS,
@@ -310,6 +318,8 @@ export function SourceSettingsPanel({
   const [tokens, setTokens] = useState<SourceToken[]>([]);
   const [apiProvider, setApiProvider] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [linkedCampaigns, setLinkedCampaigns] = useState(0);
+  const [linksLoaded, setLinksLoaded] = useState(false);
   const [providers, setProviders] = useState<CostProviderInfo[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -340,21 +350,30 @@ export function SourceSettingsPanel({
   }, [sources]);
 
   useEffect(() => {
+    let cancelled = false;
     setSettings(null);
     setNotice("");
+    setApiKey("");
+    setLinkedCampaigns(0);
+    setLinksLoaded(false);
     if (!sourceId) return;
     sourcesApi
       .settings(sourceId)
       .then(({ settings: s }) => {
+        if (cancelled) return;
         setSettings(s);
         setTokens(s.tokens);
         setApiProvider(s.api_provider ?? "");
         setApiKey("");
       })
       .catch((err) => {
+        if (cancelled) return;
         setErrorScope("tokens");
         setError(message(err));
       });
+    return () => {
+      cancelled = true;
+    };
   }, [sourceId]);
 
   async function run(scope: "tokens" | "api", action: () => Promise<void>) {
@@ -395,24 +414,52 @@ export function SourceSettingsPanel({
         api_provider: apiProvider || null,
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
       });
+      const keptStoredToken = !apiKey.trim() && Boolean(settings?.has_api_key);
       setSettings(s);
       setApiProvider(s.api_provider ?? "");
       setApiKey("");
-      setNotice("Spending API saved.");
+      setNotice(keptStoredToken ? "Spending API saved. The stored token was kept." : "Spending API saved.");
     });
   };
 
   const onSync = () =>
     run("api", async () => {
-      const range =
-        syncFrom || syncTo
-          ? { ...(syncFrom ? { from: syncFrom } : {}), ...(syncTo ? { to: syncTo } : {}) }
-          : undefined;
-      const { result } = await sourcesApi.syncCost(sourceId, range);
-      setNotice(
-        `Synced ${formatMoney(result.total_cents, currency)} from the API (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).${result.warning ? ` ${result.warning}` : ""}`,
-      );
-      setSettings((await sourcesApi.settings(sourceId)).settings);
+      if ((syncFrom && !syncTo) || (!syncFrom && syncTo)) {
+        throw new Error("Give both From and To, or leave both empty.");
+      }
+      let current = settings;
+      if (!current) throw new Error("Choose a traffic source.");
+      const typed = apiKey.trim();
+      if (apiProvider !== (current.api_provider ?? "") || typed) {
+        const saved = await sourcesApi.updateSettings(sourceId, {
+          api_provider: apiProvider || null,
+          ...(typed ? { api_key: typed } : {}),
+        });
+        current = saved.settings;
+        setSettings(current);
+        setApiProvider(current.api_provider ?? "");
+        setApiKey("");
+      }
+      if (!current.has_api_key || !current.api_provider) {
+        throw new Error("Choose a cost API and save a token before syncing.");
+      }
+      const range = syncFrom && syncTo ? { from: syncFrom, to: syncTo } : undefined;
+      try {
+        const { result, settings: next } = await sourcesApi.syncCost(sourceId, range);
+        const fresh = next ?? (await sourcesApi.settings(sourceId)).settings;
+        setSettings(fresh);
+        setApiProvider(fresh.api_provider ?? "");
+        const spendCurrency = providerSpendCurrency(fresh.api_provider) ?? currency;
+        const summary = `Synced ${formatMoney(result.total_cents, spendCurrency)} for ${result.days?.length ? result.days[0] + (result.days.length > 1 ? ` – ${result.days[result.days.length - 1]}` : "") : "the requested days"} (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).`;
+        setNotice(result.warning ? `${summary} ${result.warning}` : summary);
+      } catch (err) {
+        const fresh = await sourcesApi.settings(sourceId).catch(() => null);
+        if (fresh) {
+          setSettings(fresh.settings);
+          setApiProvider(fresh.settings.api_provider ?? "");
+        }
+        throw err;
+      }
     });
 
   if (sources.length === 0) return null;
@@ -423,6 +470,16 @@ export function SourceSettingsPanel({
     costToken?.macro === "[cpm]" ||
     costToken?.macro === "[redirection_cost]";
   const costMacro = costToken?.macro?.trim() ?? "";
+  const apiForm: SpendingApiForm | null = settings
+    ? {
+        busy,
+        provider: apiProvider,
+        savedProvider: settings.api_provider,
+        apiKey,
+        hasStoredKey: Boolean(settings.has_api_key),
+        linkedCampaigns,
+      }
+    : null;
 
   return (
     <>
@@ -481,7 +538,7 @@ export function SourceSettingsPanel({
                   onClick={() =>
                     run("tokens", async () => {
                       await api.updateTrafficSource(sourceId, { currency });
-                      setNotice(`Cost and API spend use ${currency}.`);
+                      setNotice(`Click cost uses ${currency}.`);
                       onUpdated?.();
                     })
                   }
@@ -495,7 +552,7 @@ export function SourceSettingsPanel({
                 ))}
               </datalist>
               <span className="text-xs text-[var(--velo-muted)]">
-                The currency this network charges. Click cost stays in it. API spend is stored in it and also shown converted between EUR and USD.
+                Click cost stays in this currency. Adcash API spend is stored as EUR and PropellerAds API spend as USD. Those amounts are not converted into this currency.
               </span>
             </label>
             {(costToken || adcashCost) && (
@@ -602,16 +659,16 @@ export function SourceSettingsPanel({
           <span className="text-sm font-normal text-[var(--velo-muted)]">optional</span>
         </h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Available on every traffic source. Imports the selected provider&apos;s reported spend in this
-          source&apos;s account currency. Reports show it as Spend € and Spend $, converting the other
-          currency at that day&apos;s ECB rate. Per-click Cost stays the price on each visit. Link each
-          external campaign id below or that spend is not stored.
+          Available on every traffic source. Adcash spend is stored as EUR (Spend €) and PropellerAds
+          spend as USD (Spend $). The other column is that day&apos;s ECB rate. Click cost stays in the
+          account currency and is not added to a different currency. Link each external campaign id
+          below to show that spend in Spend € or Spend $. With no link, spend is only spread onto clicks.
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>
         )}
         {settings && (
-          <form className="mt-4 space-y-4" onSubmit={onSaveApi}>
+          <form className="mt-4 space-y-4" noValidate onSubmit={onSaveApi}>
             <CostApiFields
               providers={providers}
               apiProvider={apiProvider}
@@ -621,7 +678,7 @@ export function SourceSettingsPanel({
               onProvider={setApiProvider}
               onKey={setApiKey}
             />
-            <p className="text-sm text-[var(--velo-muted)]">
+            <p className={settings.last_sync_error ? "text-sm text-red-700" : "text-sm text-[var(--velo-muted)]"} role="status">
               {settings.last_sync_at
                 ? `Last sync ${new Date(settings.last_sync_at).toLocaleString()}${settings.last_sync_error ? ` — ${settings.last_sync_error}` : " — ok"}`
                 : "Never synced. The hourly job imports yesterday and today (UTC) at minute 17, after an API key is saved."}
@@ -639,23 +696,35 @@ export function SourceSettingsPanel({
               </label>
             </div>
             <p className="text-sm text-[var(--velo-muted)]">
-              Leave both empty to sync yesterday and today (UTC). A from/to range backfills every day in between, up to 366 days.
+              Leave both empty to sync yesterday and today (UTC). A from/to range backfills every day in between, up to 366 days. An empty token field keeps the stored token.
             </p>
             {errorScope === "api" && <ErrorBox message={error} />}
-            {noticeScope === "api" && notice && <p className="text-sm">{notice}</p>}
+            {noticeScope === "api" && notice && <p className="text-sm" role="status">{notice}</p>}
             {canWrite && (
               <div className="flex flex-wrap gap-3">
-                <button className="btn btn-secondary" disabled={busy} type="submit">Save API</button>
-                <button className="btn btn-secondary" disabled={busy || !settings.api_provider || !settings.has_api_key}
+                <button className="btn btn-secondary" disabled={!apiForm || !spendingApiCanSave(apiForm)} type="submit">
+                  Save API
+                </button>
+                <button className="btn btn-secondary" disabled={!apiForm || !spendingApiCanSync(apiForm)}
                   type="button" onClick={onSync}>
                   Sync cost now
                 </button>
               </div>
             )}
+            {canWrite && linksLoaded && apiForm && spendingApiSyncBlockReason(apiForm) && (
+              <p className="text-sm text-[var(--velo-muted)]">{spendingApiSyncBlockReason(apiForm)}</p>
+            )}
           </form>
         )}
         {settings && sourceId && (
-          <CampaignMappings sourceId={sourceId} canWrite={canWrite} />
+          <CampaignMappings
+            sourceId={sourceId}
+            canWrite={canWrite}
+            onCount={(count) => {
+              setLinkedCampaigns(count);
+              setLinksLoaded(true);
+            }}
+          />
         )}
       </div>
     </>
@@ -663,7 +732,15 @@ export function SourceSettingsPanel({
 }
 
 /** External campaign id → Capve campaign. Required before API spend is stored. */
-function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: boolean }) {
+function CampaignMappings({
+  sourceId,
+  canWrite,
+  onCount,
+}: {
+  sourceId: string;
+  canWrite: boolean;
+  onCount?: (count: number) => void;
+}) {
   const [mappings, setMappings] = useState<CampaignMapping[]>([]);
   const [programs, setPrograms] = useState<Array<{ id: string; name: string }>>([]);
   const [programId, setProgramId] = useState("");
@@ -671,6 +748,7 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const request = useRef(0);
+  const pending = useRef(false);
 
   async function reload(id: string) {
     const ticket = ++request.current;
@@ -680,6 +758,7 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
     ]);
     if (ticket !== request.current) return;
     setMappings(listed.mappings);
+    onCount?.(listed.mappings.length);
     setPrograms(mine.campaigns);
     setProgramId((current) => (mine.campaigns.some((program) => program.id === current) ? current : (mine.campaigns[0]?.id ?? "")));
   }
@@ -692,7 +771,8 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
   async function onAdd(e: FormEvent) {
     e.preventDefault();
     const external = externalId.trim();
-    if (!programId || !external) return;
+    if (!programId || !external || pending.current) return;
+    pending.current = true;
     setBusy(true);
     setError("");
     try {
@@ -702,6 +782,7 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
     } catch (err) {
       setError(message(err));
     } finally {
+      pending.current = false;
       setBusy(false);
     }
   }
@@ -726,14 +807,14 @@ function CampaignMappings({ sourceId, canWrite }: { sourceId: string; canWrite: 
       <h3 className="font-semibold">Campaign IDs</h3>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Link each external campaign id (the id the network reports, for example 459729072) to the
-        Capve campaign that uses this source. Without a link, sync cannot store API spend for
-        that campaign. The hourly sync only covers yesterday and today in UTC. Use From and To
+        Capve campaign that uses this source. Without a link, that spend is only spread onto clicks.
+        The hourly sync only covers yesterday and today in UTC. Use From and To
         above to backfill a range. Profit and ROI use imported spend on days that have it, and
         click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
       {mappings.length === 0 && (
-        <p className="mt-3 text-sm">No campaign ids linked. Spend € and Spend $ will stay empty for this source.</p>
+        <p className="mt-3 text-sm">No campaign ids linked: spend is only spread onto clicks.</p>
       )}
       {mappings.length > 0 && (
         <div className="mt-3 overflow-x-auto">

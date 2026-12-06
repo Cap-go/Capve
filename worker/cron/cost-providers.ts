@@ -247,8 +247,8 @@ export const adcashProvider: CostProvider = {
  * PropellerAds advertiser statistics (SSP API v5).
  * POST /adv/statistics — https://ssp-api.propellerads.com/v5/docs
  * `day_from` / `day_to` are calendar bounds; `tz: "+0000"` makes those days UTC, matching Capve.
- * `spent` / `money` are the PropellerAds wallet (USD). Stored as cents with no conversion in this provider.
- * Set the traffic source currency to USD so Spend $ is the original amount and Spend € is converted.
+ * `spent` / `money` are the PropellerAds wallet (USD). Stored as cents with no conversion.
+ * The row is labeled USD, so Spend $ is the amount PropellerAds sent and Spend € is converted.
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
 
@@ -264,8 +264,11 @@ function statList(body: unknown): unknown[] | null {
   if (Array.isArray(body)) return body;
   if (!body || typeof body !== "object") return null;
   const record = body as Record<string, unknown>;
-  const list = record.data ?? record.rows ?? record.items;
-  return Array.isArray(list) ? list : null;
+  for (const key of ["result", "data", "rows", "items"]) {
+    const list = record[key];
+    if (Array.isArray(list)) return list;
+  }
+  return null;
 }
 
 export const propellerProvider: CostProvider = {
@@ -280,6 +283,7 @@ export const propellerProvider: CostProvider = {
       res = await fetchFn(PROPELLER_STATS_URL, {
         method: "POST",
         redirect: "manual",
+        signal: AbortSignal.timeout(20_000),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           Accept: "application/json",
@@ -292,8 +296,9 @@ export const propellerProvider: CostProvider = {
           tz: "+0000",
         }),
       });
-    } catch {
-      throw new Error("PropellerAds API request failed");
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      throw new Error(timedOut ? "PropellerAds API request timed out." : "PropellerAds API request failed");
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});

@@ -38,7 +38,7 @@ import {
 } from "../lib/source-templates";
 import { buildCampaignUrl } from "../lib/urls";
 import type { Env } from "../types";
-import { normalizeCurrency } from "../../shared/currency";
+import { normalizeCurrency, providerSpendCurrency } from "../../shared/currency";
 
 type AppEnv = { Bindings: Env };
 
@@ -67,7 +67,8 @@ sources.post("/from-template", async (c) => {
     .catch(() => ({}) as { template_id?: string; name?: string; default_cost_cents?: number; currency?: string });
   const template = body.template_id ? findSourceTemplate(body.template_id) : undefined;
   if (!template) return c.json({ error: "Unknown template_id" }, 400);
-  const currency = body.currency === undefined ? "USD" : normalizeCurrency(body.currency);
+  const wallet = providerSpendCurrency(template.cost_api);
+  const currency = body.currency === undefined ? (wallet ?? "USD") : normalizeCurrency(body.currency);
   if (!currency) return c.json({ error: "currency must be a 3-letter ISO code" }, 400);
 
   const source = await createTrafficSource(c.env.DB, session.account_id, {
@@ -228,11 +229,13 @@ sources.post("/:id/sync-cost", async (c) => {
   try {
     const result = await syncSourceCost(c.env, row, days ? { days } : {});
     await recordSyncResult(c.env.DB, sourceId, result.warning?.slice(0, 500) ?? null);
-    return c.json({ result });
+    const fresh = await getSourceSettingsRow(c.env.DB, sourceId);
+    return c.json({ result, ...(fresh ? { settings: publicSettings(fresh, sourceId) } : {}) });
   } catch (err) {
     const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
     await recordSyncResult(c.env.DB, sourceId, message);
-    return c.json({ error: message }, 502);
+    const fresh = await getSourceSettingsRow(c.env.DB, sourceId);
+    return c.json({ error: message, ...(fresh ? { settings: publicSettings(fresh, sourceId) } : {}) }, 502);
   }
 });
 

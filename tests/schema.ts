@@ -574,6 +574,7 @@ CREATE TABLE IF NOT EXISTS traffic_source_daily_stats (
   external_zone_id TEXT,
   impressions INTEGER NOT NULL DEFAULT 0,
   spend_cents INTEGER NOT NULL,
+  currency TEXT,
   origin TEXT NOT NULL DEFAULT 'api',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
