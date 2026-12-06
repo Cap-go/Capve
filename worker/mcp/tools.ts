@@ -922,7 +922,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_creatives",
     title: "Creative breakdown",
     description:
-      "Clicks, registrations, FTDs, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. The Creative token (creativeid, or a manual creative=A/B/C landing URL) supplies the id. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
+      "Clicks, registrations, FTDs, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. Cost uses the traffic source's currency (cost_currency on the grouped row when that field exists) and is never converted. Costs in different currencies are not added together. The Creative token (creativeid, or a manual creative=A/B/C landing URL) supplies the id. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
     inputSchema: schema(
       {
         campaign_id: campaignId,

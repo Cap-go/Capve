@@ -19,6 +19,16 @@ export type CreativeVerdictStatus =
 
 export type CreativeCompared = "ftd_per_click" | "reg_per_click";
 
+/**
+ * Grouped row plus the cost fields from the traffic-source currency work.
+ * Those fields are optional here so this file typechecks before that change
+ * is on main. When they are present, cost is the traffic-source currency.
+ */
+export type GroupedCreativeRow = GroupedReportRow & {
+  cost_currency?: string | null;
+  cost_by_currency?: Record<string, number>;
+};
+
 export type CreativeStat = {
   key: string | null;
   clicks: number;
@@ -26,6 +36,10 @@ export type CreativeStat = {
   registrations: number;
   ftds: number;
   cost_cents: number;
+  /** Traffic-source currency of `cost_cents`. Null when this creative mixes currencies. */
+  cost_currency: string | null;
+  /** Set only when this creative's cost must stay split. Never sum the values. */
+  cost_by_currency: Record<string, number> | null;
 };
 
 export type CreativeReportRow = {
@@ -40,6 +54,10 @@ export type CreativeReportRow = {
   /** FTDs / registrations, in percent. Null when there are no registrations. */
   ftd_cr: number | null;
   cost_cents: number;
+  /** Traffic-source currency of `cost_cents`. Null when `cost_by_currency` is set. */
+  currency: string | null;
+  /** Click cost by currency when this creative mixes them. Null when `currency` is set. */
+  cost_by_currency: Record<string, number> | null;
   leader: boolean;
 };
 
@@ -50,7 +68,11 @@ export type CreativeReport = {
   macro: string | null;
   /** Query param accepted when the network does not replace its creative macro. */
   manual_param: "creative";
-  currency: string;
+  /**
+   * Traffic-source currency when every creative shares one code.
+   * Null when costs are in more than one currency and must not be labeled as one total.
+   */
+  currency: string | null;
   compared: CreativeCompared | null;
   verdict: {
     leader: string | null;
@@ -209,29 +231,80 @@ function statRow(stat: CreativeStat, leader: string | null): CreativeReportRow {
     reg_cr: pct(stat.registrations, stat.clicks),
     ftd_cr: pct(stat.ftds, stat.registrations),
     cost_cents: stat.cost_cents,
+    currency: stat.cost_currency,
+    cost_by_currency: stat.cost_by_currency,
     leader: creative != null && creative === leader,
   };
 }
 
-export function statsFromGrouped(rows: GroupedReportRow[]): { stats: CreativeStat[]; currency: string } {
-  return {
-    currency: rows[0]?.currency ?? "USD",
-    stats: rows.map((row) => ({
-      key: row.key,
-      clicks: Math.max(0, row.metrics.clicks - row.bot_clicks),
-      bot_clicks: row.bot_clicks,
-      registrations: row.events.registration ?? 0,
-      ftds: row.events.ftd ?? 0,
+function nonzeroCosts(byCurrency: Record<string, number>): Array<[string, number]> {
+  return Object.entries(byCurrency).filter(([, cents]) => cents !== 0);
+}
+
+/**
+ * Cost label for one grouped creative.
+ * `cost_currency` is the traffic-source currency. A missing field means that
+ * column is not on this build yet, so the row keeps its current currency.
+ * Several cost currencies stay split: the cents are not added and not converted.
+ */
+export function costFromGrouped(row: GroupedCreativeRow): {
+  cost_cents: number;
+  cost_currency: string | null;
+  cost_by_currency: Record<string, number> | null;
+} {
+  const hasCostField = Object.prototype.hasOwnProperty.call(row, "cost_currency")
+    || Object.prototype.hasOwnProperty.call(row, "cost_by_currency");
+  if (!hasCostField) {
+    return {
       cost_cents: row.metrics.cost_cents,
-    })),
-  };
+      cost_currency: row.currency || "USD",
+      cost_by_currency: null,
+    };
+  }
+  const code = typeof row.cost_currency === "string" ? row.cost_currency.trim().toUpperCase() : "";
+  if (code) {
+    return { cost_cents: row.metrics.cost_cents, cost_currency: code, cost_by_currency: null };
+  }
+  const by = row.cost_by_currency ?? {};
+  const nonzero = nonzeroCosts(by);
+  if (nonzero.length === 1) {
+    return { cost_cents: nonzero[0][1], cost_currency: nonzero[0][0], cost_by_currency: null };
+  }
+  if (nonzero.length > 1) {
+    return { cost_cents: 0, cost_currency: null, cost_by_currency: Object.fromEntries(nonzero) };
+  }
+  const codes = Object.keys(by);
+  if (codes.length === 1) {
+    return { cost_cents: by[codes[0]] ?? 0, cost_currency: codes[0], cost_by_currency: null };
+  }
+  return { cost_cents: 0, cost_currency: null, cost_by_currency: null };
+}
+
+/** One code when every creative shares it. Null when the costs must not share a label. */
+export function sharedCostCurrency(stats: CreativeStat[]): string | null {
+  if (stats.length === 0) return "USD";
+  const codes = new Set(stats.map((stat) => stat.cost_currency));
+  if (codes.size !== 1) return null;
+  return [...codes][0] ?? null;
+}
+
+export function statsFromGrouped(rows: GroupedCreativeRow[]): { stats: CreativeStat[]; currency: string | null } {
+  const stats = rows.map((row) => ({
+    key: row.key,
+    clicks: Math.max(0, row.metrics.clicks - row.bot_clicks),
+    bot_clicks: row.bot_clicks,
+    registrations: row.events.registration ?? 0,
+    ftds: row.events.ftd ?? 0,
+    ...costFromGrouped(row),
+  }));
+  return { stats, currency: sharedCostCurrency(stats) };
 }
 
 export function buildCreativeReport(input: {
   campaignId: string;
   token: SourceToken | undefined;
   stats: CreativeStat[];
-  currency: string;
+  currency: string | null;
 }): CreativeReport {
   if (!input.token) {
     return {
@@ -264,7 +337,7 @@ export function buildCreativeReport(input: {
     param: input.token.param,
     macro: input.token.macro ?? null,
     manual_param: "creative",
-    currency: input.currency,
+    currency: input.stats.length > 0 ? sharedCostCurrency(input.stats) : input.currency,
     compared: judged.compared,
     verdict: {
       leader: judged.leader,

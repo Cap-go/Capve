@@ -23,6 +23,17 @@ function rangeFor(preset: Preset, now = new Date()): { from?: number; to?: numbe
   return { from: startOfDay(now) - (days - 1) * DAY_MS, to: now.getTime() };
 }
 
+function formatCost(row: CreativeReport["rows"][number], shared: string | null): string {
+  const parts = Object.entries(row.cost_by_currency ?? {}).filter(([, cents]) => cents !== 0);
+  if (row.currency == null && parts.length > 1) {
+    return parts
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([code, cents]) => formatMoney(cents, code))
+      .join(" + ");
+  }
+  return formatMoney(row.cost_cents, row.currency ?? shared ?? "USD");
+}
+
 export function CampaignCreatives({ programId }: { programId: string }) {
   const [preset, setPreset] = useState<Preset>("14d");
   const [report, setReport] = useState<CreativeReport | null>(null);
@@ -80,6 +91,9 @@ export function CampaignCreatives({ programId }: { programId: string }) {
           {ranked ? ` ${ranked}` : ""}
           {report.macro ? ` Network macro: ${report.param}=${report.macro}.` : ""}
           {report.param ? " Manual fallback: creative=A, creative=B or creative=C on each landing URL." : ""}
+          {report.currency == null && report.rows.length > 0
+            ? " Costs stay in each traffic source's currency and are not added together."
+            : ""}
         </p>
       )}
       <div className="perf-table-wrap mt-4">
@@ -121,7 +135,7 @@ export function CampaignCreatives({ programId }: { programId: string }) {
                 <td>{row.ftds}</td>
                 <td>{formatPercent(row.reg_cr)}</td>
                 <td>{formatPercent(row.ftd_cr)}</td>
-                <td>{formatMoney(row.cost_cents, report.currency)}</td>
+                <td>{formatCost(row, report.currency)}</td>
               </tr>
             ))}
           </tbody>

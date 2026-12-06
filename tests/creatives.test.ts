@@ -1,6 +1,15 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { judgeCreatives, twoProportionZ, type CreativeStat } from "../worker/lib/creative-report";
+import { computeMetrics } from "../worker/lib/metrics";
+import {
+  buildCreativeReport,
+  costFromGrouped,
+  judgeCreatives,
+  statsFromGrouped,
+  twoProportionZ,
+  type CreativeStat,
+  type GroupedCreativeRow,
+} from "../worker/lib/creative-report";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -29,7 +38,42 @@ function stat(partial: Partial<CreativeStat> & Pick<CreativeStat, "key" | "click
     registrations: partial.registrations ?? 0,
     ftds: partial.ftds ?? 0,
     cost_cents: partial.cost_cents ?? 0,
+    cost_currency: partial.cost_currency === undefined ? "USD" : partial.cost_currency,
+    cost_by_currency: partial.cost_by_currency === undefined ? null : partial.cost_by_currency,
   };
+}
+
+function groupedRow(input: {
+  key: string | null;
+  clicks: number;
+  cost: number;
+  revenueCurrency?: string;
+  costCurrency?: string | null;
+  costBy?: Record<string, number>;
+  includeCost?: boolean;
+}): GroupedCreativeRow {
+  const row: GroupedCreativeRow = {
+    key: input.key,
+    label: input.key ?? "(none)",
+    unique_clicks: input.clicks,
+    bot_clicks: 0,
+    metrics: computeMetrics({
+      clicks: input.clicks,
+      lp_clicks: 0,
+      leads: 0,
+      revenue_cents: 0,
+      cost_cents: input.cost,
+    }),
+    events: {},
+    event_metrics: {},
+    currency: input.revenueCurrency ?? "USD",
+    revenue_by_currency: { [input.revenueCurrency ?? "USD"]: 0 },
+  };
+  if (input.includeCost !== false) {
+    row.cost_currency = input.costCurrency === undefined ? "USD" : input.costCurrency;
+    row.cost_by_currency = input.costBy ?? { [row.cost_currency ?? "USD"]: input.cost };
+  }
+  return row;
 }
 
 describe("creative significance", () => {
@@ -94,6 +138,62 @@ describe("creative significance", () => {
     expect(regs.leader).toBe("A");
     expect(twoProportionZ(30, 150, 10, 150)).toBeGreaterThan(1.96);
   });
+
+  it("labels an Adcash EUR source in euros and ignores the offer currency", () => {
+    const rows = [
+      groupedRow({ key: "A", clicks: 120, cost: 4800, revenueCurrency: "USD", costCurrency: "EUR", costBy: { EUR: 4800 } }),
+      groupedRow({ key: "B", clicks: 80, cost: 1600, revenueCurrency: "USD", costCurrency: "EUR", costBy: { EUR: 1600 } }),
+    ];
+    expect(rows[0]?.currency).toBe("USD");
+    const { stats, currency } = statsFromGrouped(rows);
+    expect(currency).toBe("EUR");
+    expect(stats.map((item) => item.cost_currency)).toEqual(["EUR", "EUR"]);
+    expect(stats.map((item) => item.cost_cents)).toEqual([4800, 1600]);
+    expect(stats.every((item) => item.cost_by_currency == null)).toBe(true);
+
+    const report = buildCreativeReport({
+      campaignId: "prg_eur",
+      token: { param: "creativeid", name: "Creative", slot: "sub4", macro: "[ban]" },
+      stats,
+      currency,
+    });
+    expect(report.currency).toBe("EUR");
+    expect(report.rows.map((row) => [row.label, row.currency, row.cost_cents, row.cost_by_currency])).toEqual([
+      ["A", "EUR", 4800, null],
+      ["B", "EUR", 1600, null],
+    ]);
+  });
+
+  it("does not sum or convert creatives bought in different currencies", () => {
+    const { stats, currency } = statsFromGrouped([
+      groupedRow({ key: "A", clicks: 10, cost: 250, revenueCurrency: "USD", costCurrency: "EUR", costBy: { EUR: 250 } }),
+      groupedRow({ key: "B", clicks: 8, cost: 400, revenueCurrency: "USD", costCurrency: "USD", costBy: { USD: 400 } }),
+    ]);
+    expect(currency).toBeNull();
+    expect(stats.map((item) => [item.key, item.cost_currency, item.cost_cents])).toEqual([
+      ["A", "EUR", 250],
+      ["B", "USD", 400],
+    ]);
+    const mixed = costFromGrouped(
+      groupedRow({
+        key: "A",
+        clicks: 4,
+        cost: 999,
+        revenueCurrency: "USD",
+        costCurrency: null,
+        costBy: { EUR: 100, USD: 200 },
+      }),
+    );
+    expect(mixed).toEqual({ cost_cents: 0, cost_currency: null, cost_by_currency: { EUR: 100, USD: 200 } });
+  });
+
+  it("keeps the current currency when the grouped row has no cost currency yet", () => {
+    const { stats, currency } = statsFromGrouped([
+      groupedRow({ key: "A", clicks: 3, cost: 150, revenueCurrency: "USD", includeCost: false }),
+    ]);
+    expect(currency).toBe("USD");
+    expect(stats[0]).toMatchObject({ cost_cents: 150, cost_currency: "USD", cost_by_currency: null });
+  });
 });
 
 describe("creative report API", () => {
@@ -155,14 +255,17 @@ describe("creative report API", () => {
         ftds: number;
         reg_cr: number | null;
         ftd_cr: number | null;
-        cost_cents: number;
-        leader: boolean;
-      }>;
-    }>("GET", `/api/reports/creatives?campaign_id=${program.id}`);
+      cost_cents: number;
+      currency: string | null;
+      cost_by_currency: Record<string, number> | null;
+      leader: boolean;
+    }>;
+  }>("GET", `/api/reports/creatives?campaign_id=${program.id}`);
 
     expect(report.slot).toBe("sub4");
     expect(report.param).toBe("creativeid");
     expect(report.macro).toBe("[ban]");
+    expect(report.currency).toBe("USD");
     expect(report.compared).toBe("ftd_per_click");
     expect(report.verdict.leader).toBe("A");
     expect(report.verdict.status).toBe("not_enough_clicks");
@@ -176,6 +279,8 @@ describe("creative report API", () => {
       reg_cr: 100,
       ftd_cr: 50,
       cost_cents: 100,
+      currency: "USD",
+      cost_by_currency: null,
     });
     expect(report.rows[1]).toMatchObject({
       leader: false,

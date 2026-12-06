@@ -368,7 +368,8 @@ export type CreativeReport = {
   param: string | null;
   macro: string | null;
   manual_param: "creative";
-  currency: string;
+  /** Traffic-source currency shared by every row. Null when costs must not share one label. */
+  currency: string | null;
   compared: "ftd_per_click" | "reg_per_click" | null;
   verdict: {
     leader: string | null;
@@ -388,6 +389,10 @@ export type CreativeReport = {
     reg_cr: number | null;
     ftd_cr: number | null;
     cost_cents: number;
+    /** Traffic-source currency of cost_cents. Null when cost_by_currency is set. */
+    currency: string | null;
+    /** Click cost by currency. Null when this row has one currency. Do not sum the values. */
+    cost_by_currency: Record<string, number> | null;
     leader: boolean;
   }>;
 };
