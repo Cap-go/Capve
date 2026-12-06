@@ -16,10 +16,12 @@ import {
 } from "../lib/api";
 import { ErrorBox } from "./ui";
 import { SpendAmount } from "./SpendAmount";
+import { EventCostAmount } from "./EventCost";
 import { DrilldownPanel } from "./Drilldown";
 import { useReportRowActions } from "./ReportRowActions";
 import { eventLabel, sortEvents } from "../lib/events";
 import { combinedRoi } from "../../shared/currency";
+import { FTD_COST_FORMULA, REG_COST_FORMULA, totalEventCostCents } from "../../shared/event-cost";
 import { useSubLabels, withSubLabels } from "../lib/sources-api";
 import { REPORT_DIMENSIONS, groupOptions } from "../lib/report-dimensions";
 
@@ -382,6 +384,8 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                   <th>Revenue</th>
                   <th>Cost</th>
                   <th>Spend € (EUR)</th>
+                  <th title={REG_COST_FORMULA}>Reg cost</th>
+                  <th title={FTD_COST_FORMULA}>FTD cost</th>
                   <th>Spend $ (USD)</th>
                   <th>Profit</th>
                   <th>ROI</th>
@@ -390,7 +394,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
               <tbody>
                 {campaigns.length === 0 && (
                   <tr>
-                    <td colSpan={(canWrite ? 15 : 14) + campaignEvents.length} className="text-[var(--velo-muted)]">
+                    <td colSpan={(canWrite ? 17 : 16) + campaignEvents.length} className="text-[var(--velo-muted)]">
                       No campaigns match these filters.
                     </td>
                   </tr>
@@ -440,6 +444,12 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                     <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? row.currency)}</td>
                     <td>
                       <SpendAmount cents={row.spend_eur_cents} currency="EUR" native={row.spend_native} rates={row.spend_rates} />
+                    </td>
+                    <td>
+                      <EventCostAmount spendEurCents={row.spend_eur_cents} count={row.events.registration ?? 0} kind="registration" />
+                    </td>
+                    <td>
+                      <EventCostAmount spendEurCents={row.spend_eur_cents} count={row.events.ftd ?? 0} kind="ftd" />
                     </td>
                     <td>
                       <SpendAmount cents={row.spend_usd_cents} currency="USD" native={row.spend_native} rates={row.spend_rates} />
@@ -677,6 +687,14 @@ function MoneyFooter({ rows, leadColumns }: { rows: CampaignReportRow[]; leadCol
     if (row.spend_eur_cents != null) spendEur = (spendEur ?? 0) + row.spend_eur_cents;
     if (row.spend_usd_cents != null) spendUsd = (spendUsd ?? 0) + row.spend_usd_cents;
   }
+  const regCost = totalEventCostCents(rows.map((row) => ({
+    spendEurCents: row.spend_eur_cents,
+    count: row.events.registration ?? 0,
+  })));
+  const ftdCost = totalEventCostCents(rows.map((row) => ({
+    spendEurCents: row.spend_eur_cents,
+    count: row.events.ftd ?? 0,
+  })));
   const events = eventColumns(rows);
   return (
     <tfoot>
@@ -697,6 +715,8 @@ function MoneyFooter({ rows, leadColumns }: { rows: CampaignReportRow[]; leadCol
         <td>{formatMoneyTotals(totals.revenue)}</td>
         <td>{formatMoneyTotals(totals.cost)}</td>
         <td>{spendEur == null ? "–" : formatMoney(spendEur, "EUR")}</td>
+        <td><EventCostAmount cents={regCost} kind="registration" /></td>
+        <td><EventCostAmount cents={ftdCost} kind="ftd" /></td>
         <td>{spendUsd == null ? "–" : formatMoney(spendUsd, "USD")}</td>
         <td>{formatProfit(totals.profit)}</td>
         <td>{totals.roi == null ? "n/a" : formatPercent(totals.roi)}</td>

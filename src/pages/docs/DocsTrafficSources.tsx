@@ -30,6 +30,9 @@ export function DocsTrafficSources() {
         The matching column is the amount the network sent. The other column is converted at the
         ECB euro/dollar rate for that stats day, or the previous business day when the market was
         closed. EUR and USD are never added together.
+        Reg cost is Spend € divided by registrations, and FTD cost is Spend € divided by
+        first-time deposits. Each is blank when that count is 0 or Spend € is missing. The
+        total row divides the Spend € total by the count total.
       </p>
       <h2>Named tokens</h2>
       <p>The Adcash template maps:</p>
