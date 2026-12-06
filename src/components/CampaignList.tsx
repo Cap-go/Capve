@@ -2,8 +2,22 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
 import { combinedRoi } from "../../shared/currency";
+import { totalEventCostCents } from "../../shared/event-cost";
 import { SpendAmount } from "./SpendAmount";
+import { EventCostAmount } from "./EventCost";
 import { campaignHref } from "../lib/campaign-route";
+import {
+  CAMPAIGN_COLUMNS,
+  columnPrefsPayload,
+  visibleColumnsFromStorage,
+  type CampaignColumnKey,
+} from "../lib/campaign-columns";
+import {
+  compareCampaignRows,
+  defaultSortDirection,
+  type CampaignSortRow,
+  type SortDirection,
+} from "../lib/campaign-sort";
 import {
   PeriodSelector,
   rangeFor,
@@ -16,81 +30,55 @@ import {
 
 const PAGE_SIZES = [25, 50, 100];
 
-type ColumnKey =
-  | "status"
-  | "campaign"
-  | "id"
-  | "source"
-  | "created"
-  | "clicks"
-  | "registrations"
-  | "ftd"
-  | "conversions"
-  | "revenue"
-  | "cost"
-  | "spendEur"
-  | "spendUsd"
-  | "impressions"
-  | "profit"
-  | "roi";
-
-type ColumnConfig = {
-  key: ColumnKey;
-  label: string;
-  className?: string;
-  defaultVisible: boolean;
-};
-
-const ALL_COLUMNS: ColumnConfig[] = [
-  { key: "status", label: "Status", defaultVisible: true },
-  { key: "campaign", label: "Campaign", defaultVisible: true },
-  { key: "id", label: "ID", defaultVisible: false },
-  { key: "source", label: "Source", defaultVisible: true },
-  { key: "created", label: "Created", defaultVisible: true },
-  { key: "clicks", label: "Clicks", className: "num", defaultVisible: true },
-  { key: "registrations", label: "Registrations", className: "num", defaultVisible: true },
-  { key: "ftd", label: "FTD", className: "num", defaultVisible: true },
-  { key: "conversions", label: "Conversions", className: "num", defaultVisible: true },
-  { key: "revenue", label: "Revenue", className: "num", defaultVisible: true },
-  { key: "cost", label: "Cost", className: "num", defaultVisible: true },
-  { key: "spendEur", label: "Spend € (EUR)", className: "num", defaultVisible: true },
-  { key: "spendUsd", label: "Spend $ (USD)", className: "num", defaultVisible: true },
-  { key: "impressions", label: "Impressions", className: "num", defaultVisible: false },
-  { key: "profit", label: "Profit", className: "num", defaultVisible: true },
-  { key: "roi", label: "ROI", className: "num", defaultVisible: true },
-];
-
 const STORAGE_KEY = "capve_campaigns_columns";
 
-function loadColumnVisibility(): Set<ColumnKey> {
+function loadColumnVisibility(): Set<CampaignColumnKey> {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored) as string[] | { columns?: string[] };
-      // Older saves stored one "spend" column. Turn on both currency columns once.
-      const raw = Array.isArray(parsed) ? parsed : parsed.columns;
-      if (Array.isArray(raw)) {
-        const visible = new Set(raw);
-        if (Array.isArray(parsed) || visible.has("spend")) {
-          visible.delete("spend");
-          visible.add("spendEur");
-          visible.add("spendUsd");
-        }
-        return new Set([...visible].filter((key): key is ColumnKey => ALL_COLUMNS.some((col) => col.key === key)));
-      }
-    }
+    return new Set(visibleColumnsFromStorage(localStorage.getItem(STORAGE_KEY)));
   } catch {
-    // fall through
+    return new Set(visibleColumnsFromStorage(null));
   }
-  return new Set(ALL_COLUMNS.filter((col) => col.defaultVisible).map((col) => col.key));
 }
 
-function saveColumnVisibility(visible: Set<ColumnKey>) {
+function saveColumnVisibility(visible: Set<CampaignColumnKey>) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ columns: [...visible] }));
+    localStorage.setItem(STORAGE_KEY, columnPrefsPayload(visible));
   } catch {
     // ignore
   }
+}
+
+function sourceLabel(
+  program: Program,
+  reportById: Map<string, CampaignReportRow>,
+  sourceName: Map<string, string>,
+): string {
+  const report = reportById.get(program.id);
+  return report?.traffic_source_name ?? (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : "") ?? "";
+}
+
+function toSortRow(program: Program, report: CampaignReportRow | undefined, source: string): CampaignSortRow {
+  const costValues = report ? Object.values(report.cost_by_currency) : [];
+  return {
+    id: program.id,
+    name: program.name,
+    status: program.status,
+    createdAt: program.created_at,
+    source,
+    clicks: report ? report.metrics.clicks : null,
+    registrations: report ? (report.events.registration ?? 0) : null,
+    ftd: report ? (report.events.ftd ?? 0) : null,
+    conversions: report ? report.metrics.leads : null,
+    revenueCents: report ? report.metrics.revenue_cents : null,
+    costCents: report ? costValues.reduce((sum, cents) => sum + cents, 0) : null,
+    spendEurCents: report ? report.spend_eur_cents : null,
+    spendUsdCents: report ? report.spend_usd_cents : null,
+    impressions: report ? report.impressions : null,
+    profitCents: report?.profit_by_currency
+      ? Object.values(report.profit_by_currency).reduce((sum, cents) => sum + cents, 0)
+      : null,
+    roi: report ? report.metrics.roi : null,
+  };
 }
 
 function formatCreated(ms: number): string {
@@ -133,8 +121,9 @@ export function CampaignList({
   const [preset, setPreset] = useState<Preset>(storedCampaignPreset);
   const [customFrom, setCustomFrom] = useState(() => storedCampaignCustom().from);
   const [customTo, setCustomTo] = useState(() => storedCampaignCustom().to);
-  const [visibleColumns, setVisibleColumns] = useState<Set<ColumnKey>>(loadColumnVisibility);
+  const [visibleColumns, setVisibleColumns] = useState<Set<CampaignColumnKey>>(loadColumnVisibility);
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
+  const [sort, setSort] = useState<{ key: CampaignColumnKey; dir: SortDirection } | null>(null);
 
   useEffect(() => {
     const custom = { from: customFrom, to: customTo };
@@ -149,7 +138,15 @@ export function CampaignList({
     setPage(0);
   }
 
-  function toggleColumn(key: ColumnKey) {
+  function toggleSort(key: CampaignColumnKey) {
+    setSort((current) => {
+      if (current?.key !== key) return { key, dir: defaultSortDirection(key) };
+      return { key, dir: current.dir === "asc" ? "desc" : "asc" };
+    });
+    setPage(0);
+  }
+
+  function toggleColumn(key: CampaignColumnKey) {
     setVisibleColumns((prev) => {
       const next = new Set(prev);
       if (next.has(key)) {
@@ -178,21 +175,30 @@ export function CampaignList({
     });
   }, [programs, query, status, reportById, sourceName]);
 
-  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
-  const safePage = Math.min(page, pageCount - 1);
-  const start = rows.length === 0 ? 0 : safePage * pageSize;
-  const visible = rows.slice(start, start + pageSize);
+  const sorted = useMemo(() => {
+    if (!sort) return rows;
+    return [...rows].sort((a, b) =>
+      compareCampaignRows(toSortRow(a, reportById.get(a.id), sourceLabel(a, reportById, sourceName)), toSortRow(b, reportById.get(b.id), sourceLabel(b, reportById, sourceName)), sort.key, sort.dir),
+    );
+  }, [rows, sort, reportById, sourceName]);
 
-  const displayColumns = ALL_COLUMNS.filter((col) => visibleColumns.has(col.key));
+  const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const safePage = Math.min(page, pageCount - 1);
+  const start = sorted.length === 0 ? 0 : safePage * pageSize;
+  const visible = sorted.slice(start, start + pageSize);
+
+  const displayColumns = CAMPAIGN_COLUMNS.filter((col) => visibleColumns.has(col.key));
   const totals = useMemo(() => {
     const cost: Record<string, number> = {};
     let spendEur: number | null = null;
     let spendUsd: number | null = null;
     const revenue: Record<string, number> = {};
     let profit: Record<string, number> | null = {};
+    const included: CampaignReportRow[] = [];
     for (const program of rows) {
       const report = reportById.get(program.id);
       if (!report?.cost_by_currency) continue;
+      included.push(report);
       for (const [code, cents] of Object.entries(report.cost_by_currency)) cost[code] = (cost[code] ?? 0) + cents;
       for (const [code, cents] of Object.entries(report.revenue_by_currency)) revenue[code] = (revenue[code] ?? 0) + cents;
       if (report.spend_eur_cents != null) spendEur = (spendEur ?? 0) + report.spend_eur_cents;
@@ -205,7 +211,15 @@ export function CampaignList({
         profit = null;
       }
     }
-    return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue) };
+    const regCost = totalEventCostCents(included.map((report) => ({
+      spendEurCents: report.spend_eur_cents,
+      count: report.events.registration ?? 0,
+    })));
+    const ftdCost = totalEventCostCents(included.map((report) => ({
+      spendEurCents: report.spend_eur_cents,
+      count: report.events.ftd ?? 0,
+    })));
+    return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue), regCost, ftdCost };
   }, [rows, reportById]);
 
   return (
@@ -277,7 +291,7 @@ export function CampaignList({
                 <div className="columns-menu-backdrop" onClick={() => setColumnsMenuOpen(false)} />
                 <div className="columns-menu-panel">
                   <h3>Show columns</h3>
-                  {ALL_COLUMNS.map((col) => (
+                  {CAMPAIGN_COLUMNS.map((col) => (
                     <label key={col.key}>
                       <input
                         type="checkbox"
@@ -304,8 +318,17 @@ export function CampaignList({
           <thead>
             <tr>
               {displayColumns.map((col) => (
-                <th key={col.key} className={col.className}>
-                  {col.label}
+                <th
+                  key={col.key}
+                  className={col.className}
+                  aria-sort={sort?.key === col.key ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}
+                >
+                  <button type="button" className="col-sort" title={col.title} onClick={() => toggleSort(col.key)}>
+                    <span>{col.label}</span>
+                    {sort?.key === col.key && (
+                      <span className="col-sort-mark" aria-hidden="true">{sort.dir === "asc" ? "↑" : "↓"}</span>
+                    )}
+                  </button>
                 </th>
               ))}
             </tr>
@@ -378,6 +401,20 @@ export function CampaignList({
                       ) : "…"}
                     </td>
                   )}
+                  {visibleColumns.has("regCost") && (
+                    <td className="num">
+                      {metrics && !reportsLoading ? (
+                        <EventCostAmount spendEurCents={report?.spend_eur_cents} count={registrations} kind="registration" />
+                      ) : "…"}
+                    </td>
+                  )}
+                  {visibleColumns.has("ftdCost") && (
+                    <td className="num">
+                      {metrics && !reportsLoading ? (
+                        <EventCostAmount spendEurCents={report?.spend_eur_cents} count={ftd} kind="ftd" />
+                      ) : "…"}
+                    </td>
+                  )}
                   {visibleColumns.has("spendUsd") && (
                     <td className="num">
                       {metrics && !reportsLoading ? (
@@ -416,6 +453,8 @@ export function CampaignList({
                     if (col.key === "revenue") return formatMoneyTotals(totals.revenue);
                     if (col.key === "cost") return formatMoneyTotals(totals.cost);
                     if (col.key === "spendEur") return totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR");
+                    if (col.key === "regCost") return <EventCostAmount cents={totals.regCost} kind="registration" />;
+                    if (col.key === "ftdCost") return <EventCostAmount cents={totals.ftdCost} kind="ftd" />;
                     if (col.key === "spendUsd") return totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD");
                     if (col.key === "profit") return formatProfit(totals.profit);
                     if (col.key === "roi") return totals.roi == null ? "n/a" : formatPercent(totals.roi);

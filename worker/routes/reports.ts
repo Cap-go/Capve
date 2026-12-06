@@ -11,6 +11,7 @@ import {
 } from "../db/reports";
 import type { Env } from "../types";
 import { formatMoneyTotalsPlain, singleCurrencyCode } from "../../shared/currency";
+import { eventCostCents, formatEventCostAmount } from "../../shared/event-cost";
 import { conversionTitle } from "../../shared/spend-fx";
 import { csvEscape, toCsv, type EventMetrics } from "../lib/metrics";
 import { zonedReportFilters } from "../lib/report-range";
@@ -127,6 +128,8 @@ reports.get("/campaigns.csv", async (c) => {
     formatMoneyTotalsPlain(row.cost_by_currency),
     singleCurrencyCode(row.cost_by_currency),
     row.spend_eur_cents == null ? "" : (row.spend_eur_cents / 100).toFixed(2),
+    formatEventCostAmount(eventCostCents(row.spend_eur_cents, row.events.registration ?? 0)),
+    formatEventCostAmount(eventCostCents(row.spend_eur_cents, row.events.ftd ?? 0)),
     row.spend_usd_cents == null ? "" : (row.spend_usd_cents / 100).toFixed(2),
     conversionTitle(row.spend_rates),
     row.impressions ?? "",
@@ -154,6 +157,8 @@ reports.get("/campaigns.csv", async (c) => {
       "Cost",
       "Cost currency",
       "Spend EUR",
+      "Reg cost EUR",
+      "FTD cost EUR",
       "Spend USD",
       "Spend conversion",
       "Impressions",

@@ -1858,6 +1858,36 @@ a.campaign-item {
 .campaign-index-table th.num {
   text-align: right;
 }
+.campaign-index-table .col-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
+  cursor: pointer;
+  justify-content: flex-start;
+}
+.campaign-index-table th.num .col-sort {
+  justify-content: flex-end;
+}
+.campaign-index-table .col-sort:hover {
+  color: var(--velo-ink);
+}
+.campaign-index-table .col-sort:active {
+  transform: scale(0.97);
+  transition: transform 160ms var(--ease-out);
+}
+.campaign-index-table .col-sort-mark {
+  display: inline-block;
+  width: 0.8em;
+}
 .campaign-index-table a {
   color: #1d4f91;
   font-weight: 600;
@@ -3418,6 +3448,7 @@ a.mk-card {
 /* Keep last: same-specificity hover/press transforms above would otherwise win. */
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled),
+  .campaign-index-table .col-sort:active,
   .docs-audience > a:hover,
   a.mk-card:hover {
     transform: none;
