@@ -7,7 +7,9 @@ import { billing } from "./routes/billing";
 import { requireReports } from "./lib/billing";
 import { Hono } from "hono";
 import { accepts } from "hono/accepts";
+import { HTTPException } from "hono/http-exception";
 import type { Env } from "./types";
+import { retryReads } from "./lib/d1-retry";
 import { accounts } from "./routes/accounts";
 import { admin } from "./routes/admin";
 import { antifraud } from "./routes/antifraud";
@@ -36,6 +38,13 @@ import { hostGate, isAppHost } from "./lib/host-gate";
 import { runScheduled } from "./cron";
 
 const app = new Hono<{ Bindings: Env }>();
+
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse();
+  const path = new URL(c.req.url).pathname;
+  console.error("[api]", c.req.method, path, err instanceof Error ? err.message : "error");
+  return c.text("Internal Server Error", 500);
+});
 
 app.use("*", async (c, next) => {
   await next();
@@ -227,8 +236,25 @@ app.all("*", async (c) => {
   return assets.fetch(c.req.raw);
 });
 
+function withRetriedReads(env: Env): Env {
+  return new Proxy(env, {
+    get(target, prop, receiver) {
+      if (prop === "DB") return retryReads(target.DB);
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as Env;
+}
+
 export default {
-  fetch: app.fetch,
+  fetch(
+    request: Parameters<typeof app.fetch>[0],
+    env: Parameters<typeof app.fetch>[1],
+    ctx: Parameters<typeof app.fetch>[2],
+  ) {
+    return app.fetch(request, env ? withRetriedReads(env as Env) : env, ctx);
+  },
   /** Cron triggers (wrangler.toml [triggers]) dispatched by worker/cron/index.ts. */
-  scheduled: runScheduled,
+  scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    return runScheduled(controller, withRetriedReads(env), ctx);
+  },
 } satisfies ExportedHandler<Env>;
