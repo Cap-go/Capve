@@ -27,9 +27,20 @@ export type CostProviderInfo = {
   docs_url: string;
 };
 
+export type SpendRange = {
+  /** Inclusive UTC days, YYYY-MM-DD. */
+  from: string;
+  to: string;
+  /**
+   * External campaign ids to request. Omit to pull the whole account (sources with
+   * no campaign link, whose spend is spread onto clicks). An empty list requests nothing.
+   */
+  campaignIds?: string[];
+};
+
 export interface CostProvider extends CostProviderInfo {
   /** Spend for each day in [from, to] (YYYY-MM-DD, inclusive, UTC). Throws on API errors. */
-  fetchSpend(apiKey: string, range: { from: string; to: string }, fetchFn?: FetchFn): Promise<SpendRow[]>;
+  fetchSpend(apiKey: string, range: SpendRange, fetchFn?: FetchFn): Promise<SpendRow[]>;
 }
 
 function firstString(row: Record<string, unknown>, keys: string[]): string | undefined {
@@ -245,12 +256,20 @@ export const adcashProvider: CostProvider = {
 
 /**
  * PropellerAds advertiser statistics (SSP API v5).
- * POST /adv/statistics — https://ssp-api.propellerads.com/v5/docs
- * `day_from` / `day_to` are calendar bounds; `tz: "+0000"` makes those days UTC, matching Capve.
- * `spent` / `money` are the PropellerAds wallet (USD). Stored as cents with no conversion.
- * The row is labeled USD, so Spend $ is the amount PropellerAds sent and Spend € is converted.
+ * GET /adv/statistics — https://ssp-api.propellerads.com/v5/docs (`adv-statistics-with-pagination`).
+ * The POST returns one array and has no page parameter, so a zone breakdown can be cut off.
+ * This client groups by `date_time` and `campaign_id` only and follows `total_pages`.
+ * `day_from` / `day_to` with `tz: "+0000"` are UTC calendar bounds, matching Capve.
+ *
+ * The statistics row has no field named Cost. `spent` is the advertiser spend (schema
+ * example 123.456, three decimals, the same figure as the dashboard Cost column).
+ * `money` is a higher-precision companion (example 123.456789). `spent_with_vat` adds VAT.
+ * Capve stores `spent` only, summed in dollars for the campaign-day, then rounded once to cents.
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
+const PROPELLER_PAGE_SIZE = 10_000;
+/** Stop before a truncated import. Above this, the sync throws and writes nothing. */
+export const PROPELLER_MAX_PAGES = 50;
 
 function utcDay(value: string | undefined): string | undefined {
   const day = value?.slice(0, 10);
@@ -260,15 +279,73 @@ function utcDay(value: string | undefined): string | undefined {
   return day;
 }
 
-function statList(body: unknown): unknown[] | null {
-  if (Array.isArray(body)) return body;
+function propellerPage(body: unknown): { rows: unknown[]; totalPages: number } | null {
+  if (Array.isArray(body)) {
+    const first = body.length === 1 && body[0] && typeof body[0] === "object" && !Array.isArray(body[0])
+      ? (body[0] as Record<string, unknown>)
+      : null;
+    if (first && ["items", "result", "data", "rows"].some((key) => Array.isArray(first[key]))) {
+      return propellerPage(first);
+    }
+    return { rows: body, totalPages: 1 };
+  }
   if (!body || typeof body !== "object") return null;
   const record = body as Record<string, unknown>;
-  for (const key of ["result", "data", "rows", "items"]) {
-    const list = record[key];
-    if (Array.isArray(list)) return list;
+  let rows: unknown[] | null = null;
+  for (const key of ["items", "result", "data", "rows"]) {
+    if (Array.isArray(record[key])) {
+      rows = record[key] as unknown[];
+      break;
+    }
   }
-  return null;
+  if (!rows) return null;
+  const total = Number(record.total_pages);
+  const totalPages = Number.isFinite(total) && total >= 1 ? Math.floor(total) : 1;
+  return { rows, totalPages };
+}
+
+function propellerStatsUrl(range: SpendRange, page: number): string {
+  const url = new URL(PROPELLER_STATS_URL);
+  url.searchParams.append("group_by[]", "date_time");
+  url.searchParams.append("group_by[]", "campaign_id");
+  url.searchParams.set("day_from", `${range.from} 00:00:00`);
+  url.searchParams.set("day_to", `${range.to} 23:59:59`);
+  url.searchParams.set("tz", "+0000");
+  url.searchParams.set("page", String(page));
+  url.searchParams.set("per_page", String(PROPELLER_PAGE_SIZE));
+  for (const id of range.campaignIds ?? []) url.searchParams.append("campaign_id[]", id);
+  return url.toString();
+}
+
+/** Sum `spent` dollars for one campaign-day (zones included), then round once to cents. */
+function collapseSpent(raw: unknown[]): SpendRow[] {
+  const buckets = new Map<string, { date: string; campaign_id?: string; dollars: number; impressions: number; sawImpressions: boolean }>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const date = utcDay(firstString(row, ["date_time", "date", "day"]));
+    if (!date) continue;
+    const dollars = firstNumber(row, ["spent"]);
+    if (dollars === undefined || dollars < 0) continue;
+    const campaign_id = firstString(row, ["campaign_id", "campaignId", "campaign"]);
+    const key = `${date}\0${campaign_id ?? ""}`;
+    const bucket = buckets.get(key) ?? { date, campaign_id, dollars: 0, impressions: 0, sawImpressions: false };
+    bucket.dollars += dollars;
+    const impressions = firstNumber(row, ["impressions", "impression", "imps", "imp"]);
+    if (impressions !== undefined && impressions >= 0) {
+      bucket.impressions += impressions;
+      bucket.sawImpressions = true;
+    }
+    buckets.set(key, bucket);
+  }
+  return [...buckets.values()]
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.campaign_id ?? "").localeCompare(b.campaign_id ?? ""))
+    .map((bucket) => ({
+      date: bucket.date,
+      campaign_id: bucket.campaign_id,
+      spend_cents: Math.round(bucket.dollars * 100),
+      impressions: bucket.sawImpressions ? Math.round(bucket.impressions) : undefined,
+    }));
 }
 
 export const propellerProvider: CostProvider = {
@@ -278,59 +355,44 @@ export const propellerProvider: CostProvider = {
   key_help: "PropellerAds API token (Profile > API Access).",
   docs_url: "https://ssp-api.propellerads.com/v5/docs",
   async fetchSpend(apiKey, range, fetchFn = fetch) {
-    let res: Response;
-    try {
-      res = await fetchFn(PROPELLER_STATS_URL, {
-        method: "POST",
-        redirect: "manual",
-        signal: AbortSignal.timeout(20_000),
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          group_by: ["date_time", "campaign_id", "zone_id"],
-          day_from: `${range.from} 00:00:00`,
-          day_to: `${range.to} 23:59:59`,
-          tz: "+0000",
-        }),
-      });
-    } catch (err) {
-      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-      throw new Error(timedOut ? "PropellerAds API request timed out." : "PropellerAds API request failed");
+    if (range.campaignIds && range.campaignIds.length === 0) return [];
+    const raw: unknown[] = [];
+    let totalPages = 1;
+    for (let page = 1; page <= totalPages && page <= PROPELLER_MAX_PAGES; page++) {
+      let res: Response;
+      try {
+        res = await fetchFn(propellerStatsUrl(range, page), {
+          method: "GET",
+          redirect: "manual",
+          signal: AbortSignal.timeout(20_000),
+          headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
+        });
+      } catch (err) {
+        const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+        throw new Error(timedOut ? "PropellerAds API request timed out." : "PropellerAds API request failed");
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`PropellerAds API ${res.status}`);
+      }
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        throw new Error("PropellerAds API: unexpected response shape");
+      }
+      const parsed = propellerPage(body);
+      if (!parsed) throw new Error("PropellerAds API: unexpected response shape");
+      if (parsed.totalPages > PROPELLER_MAX_PAGES) {
+        throw new Error(
+          `PropellerAds API returned ${parsed.totalPages} pages, above the ${PROPELLER_MAX_PAGES} page limit. Spend was not imported.`,
+        );
+      }
+      raw.push(...parsed.rows);
+      totalPages = parsed.totalPages;
+      if (parsed.rows.length === 0) break;
     }
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error(`PropellerAds API ${res.status}`);
-    }
-    let body: unknown;
-    try {
-      body = await res.json();
-    } catch {
-      throw new Error("PropellerAds API: unexpected response shape");
-    }
-    const list = statList(body);
-    if (!list) throw new Error("PropellerAds API: unexpected response shape");
-
-    const rows: SpendRow[] = [];
-    for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const row = item as Record<string, unknown>;
-      const date = utcDay(firstString(row, ["date_time", "date", "day"]));
-      if (!date) continue;
-      const spend = firstNumber(row, ["spent", "money"]);
-      if (spend === undefined || spend < 0) continue;
-      const impressions = firstNumber(row, ["impressions", "impression", "imps", "imp"]);
-      rows.push({
-        date,
-        campaign_id: firstString(row, ["campaign_id", "campaignId", "campaign"]),
-        zone_id: firstString(row, ["zone_id", "zoneId", "zone"]),
-        spend_cents: Math.round(spend * 100),
-        impressions: impressions !== undefined && impressions >= 0 ? Math.round(impressions) : undefined,
-      });
-    }
-    return rows;
+    return collapseSpent(raw);
   },
 };
 
