@@ -125,6 +125,73 @@ export async function upsertDailyStats(
   return stats;
 }
 
+export type DailyStatsReplacement = {
+  programId: string;
+  date: string;
+  externalCampaignId?: string;
+  externalZoneId?: string;
+  impressions: number;
+  spendCents: number;
+  currency: string;
+};
+
+const REPLACE_BATCH = 80;
+
+/**
+ * Replace one traffic source's imported rows for the given UTC days.
+ * Days with no replacement rows are cleared, so a later sync drops zones the API no longer returns.
+ */
+export async function replaceSourceDailyStats(
+  db: D1Database,
+  input: {
+    userId: string;
+    trafficSourceId: string;
+    dates: string[];
+    rows: DailyStatsReplacement[];
+    origin?: string;
+  },
+): Promise<void> {
+  const statements: D1PreparedStatement[] = [];
+  for (const date of input.dates) {
+    statements.push(
+      db
+        .prepare(`DELETE FROM traffic_source_daily_stats WHERE traffic_source_id = ? AND date = ?`)
+        .bind(input.trafficSourceId, date),
+    );
+  }
+  const now = Date.now();
+  const origin = input.origin ?? "api";
+  for (const row of input.rows) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO traffic_source_daily_stats
+           (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+            impressions, spend_cents, currency, origin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id("tss"),
+          input.userId,
+          row.programId,
+          input.trafficSourceId,
+          row.date,
+          row.externalCampaignId ?? null,
+          row.externalZoneId ?? null,
+          row.impressions,
+          row.spendCents,
+          row.currency,
+          origin,
+          now,
+          now,
+        ),
+    );
+  }
+  for (let offset = 0; offset < statements.length; offset += REPLACE_BATCH) {
+    await db.batch(statements.slice(offset, offset + REPLACE_BATCH));
+  }
+}
+
 /**
  * Get daily stats for a campaign in a date range.
  */

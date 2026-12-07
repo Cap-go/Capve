@@ -1090,35 +1090,34 @@ describe("traffic source templates, tokens and cost", () => {
       ]);
     });
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe(PROPELLER_STATS_URL);
-    expect(calls[0].init?.method).toBe("POST");
+    const requested = new URL(calls[0].url);
+    expect(`${requested.origin}${requested.pathname}`).toBe(PROPELLER_STATS_URL);
+    expect(requested.searchParams.getAll("group_by[]")).toEqual(["date_time", "campaign_id"]);
+    expect(requested.searchParams.get("day_from")).toBe("2026-10-14 00:00:00");
+    expect(requested.searchParams.get("day_to")).toBe("2026-10-15 23:59:59");
+    expect(requested.searchParams.get("tz")).toBe("+0000");
+    expect(requested.searchParams.get("page")).toBe("1");
+    expect(requested.searchParams.getAll("campaign_id[]")).toEqual([]);
+    expect(calls[0].init?.method).toBe("GET");
     expect(calls[0].init?.redirect).toBe("manual");
+    expect(calls[0].init?.body).toBeUndefined();
     const headers = calls[0].init?.headers as Record<string, string>;
     expect(headers.Authorization).toBe(`Bearer ${token}`);
-    expect(headers["Content-Type"]).toBe("application/json");
-    const body = JSON.parse(String(calls[0].init?.body));
-    expect(body).toEqual({
-      group_by: ["date_time", "campaign_id", "zone_id"],
-      day_from: "2026-10-14 00:00:00",
-      day_to: "2026-10-15 23:59:59",
-      tz: "+0000",
-    });
-    expect(JSON.stringify({ url: calls[0].url, body })).not.toContain(token);
+    expect(JSON.stringify({ url: calls[0].url })).not.toContain(token);
     expect(rows).toEqual([
-      { date: "2026-10-14", campaign_id: "77", zone_id: "123", spend_cents: 150, impressions: 1000 },
-      { date: "2026-10-15", campaign_id: "77", zone_id: "456", spend_cents: 200, impressions: 2500 },
+      { date: "2026-10-14", campaign_id: "77", spend_cents: 150, impressions: 1000 },
     ]);
 
     const wrapped = await propellerProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () =>
       Response.json({ items: [{ date_time: "2026-10-14T00:00:00Z", campaign_id: 9, spent: "0.10", impressions: 3 }] }),
     );
-    expect(wrapped).toEqual([{ date: "2026-10-14", campaign_id: "9", zone_id: undefined, spend_cents: 10, impressions: 3 }]);
+    expect(wrapped).toEqual([{ date: "2026-10-14", campaign_id: "9", spend_cents: 10, impressions: 3 }]);
 
     const resultKey = await propellerProvider.fetchSpend("k", { from: "2026-10-14", to: "2026-10-14" }, async () =>
       Response.json({ result: [{ date_time: "2026-10-14", campaign_id: 3, spent: 1.25 }] }),
     );
     expect(resultKey).toEqual([
-      { date: "2026-10-14", campaign_id: "3", zone_id: undefined, spend_cents: 125, impressions: undefined },
+      { date: "2026-10-14", campaign_id: "3", spend_cents: 125, impressions: undefined },
     ]);
 
     await expect(
@@ -1139,6 +1138,52 @@ describe("traffic source templates, tokens and cost", () => {
         throw Object.assign(new Error("aborted"), { name: "TimeoutError" });
       }),
     ).rejects.toThrow("PropellerAds API request timed out.");
+  });
+
+  it("collapses PropellerAds zones to one campaign-day total and follows every page", async () => {
+    const calls: string[] = [];
+    const fetchFn = async (url: string | URL | Request) => {
+      const page = new URL(String(url)).searchParams.get("page");
+      calls.push(String(url));
+      if (page === "1") {
+        return Response.json({
+          items: [
+            { date_time: "2026-12-01", campaign_id: 12180108, zone_id: 1, spent: 200.547, impressions: 10 },
+            { date_time: "2026-12-01", campaign_id: 12180126, zone_id: 3, spent: 100.005 },
+            { date_time: "2026-12-01", campaign_id: 12013935, zone_id: 5, spent: 0, money: 9 },
+          ],
+          total_pages: 2,
+        });
+      }
+      return Response.json([{
+        items: [
+          { date_time: "2026-12-01", campaign_id: 12180108, zone_id: 2, spent: 202.548, impressions: 1.4 },
+          { date_time: "2026-12-01", campaign_id: 12180126, zone_id: 4, spent: 131.825 },
+          { date_time: "2026-12-01", campaign_id: 12013935, zone_id: 6, money: 4 },
+        ],
+        total_pages: 2,
+      }]);
+    };
+    const rows = await propellerProvider.fetchSpend(
+      "k",
+      { from: "2026-12-01", to: "2026-12-07", campaignIds: ["12180108", "12180126", "12013935"] },
+      fetchFn,
+    );
+    expect(calls).toHaveLength(2);
+    for (const url of calls) {
+      const parsed = new URL(url);
+      expect(parsed.searchParams.getAll("group_by[]")).toEqual(["date_time", "campaign_id"]);
+      expect(parsed.searchParams.getAll("campaign_id[]")).toEqual(["12180108", "12180126", "12013935"]);
+      expect(parsed.searchParams.get("tz")).toBe("+0000");
+    }
+    expect(rows).toEqual([
+      { date: "2026-12-01", campaign_id: "12013935", spend_cents: 0, impressions: undefined },
+      { date: "2026-12-01", campaign_id: "12180108", spend_cents: 40310, impressions: 11 },
+      { date: "2026-12-01", campaign_id: "12180126", spend_cents: 23183, impressions: undefined },
+    ]);
+    expect(await propellerProvider.fetchSpend("k", { from: "2026-12-01", to: "2026-12-01", campaignIds: [] }, async () => {
+      throw new Error("must not request");
+    })).toEqual([]);
   });
 
   it("syncs a stored PropellerAds token across an inclusive date range and records the result", async () => {
@@ -1194,20 +1239,20 @@ describe("traffic source templates, tokens and cost", () => {
       fetchMock
         .get("https://ssp-api.propellerads.com")
         .intercept({
-          path: "/v5/adv/statistics",
-          method: "POST",
-          headers: (incoming) => {
-            authorization = incoming.authorization ?? "";
+          path: (path) => {
+            const parsed = new URL(path, "https://ssp-api.propellerads.com");
+            expect(parsed.pathname).toBe("/v5/adv/statistics");
+            expect(parsed.searchParams.getAll("group_by[]")).toEqual(["date_time", "campaign_id"]);
+            expect(parsed.searchParams.getAll("campaign_id[]")).toEqual(["459729072"]);
+            expect(parsed.searchParams.get("day_from")).toBe("2026-12-01 00:00:00");
+            expect(parsed.searchParams.get("day_to")).toBe("2026-12-06 23:59:59");
+            expect(parsed.searchParams.get("tz")).toBe("+0000");
+            expect(path).not.toContain(token);
             return true;
           },
-          body: (body) => {
-            expect(JSON.parse(body)).toEqual({
-              group_by: ["date_time", "campaign_id", "zone_id"],
-              day_from: "2026-12-01 00:00:00",
-              day_to: "2026-12-06 23:59:59",
-              tz: "+0000",
-            });
-            expect(body).not.toContain(token);
+          method: "GET",
+          headers: (incoming) => {
+            authorization = incoming.authorization ?? "";
             return true;
           },
         })
@@ -1237,13 +1282,13 @@ describe("traffic source templates, tokens and cost", () => {
       expect(JSON.stringify(synced)).not.toContain(token);
 
       const stored = await env.DB.prepare(
-        "SELECT date, spend_cents, currency FROM traffic_source_daily_stats WHERE program_id = ? ORDER BY date",
+        "SELECT date, spend_cents, currency, external_zone_id FROM traffic_source_daily_stats WHERE program_id = ? ORDER BY date",
       )
         .bind(program.id)
-        .all<{ date: string; spend_cents: number; currency: string | null }>();
+        .all<{ date: string; spend_cents: number; currency: string | null; external_zone_id: string | null }>();
       expect((stored.results ?? []).map((row) => row.date)).toEqual(days);
       expect((stored.results ?? []).map((row) => row.spend_cents)).toEqual([100, 200, 300, 400, 500, 600]);
-      expect((stored.results ?? []).every((row) => row.currency === "USD")).toBe(true);
+      expect((stored.results ?? []).every((row) => row.currency === "USD" && row.external_zone_id === null)).toBe(true);
     } finally {
       fetchMock.deactivate();
     }
@@ -1263,7 +1308,7 @@ describe("traffic source templates, tokens and cost", () => {
     try {
       fetchMock
         .get("https://ssp-api.propellerads.com")
-        .intercept({ path: "/v5/adv/statistics", method: "POST" })
+        .intercept({ path: (path) => path.split("?")[0] === "/v5/adv/statistics", method: "GET" })
         .reply(401, `unauthorized ${token}`);
       const res = await SELF.fetch(`http://localhost/api/sources/${traffic_source.id}/sync-cost`, {
         method: "POST",
@@ -1281,6 +1326,89 @@ describe("traffic source templates, tokens and cost", () => {
     } finally {
       fetchMock.deactivate();
     }
+  });
+
+  it("replaces stale zone rows for each synced day", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string; user_id?: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds replace" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay replace", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
+    await api(
+      "POST",
+      `/api/sources/${traffic_source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "12180108" },
+      201,
+    );
+    const owner = await env.DB.prepare("SELECT user_id FROM traffic_sources WHERE id = ?")
+      .bind(traffic_source.id)
+      .first<{ user_id: string }>();
+    const insert = `INSERT INTO traffic_source_daily_stats
+      (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+       impressions, spend_cents, currency, origin, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, '12180108', ?, 1, ?, 'USD', 'api', 1, 1)`;
+    await env.DB.prepare(insert).bind("tss_stale_a", owner!.user_id, program.id, traffic_source.id, "2026-12-04", "z1", 111).run();
+    await env.DB.prepare(insert).bind("tss_stale_b", owner!.user_id, program.id, traffic_source.id, "2026-12-05", "z2", 222).run();
+
+    const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
+    const result = await syncSourceCost(env, row, {
+      days: ["2026-12-04", "2026-12-05"],
+      fetchFn: async (url) => {
+        const parsed = new URL(String(url));
+        expect(parsed.searchParams.getAll("campaign_id[]")).toEqual(["12180108"]);
+        expect(parsed.searchParams.getAll("group_by[]")).toEqual(["date_time", "campaign_id"]);
+        return Response.json([
+          { date_time: "2026-12-05", campaign_id: 12180108, zone_id: 1, spent: 1.004 },
+          { date_time: "2026-12-05", campaign_id: 12180108, zone_id: 2, spent: 1.004 },
+        ]);
+      },
+    });
+    expect(result.daily_stats_created).toBe(1);
+    expect(result.days).toEqual(["2026-12-04", "2026-12-05"]);
+    const stored = await env.DB.prepare(
+      "SELECT date, external_zone_id, spend_cents FROM traffic_source_daily_stats WHERE traffic_source_id = ? ORDER BY date",
+    )
+      .bind(traffic_source.id)
+      .all<{ date: string; external_zone_id: string | null; spend_cents: number }>();
+    expect(stored.results).toEqual([{ date: "2026-12-05", external_zone_id: null, spend_cents: 201 }]);
+  });
+
+  it("spreads PropellerAds spend onto clicks when the source has no campaign link", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds unmapped" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string; campaign_key: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay spread", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
+    const day = "2026-12-05";
+    const clickId = await click(program.campaign_key, "zoneid=9&campaignid=77&clickid=spread-1");
+    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(Date.parse(`${day}T12:00:00Z`), clickId).run();
+    const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
+    const result = await syncSourceCost(env, row, {
+      days: [day],
+      fetchFn: async (url) => {
+        expect(new URL(String(url)).searchParams.getAll("campaign_id[]")).toEqual([]);
+        return Response.json([{ date_time: day, campaign_id: 77, zone_id: 9, spent: 3.5 }]);
+      },
+    });
+    expect(result.updates).toBeGreaterThan(0);
+    expect(result.daily_stats_created).toBe(0);
+    expect((await clickRow(clickId))!.cost_cents).toBe(350);
   });
 
   it("syncs Adcash spend onto clicks by campaign and zone token", async () => {
@@ -1382,9 +1510,11 @@ describe("traffic source templates, tokens and cost", () => {
       .bind(emptyKey.id)
       .run();
 
+    const urls: string[] = [];
     const results = await syncAllSourceCosts(env, {
       now,
-      fetchFn: async (_url, init) => {
+      fetchFn: async (url, init) => {
+        urls.push(String(url));
         const headers = init?.headers as Record<string, string> | undefined;
         const auth = headers?.Authorization ?? "";
         if (auth.includes(failToken)) return new Response(`unauthorized ${failToken}`, { status: 401 });
@@ -1396,6 +1526,10 @@ describe("traffic source templates, tokens and cost", () => {
         });
       },
     });
+    const requested = urls.map((url) => new URL(url));
+    expect(requested.every((url) => url.searchParams.getAll("group_by[]").join(",") === "date_time,campaign_id")).toBe(true);
+    expect(requested.some((url) => url.searchParams.getAll("campaign_id[]").includes("12180108"))).toBe(true);
+    expect(requested.some((url) => url.searchParams.getAll("campaign_id[]").length === 0)).toBe(true);
     expect(JSON.stringify(results)).not.toContain(token);
     expect(JSON.stringify(results)).not.toContain(failToken);
 
