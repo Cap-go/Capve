@@ -1,5 +1,5 @@
-import { env, SELF } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
+import { env, fetchMock, SELF } from "cloudflare:test";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -316,6 +316,52 @@ describe("offer deals", () => {
     expect(stats.totals.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
     expect(stats.totals.revenue_cents).not.toBe(1300);
     expect(stats.affiliates[0]?.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
+  });
+
+  it("keeps the stored payout and currency on outgoing postbacks when a deal fills revenue", async () => {
+    const sent: string[] = [];
+    fetchMock.activate();
+    fetchMock
+      .get("https://source.example.com")
+      .intercept({
+        path: (path) => {
+          sent.push(path);
+          return true;
+        },
+      })
+      .reply(200, "ok")
+      .persist();
+    try {
+      const { program, offer, affiliate } = await setup("Source YesPlay");
+      const source = await env.DB.prepare("SELECT traffic_source_id AS id FROM programs WHERE id = ?")
+        .bind(program.id)
+        .first<{ id: string }>();
+      await post("/api/postbacks", {
+        traffic_source_id: source!.id,
+        url: "https://source.example.com/pb?p={payout}&c={currency}",
+      });
+      await post(`/api/entities/offers/${offer.id}/deals`, {
+        event_type: "ftd",
+        amount_cents: 1500,
+        currency: "EUR",
+        effective_from: "2026-01-01",
+        note: "15 EUR per FTD",
+      });
+      const clickId = await click(affiliate.code, "source-banner");
+      const incoming = await postback(`cnv_id=${clickId}&event=ftd&payout=0`);
+      expect(incoming.conversion.amount_cents).toBe(0);
+      expect(incoming.conversion.currency).toBe("USD");
+
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      const url = new URL(`https://source.example.com${sent[0]}`);
+      expect(url.searchParams.get("p")).toBe("0");
+      expect(url.searchParams.get("c")).toBe("USD");
+
+      const row = await grouped(program.id, "&from=2026-01-01&to=2026-12-31");
+      expect(row.revenue_by_currency).toEqual({ EUR: 1500 });
+    } finally {
+      fetchMock.deactivate();
+    }
   });
 
   it("uses the Madeira calendar day, so a late UTC conversion can fall on the next deal", async () => {

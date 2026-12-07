@@ -1,5 +1,4 @@
 import { getAccountTimezone } from "./settings";
-import { timeZoneOffsetMinutes } from "../lib/timezone";
 import { id } from "../lib/utils";
 
 export const DEAL_EVENTS = ["ftd", "registration"] as const;
@@ -203,46 +202,4 @@ export async function changeDeal(
   if (!deal) throw new DealError("Could not save the deal");
   const closed = open ? { ...open, effective_to: closedTo } : null;
   return { deal, closed };
-}
-
-/** Deal fill for an outgoing postback. Stored amount_cents is left unchanged. */
-export async function dealRevenueForConversion(
-  db: D1Database,
-  input: {
-    accountId: string;
-    conversionId: string;
-    clickId: string | null;
-    event: string | null;
-    amountCents: number;
-    currency: string;
-  },
-): Promise<{ cents: number; currency: string }> {
-  const posted = (input.currency || "USD").trim().toUpperCase() || "USD";
-  if (input.amountCents > 0 || !input.clickId || (input.event !== "ftd" && input.event !== "registration")) {
-    return { cents: Math.max(0, input.amountCents), currency: posted };
-  }
-  const row = await db
-    .prepare("SELECT created_at FROM conversions WHERE id = ?")
-    .bind(input.conversionId)
-    .first<{ created_at: number }>();
-  if (!row) return { cents: 0, currency: posted };
-  const timezone = await getAccountTimezone(db, input.accountId);
-  const offset = timeZoneOffsetMinutes(timezone, row.created_at);
-  const shifted = new Date(row.created_at + offset * 60_000);
-  const day = shifted.toISOString().slice(0, 10);
-  const deal = await db
-    .prepare(
-      `SELECT d.amount_cents, d.currency
-       FROM deals d
-       JOIN clicks c ON c.id = ? AND c.offer_id = d.offer_id
-       WHERE d.event_type = ?
-         AND d.effective_from <= ?
-         AND (d.effective_to IS NULL OR d.effective_to >= ?)
-       ORDER BY d.effective_from DESC
-       LIMIT 1`,
-    )
-    .bind(input.clickId, input.event, day, day)
-    .first<{ amount_cents: number; currency: string }>();
-  if (!deal) return { cents: 0, currency: posted };
-  return { cents: deal.amount_cents, currency: deal.currency };
 }

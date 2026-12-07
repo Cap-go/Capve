@@ -13,7 +13,6 @@ import { postbacksForConversion } from "../db/postbacks";
 import { fireS2SPostback } from "./postback";
 import type { Defer } from "./background";
 import { fireTriggerWebhooks } from "./triggers";
-import { dealRevenueForConversion } from "../db/deals";
 import { id } from "./utils";
 
 export type CreateConversionParams = {
@@ -183,15 +182,9 @@ export async function createConversion(
     isPostbackApprovedStatus(stored.status) &&
     (recorded.status === "created" || !isPostbackApprovedStatus(recorded.previous_status));
   const sideEffects = async () => {
-    const revenue = await dealRevenueForConversion(db, {
-      accountId: program.user_id,
-      conversionId: stored.id,
-      clickId: stored.click_id,
-      event: stored.event,
-      amountCents: stored.amount_cents,
-      currency: stored.currency,
-    });
-    const payout = revenue.cents / 100;
+    // Offer deals fill Capve's own reports. Outgoing S2S postbacks and trigger
+    // webhooks keep the stored postback payout and currency, including zero.
+    const payout = stored.amount_cents / 100;
     await fireConversionPostbacks(db, program, becameApproved, {
       conversion_id: stored.id,
       click_id: stored.click_id,
@@ -199,7 +192,7 @@ export async function createConversion(
       status: stored.status,
       status2: stored.status2,
       event: stored.event,
-      currency: revenue.currency,
+      currency: stored.currency,
       order_id: stored.order_id,
       affiliate_code: affiliate.code,
     });
