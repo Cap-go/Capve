@@ -200,6 +200,10 @@ describe("campaign stats loading", () => {
          (id, user_id, program_id, traffic_source_id, date, impressions, spend_cents, currency, origin, created_at, updated_at)
        VALUES ('tss_imp', ?, ?, 'ts_imp', '2026-11-02', 1, 100, 'USD', 'api', 1, 1)`,
     ).bind(owner!.user_id, program.id).run();
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES ('2026-11-02', 'EURUSD', 1.1, '2026-11-02', ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+    ).bind(Date.now()).run();
 
     const scan = importedDayClickCostQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999));
     expect(scan.sql).toContain("c.created_at >=");
@@ -344,6 +348,10 @@ describe("campaign stats loading", () => {
          (id, user_id, program_id, traffic_source_id, date, impressions, spend_cents, currency, origin, created_at, updated_at)
        VALUES ('tss_vol', ?, ?, 'ts_vol', '2026-11-02', 10, 100, 'USD', 'api', 1, 1)`,
     ).bind(owner!.user_id, program.id).run();
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES ('2026-11-02', 'EURUSD', 1.1, '2026-11-02', ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+    ).bind(Date.now()).run();
 
     const dayFrom = Date.UTC(2026, 10, 2);
     const dayTo = Date.UTC(2026, 10, 2, 23, 59, 59, 999);
