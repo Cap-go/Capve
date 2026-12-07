@@ -40,6 +40,14 @@ export type CreativeStat = {
   cost_currency: string | null;
   /** Set only when this creative's cost must stay split. Never sum the values. */
   cost_by_currency: Record<string, number> | null;
+  /** Approved conversion revenue. Zero when `revenue_by_currency` splits currencies. */
+  revenue_cents?: number;
+  revenue_currency?: string | null;
+  revenue_by_currency?: Record<string, number> | null;
+  /** Campaign creative name. Absent for a network creative id. */
+  name?: string | null;
+  /** active, off, archived, or null for a network creative id. */
+  status?: "active" | "off" | "archived" | null;
 };
 
 export type CreativeReportRow = {
@@ -58,6 +66,15 @@ export type CreativeReportRow = {
   currency: string | null;
   /** Click cost by currency when this creative mixes them. Null when `currency` is set. */
   cost_by_currency: Record<string, number> | null;
+  revenue_cents: number;
+  /** Currency of `revenue_cents`. Null when `revenue_by_currency` is set or there is no revenue. */
+  revenue_currency: string | null;
+  /** Approved revenue by currency. Null when `revenue_currency` is set. Do not sum the values. */
+  revenue_by_currency: Record<string, number> | null;
+  /** Campaign creative name, or null when the row is a network creative id. */
+  name: string | null;
+  /** active, off or archived for a campaign creative. Null for a network creative id. */
+  status: "active" | "off" | "archived" | null;
   leader: boolean;
 };
 
@@ -219,11 +236,27 @@ export function judgeCreatives(stats: CreativeStat[]): {
   };
 }
 
+function revenueFields(stat: CreativeStat): Pick<CreativeReportRow, "revenue_cents" | "revenue_currency" | "revenue_by_currency"> {
+  const by = stat.revenue_by_currency ?? null;
+  const parts = by ? Object.entries(by).filter(([, cents]) => cents !== 0) : [];
+  if (parts.length > 1) {
+    return { revenue_cents: 0, revenue_currency: null, revenue_by_currency: Object.fromEntries(parts) };
+  }
+  if (parts.length === 1) {
+    return { revenue_cents: parts[0][1], revenue_currency: parts[0][0], revenue_by_currency: null };
+  }
+  return {
+    revenue_cents: stat.revenue_cents ?? 0,
+    revenue_currency: stat.revenue_currency ?? null,
+    revenue_by_currency: null,
+  };
+}
+
 function statRow(stat: CreativeStat, leader: string | null): CreativeReportRow {
   const creative = stat.key;
   return {
     creative,
-    label: creative ? creative : "No creative id",
+    label: stat.name || (creative ? creative : "No creative id"),
     clicks: stat.clicks,
     bot_clicks: stat.bot_clicks,
     registrations: stat.registrations,
@@ -233,6 +266,9 @@ function statRow(stat: CreativeStat, leader: string | null): CreativeReportRow {
     cost_cents: stat.cost_cents,
     currency: stat.cost_currency,
     cost_by_currency: stat.cost_by_currency,
+    ...revenueFields(stat),
+    name: stat.name ?? null,
+    status: stat.status ?? null,
     leader: creative != null && creative === leader,
   };
 }
@@ -306,7 +342,7 @@ export function buildCreativeReport(input: {
   stats: CreativeStat[];
   currency: string | null;
 }): CreativeReport {
-  if (!input.token) {
+  if (!input.token && input.stats.length === 0) {
     return {
       campaign_id: input.campaignId,
       slot: null,
@@ -328,14 +364,17 @@ export function buildCreativeReport(input: {
     };
   }
   const judged = judgeCreatives(input.stats);
+  if (judged.status === "no_creatives" && input.stats.some((stat) => stat.name)) {
+    judged.label = "No clicks on these creatives in this period. Paste each creative's tracking link into the traffic source.";
+  }
   const rows = input.stats
     .map((stat) => statRow(stat, judged.leader))
     .sort((a, b) => Number(b.leader) - Number(a.leader) || b.clicks - a.clicks || a.label.localeCompare(b.label));
   return {
     campaign_id: input.campaignId,
-    slot: input.token.slot,
-    param: input.token.param,
-    macro: input.token.macro ?? null,
+    slot: input.token?.slot ?? null,
+    param: input.token?.param ?? null,
+    macro: input.token?.macro ?? null,
     manual_param: "creative",
     currency: input.stats.length > 0 ? sharedCostCurrency(input.stats) : input.currency,
     compared: judged.compared,

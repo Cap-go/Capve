@@ -448,6 +448,11 @@ const contracts: Record<string, Schema> = {
       cost_cents: describe(cents, "Click cost for this creative, in currency. Zero when cost_by_currency lists more than one currency."),
       currency: describe(nullableText, "Traffic-source currency of cost_cents. Null when this creative's cost is split across currencies."),
       cost_by_currency: describe(nullable(dictionary(cents, "Click cost in cents for one currency.")), "Per-currency click cost when this creative mixes currencies. Null when currency is set. Do not sum the values and do not convert them."),
+      revenue_cents: describe(cents, "Approved conversion revenue in cents, in revenue_currency. Zero when revenue_by_currency lists more than one currency."),
+      revenue_currency: describe(nullableText, "Currency of revenue_cents. Null when this creative's revenue is split across currencies or there is none."),
+      revenue_by_currency: describe(nullable(dictionary(cents, "Approved revenue in cents for one currency.")), "Per-currency revenue when this creative mixes currencies. Null when revenue_currency is set. Do not sum the values."),
+      name: describe(nullableText, "Campaign creative name. Null when this row is a network creative id with no matching creative."),
+      status: describe(nullableText, "active, off or archived for a campaign creative. Null for a network creative id."),
       leader: describe(boolean, "True for the creative named in verdict.leader."),
     }), "One row per creative id, leader first."),
   }),
@@ -626,6 +631,47 @@ contracts.list_campaign_mappings = object({
   mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),
 });
 contracts.create_campaign_mapping = object({ mapping: campaignMapping });
+
+const creativeHistory = object({
+  id: describe(text, "History row id."),
+  creative_id: describe(text, "Creative this change belongs to."),
+  program_id: describe(text, "Campaign id."),
+  action: describe(text, "created, name, url or status."),
+  name: describe(text, "Creative name after this change."),
+  destination_url: describe(text, "Destination URL after this change."),
+  status: describe(text, "active, off or archived after this change."),
+  created_at: timestamp,
+});
+const creativeFields = {
+  id: describe(text, "Stable creative id used as cr= on the tracking link."),
+  program_id: describe(text, "Campaign id."),
+  name: describe(text, "Display name, for example Brand X - landing A."),
+  destination_url: describe(text, "Landing URL for this creative. Click macros are filled on the redirect."),
+  status: describe(text, "active sends traffic to destination_url and skips paths. off and archived stay listed; the click follows paths, rules and the campaign destination."),
+  created_at: timestamp,
+  updated_at: timestamp,
+};
+const creativeSaved = object({
+  ...creativeFields,
+  has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+  tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
+});
+contracts.list_campaign_creatives = object({
+  can_write: describe(boolean, "Whether this session can add or edit creatives."),
+  creatives: array(object({
+    ...creativeFields,
+    has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+    tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
+    history: array(creativeHistory, "Append-only changes, newest first."),
+  }), "Creatives on this campaign, oldest first, including archived ones."),
+});
+contracts.create_campaign_creative = object({ creative: creativeSaved });
+contracts.update_campaign_creative = contracts.create_campaign_creative;
+contracts.delete_campaign_creative = object({
+  ok: describe(boolean, "True when the creative was archived."),
+  archived: describe(boolean, "Always true. The creative and its history stay."),
+  creative: describe(object(creativeFields), "The archived creative."),
+});
 
 for (const name of [
   "delete_campaign", "delete_path", "delete_rule", "remove_from_blocklist", "delete_group",
