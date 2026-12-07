@@ -58,6 +58,7 @@ import { CampaignList } from "../components/CampaignList";
 import { initialCampaignRange, type PeriodRange } from "../components/PeriodSelector";
 import { CampaignPerformance } from "../components/CampaignPerformance";
 import { CampaignCreatives } from "../components/CampaignCreatives";
+import { CampaignCreativeList } from "../components/CampaignCreativeList";
 import {
   CAMPAIGN_SECTIONS,
   CAMPAIGNS_LIST_PATH,
@@ -972,10 +973,11 @@ function OverviewPanel({
                       <p className="text-sm text-[var(--velo-muted)]">
                         Creative id is the <span className="mono">creativeid</span> parameter. Adcash replaces{" "}
                         <span className="mono">[ban]</span>, PropellerAds replaces{" "}
-                        <span className="mono">{"{bannerid}"}</span>. If the format has no creative macro, give
-                        each creative its own copy of this URL with <span className="mono">creative=A</span>,{" "}
-                        <span className="mono">creative=B</span> or <span className="mono">creative=C</span>.
-                        Compare them on the Creatives tab.
+                        <span className="mono">{"{bannerid}"}</span>. For a landing page of your own, add it
+                        on the Creatives tab. Each one gets this link plus <span className="mono">cr=</span> and
+                        its id. If the format has no creative macro, you can still mark a copy with{" "}
+                        <span className="mono">creative=A</span>, <span className="mono">creative=B</span> or{" "}
+                        <span className="mono">creative=C</span>. Compare them on the Creatives tab.
                       </p>
                     )}
                   </>
@@ -1094,7 +1096,12 @@ function OverviewPanel({
         </>
       )}
       {section === "budget" && <CampaignSourcePanel programId={selectedId} canWrite={canWrite} />}
-      {section === "creatives" && !reportsLocked && <CampaignCreatives key={selectedId} programId={selectedId} />}
+      {section === "creatives" && (
+        <>
+          <CampaignCreativeList key={selectedId} programId={selectedId} canWrite={canWrite} />
+          {!reportsLocked && <CampaignCreatives key={`${selectedId}-report`} programId={selectedId} />}
+        </>
+      )}
       {section === "clicklog" && !reportsLocked && <ClicklogTable programId={selectedId} onError={onError} />}
       {section === "conversions" && !reportsLocked && <ConversionsTable programId={selectedId} onError={onError} />}
     </div>

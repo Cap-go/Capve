@@ -75,8 +75,17 @@ export function DocsTrafficSources() {
         the Target URL field), give each creative its own landing URL and set{" "}
         <code>creative=A</code>, <code>creative=B</code> or <code>creative=C</code>. Capve stores
         that value in the same Creative slot when <code>creativeid</code> is empty. The campaign{" "}
-        <strong>Creatives</strong> tab compares clicks, registrations, FTDs, both conversion rates
+        <strong>Creatives</strong> tab compares clicks, registrations, FTDs, revenue, both conversion rates
         and cost, and marks the leader with a two-proportion z-test hint.
+      </p>
+      <p>
+        To send each landing page to its own URL, open the campaign and add a creative: a name and
+        the destination, with the same <code>{"{clickid}"}</code> placeholders as the campaign URL.
+        Each creative has a stable id and a copy of the tracking link above with <code>cr=</code> and
+        that id. An active creative is where the click goes. If it is off, archived or unknown, the
+        click uses the campaign destination, or the first active creative when the campaign has none.
+        The click still stores the id that came in. Network creative ids keep working on clicks that
+        do not use <code>cr</code>.
       </p>
       <p>
         On each click the mapped params are copied into their slot, so <code>Group by → Zone (sub1)</code>{" "}

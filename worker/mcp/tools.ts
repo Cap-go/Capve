@@ -304,7 +304,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "clone_campaign",
     title: "Clone campaign",
-    description: "Copy a campaign with its rotation and paths.",
+    description: "Copy a campaign with its rotation, paths and creatives. Copied creatives get new ids and new tracking links.",
     inputSchema: schema({ campaign_id: campaignId, name: str("Display name for the copied campaign; omission uses the original name followed by (copy).") }, [
       "campaign_id",
     ]),
@@ -313,6 +313,75 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       method: "POST",
       path: `/api/ops/programs/${id(a, "campaign_id")}/clone`,
       body: pick(a, ["name"]),
+    }),
+  },
+  {
+    name: "list_campaign_creatives",
+    title: "List campaign creatives",
+    description:
+      "List a campaign's creatives: name, destination URL, on/off/archived status, whether any click used the id, the ready-to-paste tracking link (campaign link plus cr=<id>, keeping the traffic source macros) and the append-only change history.",
+    inputSchema: schema({ campaign_id: campaignId }, ["campaign_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/campaigns/${id(a, "campaign_id")}/creatives` }),
+  },
+  {
+    name: "create_campaign_creative",
+    title: "Create campaign creative",
+    description:
+      "Add a creative to a campaign. destination_url is the landing page for that creative and accepts the same {clickid} macros as the campaign destination. Returns the creative and its tracking link.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        name: str("Name shown on the creative, for example Brand X - landing A."),
+        destination_url: str("http(s) landing URL for this creative. {clickid}, {click_id} and the other campaign macros are filled on the redirect."),
+      },
+      ["campaign_id", "name", "destination_url"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives`,
+      body: pick(a, ["name", "destination_url"]),
+    }),
+  },
+  {
+    name: "update_campaign_creative",
+    title: "Update campaign creative",
+    description:
+      "Change a creative's name, destination URL or status (active, off, archived). Each change is appended to its history. Clicks already stored keep the creative id they arrived with.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        creative_id: str("Creative id (cr_…). Take it from list_campaign_creatives."),
+        name: str("New display name."),
+        destination_url: str("New http(s) landing URL. The same macros as the campaign destination are filled on the redirect."),
+        status: enumOf(["active", "off", "archived"], "active sends clicks to this URL. off and archived fall back to the campaign destination."),
+      },
+      ["campaign_id", "creative_id"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "PATCH",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives/${id(a, "creative_id")}`,
+      body: pick(a, ["name", "destination_url", "status"]),
+    }),
+  },
+  {
+    name: "delete_campaign_creative",
+    title: "Delete or archive campaign creative",
+    description:
+      "Remove a creative that has no clicks. If any click stored this creative id, the creative is archived instead of deleted, and those clicks keep the id.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        creative_id: str("Creative id (cr_…). Take it from list_campaign_creatives."),
+      },
+      ["campaign_id", "creative_id"],
+    ),
+    annotations: destroy,
+    call: (a) => ({
+      method: "DELETE",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives/${id(a, "creative_id")}`,
     }),
   },
   {
@@ -924,7 +993,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_creatives",
     title: "Creative breakdown",
     description:
-      "Clicks, registrations, FTDs, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. Cost uses the traffic source's currency (cost_currency on the grouped row when that field exists) and is never converted. Costs in different currencies are not added together. The Creative token (creativeid, or a manual creative=A/B/C landing URL) supplies the id. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
+      "Clicks, registrations, FTDs, revenue, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. A campaign creative (cr= on its tracking link) is labeled with its name and on/off/archived status. Clicks without cr still group by the network creative id (creativeid, Adcash [ban], PropellerAds {bannerid}, or a manual creative=A/B/C landing URL). Cost and revenue stay in their own currencies and are never converted or added across currencies. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
     inputSchema: schema(
       {
         campaign_id: campaignId,

@@ -316,6 +316,8 @@ export async function recordClick(
     path_id?: string | null;
     lander_id?: string | null;
     offer_id?: string | null;
+    /** Campaign creative id from `cr`, including an unknown or inactive id. */
+    creative_id?: string | null;
     is_unique?: boolean;
     /**
      * When set, `is_unique` is computed inside the INSERT (no prior click with the
@@ -347,10 +349,10 @@ export async function recordClick(
     .prepare(
       `INSERT INTO clicks (
         id, program_id, affiliate_id, ip, user_agent,
-        path_id, lander_id, offer_id, ${CLICK_CONTEXT_COLUMNS.join(", ")},
+        path_id, lander_id, offer_id, creative_id, ${CLICK_CONTEXT_COLUMNS.join(", ")},
         traffic_source_id, cpa_cost_cents,
         is_unique, is_bot, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${contextPlaceholders.join(", ")},
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${contextPlaceholders.join(", ")},
         (SELECT traffic_source_id FROM programs WHERE id = ?),
         CASE WHEN ? IS NULL THEN (SELECT CASE WHEN ts.cost_type = 'cpa' THEN ts.default_cost_cents END
           ${CLICK_SOURCE_SQL}) END,
@@ -365,6 +367,7 @@ export async function recordClick(
       click.path_id ?? null,
       click.lander_id ?? null,
       click.offer_id ?? null,
+      click.creative_id ?? null,
       ...contextValues.flatMap((value, index) =>
         index === costIndex ? [value, click.program_id] : [value],
       ),
