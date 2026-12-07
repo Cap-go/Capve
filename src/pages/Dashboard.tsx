@@ -564,8 +564,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
                 {programs.length === 0 && (
                   <p className="text-sm text-[var(--velo-muted)]">
                     A campaign gives you a tracking link and a postback URL.{" "}
-                    <Link className="underline" to="/docs/campaigns">
-                      Read the campaign guide
+                    <Link className="underline" to="/docs/start-a-campaign">
+                      Start a campaign
                     </Link>
                   </p>
                 )}
