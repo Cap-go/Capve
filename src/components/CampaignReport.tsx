@@ -22,6 +22,7 @@ import { useReportRowActions } from "./ReportRowActions";
 import { eventLabel, sortEvents } from "../lib/events";
 import { combinedRoi } from "../../shared/currency";
 import { FTD_COST_FORMULA, REG_COST_FORMULA, totalEventCostCents } from "../../shared/event-cost";
+import { formatCount, sumReportCounts, type ReportCountRow } from "../lib/campaign-totals";
 import { useSubLabels, withSubLabels } from "../lib/sources-api";
 import { REPORT_DIMENSIONS, groupOptions } from "../lib/report-dimensions";
 
@@ -32,10 +33,10 @@ function eventColumns(rows: Array<{ events: Record<string, number> }>): string[]
 
 /** Event count with its CR and cost per event. */
 function EventCell({ metrics, currency }: { metrics?: EventMetrics; currency: string }) {
-  if (!metrics) return <td>0</td>;
+  if (!metrics) return <td>{formatCount(0)}</td>;
   return (
     <td>
-      {metrics.count}
+      {formatCount(metrics.count)}
       <div className="text-xs text-[var(--velo-muted)]">
         {formatPercent(metrics.cr)}
         {metrics.cpa_cents != null && ` · ${formatMoney(metrics.cpa_cents, currency)}`}
@@ -430,11 +431,11 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
                         </div>
                       </button>
                     </td>
-                    <td>{row.metrics.clicks}</td>
+                    <td>{formatCount(row.metrics.clicks)}</td>
                     <td>{formatPercent(row.metrics.lp_ctr)}</td>
                     <td>{formatPercent(row.metrics.cr)}</td>
-                    <td>{row.metrics.lp_clicks}</td>
-                    <td>{row.metrics.leads}</td>
+                    <td>{formatCount(row.metrics.lp_clicks)}</td>
+                    <td>{formatCount(row.metrics.leads)}</td>
                     {campaignEvents.map((name) => (
                       <EventCell currency={row.cost_currency ?? row.currency} key={name} metrics={row.event_metrics[name]} />
                     ))}
@@ -610,11 +611,11 @@ function GroupedTable({
                   <span className="ml-2 text-xs font-normal text-[var(--velo-muted)]">paused</span>
                 )}
               </td>
-              <td>{row.metrics.clicks}</td>
-              <td>{row.unique_clicks}</td>
-              <td>{row.bot_clicks}</td>
-              <td>{row.metrics.lp_clicks}</td>
-              <td>{row.metrics.leads}</td>
+              <td>{formatCount(row.metrics.clicks)}</td>
+              <td>{formatCount(row.unique_clicks)}</td>
+              <td>{formatCount(row.bot_clicks)}</td>
+              <td>{formatCount(row.metrics.lp_clicks)}</td>
+              <td>{formatCount(row.metrics.leads)}</td>
               {events.map((name) => (
                 <EventCell currency={row.cost_currency ?? row.currency} key={name} metrics={row.event_metrics[name]} />
               ))}
@@ -655,19 +656,37 @@ function summed(rows: Array<{ revenue_by_currency?: Record<string, number>; cost
   return { revenue, cost, profit, roi: combinedRoi(profit, revenue) };
 }
 
-/** Total row for a grouped report. Cost and profit stay split by currency. */
+function countRow(row: {
+  metrics: { clicks: number; lp_clicks: number; leads: number };
+  unique_clicks?: number;
+  bot_clicks?: number;
+  events: Record<string, number>;
+}): ReportCountRow {
+  return {
+    clicks: row.metrics.clicks,
+    lpClicks: row.metrics.lp_clicks,
+    conversions: row.metrics.leads,
+    uniqueClicks: row.unique_clicks,
+    botClicks: row.bot_clicks,
+    events: row.events,
+  };
+}
+
+/** Total row for a grouped report. Cost and profit stay split by currency. Rates are not summed. */
 function MoneyTotalCells({ rows }: { rows: GroupedReportRow[] }) {
   const totals = summed(rows);
+  const counts = sumReportCounts(rows.map(countRow));
+  const events = eventColumns(rows);
   return (
     <>
       <td>Total</td>
-      <td />
-      <td />
-      <td />
-      <td />
-      <td />
-      {eventColumns(rows).map((name) => (
-        <td key={name} />
+      <td>{formatCount(counts.clicks)}</td>
+      <td>{formatCount(counts.uniqueClicks)}</td>
+      <td>{formatCount(counts.botClicks)}</td>
+      <td>{formatCount(counts.lpClicks)}</td>
+      <td>{formatCount(counts.conversions)}</td>
+      {events.map((name) => (
+        <td key={name}>{formatCount(counts.events[name] ?? 0)}</td>
       ))}
       <td />
       <td />
@@ -696,19 +715,20 @@ function MoneyFooter({ rows, leadColumns }: { rows: CampaignReportRow[]; leadCol
     count: row.events.ftd ?? 0,
   })));
   const events = eventColumns(rows);
+  const counts = sumReportCounts(rows.map(countRow));
   return (
     <tfoot>
       <tr>
         {Array.from({ length: leadColumns }, (_, index) => (
           <td key={index}>{index === leadColumns - 1 ? "Total" : ""}</td>
         ))}
+        <td>{formatCount(counts.clicks)}</td>
         <td />
         <td />
-        <td />
-        <td />
-        <td />
+        <td>{formatCount(counts.lpClicks)}</td>
+        <td>{formatCount(counts.conversions)}</td>
         {events.map((name) => (
-          <td key={name} />
+          <td key={name}>{formatCount(counts.events[name] ?? 0)}</td>
         ))}
         <td />
         <td />

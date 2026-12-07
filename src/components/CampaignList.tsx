@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
 import { combinedRoi } from "../../shared/currency";
 import { totalEventCostCents } from "../../shared/event-cost";
+import { campaignCountTotals, formatCount, formatImportedCount } from "../lib/campaign-totals";
 import { SpendAmount } from "./SpendAmount";
 import { EventCostAmount } from "./EventCost";
 import { campaignHref } from "../lib/campaign-route";
@@ -218,7 +219,9 @@ export function CampaignList({
       spendEurCents: report.spend_eur_cents,
       count: report.events.ftd ?? 0,
     })));
-    return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue), regCost, ftdCost };
+    // Counts follow the filtered campaigns (every page), using the report for the selected period.
+    const counts = campaignCountTotals(rows, reportById);
+    return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue), regCost, ftdCost, counts };
   }, [rows, reportById]);
 
   return (
@@ -374,16 +377,16 @@ export function CampaignList({
                   {visibleColumns.has("source") && <td>{source || "—"}</td>}
                   {visibleColumns.has("created") && <td className="mono whitespace-nowrap">{formatCreated(program.created_at)}</td>}
                   {visibleColumns.has("clicks") && (
-                    <td className="num">{metrics && !reportsLoading ? metrics.clicks : "…"}</td>
+                    <td className="num">{metrics && !reportsLoading ? formatCount(metrics.clicks) : "…"}</td>
                   )}
                   {visibleColumns.has("registrations") && (
-                    <td className="num">{metrics && !reportsLoading ? registrations : "…"}</td>
+                    <td className="num">{metrics && !reportsLoading ? formatCount(registrations) : "…"}</td>
                   )}
                   {visibleColumns.has("ftd") && (
-                    <td className="num">{metrics && !reportsLoading ? ftd : "…"}</td>
+                    <td className="num">{metrics && !reportsLoading ? formatCount(ftd) : "…"}</td>
                   )}
                   {visibleColumns.has("conversions") && (
-                    <td className="num">{metrics && !reportsLoading ? metrics.leads : "…"}</td>
+                    <td className="num">{metrics && !reportsLoading ? formatCount(metrics.leads) : "…"}</td>
                   )}
                   {visibleColumns.has("revenue") && (
                     <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.revenue_cents, currency) : "…"}</td>
@@ -423,11 +426,7 @@ export function CampaignList({
                   )}
                   {visibleColumns.has("impressions") && (
                     <td className="num">
-                      {metrics && !reportsLoading
-                        ? report?.impressions == null
-                          ? "–"
-                          : report.impressions.toLocaleString()
-                        : "…"}
+                      {metrics && !reportsLoading ? formatImportedCount(report?.impressions ?? null) : "…"}
                     </td>
                   )}
                   {visibleColumns.has("profit") && (
@@ -449,6 +448,11 @@ export function CampaignList({
                   const value = (() => {
                     if (reportsLoading || !reports) return "…";
                     if (col.key === "campaign") return "Total";
+                    if (col.key === "clicks") return formatCount(totals.counts.clicks);
+                    if (col.key === "registrations") return formatCount(totals.counts.registrations);
+                    if (col.key === "ftd") return formatCount(totals.counts.ftd);
+                    if (col.key === "conversions") return formatCount(totals.counts.conversions);
+                    if (col.key === "impressions") return formatImportedCount(totals.counts.impressions);
                     if (col.key === "revenue") return formatMoneyTotals(totals.revenue);
                     if (col.key === "cost") return formatMoneyTotals(totals.cost);
                     if (col.key === "spendEur") return totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR");
