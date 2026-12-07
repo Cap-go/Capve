@@ -67,6 +67,20 @@ export async function syncSourceCost(
   const sorted = [...days].sort();
   const mappings = await listCampaignMappings(env.DB, settings.traffic_source_id);
   const linkedIds = [...new Set(mappings.map((mapping) => mapping.external_campaign_id.trim()).filter((id) => /^\d+$/.test(id)))];
+  if (mappings.length > 0 && linkedIds.length === 0) {
+    return {
+      traffic_source_id: settings.traffic_source_id,
+      provider: provider.id,
+      days,
+      rows: 0,
+      updates: 0,
+      clicks_updated: 0,
+      total_cents: 0,
+      daily_stats_created: 0,
+      total_impressions: 0,
+      warning: "Linked campaign ids are not numeric, so spend was not imported and existing daily rows were kept.",
+    };
+  }
   const rows = await provider.fetchSpend(
     apiKey,
     {

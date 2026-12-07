@@ -268,7 +268,8 @@ export const adcashProvider: CostProvider = {
  */
 export const PROPELLER_STATS_URL = "https://ssp-api.propellerads.com/v5/adv/statistics";
 const PROPELLER_PAGE_SIZE = 10_000;
-const PROPELLER_MAX_PAGES = 50;
+/** Stop before a truncated import. Above this, the sync throws and writes nothing. */
+export const PROPELLER_MAX_PAGES = 50;
 
 function utcDay(value: string | undefined): string | undefined {
   const day = value?.slice(0, 10);
@@ -382,6 +383,11 @@ export const propellerProvider: CostProvider = {
       }
       const parsed = propellerPage(body);
       if (!parsed) throw new Error("PropellerAds API: unexpected response shape");
+      if (parsed.totalPages > PROPELLER_MAX_PAGES) {
+        throw new Error(
+          `PropellerAds API returned ${parsed.totalPages} pages, above the ${PROPELLER_MAX_PAGES} page limit. Spend was not imported.`,
+        );
+      }
       raw.push(...parsed.rows);
       totalPages = parsed.totalPages;
       if (parsed.rows.length === 0) break;

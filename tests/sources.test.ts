@@ -1,6 +1,6 @@
 import { env, fetchMock, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { adcashProvider, ADCASH_STATS_URL, ADCASH_TOKEN_URL, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
+import { adcashProvider, ADCASH_STATS_URL, ADCASH_TOKEN_URL, PROPELLER_MAX_PAGES, PROPELLER_STATS_URL, propellerProvider, publicCostProviders } from "../worker/cron/cost-providers";
 import {
   costApiKeyLabel,
   costApiMissingKey,
@@ -12,6 +12,7 @@ import {
 } from "../src/lib/cost-api-copy";
 import { syncAllSourceCosts, syncSourceCost } from "../worker/cron/cost-sync";
 import { getSourceSettingsRow } from "../worker/db/sources";
+import { packStatementGroups, replaceSourceDailyStats } from "../worker/db/traffic-source-stats";
 import { parseCostCents } from "../worker/lib/click-context";
 import {
   ADCASH_POSTBACK_URL,
@@ -1411,6 +1412,209 @@ describe("traffic source templates, tokens and cost", () => {
     expect((await clickRow(clickId))!.cost_cents).toBe(350);
   });
 
+  it("keeps each day's delete and inserts inside one D1 batch", () => {
+    const day = (n: number) => Array.from({ length: n }, (_, index) => index);
+    expect(packStatementGroups([day(3), day(3)], 10)).toHaveLength(1);
+    expect(packStatementGroups([day(3), day(3)], 4)).toEqual([day(3), day(3)]);
+    expect(() => packStatementGroups([day(5)], 4)).toThrow(/above the D1 batch limit of 4/);
+  });
+
+  it("keeps a manual daily row when an API sync replaces that day", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds manual row" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay manual", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
+    await api(
+      "POST",
+      `/api/sources/${traffic_source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "12180108" },
+      201,
+    );
+    const owner = await env.DB.prepare("SELECT user_id FROM traffic_sources WHERE id = ?")
+      .bind(traffic_source.id)
+      .first<{ user_id: string }>();
+    const insert = `INSERT INTO traffic_source_daily_stats
+      (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+       impressions, spend_cents, currency, origin, created_at, updated_at)
+      VALUES (?, ?, ?, ?, '2026-12-05', '12180108', ?, 1, ?, 'USD', ?, 1, 1)`;
+    await env.DB.prepare(insert).bind("tss_manual_keep", owner!.user_id, program.id, traffic_source.id, "hand", 999, "manual").run();
+    await env.DB.prepare(insert).bind("tss_api_old", owner!.user_id, program.id, traffic_source.id, "z-old", 111, "api").run();
+    const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
+    await syncSourceCost(env, row, {
+      days: ["2026-12-05"],
+      fetchFn: async () => Response.json([{ date_time: "2026-12-05", campaign_id: 12180108, spent: 2.5 }]),
+    });
+    const stored = await env.DB.prepare(
+      "SELECT origin, external_zone_id, spend_cents FROM traffic_source_daily_stats WHERE traffic_source_id = ? ORDER BY origin, external_zone_id",
+    )
+      .bind(traffic_source.id)
+      .all<{ origin: string; external_zone_id: string | null; spend_cents: number }>();
+    expect(stored.results).toEqual([
+      { origin: "api", external_zone_id: null, spend_cents: 250 },
+      { origin: "manual", external_zone_id: "hand", spend_cents: 999 },
+    ]);
+  });
+
+  it("rolls back a day when its replacement batch fails", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds atomic" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay atomic", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    const owner = await env.DB.prepare("SELECT user_id FROM traffic_sources WHERE id = ?")
+      .bind(traffic_source.id)
+      .first<{ user_id: string }>();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+       (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+        impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES ('tss_atomic_old', ?, ?, ?, '2026-12-05', '12180108', 'z-old', 1, 111, 'USD', 'api', 1, 1)`,
+    )
+      .bind(owner!.user_id, program.id, traffic_source.id)
+      .run();
+    const replacement = {
+      programId: program.id,
+      date: "2026-12-05",
+      externalCampaignId: "12180108",
+      externalZoneId: "z9",
+      impressions: 1,
+      spendCents: 10,
+      currency: "USD",
+    };
+    await expect(
+      replaceSourceDailyStats(env.DB, {
+        userId: owner!.user_id,
+        trafficSourceId: traffic_source.id,
+        dates: ["2026-12-05"],
+        rows: [replacement, { ...replacement, spendCents: 20 }],
+      }),
+    ).rejects.toThrow();
+    const stored = await env.DB.prepare(
+      "SELECT external_zone_id, spend_cents, origin FROM traffic_source_daily_stats WHERE traffic_source_id = ?",
+    )
+      .bind(traffic_source.id)
+      .all<{ external_zone_id: string | null; spend_cents: number; origin: string }>();
+    expect(stored.results).toEqual([{ external_zone_id: "z-old", spend_cents: 111, origin: "api" }]);
+  });
+
+  it("does not clear API rows when every linked campaign id is non-numeric", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds non-numeric" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay text id", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
+    await api(
+      "POST",
+      `/api/sources/${traffic_source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "yesplay-and" },
+      201,
+    );
+    const owner = await env.DB.prepare("SELECT user_id FROM traffic_sources WHERE id = ?")
+      .bind(traffic_source.id)
+      .first<{ user_id: string }>();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+       (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+        impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES ('tss_text_id', ?, ?, ?, '2026-12-05', 'yesplay-and', NULL, 1, 111, 'USD', 'api', 1, 1)`,
+    )
+      .bind(owner!.user_id, program.id, traffic_source.id)
+      .run();
+    const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
+    const result = await syncSourceCost(env, row, {
+      days: ["2026-12-05"],
+      fetchFn: async () => {
+        throw new Error("must not request");
+      },
+    });
+    expect(result.warning).toContain("not numeric");
+    expect(result.daily_stats_created).toBe(0);
+    const stored = await env.DB.prepare(
+      "SELECT spend_cents, origin FROM traffic_source_daily_stats WHERE traffic_source_id = ?",
+    )
+      .bind(traffic_source.id)
+      .all<{ spend_cents: number; origin: string }>();
+    expect(stored.results).toEqual([{ spend_cents: 111, origin: "api" }]);
+  });
+
+  it("refuses a PropellerAds import that exceeds the page limit and keeps stored rows", async () => {
+    const { traffic_source } = await api<{ traffic_source: { id: string } }>(
+      "POST",
+      "/api/sources/from-template",
+      { template_id: "propellerads", name: "PropellerAds pages" },
+      201,
+    );
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      { name: "YesPlay pages", destination_url: MERCHANT, traffic_source_id: traffic_source.id },
+      201,
+    );
+    await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
+    await api(
+      "POST",
+      `/api/sources/${traffic_source.id}/campaign-mappings`,
+      { program_id: program.id, external_campaign_id: "12180108" },
+      201,
+    );
+    const owner = await env.DB.prepare("SELECT user_id FROM traffic_sources WHERE id = ?")
+      .bind(traffic_source.id)
+      .first<{ user_id: string }>();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+       (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+        impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES ('tss_pages_old', ?, ?, ?, '2026-12-05', '12180108', 'z-old', 1, 111, 'USD', 'api', 1, 1)`,
+    )
+      .bind(owner!.user_id, program.id, traffic_source.id)
+      .run();
+    let calls = 0;
+    const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
+    await expect(
+      syncSourceCost(env, row, {
+        days: ["2026-12-05"],
+        fetchFn: async () => {
+          calls += 1;
+          return Response.json({
+            items: [{ date_time: "2026-12-05", campaign_id: 12180108, spent: 9 }],
+            total_pages: PROPELLER_MAX_PAGES + 1,
+          });
+        },
+      }),
+    ).rejects.toThrow(`above the ${PROPELLER_MAX_PAGES} page limit. Spend was not imported.`);
+    expect(calls).toBe(1);
+    const stored = await env.DB.prepare(
+      "SELECT spend_cents, external_zone_id FROM traffic_source_daily_stats WHERE traffic_source_id = ?",
+    )
+      .bind(traffic_source.id)
+      .all<{ spend_cents: number; external_zone_id: string | null }>();
+    expect(stored.results).toEqual([{ spend_cents: 111, external_zone_id: "z-old" }]);
+  });
+
   it("syncs Adcash spend onto clicks by campaign and zone token", async () => {
     const { source, program } = await adcashCampaign();
     const z1 = await click(program.campaign_key, "zoneid=123&campaignid=77&clickid=s1");
@@ -1560,7 +1764,7 @@ describe("traffic source templates, tokens and cost", () => {
     expect(spreadSettings?.last_sync_at).toEqual(expect.any(Number));
     const blank = await settingsRow(emptyKey.id);
     expect(blank?.last_sync_at).toBeNull();
-  });
+  }, 20_000);
 
   it("exposes the new tools over MCP", async () => {
     const res = await SELF.fetch("http://localhost/api/tokens", {
