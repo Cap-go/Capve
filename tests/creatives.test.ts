@@ -52,6 +52,12 @@ function groupedRow(input: {
   costBy?: Record<string, number>;
   includeCost?: boolean;
 }): GroupedCreativeRow {
+  const revenueCurrency = input.revenueCurrency ?? "USD";
+  const costCurrency = input.includeCost === false
+    ? null
+    : input.costCurrency === undefined
+      ? "USD"
+      : input.costCurrency;
   const row: GroupedCreativeRow = {
     key: input.key,
     label: input.key ?? "(none)",
@@ -66,12 +72,16 @@ function groupedRow(input: {
     }),
     events: {},
     event_metrics: {},
-    currency: input.revenueCurrency ?? "USD",
-    revenue_by_currency: { [input.revenueCurrency ?? "USD"]: 0 },
+    currency: revenueCurrency,
+    revenue_by_currency: { [revenueCurrency]: 0 },
+    cost_currency: costCurrency,
+    cost_by_currency: input.costBy ?? (costCurrency ? { [costCurrency]: input.cost } : {}),
+    profit_by_currency: null,
   };
-  if (input.includeCost !== false) {
-    row.cost_currency = input.costCurrency === undefined ? "USD" : input.costCurrency;
-    row.cost_by_currency = input.costBy ?? { [row.cost_currency ?? "USD"]: input.cost };
+  if (input.includeCost === false) {
+    const legacy: Partial<GroupedCreativeRow> = row;
+    delete legacy.cost_currency;
+    delete legacy.cost_by_currency;
   }
   return row;
 }
@@ -265,7 +275,7 @@ describe("creative report API", () => {
     expect(report.slot).toBe("sub4");
     expect(report.param).toBe("creativeid");
     expect(report.macro).toBe("[ban]");
-    expect(report.currency).toBe("USD");
+    expect(report.currency).toBe("EUR");
     expect(report.compared).toBe("ftd_per_click");
     expect(report.verdict.leader).toBe("A");
     expect(report.verdict.status).toBe("not_enough_clicks");
@@ -279,7 +289,7 @@ describe("creative report API", () => {
       reg_cr: 100,
       ftd_cr: 50,
       cost_cents: 100,
-      currency: "USD",
+      currency: "EUR",
       cost_by_currency: null,
     });
     expect(report.rows[1]).toMatchObject({
@@ -290,9 +300,11 @@ describe("creative report API", () => {
       reg_cr: 0,
       ftd_cr: null,
       cost_cents: 50,
+      currency: "EUR",
+      cost_by_currency: null,
     });
-    expect(report.rows[2]).toMatchObject({ clicks: 1, registrations: 0, ftds: 0, cost_cents: 10 });
-    expect(report.rows[3]).toMatchObject({ label: "No creative id", clicks: 1, cost_cents: 10 });
+    expect(report.rows[2]).toMatchObject({ clicks: 1, registrations: 0, ftds: 0, cost_cents: 10, currency: "EUR", cost_by_currency: null });
+    expect(report.rows[3]).toMatchObject({ label: "No creative id", clicks: 1, cost_cents: 10, currency: "EUR", cost_by_currency: null });
 
     const missing = await api<{ error: string }>("GET", "/api/reports/creatives", undefined, 400);
     expect(missing.error).toContain("campaign_id");
