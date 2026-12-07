@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import { accepts } from "hono/accepts";
 import { HTTPException } from "hono/http-exception";
 import type { Env } from "./types";
-import { describeApiError, retryReads } from "./lib/d1-retry";
+import { describeApiError } from "./lib/api-error";
 import { accounts } from "./routes/accounts";
 import { admin } from "./routes/admin";
 import { antifraud } from "./routes/antifraud";
@@ -236,25 +236,8 @@ app.all("*", async (c) => {
   return assets.fetch(c.req.raw);
 });
 
-function withRetriedReads(env: Env): Env {
-  return new Proxy(env, {
-    get(target, prop, receiver) {
-      if (prop === "DB") return retryReads(target.DB);
-      return Reflect.get(target, prop, receiver);
-    },
-  }) as Env;
-}
-
 export default {
-  fetch(
-    request: Parameters<typeof app.fetch>[0],
-    env: Parameters<typeof app.fetch>[1],
-    ctx: Parameters<typeof app.fetch>[2],
-  ) {
-    return app.fetch(request, env ? withRetriedReads(env as Env) : env, ctx);
-  },
+  fetch: app.fetch,
   /** Cron triggers (wrangler.toml [triggers]) dispatched by worker/cron/index.ts. */
-  scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    return runScheduled(controller, withRetriedReads(env), ctx);
-  },
-} satisfies ExportedHandler<Env>;
+  scheduled: runScheduled,
+};

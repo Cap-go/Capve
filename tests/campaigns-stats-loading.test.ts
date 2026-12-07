@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import { groupedClickQuery, groupedConvertedQuery } from "../worker/db/reports";
+import { groupedClickQuery, groupedConvertedQuery, importedDayClickCostQuery, importedDayCpaQuery } from "../worker/db/reports";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -167,6 +167,76 @@ describe("campaign stats loading", () => {
     expect(trends.some((point) => point.date === "2026-10-20" || point.date === "2026-11-25")).toBe(false);
   });
 
+  it("replaces click cost only on imported days, including converted CPA once", async () => {
+    const headers = authHeaders;
+    const programRes = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Imported Days", destination_url: "https://example.com/imported" }),
+    });
+    const { program } = await json<{ program: { id: string } }>(programRes);
+    const affiliateRes = await SELF.fetch(`http://localhost/api/programs/${program.id}/affiliates`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name: "Imported Partner" }),
+    });
+    const { affiliate } = await json<{ affiliate: { id: string } }>(affiliateRes);
+    const owner = await env.DB.prepare("SELECT user_id FROM programs WHERE id = ?").bind(program.id).first<{ user_id: string }>();
+    await env.DB.prepare(
+      "INSERT INTO traffic_sources (id, user_id, name, cost_type, currency, created_at) VALUES ('ts_imp', ?, 'Imported', 'cpc', 'USD', 1)",
+    ).bind(owner!.user_id).run();
+    await insertClicks([
+      { id: "imp_keep", programId: program.id, affiliateId: affiliate.id, createdAt: OCT_20, cost: 50 },
+      { id: "imp_plain", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10 },
+      { id: "imp_conv", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10 },
+    ]);
+    await env.DB.prepare("UPDATE clicks SET cpa_cost_cents = 40 WHERE id IN ('imp_plain', 'imp_conv')").run();
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, currency, created_at)
+       VALUES ('cv_imp', ?, ?, 'imp_conv', 'ord_imp', 0, 'approved', 'USD', ?)`,
+    ).bind(program.id, affiliate.id, NOV_02).run();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+         (id, user_id, program_id, traffic_source_id, date, impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES ('tss_imp', ?, ?, 'ts_imp', '2026-11-02', 1, 100, 'USD', 'api', 1, 1)`,
+    ).bind(owner!.user_id, program.id).run();
+
+    const scan = importedDayClickCostQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999));
+    expect(scan.sql).toContain("c.created_at >=");
+    expect(scan.sql).not.toContain("cpa_cost");
+    const plan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${scan.sql}`).bind(...scan.binds).raw());
+    expect(plan).toContain("idx_clicks_program_created_stats");
+    expect(plan).toContain("COVERING");
+
+    const legacy = `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day,
+      COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
+      FROM clicks c WHERE c.program_id = ? GROUP BY day`;
+    const legacyPlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${legacy}`).bind(program.id).raw());
+    expect(legacyPlan).not.toContain("COVERING");
+
+    const cpa = importedDayCpaQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999));
+    expect(cpa.sql).toContain("JOIN clicks cf ON cf.id = cv.click_id");
+    expect(cpa.sql).toContain("cf.created_at >=");
+    const cpaPlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${cpa.sql}`).bind(...cpa.binds).raw());
+    expect(cpaPlan).not.toContain("idx_clicks_program_created_stats");
+
+    const reportRes = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
+    expect(reportRes.status).toBe(200);
+    const { campaigns } = await json<{
+      campaigns: Array<{
+        id: string;
+        metrics: { cost_cents: number; profit_cents: number; revenue_cents: number };
+        imported_spend_cents: number | null;
+      }>;
+    }>(reportRes);
+    const row = campaigns.find((item) => item.id === program.id)!;
+    // October's 50 stays. November's click cost is 20 plus 40 of CPA on the converted click.
+    // The unconverted click's CPA snapshot is not part of the report total, so it is not replaced.
+    expect(row.metrics.cost_cents).toBe(110);
+    expect(row.imported_spend_cents).toBe(100);
+    expect(row.metrics.profit_cents).toBe(row.metrics.revenue_cents - 150);
+  });
+
   it("aggregates a month of clicks from the stats index without a full scan", async () => {
     const headers = authHeaders;
     const programRes = await SELF.fetch("http://localhost/api/programs", {
@@ -264,5 +334,40 @@ describe("campaign stats loading", () => {
     expect(row!.metrics.clicks).toBe(inRange);
     expect(row!.metrics.cost_cents).toBe(inRange * 25);
     expect(row!.metrics.leads).toBe(2);
+
+    // One imported day must not make the all-time report scan every historical click.
+    await env.DB.prepare(
+      "INSERT INTO traffic_sources (id, user_id, name, cost_type, currency, created_at) VALUES ('ts_vol', ?, 'Volume', 'cpc', 'USD', 1)",
+    ).bind(owner!.user_id).run();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats
+         (id, user_id, program_id, traffic_source_id, date, impressions, spend_cents, currency, origin, created_at, updated_at)
+       VALUES ('tss_vol', ?, ?, 'ts_vol', '2026-11-02', 10, 100, 'USD', 'api', 1, 1)`,
+    ).bind(owner!.user_id, program.id).run();
+
+    const dayFrom = Date.UTC(2026, 10, 2);
+    const dayTo = Date.UTC(2026, 10, 2, 23, 59, 59, 999);
+    const bounded = importedDayClickCostQuery(program.id, dayFrom, dayTo);
+    const boundedStarted = Date.now();
+    await env.DB.prepare(bounded.sql).bind(...bounded.binds).all();
+    const boundedMs = Date.now() - boundedStarted;
+
+    const legacySql = `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day,
+      COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
+      FROM clicks c WHERE c.program_id = ? GROUP BY day`;
+    const legacyStarted = Date.now();
+    await env.DB.prepare(legacySql).bind(program.id).all();
+    const legacyMs = Date.now() - legacyStarted;
+    console.info(`[imported-day] one UTC day ${boundedMs}ms, full-program scan ${legacyMs}ms, ${inRange + outOfRange} clicks`);
+    expect(boundedMs).toBeLessThan(legacyMs);
+
+    const startedAll = Date.now();
+    const [allTime, sessionRead] = await Promise.all([
+      SELF.fetch("http://localhost/api/reports/campaigns", { headers }),
+      env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(owner!.user_id).first(),
+    ]);
+    expect(allTime.status).toBe(200);
+    expect(sessionRead).toBeTruthy();
+    expect(Date.now() - startedAll).toBeLessThan(8_000);
   }, 120_000);
 });
