@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import { accepts } from "hono/accepts";
 import { HTTPException } from "hono/http-exception";
 import type { Env } from "./types";
-import { retryReads } from "./lib/d1-retry";
+import { describeApiError, retryReads } from "./lib/d1-retry";
 import { accounts } from "./routes/accounts";
 import { admin } from "./routes/admin";
 import { antifraud } from "./routes/antifraud";
@@ -42,7 +42,7 @@ const app = new Hono<{ Bindings: Env }>();
 app.onError((err, c) => {
   if (err instanceof HTTPException) return err.getResponse();
   const path = new URL(c.req.url).pathname;
-  console.error("[api]", c.req.method, path, err instanceof Error ? err.message : "error");
+  console.error("[api]", c.req.method, path, describeApiError(err));
   return c.text("Internal Server Error", 500);
 });
 

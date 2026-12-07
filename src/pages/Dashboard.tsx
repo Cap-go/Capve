@@ -35,6 +35,8 @@ const DESTINATION_EXAMPLE = "https://network.example/offer?subid1={click_id}";
 import {
   api,
   formatMoney,
+  SESSION_RETRYING_LABEL,
+  sessionView,
   formatPercent,
   otherCurrencies,
   type Affiliate,
@@ -151,7 +153,7 @@ export function DashboardPage({ page }: { page: DashboardView }) {
 }
 
 function DashboardContent({ page }: { page: DashboardView }) {
-  const { user, loading, logout } = useAuth();
+  const { user, loading, logout, unreachable } = useAuth();
   const navigate = useNavigate();
   const { section: sectionParam, campaignId = "" } = useParams();
   const section: CampaignSection = isCampaignSection(sectionParam) ? sectionParam : "performance";
@@ -311,15 +313,16 @@ function DashboardContent({ page }: { page: DashboardView }) {
     };
   }, [selectedId, reportsLocked]);
 
-  if (loading) {
+  const view = sessionView(loading, unreachable, user);
+  if (view === "retrying" || view === "loading") {
     return (
       <div className="app-loading" role="status">
-        Loading…
+        {view === "retrying" ? SESSION_RETRYING_LABEL : "Loading…"}
       </div>
     );
   }
 
-  if (!user) {
+  if (view === "login" || !user) {
     return <Navigate to="/login" replace />;
   }
 

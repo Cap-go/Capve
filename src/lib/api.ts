@@ -505,14 +505,32 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+/** Shown instead of /login when GET /api/auth/me cannot be reached. */
+export const SESSION_RETRYING_LABEL = "Couldn't reach Capve, retrying";
+
+/** A 5xx or a network failure (status 0). A 401 is an answer, so it is not unreachable. */
+export function sessionUnreachable(status: number | null): boolean {
+  return status === 0 || (status != null && status >= 500);
+}
+
 /**
- * A 5xx from GET /api/auth/me is a failed read, not a signed-out session.
  * `status` null means the request succeeded and `next` is the session (or null).
+ * A 5xx or a network error keeps `current`. 401 clears it.
  */
 export function sessionUserAfterMe<T>(current: T | null, status: number | null, next: T | null): T | null {
-  if (status != null && status >= 500) return current;
+  if (sessionUnreachable(status)) return current;
   if (status != null) return null;
   return next;
+}
+
+export type SessionView = "retrying" | "loading" | "login" | "ready";
+
+/** First load with no session answer stays on the retry screen. `{ user: null }` goes to /login. */
+export function sessionView(loading: boolean, unreachable: boolean, user: unknown): SessionView {
+  if (unreachable && user == null) return "retrying";
+  if (loading) return "loading";
+  if (user == null) return "login";
+  return "ready";
 }
 
 /** Paging and created_at window (Unix ms) for click/conversion logs. */
