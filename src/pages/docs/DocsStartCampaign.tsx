@@ -311,6 +311,18 @@ export function DocsStartCampaign() {
         </li>
       </ol>
       <p>
+        The test click and the test conversion stay in Clicklog, Conversions, and the campaign
+        stats. Opening the <strong>Paste this into</strong> link by hand leaves the source click
+        id unfilled, so Capve stores the literal macro (<code>[clickid]</code> or{" "}
+        <code>{"${SUBID}"}</code>), or nothing when <code>clickid</code> is missing. It does not
+        skip the Adcash or PropellerAds call. It sends that literal id in <code>cid</code> or{" "}
+        <code>visitor_id</code>, or leaves the parameter empty. There is no way to delete the
+        row. Send the same postback again, with the same click id and event, and add{" "}
+        <code>cnv_status=rejected</code>. Reports then leave that conversion out of counts and
+        revenue. The Conversions list still shows it, with status rejected. That later postback
+        does not cancel the call already sent to the ad network.
+      </p>
+      <p>
         Next: <Link to="/docs/ab-test-creatives">A/B test creatives</Link> when the brand sends
         more than one landing URL,{" "}
         <Link to="/docs/traffic-sources">traffic sources and cost</Link>, or{" "}
