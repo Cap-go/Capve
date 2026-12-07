@@ -389,7 +389,7 @@ export function CampaignList({
                     <td className="num">{metrics && !reportsLoading ? formatCount(metrics.leads) : "…"}</td>
                   )}
                   {visibleColumns.has("revenue") && (
-                    <td className="num">{metrics && !reportsLoading ? formatMoney(metrics.revenue_cents, currency) : "…"}</td>
+                    <td className="num">{metrics && !reportsLoading ? formatMoneyTotals(report?.revenue_by_currency, currency) : "…"}</td>
                   )}
                   {visibleColumns.has("cost") && (
                     <td className="num">

@@ -100,11 +100,12 @@ export function DocsPostback() {
             </td>
             <td>No</td>
             <td>
-              Revenue amount in dollars (e.g. <code>49.99</code>). Also accepts <code>amount</code>{" "}
-              as an alias. Defaults to the clicked offer payout, or <code>0</code> when an{" "}
-              <code>event</code> is set. Unreplaced macro placeholders (e.g.{" "}
-              <code>{"{payout}"}</code>, <code>{"${amount}"}</code>) are treated as missing and
-              use the default.
+              Revenue amount in major units (e.g. <code>49.99</code>). Also accepts <code>amount</code>{" "}
+              as an alias. A value above zero is the conversion revenue, in <code>cnv_currency</code>{" "}
+              (USD when omitted). Missing, blank, unreplaced macros (<code>{"{payout}"}</code>,{" "}
+              <code>{"${amount}"}</code>), and <code>0</code> use the offer deal for that event
+              when one covers the conversion day. A plain postback with no event and no payout
+              still falls back to the offer's default payout.
             </td>
           </tr>
           <tr>
@@ -155,6 +156,24 @@ export function DocsPostback() {
       <p>
         A registration and an FTD for the same click are two conversions. Reports, campaign stats
         and CSV exports show one column per event (Registrations, FTD, …) next to the total.
+      </p>
+
+      <h2>Deals</h2>
+      <p>
+        Open an offer and choose Deals to set what the advertiser pays per registration or per
+        FTD. The amount is in USD or EUR. Capve does not add those currencies together.
+      </p>
+      <p>
+        <strong>Precedence:</strong> if the postback payout is above zero, that amount is the
+        revenue. If the payout is missing or zero, revenue is the deal for that event whose
+        dates cover the conversion's day in the account timezone. With no covering deal, revenue
+        stays zero.
+      </p>
+      <p>
+        Changing a deal does not edit the old amount. The current version closes the day before
+        the new start date, and the new terms apply from that date. The first deal can start in
+        the past, so conversions already received pick up the terms that were in effect then.
+        Revenue share is not available yet.
       </p>
 
       <h2>Outgoing postbacks (Capve → traffic source)</h2>

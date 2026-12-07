@@ -77,6 +77,8 @@ const TOOL_GROUPS: Array<[string, string[]]> = [
       "create_offer",
       "update_offer",
       "delete_offer",
+      "list_deals",
+      "change_deal",
     ],
   ],
   [

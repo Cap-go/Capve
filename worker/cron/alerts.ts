@@ -5,6 +5,8 @@ import {
   type AutomationRule,
 } from "../db/automation";
 import { getGroupedReport } from "../db/reports";
+import { getAccountTimezone } from "../db/settings";
+import { timeZoneOffsetMinutes } from "../lib/timezone";
 import { sendEmail } from "../lib/email";
 import { computeMetrics } from "../lib/metrics";
 import { parseHttpUrl } from "../lib/urls";
@@ -71,7 +73,13 @@ export async function evaluateAutomationRule(
   rule: AutomationRule,
   now = Date.now(),
 ): Promise<RuleEvaluation> {
-  const window = { campaign_id: rule.program_id, from: now - rule.window_hours * HOUR_MS, to: now };
+  const from = now - rule.window_hours * HOUR_MS;
+  const window = {
+    campaign_id: rule.program_id,
+    from,
+    to: now,
+    tz_offset_minutes: timeZoneOffsetMinutes(await getAccountTimezone(env.DB, rule.user_id), from),
+  };
   const result: RuleEvaluation = {
     rule_id: rule.id,
     fired: false,

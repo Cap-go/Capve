@@ -40,6 +40,7 @@ function stat(partial: Partial<CreativeStat> & Pick<CreativeStat, "key" | "click
     cost_cents: partial.cost_cents ?? 0,
     cost_currency: partial.cost_currency === undefined ? "USD" : partial.cost_currency,
     cost_by_currency: partial.cost_by_currency === undefined ? null : partial.cost_by_currency,
+    revenue_by_currency: partial.revenue_by_currency ?? {},
   };
 }
 
@@ -52,7 +53,7 @@ function groupedRow(input: {
   costBy?: Record<string, number>;
   includeCost?: boolean;
 }): GroupedCreativeRow {
-  const row: GroupedCreativeRow = {
+  const row = {
     key: input.key,
     label: input.key ?? "(none)",
     unique_clicks: input.clicks,
@@ -68,7 +69,7 @@ function groupedRow(input: {
     event_metrics: {},
     currency: input.revenueCurrency ?? "USD",
     revenue_by_currency: { [input.revenueCurrency ?? "USD"]: 0 },
-  };
+  } as GroupedCreativeRow;
   if (input.includeCost !== false) {
     row.cost_currency = input.costCurrency === undefined ? "USD" : input.costCurrency;
     row.cost_by_currency = input.costBy ?? { [row.cost_currency ?? "USD"]: input.cost };
@@ -265,7 +266,7 @@ describe("creative report API", () => {
     expect(report.slot).toBe("sub4");
     expect(report.param).toBe("creativeid");
     expect(report.macro).toBe("[ban]");
-    expect(report.currency).toBe("USD");
+    expect(report.currency).toBe("EUR");
     expect(report.compared).toBe("ftd_per_click");
     expect(report.verdict.leader).toBe("A");
     expect(report.verdict.status).toBe("not_enough_clicks");
@@ -279,7 +280,7 @@ describe("creative report API", () => {
       reg_cr: 100,
       ftd_cr: 50,
       cost_cents: 100,
-      currency: "USD",
+      currency: "EUR",
       cost_by_currency: null,
     });
     expect(report.rows[1]).toMatchObject({

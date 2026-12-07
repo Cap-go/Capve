@@ -786,6 +786,38 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       body: pick(a, ["name", "url", "network_id", "payout_cents"]),
     }),
   },
+  {
+    name: "list_deals",
+    title: "List offer deals",
+    description:
+      "Read every version of an offer's deals (FTD and registration payouts). The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed.",
+    inputSchema: schema({ offer_id: str("Offer whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/entities/offers/${id(a, "offer_id")}/deals` }),
+  },
+  {
+    name: "change_deal",
+    title: "Change offer deal",
+    description:
+      "Set the payout for one offer event from a start date. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
+    inputSchema: schema(
+      {
+        offer_id: str("Offer this deal pays for; take its id from list_offers."),
+        event_type: enumOf(["ftd", "registration"], "Event this amount pays for. ftd is a first-time deposit. registration is a signup. revshare is not available yet."),
+        amount_cents: { ...int("Payout in cents for one approved event, such as 1500 for $15."), minimum: 0 },
+        currency: enumOf(["USD", "EUR"], "Currency of amount_cents. Capve does not convert it or add it to another currency."),
+        effective_from: str("First account-timezone day this version applies, YYYY-MM-DD. Can be in the past. Must be after the current version's start when one exists."),
+        note: str("Optional note stored on this version, up to 500 characters."),
+      },
+      ["offer_id", "event_type", "amount_cents", "currency", "effective_from"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/entities/offers/${id(a, "offer_id")}/deals`,
+      body: pick(a, ["event_type", "amount_cents", "currency", "effective_from", "note"]),
+    }),
+  },
 
   // Outgoing postbacks
   {

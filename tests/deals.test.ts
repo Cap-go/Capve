@@ -1,0 +1,372 @@
+import { env, SELF } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import { BROWSER_HEADERS, registerTestUser } from "./helpers";
+import { initSql } from "./schema";
+
+const MERCHANT = "https://merchant.example.com/yesplay";
+const UA = BROWSER_HEADERS;
+
+let authHeaders: Record<string, string>;
+
+async function json<T>(response: Response): Promise<T> {
+  return response.json() as Promise<T>;
+}
+
+async function api(method: string, path: string, body?: unknown) {
+  return SELF.fetch(`http://localhost${path}`, {
+    method,
+    headers: authHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function post<T>(path: string, body: unknown, status = 201): Promise<T> {
+  const res = await api("POST", path, body);
+  const data = await json<T>(res);
+  expect(res.status, JSON.stringify(data)).toBe(status);
+  return data;
+}
+
+type MoneyRow = {
+  key: string | null;
+  label: string;
+  currency: string;
+  revenue_by_currency: Record<string, number>;
+  profit_by_currency: Record<string, number> | null;
+  metrics: { revenue_cents: number; cost_cents: number; profit_cents: number | null; roi: number | null; clicks: number };
+  events: Record<string, number>;
+};
+
+async function grouped(programId: string, query = ""): Promise<MoneyRow> {
+  const res = await api("GET", `/api/reports/grouped?by=campaign&campaign_id=${programId}${query}`);
+  const data = await json<{ rows: MoneyRow[] }>(res);
+  expect(res.status, JSON.stringify(data)).toBe(200);
+  expect(data.rows).toHaveLength(1);
+  return data.rows[0];
+}
+
+async function setup(name: string) {
+  const { program } = await post<{ program: { id: string } }>("/api/programs", {
+    name,
+    destination_url: MERCHANT,
+  });
+  const { traffic_source } = await post<{ traffic_source: { id: string } }>("/api/entities/traffic-sources", {
+    name: `${name} source`,
+    cost_type: "cpc",
+    default_cost_cents: 50,
+  });
+  await env.DB.prepare("UPDATE programs SET traffic_source_id = ? WHERE id = ?")
+    .bind(traffic_source.id, program.id)
+    .run();
+  await env.DB.prepare(
+    `INSERT INTO traffic_source_settings (traffic_source_id, user_id, template, tokens, updated_at)
+     SELECT ?, user_id, NULL, ?, ?
+     FROM programs WHERE id = ?
+     ON CONFLICT(traffic_source_id) DO UPDATE SET tokens = excluded.tokens`,
+  )
+    .bind(
+      traffic_source.id,
+      JSON.stringify([{ param: "creativeid", name: "Creative", slot: "sub1" }]),
+      Date.now(),
+      program.id,
+    )
+    .run();
+  const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
+    name,
+    url: "https://yesplay.example/offer",
+    payout_cents: 0,
+  });
+  await post(`/api/programs/${program.id}/paths`, {
+    name: "Offer",
+    flow_type: "offer",
+    offer_id: offer.id,
+  });
+  const { affiliate } = await post<{ affiliate: { code: string } }>(
+    `/api/programs/${program.id}/affiliates`,
+    { name: "Partner" },
+  );
+  return { program, offer, affiliate };
+}
+
+async function click(code: string, creative = "banner-a"): Promise<string> {
+  const res = await SELF.fetch(`http://localhost/r/${code}?creativeid=${creative}`, {
+    redirect: "manual",
+    headers: UA,
+  });
+  expect(res.status).toBe(302);
+  return new URL(res.headers.get("Location")!).searchParams.get("click_id")!;
+}
+
+async function postback(query: string) {
+  const res = await SELF.fetch(`http://localhost/click?${query}`);
+  const data = await json<{ status: string; conversion: { amount_cents: number; currency: string } }>(res);
+  expect(res.status, JSON.stringify(data)).toBe(200);
+  return data;
+}
+
+function at(iso: string): number {
+  return Date.parse(iso);
+}
+
+describe("offer deals", () => {
+  beforeAll(async () => {
+    for (const statement of initSql.split(";").map((part) => part.trim()).filter(Boolean)) {
+      await env.DB.prepare(statement).run();
+    }
+    ({ authHeaders } = await registerTestUser());
+    const settings = await api("PUT", "/api/settings", { timezone: "Atlantic/Madeira" });
+    expect(settings.status).toBe(200);
+  });
+
+  it("keeps history, fills zero payouts, and does not mix currencies", async () => {
+    const yes = await setup("YesPlay");
+    const euro = await setup("EuroOffer");
+
+    const janFtd = await click(yes.affiliate.code);
+    const febFtd = await click(yes.affiliate.code);
+    const explicit = await click(yes.affiliate.code);
+    const zero = await click(yes.affiliate.code);
+    const euroReg = await click(euro.affiliate.code, "banner-eur");
+    const euroExplicit = await click(euro.affiliate.code, "banner-eur");
+
+    expect((await postback(`cnv_id=${janFtd}&event=ftd`)).conversion.amount_cents).toBe(0);
+    expect((await postback(`cnv_id=${febFtd}&event=ftd`)).conversion.amount_cents).toBe(0);
+    expect((await postback(`cnv_id=${explicit}&event=ftd&payout=7`)).conversion.amount_cents).toBe(700);
+    expect((await postback(`cnv_id=${zero}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    expect((await postback(`cnv_id=${euroReg}&event=registration`)).conversion.amount_cents).toBe(0);
+    expect((await postback(`cnv_id=${euroExplicit}&event=ftd&payout=3&cnv_currency=USD`)).conversion.amount_cents).toBe(300);
+
+    async function backdate(clickId: string, iso: string, event?: string) {
+      const ms = at(iso);
+      await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(ms, clickId).run();
+      const sql = event
+        ? "UPDATE conversions SET created_at = ? WHERE click_id = ? AND event = ?"
+        : "UPDATE conversions SET created_at = ? WHERE click_id = ?";
+      const stmt = env.DB.prepare(sql).bind(ms, clickId, ...(event ? [event] : []));
+      await stmt.run();
+    }
+    await backdate(janFtd, "2026-01-15T12:00:00Z", "ftd");
+    await backdate(febFtd, "2026-02-15T12:00:00Z", "ftd");
+    await backdate(explicit, "2026-01-20T12:00:00Z");
+    await backdate(zero, "2026-01-21T12:00:00Z");
+    await backdate(euroReg, "2026-01-10T12:00:00Z");
+    await backdate(euroExplicit, "2026-01-11T12:00:00Z");
+
+    const before = await grouped(yes.program.id, "&from=2026-01-01&to=2026-02-28");
+    expect(before.revenue_by_currency).toEqual({ USD: 700 });
+
+    const first = await post<{ deal: { id: string; amount_cents: number; effective_to: string | null; created_by_label: string } }>(
+      `/api/entities/offers/${yes.offer.id}/deals`,
+      {
+        event_type: "ftd",
+        amount_cents: 1500,
+        currency: "USD",
+        effective_from: "2026-01-01",
+        note: "YesPlay $15 per FTD",
+      },
+    );
+    expect(first.deal.amount_cents).toBe(1500);
+    expect(first.deal.effective_to).toBeNull();
+    expect(first.deal.created_by_label).toBe("Test User");
+
+    const afterFirst = await grouped(yes.program.id, "&from=2026-01-01&to=2026-02-28");
+    // January and February both sit under the $15 deal. Explicit $7 is kept.
+    expect(afterFirst.revenue_by_currency).toEqual({ USD: 1500 + 1500 + 700 + 1500 });
+
+    const changed = await post<{
+      deal: { amount_cents: number; effective_from: string; effective_to: string | null };
+      closed: { amount_cents: number; effective_to: string | null } | null;
+    }>(`/api/entities/offers/${yes.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 2000,
+      currency: "USD",
+      effective_from: "2026-02-01",
+      note: "Raised to $20",
+    });
+    expect(changed.closed?.amount_cents).toBe(1500);
+    expect(changed.closed?.effective_to).toBe("2026-01-31");
+    expect(changed.deal.amount_cents).toBe(2000);
+    expect(changed.deal.effective_from).toBe("2026-02-01");
+
+    const stored = await env.DB.prepare(
+      "SELECT amount_cents FROM conversions WHERE click_id IN (?, ?) AND event = 'ftd' ORDER BY click_id",
+    )
+      .bind(janFtd, febFtd)
+      .all<{ amount_cents: number }>();
+    expect(stored.results.every((row) => row.amount_cents === 0)).toBe(true);
+
+    const january = await grouped(yes.program.id, "&from=2026-01-01&to=2026-01-31");
+    const february = await grouped(yes.program.id, "&from=2026-02-01&to=2026-02-28");
+    expect(january.revenue_by_currency).toEqual({ USD: 1500 + 700 + 1500 });
+    expect(february.revenue_by_currency).toEqual({ USD: 2000 });
+    expect(january.metrics.revenue_cents).toBe(3700);
+    expect(february.metrics.revenue_cents).toBe(2000);
+
+    const sameStart = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 2500,
+      currency: "USD",
+      effective_from: "2026-02-01",
+    });
+    expect(sameStart.status).toBe(409);
+    const earlier = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 2500,
+      currency: "USD",
+      effective_from: "2026-01-15",
+    });
+    expect(earlier.status).toBe(409);
+    const revshare = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
+      event_type: "revshare",
+      amount_cents: 100,
+      currency: "USD",
+      effective_from: "2026-03-01",
+    });
+    expect(revshare.status).toBe(400);
+
+    const history = await json<{
+      timezone: string;
+      deals: Array<{
+        event_type: string;
+        amount_cents: number;
+        currency: string;
+        effective_from: string;
+        effective_to: string | null;
+        note: string | null;
+      }>;
+    }>(await api("GET", `/api/entities/offers/${yes.offer.id}/deals`));
+    expect(history.timezone).toBe("Atlantic/Madeira");
+    const ftd = history.deals.filter((deal) => deal.event_type === "ftd");
+    expect(ftd.map((deal) => [deal.effective_from, deal.effective_to, deal.amount_cents, deal.currency])).toEqual([
+      ["2026-02-01", null, 2000, "USD"],
+      ["2026-01-01", "2026-01-31", 1500, "USD"],
+    ]);
+    expect(ftd[1]?.note).toBe("YesPlay $15 per FTD");
+
+    await post(`/api/entities/offers/${euro.offer.id}/deals`, {
+      event_type: "registration",
+      amount_cents: 1000,
+      currency: "EUR",
+      effective_from: "2026-01-01",
+      note: "€10 per registration",
+    });
+
+    const euroRow = await grouped(euro.program.id, "&from=2026-01-01&to=2026-01-31");
+    expect(euroRow.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
+    expect(euroRow.metrics.revenue_cents).not.toBe(1300);
+    expect(euroRow.metrics.profit_cents).toBeNull();
+    expect(euroRow.metrics.roi).toBeNull();
+    expect(euroRow.profit_by_currency).toEqual({ EUR: 1000, USD: 200 });
+
+    const yesRow = await grouped(yes.program.id, "&from=2026-01-01&to=2026-02-28");
+    expect(yesRow.revenue_by_currency).toEqual({ USD: 5700 });
+    expect(yesRow.metrics.cost_cents).toBe(200);
+    expect(yesRow.metrics.profit_cents).toBe(5500);
+    expect(yesRow.metrics.roi).toBe(2750);
+
+    const campaignsRes = await api("GET", "/api/reports/campaigns?from=2026-01-01&to=2026-02-28");
+    const { campaigns } = await json<{
+      campaigns: Array<{ id: string; revenue_by_currency: Record<string, number>; metrics: { revenue_cents: number } }>;
+    }>(campaignsRes);
+    const totals: Record<string, number> = {};
+    for (const campaign of campaigns) {
+      for (const [code, cents] of Object.entries(campaign.revenue_by_currency)) {
+        totals[code] = (totals[code] ?? 0) + cents;
+      }
+    }
+    expect(totals).toEqual({ USD: 6000, EUR: 1000 });
+    const mixed = campaigns.find((campaign) => campaign.id === euro.program.id);
+    expect(mixed?.metrics.revenue_cents).toBe(300);
+
+    const trends = await json<{ trends: Array<{ date: string; revenue_by_currency: Record<string, number> }> }>(
+      await api("GET", `/api/reports/campaigns/${yes.program.id}/trends?from=2026-01-01&to=2026-02-28`),
+    );
+    const byDate = Object.fromEntries(trends.trends.map((point) => [point.date, point.revenue_by_currency]));
+    expect(byDate["2026-01-15"]).toEqual({ USD: 1500 });
+    expect(byDate["2026-02-15"]).toEqual({ USD: 2000 });
+
+    const creatives = await json<{ rows: Array<{ creative: string | null; revenue_by_currency: Record<string, number> }> }>(
+      await api("GET", `/api/reports/creatives?campaign_id=${yes.program.id}&from=2026-01-01&to=2026-02-28`),
+    );
+    expect(creatives.rows.find((row) => row.creative === "banner-a")?.revenue_by_currency).toEqual({ USD: 5700 });
+
+    const log = await json<{
+      conversions: Array<{ click_id: string | null; amount_cents: number; revenue_cents: number; revenue_currency: string }>;
+    }>(await api("GET", `/api/programs/${yes.program.id}/conversions?from=2026-01-01&to=2026-02-28`));
+    const logged = log.conversions.find((row) => row.click_id === janFtd);
+    expect(logged?.amount_cents).toBe(0);
+    expect(logged?.revenue_cents).toBe(1500);
+    expect(logged?.revenue_currency).toBe("USD");
+
+    const csv = await (await api("GET", `/api/reports/conversions.csv?program_id=${yes.program.id}&from=2026-01-01&to=2026-02-28`)).text();
+    expect(csv.split("\n")[0]).toContain("payout");
+    expect(csv).toContain("15.00,USD,0.00");
+    expect(csv).toContain("20.00,USD,0.00");
+    expect(csv).toContain("7.00,USD,7.00");
+
+    const campaignCsv = await (await api("GET", "/api/reports/campaigns.csv?from=2026-01-01&to=2026-02-28")).text();
+    const euroLine = campaignCsv.split("\n").find((line) => line.startsWith("EuroOffer"));
+    expect(euroLine).toContain("10.00 EUR + 3.00 USD");
+    expect(euroLine).not.toContain("13.00");
+
+    const stats = await json<{
+      totals: { revenue_cents: number; revenue_by_currency: Record<string, number> };
+      affiliates: Array<{ revenue_by_currency: Record<string, number> }>;
+    }>(await api("GET", `/api/programs/${euro.program.id}/stats`));
+    expect(stats.totals.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
+    expect(stats.totals.revenue_cents).not.toBe(1300);
+    expect(stats.affiliates[0]?.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
+  });
+
+  it("uses the Madeira calendar day, so a late UTC conversion can fall on the next deal", async () => {
+    const { program, offer, affiliate } = await setup("Summer YesPlay");
+    const late = await click(affiliate.code, "summer");
+    const early = await click(affiliate.code, "summer");
+    await postback(`cnv_id=${late}&event=ftd`);
+    await postback(`cnv_id=${early}&event=ftd`);
+    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T23:30:00Z"), late).run();
+    await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
+      .bind(at("2026-07-15T23:30:00Z"), late)
+      .run();
+    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T22:30:00Z"), early).run();
+    await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
+      .bind(at("2026-07-15T22:30:00Z"), early)
+      .run();
+    await post(`/api/entities/offers/${offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      effective_from: "2026-07-16",
+    });
+
+    const row = await grouped(program.id, "&from=2026-07-01&to=2026-07-31");
+    expect(row.revenue_by_currency).toEqual({ USD: 1500 });
+
+    const dates = await json<{ rows: Array<{ key: string | null; revenue_by_currency: Record<string, number> }> }>(
+      await api("GET", `/api/reports/grouped?by=date&campaign_id=${program.id}&from=2026-07-01&to=2026-07-31`),
+    );
+    const days = Object.fromEntries(dates.rows.map((day) => [day.key, day.revenue_by_currency]));
+    expect(days["2026-07-16"]).toEqual({ USD: 1500 });
+    expect(days["2026-07-15"]?.USD ?? 0).toBe(0);
+  });
+
+  it("deletes deal rows only when an unused offer is deleted", async () => {
+    const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "Unused",
+      url: "https://unused.example/offer",
+      payout_cents: 0,
+    });
+    await post(`/api/entities/offers/${offer.id}/deals`, {
+      event_type: "registration",
+      amount_cents: 100,
+      currency: "EUR",
+      effective_from: "2026-01-01",
+    });
+    const removed = await api("DELETE", `/api/entities/offers/${offer.id}`);
+    expect(removed.status).toBe(200);
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE offer_id = ?")
+      .bind(offer.id)
+      .first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+});

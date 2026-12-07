@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, formatMoney, formatPercent, type CreativeReport } from "../lib/api";
+import { api, formatMoney, formatMoneyTotals, formatPercent, type CreativeReport } from "../lib/api";
 
 type Preset = "7d" | "14d" | "30d" | "all";
 
@@ -106,18 +106,19 @@ export function CampaignCreatives({ programId }: { programId: string }) {
               <th>FTD</th>
               <th>CR (reg/clicks)</th>
               <th>CR (FTD/reg)</th>
+              <th>Revenue</th>
               <th>Cost</th>
             </tr>
           </thead>
           <tbody>
             {report == null && !error && (
               <tr>
-                <td colSpan={7} className="text-[var(--velo-muted)]">Loading creatives…</td>
+                <td colSpan={8} className="text-[var(--velo-muted)]">Loading creatives…</td>
               </tr>
             )}
             {report && report.rows.length === 0 && (
               <tr>
-                <td colSpan={7} className="text-[var(--velo-muted)]">
+                <td colSpan={8} className="text-[var(--velo-muted)]">
                   {report.verdict.status === "no_token"
                     ? "Add a Creative parameter on the traffic source to start this breakdown."
                     : "No creatives in this period."}
@@ -135,6 +136,7 @@ export function CampaignCreatives({ programId }: { programId: string }) {
                 <td>{row.ftds}</td>
                 <td>{formatPercent(row.reg_cr)}</td>
                 <td>{formatPercent(row.ftd_cr)}</td>
+                <td>{formatMoneyTotals(row.revenue_by_currency)}</td>
                 <td>{formatCost(row, report.currency)}</td>
               </tr>
             ))}

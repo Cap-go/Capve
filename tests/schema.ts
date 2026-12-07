@@ -609,4 +609,19 @@ CREATE TABLE IF NOT EXISTS fx_rates (
   fetched_at INTEGER NOT NULL,
   PRIMARY KEY (rate_date, pair)
 );
+
+CREATE TABLE IF NOT EXISTS deals (
+  id TEXT PRIMARY KEY,
+  offer_id TEXT NOT NULL REFERENCES offers(id),
+  event_type TEXT NOT NULL CHECK (event_type IN ('ftd', 'registration', 'revshare')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  currency TEXT NOT NULL CHECK (currency IN ('USD', 'EUR')),
+  effective_from TEXT NOT NULL,
+  effective_to TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  CHECK (effective_to IS NULL OR effective_to >= effective_from)
+);
+CREATE INDEX IF NOT EXISTS idx_deals_offer_event ON deals(offer_id, event_type, effective_from);
 `;

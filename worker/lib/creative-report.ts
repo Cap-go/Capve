@@ -40,6 +40,8 @@ export type CreativeStat = {
   cost_currency: string | null;
   /** Set only when this creative's cost must stay split. Never sum the values. */
   cost_by_currency: Record<string, number> | null;
+  /** Approved revenue in cents by currency, including offer deals. Never sum the values. */
+  revenue_by_currency: Record<string, number>;
 };
 
 export type CreativeReportRow = {
@@ -58,6 +60,8 @@ export type CreativeReportRow = {
   currency: string | null;
   /** Click cost by currency when this creative mixes them. Null when `currency` is set. */
   cost_by_currency: Record<string, number> | null;
+  /** Approved revenue by currency. A postback payout above zero wins; otherwise the offer deal. */
+  revenue_by_currency: Record<string, number>;
   leader: boolean;
 };
 
@@ -233,6 +237,7 @@ function statRow(stat: CreativeStat, leader: string | null): CreativeReportRow {
     cost_cents: stat.cost_cents,
     currency: stat.cost_currency,
     cost_by_currency: stat.cost_by_currency,
+    revenue_by_currency: stat.revenue_by_currency,
     leader: creative != null && creative === leader,
   };
 }
@@ -296,6 +301,7 @@ export function statsFromGrouped(rows: GroupedCreativeRow[]): { stats: CreativeS
     registrations: row.events.registration ?? 0,
     ftds: row.events.ftd ?? 0,
     ...costFromGrouped(row),
+    revenue_by_currency: row.revenue_by_currency ?? {},
   }));
   return { stats, currency: sharedCostCurrency(stats) };
 }

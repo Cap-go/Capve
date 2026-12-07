@@ -116,7 +116,6 @@ reports.get("/campaigns.csv", async (c) => {
 
   const campaigns = await listCampaignReports(c.env.DB, session.account_id, filters);
   const extra = extraColumns(campaigns);
-  const currency = campaigns[0]?.currency ?? "USD";
   const rows = campaigns.map((row) => [
     row.name,
     row.campaign_key ?? row.slug,
@@ -128,7 +127,7 @@ reports.get("/campaigns.csv", async (c) => {
     row.metrics.lp_ctr,
     row.metrics.leads,
     row.metrics.cr,
-    (row.metrics.revenue_cents / 100).toFixed(2),
+    formatMoneyTotalsPlain(row.revenue_by_currency),
     formatMoneyTotalsPlain(row.cost_by_currency),
     singleCurrencyCode(row.cost_by_currency),
     row.spend_eur_cents == null ? "" : (row.spend_eur_cents / 100).toFixed(2),
@@ -157,7 +156,7 @@ reports.get("/campaigns.csv", async (c) => {
       "LP CTR %",
       "Conversions",
       "CR %",
-      `Revenue (${currency})`,
+      "Revenue",
       "Cost",
       "Cost currency",
       "Spend EUR",
@@ -215,7 +214,6 @@ reports.get("/grouped.csv", async (c) => {
   const result = await groupedReport(c);
   if ("error" in result) return result.error;
   const extra = extraColumns(result.rows);
-  const currency = result.rows[0]?.currency ?? "USD";
   const csv = toCsv(
     [
       result.by,
@@ -225,7 +223,7 @@ reports.get("/grouped.csv", async (c) => {
       "LP Clicks",
       "Conversions",
       "CR %",
-      `Revenue (${currency})`,
+      "Revenue",
       "Cost",
       "Cost currency",
       "Profit",
@@ -242,7 +240,7 @@ reports.get("/grouped.csv", async (c) => {
       row.metrics.lp_clicks,
       row.metrics.leads,
       row.metrics.cr,
-      (row.metrics.revenue_cents / 100).toFixed(2),
+      formatMoneyTotalsPlain(row.revenue_by_currency),
       formatMoneyTotalsPlain(row.cost_by_currency),
       singleCurrencyCode(row.cost_by_currency),
       formatMoneyTotalsPlain(row.profit_by_currency),
@@ -351,10 +349,12 @@ reports.get("/conversions.csv", async (c) => {
       "click_id",
       "time",
       "amount",
+      "currency",
+      "payout",
+      "payout_currency",
       "status",
       "status2",
       "event",
-      "currency",
       "affiliate_code",
       "affiliate_name",
     ],

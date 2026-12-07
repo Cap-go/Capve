@@ -13,6 +13,7 @@ import { postbacksForConversion } from "../db/postbacks";
 import { fireS2SPostback } from "./postback";
 import type { Defer } from "./background";
 import { fireTriggerWebhooks } from "./triggers";
+import { dealRevenueForConversion } from "../db/deals";
 import { id } from "./utils";
 
 export type CreateConversionParams = {
@@ -175,7 +176,6 @@ export async function createConversion(
   );
 
   const stored = recorded.conversion;
-  const payout = stored.amount_cents / 100;
 
   // Source/network postbacks fire on the not-approved → approved transition only,
   // never again on later payout or status updates of an approved conversion.
@@ -183,6 +183,15 @@ export async function createConversion(
     isPostbackApprovedStatus(stored.status) &&
     (recorded.status === "created" || !isPostbackApprovedStatus(recorded.previous_status));
   const sideEffects = async () => {
+    const revenue = await dealRevenueForConversion(db, {
+      accountId: program.user_id,
+      conversionId: stored.id,
+      clickId: stored.click_id,
+      event: stored.event,
+      amountCents: stored.amount_cents,
+      currency: stored.currency,
+    });
+    const payout = revenue.cents / 100;
     await fireConversionPostbacks(db, program, becameApproved, {
       conversion_id: stored.id,
       click_id: stored.click_id,
@@ -190,7 +199,7 @@ export async function createConversion(
       status: stored.status,
       status2: stored.status2,
       event: stored.event,
-      currency: stored.currency,
+      currency: revenue.currency,
       order_id: stored.order_id,
       affiliate_code: affiliate.code,
     });
@@ -218,7 +227,7 @@ export async function createConversion(
       affiliate_code: affiliate.code,
       click_id: stored.click_id,
       order_id: stored.order_id,
-      amount: payout,
+      amount: stored.amount_cents / 100,
       amount_cents: stored.amount_cents,
       status: stored.status,
       status2: stored.status2,
