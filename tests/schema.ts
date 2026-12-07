@@ -277,7 +277,15 @@ CREATE INDEX IF NOT EXISTS idx_clicks_program_created_stats
   ON clicks(program_id, created_at, is_bot, is_unique, cost_cents, lp_clicked_at);
 CREATE INDEX IF NOT EXISTS idx_clicks_program_visitor ON clicks(program_id, visitor_hash, created_at);
 CREATE INDEX IF NOT EXISTS idx_clicks_program_affiliate ON clicks(program_id, affiliate_id);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_creative ON clicks(program_id, creative_id);
+CREATE INDEX IF NOT EXISTS idx_clicks_program_creative
+  ON clicks(program_id, creative_id)
+  WHERE creative_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_clicks_creative_stats
+  ON clicks(
+    program_id, created_at, creative_id, is_bot, cost_cents,
+    sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10
+  )
+  WHERE creative_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS rotations (
   id TEXT PRIMARY KEY,

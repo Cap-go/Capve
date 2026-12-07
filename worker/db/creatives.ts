@@ -1,6 +1,7 @@
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
 import { id } from "../lib/utils";
+import { chunkWindows, mapPool, programTimeBounds, REPORT_QUERY_CONCURRENCY } from "./reports";
 
 export type CreativeRow = {
   id: string;
@@ -36,20 +37,6 @@ export async function getCreativeById(db: D1Database, creativeId: string) {
     .first<{ id: string; program_id: string; destination_url: string; status: string }>();
 }
 
-/** Oldest active creative on the campaign. Used only when the requested one cannot be sent. */
-export async function firstActiveCreativeUrl(db: D1Database, programId: string) {
-  const row = await db
-    .prepare(
-      `SELECT destination_url FROM campaign_creatives
-       WHERE program_id = ? AND status = 'active'
-       ORDER BY created_at ASC
-       LIMIT 1`,
-    )
-    .bind(programId)
-    .first<{ destination_url: string }>();
-  return row?.destination_url ?? null;
-}
-
 export async function listCreativeCatalog(db: D1Database, programId: string) {
   const { results } = await db
     .prepare(
@@ -74,6 +61,7 @@ export async function listCampaignCreatives(db: D1Database, programId: string) {
 
   const ids = creatives.map((row) => row.id);
   const marks = ids.map(() => "?").join(",");
+  const counts = creativeClickCountQuery(programId, ids);
   const [historyResult, clickResult] = await Promise.all([
     db
       .prepare(
@@ -84,14 +72,7 @@ export async function listCampaignCreatives(db: D1Database, programId: string) {
       )
       .bind(...ids)
       .all<CreativeHistoryRow>(),
-    db
-      .prepare(
-        `SELECT creative_id AS id, COUNT(*) AS n FROM clicks
-         WHERE program_id = ? AND creative_id IN (${marks})
-         GROUP BY creative_id`,
-      )
-      .bind(programId, ...ids)
-      .all<{ id: string; n: number }>(),
+    db.prepare(counts.sql).bind(...counts.binds).all<{ id: string; n: number }>(),
   ]);
   const clicks = new Map<string, number>();
   for (const row of clickResult.results ?? []) clicks.set(row.id, row.n);
@@ -179,20 +160,9 @@ export async function updateCampaignCreative(
 }
 
 export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string) {
-  const row = await db
-    .prepare(
-      `SELECT 1 AS hit FROM clicks WHERE program_id = ? AND creative_id = ? LIMIT 1`,
-    )
-    .bind(programId, creativeId)
-    .first<{ hit: number }>();
+  const lookup = creativeIdLookupQuery(programId, creativeId);
+  const row = await db.prepare(lookup.sql).bind(...lookup.binds).first<{ hit: number }>();
   return Boolean(row);
-}
-
-export async function deleteCampaignCreative(db: D1Database, programId: string, creativeId: string) {
-  await db.batch([
-    db.prepare("DELETE FROM campaign_creative_history WHERE creative_id = ? AND program_id = ?").bind(creativeId, programId),
-    db.prepare("DELETE FROM campaign_creatives WHERE id = ? AND program_id = ?").bind(creativeId, programId),
-  ]);
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */
@@ -235,24 +205,179 @@ export type CreativeClickStat = {
   revenue_by_currency: Record<string, number>;
 };
 
-function timeClause(from: number | undefined, to: number | undefined, alias: string) {
-  const clauses: string[] = [];
-  const binds: number[] = [];
-  if (from != null) {
-    clauses.push(`${alias}.created_at >= ?`);
-    binds.push(from);
-  }
-  if (to != null) {
-    clauses.push(`${alias}.created_at <= ?`);
-    binds.push(to);
-  }
-  return { sql: clauses.length ? ` AND ${clauses.join(" AND ")}` : "", binds };
+type ClickAggregate = { k: string | null; clicks: number; bot_clicks: number; cost: number };
+
+const CREATIVE_SET = "c.creative_id IS NOT NULL AND c.creative_id != ''";
+
+function safeSlot(slot: string | null): string | null {
+  return slot && SUB_SLOTS.has(slot) ? slot : null;
 }
 
-/** Capve creative id wins. Otherwise the network creative slot (creativeid / bannerid). */
+/** Capve creative id wins. Otherwise the network creative slot. Used on the conversion join, not the click scan. */
 function creativeKeySql(slot: string | null): string {
-  const network = slot && SUB_SLOTS.has(slot) ? `NULLIF(TRIM(c.${slot}), '')` : "NULL";
-  return `CASE WHEN c.creative_id IS NOT NULL AND c.creative_id != '' THEN c.creative_id ELSE ${network} END`;
+  const chosen = safeSlot(slot);
+  const network = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
+  return `CASE WHEN ${CREATIVE_SET} THEN c.creative_id ELSE ${network} END`;
+}
+
+/** One creative id, via the partial index. Empty when the id is null. */
+export function creativeIdLookupQuery(programId: string, creativeId: string) {
+  return {
+    sql: `SELECT 1 AS hit FROM clicks
+          WHERE program_id = ? AND creative_id = ? AND creative_id IS NOT NULL
+          LIMIT 1`,
+    binds: [programId, creativeId] as Array<string | number>,
+  };
+}
+
+/** Per-creative click counts. `creative_id IN` implies the partial index predicate. */
+export function creativeClickCountQuery(programId: string, creativeIds: string[]) {
+  const marks = creativeIds.map(() => "?").join(",");
+  return {
+    sql: `SELECT creative_id AS id, COUNT(*) AS n FROM clicks
+          WHERE program_id = ? AND creative_id IS NOT NULL AND creative_id IN (${marks})
+          GROUP BY creative_id`,
+    binds: [programId, ...creativeIds] as Array<string | number>,
+  };
+}
+
+/**
+ * Clicks that stored a Capve creative id, for one time window.
+ * Reads only columns in idx_clicks_creative_stats. Exported so tests explain this SQL.
+ */
+export function creativeIdClickQuery(programId: string, from: number, to: number) {
+  return {
+    sql: `SELECT c.creative_id AS k,
+           COUNT(*) AS clicks,
+           COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
+           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
+         FROM clicks c
+         WHERE c.program_id = ?
+           AND c.created_at >= ? AND c.created_at <= ?
+           AND ${CREATIVE_SET}
+         GROUP BY c.creative_id`,
+    binds: [programId, from, to] as Array<string | number>,
+  };
+}
+
+/**
+ * Every click in the window, grouped by the network creative slot.
+ * Does not read creative_id or cpa_cost_cents. With no slot the key is null and
+ * the aggregate stays on idx_clicks_program_created_stats.
+ */
+export function networkCreativeClickQuery(programId: string, slot: string | null, from: number, to: number) {
+  const chosen = safeSlot(slot);
+  const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
+  return {
+    sql: `SELECT ${key} AS k,
+           COUNT(*) AS clicks,
+           COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
+           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
+         FROM clicks c
+         WHERE c.program_id = ?
+           AND c.created_at >= ? AND c.created_at <= ?
+         GROUP BY k`,
+    binds: [programId, from, to] as Array<string | number>,
+  };
+}
+
+/**
+ * Network-slot totals of clicks that already have a Capve creative id.
+ * Subtracting these from networkCreativeClickQuery counts each click once.
+ * The slot columns are in idx_clicks_creative_stats, and the predicate matches it.
+ */
+export function creativeShadowClickQuery(programId: string, slot: string, from: number, to: number) {
+  const chosen = safeSlot(slot);
+  if (!chosen) throw new Error("invalid creative slot");
+  return {
+    sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
+           COUNT(*) AS clicks,
+           COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
+           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
+         FROM clicks c
+         WHERE c.program_id = ?
+           AND c.created_at >= ? AND c.created_at <= ?
+           AND ${CREATIVE_SET}
+         GROUP BY k`,
+    binds: [programId, from, to] as Array<string | number>,
+  };
+}
+
+/**
+ * Registrations, FTDs and revenue for one conversion-time window.
+ * CROSS JOIN keeps the click lookup on the primary key. The planner must not
+ * turn this into a scan of clicks.
+ */
+export function creativeEventQuery(programId: string, slot: string | null, from: number, to: number) {
+  const key = creativeKeySql(slot);
+  return {
+    sql: `SELECT ${key} AS k, cv.event AS ev, UPPER(COALESCE(cv.currency, 'USD')) AS cur,
+           cv.click_id AS click_id,
+           COALESCE(SUM(cv.amount_cents), 0) AS revenue
+         FROM conversions cv
+         CROSS JOIN clicks c ON c.id = cv.click_id
+         WHERE cv.program_id = ? AND c.program_id = cv.program_id
+           AND ${approvedStatusSql("cv")}
+           AND cv.created_at >= ? AND cv.created_at <= ?
+         GROUP BY k, ev, cur, cv.click_id`,
+    binds: [programId, from, to] as Array<string | number>,
+  };
+}
+
+/**
+ * CPA for conversions in one window whose click falls in the report's click range.
+ * One row per click. Callers add each click_id once, so a postback split across
+ * windows does not charge CPA twice. CROSS JOIN keeps the outer scan on conversions.
+ */
+export function creativeCpaQuery(
+  programId: string,
+  slot: string | null,
+  convFrom: number,
+  convTo: number,
+  clickFrom: number,
+  clickTo: number,
+) {
+  const key = creativeKeySql(slot);
+  return {
+    sql: `SELECT MAX(${key}) AS k, cv.click_id AS click_id,
+           MAX(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cpa_cost_cents, 0) ELSE 0 END) AS cpa
+         FROM conversions cv
+         CROSS JOIN clicks c ON c.id = cv.click_id
+         WHERE cv.program_id = ?
+           AND c.program_id = cv.program_id
+           AND ${approvedStatusSql("cv")}
+           AND cv.created_at >= ? AND cv.created_at <= ?
+           AND c.created_at >= ? AND c.created_at <= ?
+         GROUP BY cv.click_id`,
+    binds: [programId, convFrom, convTo, clickFrom, clickTo] as Array<string | number>,
+  };
+}
+
+function applyClicks(groups: Map<string, CreativeClickStat>, rows: ClickAggregate[], sign: 1 | -1) {
+  for (const row of rows) {
+    const acc = take(groups, row.k);
+    acc.clicks += sign * row.clicks;
+    acc.bot_clicks += sign * row.bot_clicks;
+    acc.cost_cents += sign * row.cost;
+  }
+}
+
+function take(groups: Map<string, CreativeClickStat>, keyValue: string | null) {
+  const mapKey = keyValue ?? "\u0000";
+  let acc = groups.get(mapKey);
+  if (!acc) {
+    acc = {
+      key: keyValue,
+      clicks: 0,
+      bot_clicks: 0,
+      cost_cents: 0,
+      registrations: 0,
+      ftds: 0,
+      revenue_by_currency: {},
+    };
+    groups.set(mapKey, acc);
+  }
+  return acc;
 }
 
 export async function creativeClickStats(
@@ -261,11 +386,8 @@ export async function creativeClickStats(
   slot: string | null,
   range: { from?: number; to?: number },
 ): Promise<{ rows: CreativeClickStat[]; currency: string }> {
-  const key = creativeKeySql(slot);
-  const clickTime = timeClause(range.from, range.to, "c");
-  const convTime = timeClause(range.from, range.to, "cv");
-  const approved = approvedStatusSql("cv");
-  const [currencyRow, clicks, events, cpa] = await Promise.all([
+  const chosen = safeSlot(slot);
+  const [currencyRow, clickBounds, convBounds, convExtent] = await Promise.all([
     db
       .prepare(
         `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
@@ -275,80 +397,112 @@ export async function creativeClickStats(
       )
       .bind(programId)
       .first<{ currency: string }>(),
-    db
-      .prepare(
-        `SELECT ${key} AS k,
-           COUNT(*) AS clicks,
-           COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
-           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
-         WHERE c.program_id = ?${clickTime.sql}
-         GROUP BY k`,
-      )
-      .bind(programId, ...clickTime.binds)
-      .all<{ k: string | null; clicks: number; bot_clicks: number; cost: number }>(),
-    db
-      .prepare(
-        `SELECT ${key} AS k, cv.event AS ev, UPPER(COALESCE(cv.currency, 'USD')) AS cur,
-           COUNT(DISTINCT cv.click_id) AS n,
-           COALESCE(SUM(cv.amount_cents), 0) AS revenue
-         FROM conversions cv
-         JOIN clicks c ON c.id = cv.click_id
-         WHERE cv.program_id = ? AND c.program_id = cv.program_id
-           AND ${approved}${convTime.sql}
-         GROUP BY k, ev, cur`,
-      )
-      .bind(programId, ...convTime.binds)
-      .all<{ k: string | null; ev: string | null; cur: string | null; n: number; revenue: number }>(),
-    db
-      .prepare(
-        `SELECT k, COALESCE(SUM(cpa), 0) AS cpa FROM (
-           SELECT MAX(${key}) AS k,
-             MAX(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cpa_cost_cents, 0) ELSE 0 END) AS cpa
-           FROM conversions cv
-           JOIN clicks c ON c.id = cv.click_id
-           WHERE cv.program_id = ? AND c.program_id = cv.program_id
-             AND ${approved}${clickTime.sql}
-           GROUP BY cv.click_id
-         ) GROUP BY k`,
-      )
-      .bind(programId, ...clickTime.binds)
-      .all<{ k: string | null; cpa: number }>(),
+    programTimeBounds(db, "clicks", programId, range),
+    programTimeBounds(db, "conversions", programId, range),
+    // Full conversion span. A postback can arrive after the click window, and CPA
+    // still belongs to the click. Chunks of this span stay bounded.
+    programTimeBounds(db, "conversions", programId, {}),
   ]);
 
   const groups = new Map<string, CreativeClickStat>();
-  const get = (keyValue: string | null) => {
-    const mapKey = keyValue ?? "\u0000";
-    let acc = groups.get(mapKey);
-    if (!acc) {
-      acc = {
-        key: keyValue,
-        clicks: 0,
-        bot_clicks: 0,
-        cost_cents: 0,
-        registrations: 0,
-        ftds: 0,
-        revenue_by_currency: {},
-      };
-      groups.set(mapKey, acc);
+  const clickWindows = clickBounds ? chunkWindows(clickBounds.from, clickBounds.to) : [];
+  // Chunks run REPORT_QUERY_CONCURRENCY at a time. Each chunk's statements are
+  // sequential so a window never stacks extra scans on top of that limit.
+  const clickParts = await mapPool(clickWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
+    const owned = creativeIdClickQuery(programId, window.from, window.to);
+    const ownedRows = await db.prepare(owned.sql).bind(...owned.binds).all<ClickAggregate>();
+    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to);
+    const networkRows = await db.prepare(network.sql).bind(...network.binds).all<ClickAggregate>();
+    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to) : null;
+    const shadow = shadowQuery
+      ? await db.prepare(shadowQuery.sql).bind(...shadowQuery.binds).all<ClickAggregate>()
+      : null;
+    return { owned: ownedRows.results ?? [], network: networkRows.results ?? [], shadow: shadow?.results ?? [] };
+  });
+  for (const part of clickParts) {
+    applyClicks(groups, part.owned, 1);
+    applyClicks(groups, part.network, 1);
+    if (chosen) {
+      applyClicks(groups, part.shadow, -1);
+    } else {
+      let clicks = 0;
+      let bot_clicks = 0;
+      let cost = 0;
+      for (const row of part.owned) {
+        clicks += row.clicks;
+        bot_clicks += row.bot_clicks;
+        cost += row.cost;
+      }
+      if (clicks || bot_clicks || cost) applyClicks(groups, [{ k: null, clicks, bot_clicks, cost }], -1);
     }
-    return acc;
-  };
-  for (const row of clicks.results ?? []) {
-    const acc = get(row.k);
-    acc.clicks = row.clicks;
-    acc.bot_clicks = row.bot_clicks;
-    acc.cost_cents += row.cost;
   }
-  for (const row of cpa.results ?? []) {
-    get(row.k).cost_cents += row.cpa;
+
+  const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
+  const eventParts = await mapPool(convWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
+    const query = creativeEventQuery(programId, chosen, window.from, window.to);
+    const result = await db.prepare(query.sql).bind(...query.binds).all<{
+      k: string | null;
+      ev: string | null;
+      cur: string | null;
+      click_id: string;
+      revenue: number;
+    }>();
+    return result.results ?? [];
+  });
+  const seenEvents = new Set<string>();
+  for (const rows of eventParts) {
+    for (const row of rows) {
+      const acc = take(groups, row.k);
+      const code = row.cur || "USD";
+      acc.revenue_by_currency[code] = (acc.revenue_by_currency[code] ?? 0) + row.revenue;
+      const mark = `${row.click_id}|${row.ev ?? ""}`;
+      if (seenEvents.has(mark)) continue;
+      seenEvents.add(mark);
+      if (row.ev === "registration") acc.registrations += 1;
+      if (row.ev === "ftd") acc.ftds += 1;
+    }
   }
-  for (const row of events.results ?? []) {
-    const acc = get(row.k);
-    const code = row.cur || "USD";
-    acc.revenue_by_currency[code] = (acc.revenue_by_currency[code] ?? 0) + row.revenue;
-    if (row.ev === "registration") acc.registrations += row.n;
-    if (row.ev === "ftd") acc.ftds += row.n;
+
+  const cpaFrom = convExtent
+    ? range.from != null
+      ? Math.min(range.from, convExtent.from)
+      : convExtent.from
+    : null;
+  const cpaWindows = clickBounds && cpaFrom != null && convExtent
+    ? chunkWindows(cpaFrom, convExtent.to)
+    : [];
+  const cpaParts = await mapPool(cpaWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
+    const query = creativeCpaQuery(
+      programId,
+      chosen,
+      window.from,
+      window.to,
+      clickBounds!.from,
+      clickBounds!.to,
+    );
+    const result = await db
+      .prepare(query.sql)
+      .bind(...query.binds)
+      .all<{ k: string | null; click_id: string; cpa: number }>();
+    return result.results ?? [];
+  });
+  const seenClicks = new Set<string>();
+  for (const rows of cpaParts) {
+    for (const row of rows) {
+      if (seenClicks.has(row.click_id)) continue;
+      seenClicks.add(row.click_id);
+      take(groups, row.k).cost_cents += row.cpa;
+    }
   }
-  return { rows: [...groups.values()], currency: currencyRow?.currency || "USD" };
+
+  const rows = [...groups.values()].filter(
+    (row) =>
+      row.clicks !== 0 ||
+      row.bot_clicks !== 0 ||
+      row.cost_cents !== 0 ||
+      row.registrations !== 0 ||
+      row.ftds !== 0 ||
+      Object.values(row.revenue_by_currency).some((cents) => cents !== 0),
+  );
+  return { rows, currency: currencyRow?.currency || "USD" };
 }

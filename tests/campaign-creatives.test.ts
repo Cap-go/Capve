@@ -168,42 +168,67 @@ describe("campaign creatives", () => {
     expect(await storedCreative(affiliateUrl.searchParams.get("click_id")!)).toBeNull();
   });
 
-  it("uses the oldest active creative when the campaign has no destination", async () => {
+  it("follows paths when the creative is off and uses the creative URL only when it is active", async () => {
     const { program } = await api<{ program: { id: string; campaign_key: string } }>(
       "POST",
       "/api/programs",
-      { name: "Paths only" },
+      { name: "Paths and creatives", destination_url: MERCHANT },
       201,
     );
-    const missing = await click(program.campaign_key);
-    expect(missing.status).toBe(503);
+    const pathRes = await api<{ path: { id: string } }>(
+      "POST",
+      `/api/programs/${program.id}/paths`,
+      { name: "Direct", flow_type: "direct", direct_url: "https://path.example/land" },
+      201,
+    );
+    expect(pathRes.path.id).toBeTruthy();
 
-    const first = await addCreative(program.id, "First landing", "https://first.example/land");
-    const second = await addCreative(program.id, "Second landing", "https://second.example/land");
-    await api("PATCH", `/api/campaigns/${program.id}/creatives/${first.id}`, { status: "off" });
+    const off = await addCreative(program.id, "Off landing", "https://off.example/land");
+    await api("PATCH", `/api/campaigns/${program.id}/creatives/${off.id}`, { status: "off" });
+    const active = await addCreative(program.id, "On landing", "https://brand.example/on");
+
+    const plain = await click(program.campaign_key);
+    expect(plain.status).toBe(302);
+    expect(new URL(plain.headers.get("Location")!).hostname).toBe("path.example");
+
+    const offClick = await click(program.campaign_key, `cr=${off.id}`);
+    expect(offClick.status).toBe(302);
+    const offUrl = new URL(offClick.headers.get("Location")!);
+    expect(offUrl.hostname).toBe("path.example");
+    expect(await storedCreative(offUrl.searchParams.get("click_id")!)).toBe(off.id);
 
     const unknown = await click(program.campaign_key, "cr=missing-creative");
     expect(unknown.status).toBe(302);
     const unknownUrl = new URL(unknown.headers.get("Location")!);
-    expect(unknownUrl.hostname).toBe("second.example");
+    expect(unknownUrl.hostname).toBe("path.example");
     expect(await storedCreative(unknownUrl.searchParams.get("click_id")!)).toBe("missing-creative");
 
-    const off = await click(program.campaign_key, `cr=${first.id}`);
-    expect(new URL(off.headers.get("Location")!).hostname).toBe("second.example");
-    expect(await storedCreative(new URL(off.headers.get("Location")!).searchParams.get("click_id")!)).toBe(first.id);
+    const archived = await addCreative(program.id, "Archived landing", "https://archived.example/land");
+    await api("DELETE", `/api/campaigns/${program.id}/creatives/${archived.id}`);
+    const archivedClick = await click(program.campaign_key, `cr=${archived.id}`);
+    const archivedUrl = new URL(archivedClick.headers.get("Location")!);
+    expect(archivedUrl.hostname).toBe("path.example");
+    expect(await storedCreative(archivedUrl.searchParams.get("click_id")!)).toBe(archived.id);
 
-    const chosen = await click(program.campaign_key, `cr=${second.id}`);
-    expect(new URL(chosen.headers.get("Location")!).hostname).toBe("second.example");
+    const on = await click(program.campaign_key, `cr=${active.id}`);
+    expect(on.status).toBe(302);
+    const onUrl = new URL(on.headers.get("Location")!);
+    expect(onUrl.hostname).toBe("brand.example");
+    expect(await storedCreative(onUrl.searchParams.get("click_id")!)).toBe(active.id);
 
-    const stillMissing = await api<{ program: { id: string; campaign_key: string } }>(
+    const nowhere = await api<{ program: { id: string; campaign_key: string } }>(
       "POST",
       "/api/programs",
       { name: "Nothing to send" },
       201,
     );
-    const empty = await click(stillMissing.program.campaign_key, "cr=nope");
-    expect(empty.status).toBe(503);
-    expect(second.id).toBeTruthy();
+    expect((await click(nowhere.program.campaign_key)).status).toBe(503);
+    expect((await click(nowhere.program.campaign_key, "cr=nope")).status).toBe(503);
+    const only = await addCreative(nowhere.program.id, "Only landing", "https://only.example/land");
+    const chosen = await click(nowhere.program.campaign_key, `cr=${only.id}`);
+    expect(new URL(chosen.headers.get("Location")!).hostname).toBe("only.example");
+    await api("PATCH", `/api/campaigns/${nowhere.program.id}/creatives/${only.id}`, { status: "off" });
+    expect((await click(nowhere.program.campaign_key, `cr=${only.id}`)).status).toBe(503);
   });
 
   it("keeps an append-only history and archives a creative that already has clicks", async () => {
@@ -226,18 +251,21 @@ describe("campaign creatives", () => {
     expect(unused.tracking_url).toContain("clickid=${SUBID}");
     expect(unused.tracking_url).not.toContain("%7Bzone_id%7D");
 
-    const removed = await api<{ ok: boolean; archived: boolean; creative: null }>(
+    const removed = await api<{ ok: boolean; archived: boolean; creative: { id: string; status: string } }>(
       "DELETE",
       `/api/campaigns/${program.id}/creatives/${unused.id}`,
     );
-    expect(removed).toEqual({ ok: true, archived: false, creative: null });
-    expect((await listed(program.id)).creatives.map((row) => row.id)).not.toContain(unused.id);
+    expect(removed.archived).toBe(true);
+    expect(removed.creative).toMatchObject({ id: unused.id, status: "archived" });
+    const kept = (await listed(program.id)).creatives.find((row) => row.id === unused.id)!;
+    expect(kept.status).toBe("archived");
+    expect(kept.history.map((row) => row.action)).toEqual(expect.arrayContaining(["created", "status"]));
     const leftover = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM campaign_creative_history WHERE creative_id = ?",
     )
       .bind(unused.id)
       .first<{ n: number }>();
-    expect(leftover?.n).toBe(0);
+    expect(leftover?.n).toBeGreaterThan(0);
 
     const creative = await addCreative(program.id, "Brand X - landing A", "https://brand.example/old?cid={clickid}");
     const visit = await click(program.campaign_key, `cr=${creative.id}`);

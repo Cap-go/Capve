@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { markLpClick, recordClick } from "../db/queries";
 import { getTriggersForEvent } from "../db/ops";
-import { firstActiveCreativeUrl, getCreativeById } from "../db/creatives";
+import { getCreativeById } from "../db/creatives";
 import { getAffiliateLinkTarget, getCampaignLinkTarget, getLpClickTarget } from "../db/redirect";
 import { getOrCreateCampaignAffiliate, getRotationConfig } from "../db/routing";
 import type { Env } from "../types";
@@ -18,7 +18,7 @@ import {
 import { backgroundTasks } from "../lib/background";
 import { fireTriggerWebhooks } from "../lib/triggers";
 import { id } from "../lib/utils";
-import { readCreativeParam, routeCreativeClick } from "../lib/creatives";
+import { activeCreativeDestination, readCreativeParam } from "../lib/creatives";
 import { parseHttpUrl, resolveRedirectTarget, withQueryParam } from "../lib/urls";
 import { buildClickContext, SUB_KEYS } from "../lib/click-context";
 import { applySourceTokens } from "../lib/source-templates";
@@ -116,35 +116,16 @@ async function handleClickRedirect(
   let offerId: string | null = null;
   let skipPaths = false;
 
+  // Only an active creative on this campaign replaces the destination and skips paths.
+  // Off, archived, unknown or an unusable URL leave path rotation, rules, the safe page
+  // and the campaign destination exactly as a click without cr. The id is still stored.
   if (requestedCreative) {
-    let choice = routeCreativeClick({
-      programId: program.id,
-      hit: creativeHit,
-      hasCampaignDestination: Boolean(baseDestination),
-      fallbackUrl: null,
-    });
-    if (choice.kind === "creative" || choice.kind === "fallback") {
-      const resolved = fallbackDestination(choice.url, ctx);
-      if ("error" in resolved) {
-        choice = baseDestination && !("error" in destination) ? { kind: "campaign" } : { kind: "paths" };
-        if (choice.kind === "campaign") skipPaths = true;
-      } else {
+    const creativeUrl = activeCreativeDestination(program.id, creativeHit);
+    if (creativeUrl) {
+      const resolved = fallbackDestination(creativeUrl, ctx);
+      if (!("error" in resolved)) {
         destination = resolved;
         skipPaths = true;
-      }
-    } else if (choice.kind === "campaign" && !("error" in destination)) {
-      skipPaths = true;
-    }
-    // Second lookup only when nothing usable was chosen: the creative is off, archived,
-    // unknown or its URL is invalid, and the campaign destination is missing or invalid.
-    if (!skipPaths) {
-      const fallbackUrl = baseDestination && !("error" in destination) ? null : await firstActiveCreativeUrl(c.env.DB, program.id);
-      if (fallbackUrl) {
-        const resolved = fallbackDestination(fallbackUrl, ctx);
-        if (!("error" in resolved)) {
-          destination = resolved;
-          skipPaths = true;
-        }
       }
     }
   }

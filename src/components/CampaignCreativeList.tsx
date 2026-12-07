@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, type CampaignCreative } from "../lib/api";
-import { confirmDelete, CopyButton, ErrorBox, Field } from "./ui";
+import { CopyButton, ErrorBox, Field } from "./ui";
 
 const STATUS_LABEL = { active: "On", off: "Off", archived: "Archived" } as const;
 
@@ -152,10 +152,9 @@ function CreativeRow({
   }
 
   function onRemove() {
-    const archived = creative.has_clicks || creative.status === "archived";
-    const ok = archived
-      ? window.confirm("Archive this creative? Its clicks stay on the report, and the link falls back to the campaign destination.")
-      : confirmDelete(creative.name, "It has no clicks, so it will be removed.");
+    const ok = window.confirm(
+      "Archive this creative? It stays in the list with its history. Later clicks on this link follow the campaign paths and destination, and still record this id.",
+    );
     if (!ok) return;
     run(() => api.deleteCampaignCreative(programId, creative.id));
   }
@@ -187,7 +186,7 @@ function CreativeRow({
             </button>
             {creative.status !== "archived" && (
               <button className="btn btn-secondary" disabled={busy} onClick={onRemove} type="button">
-                {creative.has_clicks ? "Archive" : "Delete"}
+                Archive
               </button>
             )}
           </div>

@@ -3,7 +3,6 @@ import { getProgram } from "../db/queries";
 import {
   createCampaignCreative,
   creativeHasClicks,
-  deleteCampaignCreative,
   getCampaignCreative,
   listCampaignCreatives,
   updateCampaignCreative,
@@ -142,12 +141,9 @@ creatives.delete("/:id/creatives/:creativeId", async (c) => {
   if (!program) return c.json({ error: "Not found" }, 404);
   const current = await getCampaignCreative(c.env.DB, program.id, c.req.param("creativeId"));
   if (!current) return c.json({ error: "Not found" }, 404);
-  if (await creativeHasClicks(c.env.DB, program.id, current.id)) {
-    const creative = await updateCampaignCreative(c.env.DB, current, { status: "archived", now: Date.now() });
-    return c.json({ ok: true, archived: true, creative });
-  }
-  await deleteCampaignCreative(c.env.DB, program.id, current.id);
-  return c.json({ ok: true, archived: false, creative: null });
+  if (current.status === "archived") return c.json({ ok: true, archived: true, creative: current });
+  const creative = await updateCampaignCreative(c.env.DB, current, { status: "archived", now: Date.now() });
+  return c.json({ ok: true, archived: true, creative });
 });
 
 export { creatives };

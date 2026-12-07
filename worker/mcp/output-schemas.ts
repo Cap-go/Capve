@@ -647,7 +647,7 @@ const creativeFields = {
   program_id: describe(text, "Campaign id."),
   name: describe(text, "Display name, for example Brand X - landing A."),
   destination_url: describe(text, "Landing URL for this creative. Click macros are filled on the redirect."),
-  status: describe(text, "active sends traffic to destination_url. off and archived fall back."),
+  status: describe(text, "active sends traffic to destination_url and skips paths. off and archived stay listed; the click follows paths, rules and the campaign destination."),
   created_at: timestamp,
   updated_at: timestamp,
 };
@@ -668,9 +668,9 @@ contracts.list_campaign_creatives = object({
 contracts.create_campaign_creative = object({ creative: creativeSaved });
 contracts.update_campaign_creative = contracts.create_campaign_creative;
 contracts.delete_campaign_creative = object({
-  ok: describe(boolean, "True when the creative was removed or archived."),
-  archived: describe(boolean, "True when clicks exist and the creative was archived instead of deleted."),
-  creative: describe(nullable(object(creativeFields)), "The archived creative, or null when it was deleted."),
+  ok: describe(boolean, "True when the creative was archived."),
+  archived: describe(boolean, "Always true. The creative and its history stay."),
+  creative: describe(object(creativeFields), "The archived creative."),
 });
 
 for (const name of [

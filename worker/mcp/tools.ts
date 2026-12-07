@@ -355,7 +355,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         creative_id: str("Creative id (cr_…). Take it from list_campaign_creatives."),
         name: str("New display name."),
         destination_url: str("New http(s) landing URL. The same macros as the campaign destination are filled on the redirect."),
-        status: enumOf(["active", "off", "archived"], "active sends clicks to this URL. off and archived fall back to the campaign destination."),
+        status: enumOf(["active", "off", "archived"], "active sends clicks to this URL and skips paths. off and archived follow paths, rules and the campaign destination, and the click still stores the id."),
       },
       ["campaign_id", "creative_id"],
     ),
@@ -368,9 +368,9 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "delete_campaign_creative",
-    title: "Delete or archive campaign creative",
+    title: "Archive campaign creative",
     description:
-      "Remove a creative that has no clicks. If any click stored this creative id, the creative is archived instead of deleted, and those clicks keep the id.",
+      "Archive a creative. It stays on the campaign with its history, even when no click has used it. Clicks that already stored this id keep it. A later click follows paths, rules and the campaign destination and still records the id.",
     inputSchema: schema(
       {
         campaign_id: campaignId,

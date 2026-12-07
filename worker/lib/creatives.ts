@@ -29,28 +29,12 @@ export function withCreativeParam(trackingUrl: string, creativeId: string): stri
   return `${trackingUrl}${join}${CREATIVE_PARAM}=${encodeURIComponent(creativeId)}`;
 }
 
-export type CreativeRoute =
-  | { kind: "creative"; url: string }
-  | { kind: "campaign" }
-  | { kind: "fallback"; url: string }
-  | { kind: "paths" };
-
 /**
- * Where a `/c` click with `cr` should go.
- * An active creative on this campaign wins. Otherwise the campaign destination,
- * then the first active creative, then the existing path rotation.
+ * Destination of an active creative on this campaign.
+ * Off, archived, unknown, or another campaign's creative returns null:
+ * the click then follows paths, rules, the safe page and the campaign destination.
  */
-export function routeCreativeClick(input: {
-  programId: string;
-  hit: CreativeHit | null;
-  hasCampaignDestination: boolean;
-  fallbackUrl: string | null;
-}): CreativeRoute {
-  const own = input.hit && input.hit.program_id === input.programId ? input.hit : null;
-  if (own?.status === "active" && own.destination_url) {
-    return { kind: "creative", url: own.destination_url };
-  }
-  if (input.hasCampaignDestination) return { kind: "campaign" };
-  if (input.fallbackUrl) return { kind: "fallback", url: input.fallbackUrl };
-  return { kind: "paths" };
+export function activeCreativeDestination(programId: string, hit: CreativeHit | null): string | null {
+  if (!hit || hit.program_id !== programId || hit.status !== "active" || !hit.destination_url) return null;
+  return hit.destination_url;
 }

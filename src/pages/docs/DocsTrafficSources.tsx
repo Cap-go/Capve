@@ -82,10 +82,11 @@ export function DocsTrafficSources() {
         To send each landing page to its own URL, open the campaign and add a creative: a name and
         the destination, with the same <code>{"{clickid}"}</code> placeholders as the campaign URL.
         Each creative has a stable id and a copy of the tracking link above with <code>cr=</code> and
-        that id. An active creative is where the click goes. If it is off, archived or unknown, the
-        click uses the campaign destination, or the first active creative when the campaign has none.
-        The click still stores the id that came in. Network creative ids keep working on clicks that
-        do not use <code>cr</code>.
+        that id. An active creative is where the click goes, and that click skips path rotation.
+        If it is off, archived or unknown, the click follows paths, rules, the safe page and the
+        campaign destination, the same as a click without <code>cr</code>. The click still stores
+        the id that came in. Archiving keeps the creative and its history. Network creative ids
+        keep working on clicks that do not use <code>cr</code>.
       </p>
       <p>
         On each click the mapped params are copied into their slot, so <code>Group by → Zone (sub1)</code>{" "}
