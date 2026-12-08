@@ -602,4 +602,44 @@ describe("hosted billing", () => {
     expect(await ensureStripeCustomer(configured, "usr_sync_fresh")).toBe("cus_for_usr_sync_fresh");
     expect(createdRequests.length).toBe(beforeAgain);
   });
+
+  it("rotates failed accounts out of the backfill batch so later accounts are not starved", async () => {
+    const now = Date.now();
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_existing_other' WHERE stripe_customer_id IS NULL").run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at, stripe_customer_id)
+      SELECT id, created_at, created_at + 1209600000, 'cus_existing_other' FROM users`).run();
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_rot_fail", "rot-fail@example.com", "Rot Fail", now),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_rot_ok", "rot-ok@example.com", "Rot Ok", now + 1),
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        if (params.get("email") === "rot-fail@example.com") {
+          return new Response("upstream unavailable", { status: 500 });
+        }
+        return Response.json({ id: `cus_for_${params.get("metadata[capve_account_id]")}` });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
+    // Batch size 1: first tick fails on usr_rot_fail and rotates it behind untouched accounts.
+    expect(await syncMissingStripeCustomers(configured, 1)).toEqual({ synced: 0, failed: 1 });
+    // Second tick must pick usr_rot_ok instead of retrying usr_rot_fail indefinitely.
+    expect(await syncMissingStripeCustomers(configured, 1)).toEqual({ synced: 1, failed: 0 });
+    const okRow = await env.DB
+      .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
+      .bind("usr_rot_ok")
+      .first<{ stripe_customer_id: string | null }>();
+    expect(okRow?.stripe_customer_id).toBe("cus_for_usr_rot_ok");
+  });
 });

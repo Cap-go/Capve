@@ -131,7 +131,7 @@ export async function syncMissingStripeCustomers(
        FROM users u
        LEFT JOIN account_billing ab ON ab.account_id = u.id
        WHERE ab.stripe_customer_id IS NULL
-       ORDER BY u.created_at DESC
+       ORDER BY COALESCE(ab.stripe_sync_attempted_at, 0) ASC, u.created_at ASC, u.id ASC
        LIMIT ?`,
     )
     .bind(limit)
@@ -139,12 +139,27 @@ export async function syncMissingStripeCustomers(
 
   let synced = 0;
   let failed = 0;
+  let nextRetryAt: number | null = null;
   for (const row of page.results) {
     try {
       await ensureStripeCustomer(env, row.id, { checkExisting: true });
       synced++;
     } catch (error) {
       failed++;
+      if (nextRetryAt === null) {
+        const maxRow = await env.DB
+          .prepare("SELECT COALESCE(MAX(stripe_sync_attempted_at), 0) AS max_attempted FROM account_billing WHERE stripe_customer_id IS NULL")
+          .first<{ max_attempted: number }>();
+        nextRetryAt = Math.max(Date.now(), Number(maxRow?.max_attempted ?? 0) + 1);
+      }
+      await billingRow(env, row.id).catch(() => undefined);
+      await env.DB
+        .prepare(
+          "UPDATE account_billing SET stripe_sync_attempted_at = ? WHERE account_id = ? AND stripe_customer_id IS NULL",
+        )
+        .bind(nextRetryAt++, row.id)
+        .run()
+        .catch(() => undefined);
       console.error("[stripe-customers] Failed to sync Stripe customer", {
         accountId: row.id,
         error,
