@@ -53,7 +53,7 @@ import {
   type ProgramTracking,
   type TrafficSource,
 } from "../lib/api";
-import { readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, readCached, writeCached } from "../lib/cache";
 import { recordViewReady } from "../lib/perf";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
 import { useAuth } from "../lib/auth";
@@ -357,6 +357,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
     setRefreshing(keepRows || Boolean(cached));
     let gone = false;
 
+    const gen = cacheGeneration(accountId);
     void (async () => {
       const result = await fetchCampaignReport(
         (next) =>
@@ -374,7 +375,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
         if (!cached) setReportsError(result.error);
         return;
       }
-      writeCached(accountId, cacheKey, { campaigns: result.rows });
+      writeCached(accountId, cacheKey, { campaigns: result.rows }, Date.now(), gen);
       setReportRows(result.rows);
       setReportsLoading(false);
       setRefreshing(false);
@@ -416,11 +417,12 @@ function DashboardContent({ page }: { page: DashboardView }) {
         setStats(null);
       }
       if (!cachedStats?.fresh) {
+        const gen = cacheGeneration(accountId);
         api
           .stats(selectedId)
           .then((data) => {
-            if (!cancelled) {
-              writeCached(accountId, statsKey, data);
+            if (!cancelled && cacheGeneration(accountId) === gen) {
+              writeCached(accountId, statsKey, data, Date.now(), gen);
               setStats(data);
             }
           })
@@ -439,11 +441,12 @@ function DashboardContent({ page }: { page: DashboardView }) {
         setTracking(null);
       }
       if (!cachedTracking?.fresh) {
+        const gen = cacheGeneration(accountId);
         api
           .tracking(selectedId)
           .then((payload) => {
-            if (!cancelled) {
-              writeCached(accountId, trackingKey, payload);
+            if (!cancelled && cacheGeneration(accountId) === gen) {
+              writeCached(accountId, trackingKey, payload, Date.now(), gen);
               setTracking(payload.tracking);
             }
           })

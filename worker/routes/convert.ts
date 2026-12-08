@@ -8,6 +8,7 @@ import {
 } from "../lib/conversion";
 import { normalizeEvent } from "../lib/postback";
 import { backgroundTasks } from "../lib/background";
+import { invalidateAccountReportCache } from "../lib/report-cache";
 import type { Env } from "../types";
 import { readAffiliateCookie } from "../lib/auth";
 
@@ -95,6 +96,8 @@ convert.post("/", async (c) => {
     currency: body.currency?.trim() || "USD",
     disable_s2s: body.disable_postback === true,
   }, backgroundTasks(c));
+
+  await invalidateAccountReportCache(program.user_id);
 
   return c.json({ ok: true, ...result });
 });

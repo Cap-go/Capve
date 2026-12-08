@@ -1,9 +1,10 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
-import { clearReportCacheMemory } from "../worker/lib/report-cache";
+import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
 import { ensureEurUsdRates } from "../worker/lib/fx";
 import {
+  cacheGeneration,
   invalidateAccountCache,
   readCached,
   writeCached,
@@ -493,6 +494,113 @@ describe("dashboard performance, caching & telemetry", () => {
     invalidateAccountCache("acc_1");
     expect(readCached("acc_1", "/api/reports/campaigns", { now: t0 + 5_000 })).toBeNull();
     expect(readCached("acc_2", "/api/reports/campaigns", { now: t0 + 5_000 })).not.toBeNull();
+
+    // Pre-mutation generation token rejects stale late writes after invalidation
+    const genBefore = cacheGeneration("acc_1");
+    invalidateAccountCache("acc_1");
+    expect(writeCached("acc_1", "/api/reports/campaigns", { stale: true }, t0 + 6_000, genBefore)).toBe(false);
+    expect(readCached("acc_1", "/api/reports/campaigns", { now: t0 + 6_000 })).toBeNull();
+    const genAfter = cacheGeneration("acc_1");
+    expect(writeCached("acc_1", "/api/reports/campaigns", { fresh: true }, t0 + 7_000, genAfter)).toBe(true);
+    expect(readCached<{ fresh: boolean }>("acc_1", "/api/reports/campaigns", { now: t0 + 7_000 })?.data.fresh).toBe(true);
     invalidateAccountCache();
+  });
+
+  it("preserves repeated query param order in report cache keys while canonicalizing distinct keys", async () => {
+    const a = await buildReportCacheKey(userId, new URL("http://localhost/api/reports/drilldown?by=country&by=campaign&from=2026-11-01"));
+    const b = await buildReportCacheKey(userId, new URL("http://localhost/api/reports/drilldown?from=2026-11-01&by=country&by=campaign"));
+    const c = await buildReportCacheKey(userId, new URL("http://localhost/api/reports/drilldown?by=campaign&by=country&from=2026-11-01"));
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+  });
+
+  it("invalidates owner report cache on secret-authenticated POST /api/v1/convert", async () => {
+    clearReportCacheMemory();
+    const warm1 = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(warm1.res.headers.get("X-Capve-Cache")).toBe("MISS");
+    const warm2 = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(warm2.res.headers.get("X-Capve-Cache")).toBe("HIT");
+
+    const ctx = createExecutionContext();
+    const convRes = await worker.fetch(
+      new Request("http://localhost/api/v1/convert", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "X-Program-Secret": "sec_0",
+        },
+        body: JSON.stringify({
+          affiliate_code: "code_0",
+          order_id: "ord_cache_invalidation_1",
+          amount: 10,
+          currency: "EUR",
+          event: "ftd",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173", REPORT_CACHE_TTL_SECONDS: "60" },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(convRes.status).toBe(200);
+
+    const afterConvert = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(afterConvert.res.status).toBe(200);
+    expect(afterConvert.res.headers.get("X-Capve-Cache")).toBe("MISS");
+  });
+
+  it("resolves YYYY-MM-DD cost updates in account timezone and preserves historical EUR revenue_currency on empty ranges", async () => {
+    // 1. Set account timezone to America/New_York (UTC-5 in December)
+    await env.DB.prepare(
+      "INSERT INTO account_settings (user_id, timezone, updated_at) VALUES (?, 'America/New_York', ?) ON CONFLICT(user_id) DO UPDATE SET timezone = excluded.timezone, updated_at = excluded.updated_at",
+    )
+      .bind(userId, NOW)
+      .run();
+
+    // Insert a click at 2026-12-10T02:00:00Z = 2026-12-09 21:00 EST (belongs to 2026-12-09 in America/New_York, 2026-12-10 in UTC)
+    const nyClickTs = Date.parse("2026-12-10T02:00:00Z");
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, is_unique, is_bot, cost_cents, created_at)
+       VALUES ('clk_tz_ny', ?, 'aff_perf_00', 'off_1', 'ZZ', 1, 0, 2, ?)`,
+    )
+      .bind(firstProgramId, nyClickTs)
+      .run();
+
+    const costUpdate = await apiFetch(`/api/campaigns/${firstProgramId}/costs`, {
+      cacheTtl: "0",
+      init: {
+        method: "POST",
+        body: JSON.stringify({
+          from: "2026-12-09",
+          to: "2026-12-09",
+          total_cents: 777,
+          filter_dim: "country",
+          filter_value: "ZZ",
+        }),
+      },
+    });
+    expect(costUpdate.res.status).toBe(201);
+    const updatedRow = await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'clk_tz_ny'").first<{ cost_cents: number }>();
+    expect(updatedRow?.cost_cents).toBe(777);
+
+    // 2. Make Campaign 0 strictly majority-EUR historically (21 EUR vs 20 USD); an empty future
+    //    range with 0 clicks/conversions must still report revenue_currency: "EUR" (no false USD mismatch).
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)
+       VALUES ('cv_hist_eur_tiebreak', ?, 'aff_perf_00', NULL, 'ord_hist_eur_1', 2500, 'approved', 'ftd', 'EUR', ?)`,
+    )
+      .bind(firstProgramId, NOW - 10 * DAY)
+      .run();
+
+    const emptyTrends = await apiFetch(
+      `/api/reports/campaigns/${firstProgramId}/trends?from=2027-01-01&to=2027-01-05`,
+      { cacheTtl: "0" },
+    );
+    expect(emptyTrends.res.status).toBe(200);
+    expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).cost_currency).toBe("EUR");
+    expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).revenue_currency).toBe("EUR");
+
+    // Clean up test click & restore UTC timezone
+    await env.DB.prepare("DELETE FROM clicks WHERE id = 'clk_tz_ny'").run();
+    await env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId).run();
   });
 });

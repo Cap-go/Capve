@@ -10,7 +10,7 @@ import {
   type GroupedReportRow,
   type TrendPoint,
 } from "../lib/api";
-import { readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, readCached, writeCached } from "../lib/cache";
 import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
@@ -87,8 +87,9 @@ function rangeFor(
     return { from: start, to: now.getTime(), fromQuery: isoLocal(start), toQuery: todayStr };
   }
   const days = preset === "7d" ? 7 : preset === "30d" ? 30 : 14;
-  const today = startOfDay(now);
-  const start = today - (days - 1) * DAY_MS;
+  // Calendar subtraction avoids shifting a whole day across DST transitions.
+  const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+  const start = startDate.getTime();
   return { from: start, to: now.getTime(), fromQuery: isoLocal(start), toQuery: todayStr };
 }
 
@@ -415,6 +416,7 @@ export function CampaignPerformance({
   const [dimension, setDimension] = useState("country");
   const [points, setPoints] = useState<TrendPoint[] | null>(null);
   const [costCurrency, setCostCurrency] = useState(currency);
+  const [revenueCurrency, setRevenueCurrency] = useState(currency);
   const [rows, setRows] = useState<GroupedReportRow[]>([]);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -434,21 +436,24 @@ export function CampaignPerformance({
     let cancelled = false;
     const accountId = getRequestAccount();
     const cacheKey = `/api/reports/campaigns/${programId}/trends?from=${apiFrom ?? ""}&to=${apiTo ?? ""}`;
-    const cached = readCached<{ trends: TrendPoint[]; cost_currency: string }>(accountId, cacheKey);
+    const cached = readCached<{ trends: TrendPoint[]; cost_currency: string; revenue_currency?: string }>(accountId, cacheKey);
     if (cached) {
       setPoints(cached.data.trends);
-      if (cached.data.cost_currency) setCostCurrency(cached.data.cost_currency);
+      setCostCurrency(cached.data.cost_currency || currency);
+      setRevenueCurrency(cached.data.revenue_currency || currency);
       if (cached.fresh) return;
     } else {
       setPoints(null);
     }
+    const gen = cacheGeneration(accountId);
     api
       .campaignTrends(programId, { from: apiFrom, to: apiTo })
       .then((payload) => {
         if (!cancelled) {
-          writeCached(accountId, cacheKey, payload);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setPoints(payload.trends);
-          if (payload.cost_currency) setCostCurrency(payload.cost_currency);
+          setCostCurrency(payload.cost_currency || currency);
+          setRevenueCurrency(payload.revenue_currency || currency);
         }
       })
       .catch((err) => {
@@ -471,11 +476,12 @@ export function CampaignPerformance({
       setRows(cached.data.rows);
       if (cached.fresh) return;
     }
+    const gen = cacheGeneration(accountId);
     api
       .groupedReport(dimension, { campaign_id: programId, from: apiFrom, to: apiTo, fresh: version > 0 })
       .then((payload) => {
         if (!cancelled) {
-          writeCached(accountId, cacheKey, payload);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setRows(payload.rows);
         }
       })
@@ -487,13 +493,13 @@ export function CampaignPerformance({
     };
   }, [programId, dimension, apiFrom, apiTo, version]);
 
-  const effectiveCurrency = rows[0]?.currency ?? currency;
+  const effectiveCurrency = revenueCurrency;
 
   const actions = useReportRowActions({
     campaignId: programId,
     groupBy: dimension,
-    from: range.from,
-    to: range.to,
+    from: apiFrom,
+    to: apiTo,
     onChanged: () => setVersion((value) => value + 1),
     onError: setError,
   });

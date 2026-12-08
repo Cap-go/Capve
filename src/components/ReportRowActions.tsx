@@ -18,15 +18,6 @@ type Options = {
   onError: (message: string) => void;
 };
 
-function boundaryMs(value: number | string | undefined, edge: "from" | "to", fallback: number): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "string" && value) {
-    const parsed = new Date(`${value}T${edge === "from" ? "00:00:00" : "23:59:59.999"}`).getTime();
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return fallback;
-}
-
 /**
  * Binom-style actions on a breakdown row: pause/resume a path, set the cost of a zone or
  * country for the selected period, and add a zone to the campaign blacklist.
@@ -87,9 +78,10 @@ export function useReportRowActions({ campaignId, groupBy, from, to, onChanged, 
     if (!Number.isFinite(total) || total < 0) return onError("Enter a cost of 0 or more");
     return run(key, async () => {
       await sourcesApi.updateCost(campaignId, {
-        // "All time" has no range: cover every click up to now.
-        from: boundaryMs(from, "from", 0),
-        to: boundaryMs(to, "to", Date.now()),
+        // "All time" has no range: cover every click up to now. Date strings (YYYY-MM-DD) are
+        // passed through verbatim so the server resolves them in the account timezone like reports.
+        from: from ?? 0,
+        to: to ?? Date.now(),
         total_cents: Math.round(total * 100),
         filter_dim: groupBy,
         filter_value: key,

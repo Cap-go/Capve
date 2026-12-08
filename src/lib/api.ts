@@ -2,7 +2,7 @@ import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboa
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
 import type { BillingStatus, PlanId } from "../../shared/billing";
 import { moneyEntries } from "../../shared/currency";
-import { dedupeInFlight, invalidateAccountCache, readCached, writeCached, writeCachedUser } from "./cache";
+import { cacheGeneration, dedupeInFlight, invalidateAccountCache, readCached, writeCached, writeCachedUser } from "./cache";
 import { installPerfInspector, recordApiPerf } from "./perf";
 export type TeamRole = "owner" | "admin" | "viewer";
 
@@ -645,8 +645,9 @@ export async function cachedRequest<T>(
     ? `${path}${path.includes("?") ? "&" : "?"}fresh=1`
     : path;
   return dedupeInFlight(accountId, fetchPath, async () => {
+    const gen = cacheGeneration(accountId);
     const data = await request<T>(fetchPath);
-    writeCached(accountId, key, data);
+    writeCached(accountId, key, data, Date.now(), gen);
     return data;
   });
 }
@@ -995,7 +996,7 @@ export const api = {
     if (filters.to != null) params.set("to", String(filters.to));
     if (filters.fresh) params.set("fresh", "1");
     const qs = params.toString();
-    return request<{ trends: TrendPoint[]; cost_currency: string }>(
+    return request<{ trends: TrendPoint[]; cost_currency: string; revenue_currency?: string }>(
       `/api/reports/campaigns/${programId}/trends${qs ? `?${qs}` : ""}`,
     );
   },

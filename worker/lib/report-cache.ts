@@ -51,7 +51,7 @@ function epochUrl(accountId: string): string {
 function normalizedQuery(url: URL): string {
   const entries = [...url.searchParams.entries()]
     .filter(([key]) => key !== "fresh")
-    .sort(([aKey, aVal], [bKey, bVal]) => aKey.localeCompare(bKey) || aVal.localeCompare(bVal));
+    .sort(([aKey], [bKey]) => (aKey < bKey ? -1 : aKey > bKey ? 1 : 0));
   return new URLSearchParams(entries).toString();
 }
 

@@ -33,6 +33,14 @@ export type CachedResult<T> = {
 
 const mem = new Map<string, StoredEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
+let globalGeneration = 0;
+const accountGenerations = new Map<string, number>();
+
+/** Monotonic invalidation token for an account so pre-mutation GET responses cannot repopulate cache. */
+export function cacheGeneration(accountId: string | null | undefined): number {
+  if (!accountId) return globalGeneration;
+  return globalGeneration + (accountGenerations.get(accountId) ?? 0);
+}
 
 function storageKey(accountId: string, key: string): string {
   return `${CACHE_PREFIX}${accountId}:${key}`;
@@ -101,8 +109,12 @@ export function writeCached<T>(
   key: string,
   data: T,
   now = Date.now(),
-): void {
-  if (!accountId) return;
+  expectedGeneration?: number,
+): boolean {
+  if (!accountId) return false;
+  if (expectedGeneration !== undefined && cacheGeneration(accountId) !== expectedGeneration) {
+    return false;
+  }
   const fullKey = storageKey(accountId, key);
   const entry: StoredEntry<T> = { data, cachedAt: now };
 
@@ -115,10 +127,10 @@ export function writeCached<T>(
   }
 
   const store = getStorage();
-  if (!store) return;
+  if (!store) return true;
   try {
     const serialized = JSON.stringify(entry);
-    if (serialized.length > MAX_STORAGE_BYTES) return;
+    if (serialized.length > MAX_STORAGE_BYTES) return true;
     store.setItem(fullKey, serialized);
   } catch {
     // QuotaExceededError: evict older Capve cache keys once and retry
@@ -136,9 +148,15 @@ export function writeCached<T>(
       // private mode or tight quota; memory cache still works
     }
   }
+  return true;
 }
 
 export function invalidateAccountCache(accountId?: string | null): void {
+  if (accountId) {
+    accountGenerations.set(accountId, (accountGenerations.get(accountId) ?? 0) + 1);
+  } else {
+    globalGeneration += 1;
+  }
   const prefix = accountId ? `${CACHE_PREFIX}${accountId}:` : CACHE_PREFIX;
   for (const key of [...mem.keys()]) {
     if (key.startsWith(prefix)) mem.delete(key);

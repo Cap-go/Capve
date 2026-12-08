@@ -16,7 +16,7 @@ import {
   type TrafficSource,
   type TrendPoint,
 } from "../lib/api";
-import { readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, readCached, writeCached } from "../lib/cache";
 import { ErrorBox } from "./ui";
 import { SpendAmount } from "./SpendAmount";
 import { EventCostAmount } from "./EventCost";
@@ -196,11 +196,12 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     } else {
       setBusy(true);
     }
+    const gen = cacheGeneration(accountId);
     api
       .campaignReports(filters)
       .then((payload) => {
         if (!cancelled) {
-          writeCached(accountId, cacheKey, payload);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setCampaigns(payload.campaigns);
           if (!selectedId && payload.campaigns[0]) setSelectedId(payload.campaigns[0].id);
         }
@@ -229,11 +230,12 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       setTrends(cached.data.trends);
       if (cached.fresh) return;
     }
+    const gen = cacheGeneration(accountId);
     api
       .campaignTrends(selectedId, { from: filters.from, to: filters.to })
       .then((payload) => {
         if (!cancelled) {
-          writeCached(accountId, cacheKey, payload);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setTrends(payload.trends);
         }
       })
@@ -258,11 +260,12 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       setGroupedRows(cached.data.rows);
       if (cached.fresh) return;
     }
+    const gen = cacheGeneration(accountId);
     api
       .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: groupedVersion > 0 })
       .then((payload) => {
         if (!cancelled) {
-          writeCached(accountId, cacheKey, payload);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setGroupedRows(payload.rows);
         }
       })
