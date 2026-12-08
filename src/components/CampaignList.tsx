@@ -6,6 +6,7 @@ import { totalEventCostCents } from "../../shared/event-cost";
 import { campaignCountTotals, formatCount, formatImportedCount } from "../lib/campaign-totals";
 import { SpendAmount } from "./SpendAmount";
 import { EventCostAmount } from "./EventCost";
+import { Icon } from "./Icon";
 import { campaignHref } from "../lib/campaign-route";
 import {
   CAMPAIGN_COLUMNS,
@@ -102,6 +103,10 @@ export function CampaignList({
   onToggleCreate,
   createForm,
   onPeriodChange,
+  onRefresh,
+  refreshing,
+  refreshDisabled,
+  reportsError,
 }: {
   programs: Program[];
   reports: CampaignReportRow[] | null;
@@ -113,6 +118,10 @@ export function CampaignList({
   onToggleCreate: () => void;
   createForm: ReactNode;
   onPeriodChange: (range: PeriodRange) => void;
+  onRefresh: () => void;
+  refreshing: boolean;
+  refreshDisabled: boolean;
+  reportsError: string;
 }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
@@ -255,6 +264,17 @@ export function CampaignList({
             customTo={customTo}
             onChange={handlePeriodChange}
           />
+          <button
+            className="btn btn-secondary campaign-refresh"
+            type="button"
+            title="Refresh data"
+            aria-label="Refresh data"
+            aria-busy={refreshing}
+            disabled={refreshing || refreshDisabled}
+            onClick={onRefresh}
+          >
+            <Icon name="refresh" className={refreshing ? "icon-spin" : ""} />
+          </button>
           <input
             type="search"
             aria-label="Search campaigns"
@@ -314,6 +334,9 @@ export function CampaignList({
           )}
         </div>
       </div>
+      {reportsError ? (
+        <p className="campaign-refresh-error" role="alert">{reportsError}</p>
+      ) : null}
       {createForm}
       <div className="table-wrap">
         <table className="table campaign-index-table">

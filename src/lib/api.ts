@@ -836,7 +836,7 @@ export const api = {
     }),
   removeFromBlocklist: (entryId: string) =>
     request<{ ok: boolean }>(`/api/antifraud/blocklist/${entryId}`, { method: "DELETE" }),
-  campaignReports: (filters: ReportFilters = {}) => {
+  campaignReports: (filters: ReportFilters = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (filters.from != null) params.set("from", String(filters.from));
     if (filters.to != null) params.set("to", String(filters.to));
@@ -846,6 +846,7 @@ export const api = {
     const qs = params.toString();
     return request<{ campaigns: CampaignReportRow[] }>(
       `/api/reports/campaigns${qs ? `?${qs}` : ""}`,
+      signal ? { signal } : undefined,
     );
   },
   campaignTrends: (programId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
