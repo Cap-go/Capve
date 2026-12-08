@@ -2,7 +2,11 @@ import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboa
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
 import type { BillingStatus, PlanId } from "../../shared/billing";
 import { moneyEntries } from "../../shared/currency";
+import { dedupeInFlight, invalidateAccountCache, readCached, writeCached, writeCachedUser } from "./cache";
+import { installPerfInspector, recordApiPerf } from "./perf";
 export type TeamRole = "owner" | "admin" | "viewer";
+
+installPerfInspector();
 
 export type User = {
   id: string;
@@ -537,10 +541,15 @@ let requestAccount: string | null = null;
 export function setRequestAccount(accountId: string | null) {
   requestAccount = accountId;
 }
+export function getRequestAccount(): string | null {
+  return requestAccount;
+}
 
 export type AccessibleAccount = { account_id: string; email: string; name: string | null; role: TeamRole };
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   const res = await fetch(path, {
     credentials: "include",
     ...init,
@@ -551,13 +560,38 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
 
+  const elapsed = (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt;
+  recordApiPerf({
+    path,
+    method,
+    durationMs: elapsed,
+    status: res.status,
+    serverTiming: res.headers.get("Server-Timing"),
+    cacheHeader: res.headers.get("X-Capve-Cache"),
+  });
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 402) window.dispatchEvent(new Event("capve:billing-changed"));
-    if (res.status === 409 && data && typeof data === "object" && "code" in data && data.code === "account_changed") window.location.assign("/app");
+    if (res.status === 401) {
+      writeCachedUser(null);
+      invalidateAccountCache();
+    }
+    if (res.status === 402) {
+      invalidateAccountCache(requestAccount);
+      window.dispatchEvent(new Event("capve:billing-changed"));
+    }
+    if (res.status === 409 && data && typeof data === "object" && "code" in data && data.code === "account_changed") {
+      writeCachedUser(null);
+      invalidateAccountCache();
+      window.location.assign("/app");
+    }
     const error = new Error((data as { error?: string }).error ?? "Request failed") as Error & { status: number };
     error.status = res.status;
     throw error;
+  }
+  // Any successful write invalidates cached dashboard reads for the current account.
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    invalidateAccountCache(requestAccount);
   }
   return data as T;
 }
@@ -588,6 +622,33 @@ export function sessionView(loading: boolean, unreachable: boolean, user: unknow
   if (loading) return "loading";
   if (user == null) return "login";
   return "ready";
+}
+
+/**
+ * GET helper backed by the account-scoped client SWR cache + in-flight deduplication.
+ * When `fresh` is false and a fresh cache hit exists, returns in 0ms without hitting the network.
+ */
+export async function cachedRequest<T>(
+  path: string,
+  options: { fresh?: boolean; freshMs?: number; swrMs?: number; cacheKey?: string } = {},
+): Promise<T> {
+  const accountId = requestAccount;
+  const key = options.cacheKey ?? path;
+  if (!options.fresh) {
+    const hit = readCached<T>(accountId, key, options);
+    if (hit?.fresh) {
+      recordApiPerf({ path, method: "GET", durationMs: 0, status: 200, source: "client-cache" });
+      return hit.data;
+    }
+  }
+  const fetchPath = options.fresh
+    ? `${path}${path.includes("?") ? "&" : "?"}fresh=1`
+    : path;
+  return dedupeInFlight(accountId, fetchPath, async () => {
+    const data = await request<T>(fetchPath);
+    writeCached(accountId, key, data);
+    return data;
+  });
 }
 
 /** Paging and created_at window (Unix ms) for click/conversion logs. */
@@ -699,7 +760,8 @@ export const api = {
       `/api/programs/${programId}/conversions${logQuery(page)}`,
     ),
   affiliates: (programId: string) => request<{ affiliates: Affiliate[] }>(`/api/programs/${programId}/affiliates`),
-  stats: (programId: string) => request<ProgramStats>(`/api/programs/${programId}/stats`),
+  stats: (programId: string, options?: { fresh?: boolean }) =>
+    request<ProgramStats>(`/api/programs/${programId}/stats${options?.fresh ? "?fresh=1" : ""}`),
   createAffiliate: (programId: string, name: string) =>
     request<{ affiliate: Affiliate; tracking_url: string }>(
       `/api/programs/${programId}/affiliates`,
@@ -913,23 +975,25 @@ export const api = {
     }),
   removeFromBlocklist: (entryId: string) =>
     request<{ ok: boolean }>(`/api/antifraud/blocklist/${entryId}`, { method: "DELETE" }),
-  campaignReports: (filters: ReportFilters = {}, signal?: AbortSignal) => {
+  campaignReports: (filters: ReportFilters & { fresh?: boolean } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (filters.from != null) params.set("from", String(filters.from));
     if (filters.to != null) params.set("to", String(filters.to));
     if (filters.group_id) params.set("group_id", filters.group_id);
     if (filters.traffic_source_id) params.set("traffic_source_id", filters.traffic_source_id);
     if (filters.status) params.set("status", filters.status);
+    if (filters.fresh) params.set("fresh", "1");
     const qs = params.toString();
     return request<{ campaigns: CampaignReportRow[] }>(
       `/api/reports/campaigns${qs ? `?${qs}` : ""}`,
       signal ? { signal } : undefined,
     );
   },
-  campaignTrends: (programId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
+  campaignTrends: (programId: string, filters: Pick<ReportFilters, "from" | "to"> & { fresh?: boolean } = {}) => {
     const params = new URLSearchParams();
     if (filters.from != null) params.set("from", String(filters.from));
     if (filters.to != null) params.set("to", String(filters.to));
+    if (filters.fresh) params.set("fresh", "1");
     const qs = params.toString();
     return request<{ trends: TrendPoint[]; cost_currency: string }>(
       `/api/reports/campaigns/${programId}/trends${qs ? `?${qs}` : ""}`,
@@ -937,10 +1001,14 @@ export const api = {
   },
   groupedReport: (
     by: string,
-    filters: ReportFilters & { campaign_id?: string } = {},
+    filters: ReportFilters & { campaign_id?: string; fresh?: boolean } = {},
   ) => {
     const params = new URLSearchParams({ by });
     for (const [key, value] of Object.entries(filters)) {
+      if (key === "fresh") {
+        if (value) params.set("fresh", "1");
+        continue;
+      }
       if (value != null && value !== "") params.set(key, String(value));
     }
     return request<{ by: string; rows: GroupedReportRow[] }>(`/api/reports/grouped?${params}`);

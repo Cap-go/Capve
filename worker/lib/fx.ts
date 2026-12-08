@@ -9,6 +9,10 @@ const LOOKBACK_DAYS = 10;
  * day is still this recent. Older weekdays are holidays whose fallback is final.
  */
 const PROVISIONAL_WEEKDAY_DAYS = 3;
+/** Recheck a provisional weekday rate at most once per hour instead of on every dashboard reload. */
+const PROVISIONAL_RECHECK_MS = 60 * 60 * 1000;
+
+type CachedEurUsdRate = EurUsdRate & { fetchedAt: number };
 
 type FetchLike = (input: RequestInfo, init?: RequestInit) => Promise<Response>;
 
@@ -81,25 +85,31 @@ function rateOnOrBefore(series: Map<string, number>, date: string): EurUsdRate |
   return rate ? { rate, sourceDate } : null;
 }
 
-async function readCached(db: D1Database, dates: string[]): Promise<Map<string, EurUsdRate>> {
-  const out = new Map<string, EurUsdRate>();
+async function readCached(db: D1Database, dates: string[]): Promise<Map<string, CachedEurUsdRate>> {
+  const out = new Map<string, CachedEurUsdRate>();
   for (let offset = 0; offset < dates.length; offset += 80) {
     const chunk = dates.slice(offset, offset + 80);
     const { results } = await db
       .prepare(
-        `SELECT rate_date, rate, source_date FROM fx_rates
+        `SELECT rate_date, rate, source_date, fetched_at FROM fx_rates
          WHERE pair = ? AND rate_date IN (${chunk.map(() => "?").join(",")})`,
       )
       .bind(PAIR, ...chunk)
-      .all<{ rate_date: string; rate: number; source_date: string }>();
+      .all<{ rate_date: string; rate: number; source_date: string; fetched_at: number | null }>();
     for (const row of results ?? []) {
-      if (row.rate > 0) out.set(row.rate_date, { rate: row.rate, sourceDate: row.source_date });
+      if (row.rate > 0) {
+        out.set(row.rate_date, {
+          rate: row.rate,
+          sourceDate: row.source_date,
+          fetchedAt: row.fetched_at ?? 0,
+        });
+      }
     }
   }
   return out;
 }
 
-async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, overwrite: boolean): Promise<void> {
+async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, overwrite: boolean, now: number): Promise<void> {
   const sql = overwrite
     ? `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
        VALUES (?, ?, ?, ?, ?)
@@ -108,12 +118,12 @@ async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, ove
     : `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(rate_date, pair) DO NOTHING`;
-  await db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, Date.now()).run();
+  await db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, now).run();
 }
 
-async function remember(db: D1Database, rateDate: string, rate: EurUsdRate): Promise<void> {
-  await storeRate(db, rateDate, rate, true);
-  if (rate.sourceDate !== rateDate) await storeRate(db, rate.sourceDate, { rate: rate.rate, sourceDate: rate.sourceDate }, false);
+async function remember(db: D1Database, rateDate: string, rate: EurUsdRate, now: number): Promise<void> {
+  await storeRate(db, rateDate, rate, true, now);
+  if (rate.sourceDate !== rateDate) await storeRate(db, rate.sourceDate, { rate: rate.rate, sourceDate: rate.sourceDate }, false, now);
 }
 
 async function fetchSingle(fetchFn: FetchLike, date: string): Promise<EurUsdRate | null> {
@@ -166,10 +176,16 @@ export async function ensureEurUsdRates(
   now = Date.now(),
 ): Promise<Map<string, EurUsdRate>> {
   const wanted = [...new Set(dates.filter(isIsoDay))].sort();
-  const out = await readCached(db, wanted);
+  const cachedMap = await readCached(db, wanted);
+  const out = new Map<string, EurUsdRate>();
+  for (const [date, cached] of cachedMap) {
+    out.set(date, { rate: cached.rate, sourceDate: cached.sourceDate });
+  }
   const missing = wanted.filter((date) => {
-    const cached = out.get(date);
-    return !cached || provisionalWeekday(date, cached.sourceDate, now);
+    const cached = cachedMap.get(date);
+    if (!cached) return true;
+    if (!provisionalWeekday(date, cached.sourceDate, now)) return false;
+    return now - cached.fetchedAt >= PROVISIONAL_RECHECK_MS;
   });
   if (missing.length === 0) return out;
 
@@ -178,7 +194,7 @@ export async function ensureEurUsdRates(
     let rate = rateOnOrBefore(series, date);
     if (!rate) rate = await fetchSingle(fetchFn, date);
     if (!rate) continue;
-    await remember(db, date, rate);
+    await remember(db, date, rate, now);
     out.set(date, rate);
   }
   return out;

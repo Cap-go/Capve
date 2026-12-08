@@ -22,8 +22,8 @@ export function DrilldownPanel({
   to,
 }: {
   campaignId?: string;
-  from?: number;
-  to?: number;
+  from?: number | string;
+  to?: number | string;
 }) {
   const [levels, setLevels] = useState<string[]>(
     campaignId ? ["sub1", "country"] : ["campaign", "sub1", "country"],

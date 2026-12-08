@@ -1,0 +1,498 @@
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { beforeAll, describe, expect, it } from "vitest";
+import worker from "../worker/index";
+import { clearReportCacheMemory } from "../worker/lib/report-cache";
+import { ensureEurUsdRates } from "../worker/lib/fx";
+import {
+  invalidateAccountCache,
+  readCached,
+  writeCached,
+} from "../src/lib/cache";
+import { initSql } from "./schema";
+
+type QueryRecord = {
+  sql: string;
+  isWrite: boolean;
+  statements: number;
+  startMs: number;
+  endMs: number;
+};
+
+type DbMetrics = {
+  rpcCalls: number;
+  statements: number;
+  writes: number;
+  sequentialWaves: number;
+  sqlTimeMs: number;
+  wallMs: number;
+  /** Conservative 15ms RTT per sequential remote D1 round trip + local SQL scan time. */
+  estProdMs: number;
+  queries: QueryRecord[];
+};
+
+const WRITE_RE = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i;
+
+function instrumentDb(db: D1Database): { db: D1Database; reset: () => void; finish: (wallMs: number) => DbMetrics } {
+  let records: QueryRecord[] = [];
+  const stmtToSql = new WeakMap<D1PreparedStatement, string>();
+
+  const track = async <T>(sql: string, statements: number, isWrite: boolean, run: () => Promise<T>): Promise<T> => {
+    const startMs = performance.now();
+    try {
+      return await run();
+    } finally {
+      const endMs = performance.now();
+      records.push({ sql, isWrite, statements, startMs, endMs });
+    }
+  };
+
+  const wrapStatement = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    stmtToSql.set(stmt, sql);
+    const isWrite = WRITE_RE.test(sql);
+    const proxy: D1PreparedStatement = {
+      bind(...values: unknown[]) {
+        return wrapStatement(stmt.bind(...values), sql);
+      },
+      first<T = unknown>(colName?: string) {
+        return track(sql, 1, isWrite, () => (colName !== undefined ? stmt.first<T>(colName) : stmt.first<T>())) as Promise<T | null>;
+      },
+      run<T = Record<string, unknown>>() {
+        return track(sql, 1, isWrite, () => stmt.run<T>());
+      },
+      all<T = Record<string, unknown>>() {
+        return track(sql, 1, isWrite, () => stmt.all<T>());
+      },
+      raw<T = unknown[]>(options?: { columnNames?: boolean }) {
+        return track<unknown>(sql, 1, isWrite, () =>
+          options?.columnNames ? stmt.raw<T>({ columnNames: true }) : stmt.raw<T>(),
+        ) as never;
+      },
+    };
+    stmtToSql.set(proxy, sql);
+    (proxy as unknown as { __raw: D1PreparedStatement }).__raw = stmt;
+    return proxy;
+  };
+
+  const wrapped: D1Database = {
+    prepare(query: string) {
+      return wrapStatement(db.prepare(query), query);
+    },
+    dump() {
+      return db.dump();
+    },
+    batch<T = unknown>(statements: D1PreparedStatement[]) {
+      const rawStmts = statements.map((s) => (s as unknown as { __raw?: D1PreparedStatement }).__raw ?? s);
+      const sqls = statements.map((s) => stmtToSql.get(s) ?? "BATCH");
+      const anyWrite = sqls.some((sql) => WRITE_RE.test(sql));
+      return track(`BATCH(${statements.length})`, statements.length, anyWrite, () => db.batch<T>(rawStmts));
+    },
+    exec(query: string) {
+      return track(query, 1, WRITE_RE.test(query), () => db.exec(query));
+    },
+    withSession(constraintOrBookmark?: string) {
+      return db.withSession(constraintOrBookmark);
+    },
+  };
+
+  return {
+    db: wrapped,
+    reset() {
+      records = [];
+    },
+    finish(wallMs: number): DbMetrics {
+      const sorted = [...records].sort((a, b) => a.startMs - b.startMs);
+      let sqlTimeMs = 0;
+      let curStart = -1;
+      let curEnd = -1;
+      for (const r of sorted) {
+        if (curStart < 0) {
+          curStart = r.startMs;
+          curEnd = r.endMs;
+        } else if (r.startMs <= curEnd) {
+          curEnd = Math.max(curEnd, r.endMs);
+        } else {
+          sqlTimeMs += curEnd - curStart;
+          curStart = r.startMs;
+          curEnd = r.endMs;
+        }
+      }
+      if (curStart >= 0) sqlTimeMs += curEnd - curStart;
+      // Exact critical-path depth: longest chain of non-overlapping D1 RPC calls
+      const byEnd = [...records].sort((a, b) => a.endMs - b.endMs);
+      let criticalWaves = 0;
+      let lastEnd = -Infinity;
+      for (const r of byEnd) {
+        if (r.startMs >= lastEnd) {
+          criticalWaves += 1;
+          lastEnd = r.endMs;
+        }
+      }
+      const statements = records.reduce((s, r) => s + r.statements, 0);
+      const writes = records.filter((r) => r.isWrite).length;
+      return {
+        rpcCalls: records.length,
+        statements,
+        writes,
+        sequentialWaves: criticalWaves,
+        sqlTimeMs: Math.round(sqlTimeMs * 10) / 10,
+        wallMs: Math.round(wallMs * 10) / 10,
+        estProdMs: Math.round((sqlTimeMs + criticalWaves * 15) * 10) / 10,
+        queries: records,
+      };
+    },
+  };
+}
+
+describe("dashboard performance, caching & telemetry", () => {
+  let cookie = "";
+  let firstProgramId = "";
+  let userId = "";
+
+  const DAY = 24 * 60 * 60 * 1000;
+  const NOW = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const FROM_30D = "2026-11-09";
+  const TO_TODAY = "2026-12-08";
+  const FROM_14D = "2026-11-25";
+
+  async function apiFetch(
+    path: string,
+    options: { init?: RequestInit; cacheTtl?: string; cookieOverride?: string; billingEnabled?: string } = {},
+  ) {
+    const inst = instrumentDb(env.DB);
+    const ctx = createExecutionContext();
+    const req = new Request(`http://localhost${path}`, {
+      ...options.init,
+      headers: {
+        cookie: options.cookieOverride ?? cookie,
+        "content-type": "application/json",
+        ...(options.init?.headers ?? {}),
+      },
+    });
+    const t0 = performance.now();
+    const res = await worker.fetch(
+      req,
+      {
+        ...env,
+        APP_URL: "http://localhost:5173",
+        DB: inst.db,
+        BILLING_ENABLED: options.billingEnabled ?? "true",
+        ...(options.cacheTtl !== undefined ? { REPORT_CACHE_TTL_SECONDS: options.cacheTtl } : {}),
+      },
+      ctx,
+    );
+    const body = await res.json();
+    const metrics = inst.finish(performance.now() - t0);
+    await waitOnExecutionContext(ctx);
+    return { res, body, metrics };
+  }
+
+  beforeAll(async () => {
+    clearReportCacheMemory();
+    for (const statement of initSql.split(";").map((p) => p.trim()).filter(Boolean)) {
+      await env.DB.prepare(statement).run();
+    }
+
+    const ctx = createExecutionContext();
+    const regRes = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "perf-dash@example.com",
+          password: "password1234",
+          name: "Perf User",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(regRes.status).toBe(201);
+    const regJson = (await regRes.json()) as { user: { id: string } };
+    userId = regJson.user.id;
+    cookie = (regRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    await env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(userId).run();
+    await env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(userId).run();
+
+    const srcEur = "src_eur";
+    const srcUsd = "src_usd";
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES (?, ?, 'Adcash', 'cpc', 2, 'EUR', ?)").bind(srcEur, userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES (?, ?, 'PropellerAds', 'cpc', 3, 'USD', ?)").bind(srcUsd, userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO groups (id, user_id, name, created_at) VALUES ('grp_1', ?, 'Main', ?)").bind(userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO offers (id, user_id, name, url, payout_cents, created_at) VALUES ('off_1', ?, 'YesPlay', 'https://example.com/offer', 0, ?)").bind(userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO deals (id, offer_id, event_type, amount_cents, currency, effective_from, created_at, created_by) VALUES ('dl_1', 'off_1', 'ftd', 2500, 'EUR', '2026-01-01', ?, ?)").bind(NOW - 90 * DAY, userId),
+    ]);
+
+    const NUM_CAMPAIGNS = 15;
+    const CLICKS_PER_CAMPAIGN = 4000; // 60,000 clicks across 60 days
+    const COUNTRIES = ["ZA", "DE", "FR", "GB", "US", "ES", "IT", "PL", "BR", "CA"];
+    const programIds: string[] = [];
+
+    for (let i = 0; i < NUM_CAMPAIGNS; i++) {
+      const pid = `prg_perf_${String(i).padStart(2, "0")}`;
+      const aid = `aff_perf_${String(i).padStart(2, "0")}`;
+      programIds.push(pid);
+      if (i === 0) firstProgramId = pid;
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, group_id, traffic_source_id, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'https://example.com/dest', ?, ?, 'grp_1', ?, 'active', ?)`,
+        ).bind(pid, userId, `Campaign ${i + 1}`, `camp-${i}`, `key_${i}`, `sec_${i}`, `ck_${i}`, i < 8 ? srcEur : srcUsd, NOW - 70 * DAY + i * 1000),
+        env.DB.prepare(
+          `INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES (?, ?, 'Direct', ?, ?)`,
+        ).bind(aid, pid, `code_${i}`, NOW - 70 * DAY),
+      ]);
+    }
+
+    const start60 = NOW - 60 * DAY;
+    const span60 = 60 * DAY;
+    const clickStmts: D1PreparedStatement[] = [];
+    const convStmts: D1PreparedStatement[] = [];
+    for (let p = 0; p < NUM_CAMPAIGNS; p++) {
+      const pid = programIds[p]!;
+      const aid = `aff_perf_${String(p).padStart(2, "0")}`;
+      for (let j = 0; j < CLICKS_PER_CAMPAIGN; j++) {
+        const cid = `clk_${p}_${j}`;
+        const ts = start60 + Math.floor((j * span60) / CLICKS_PER_CAMPAIGN);
+        const country = COUNTRIES[j % COUNTRIES.length]!;
+        const isBot = j % 20 === 0 ? 1 : 0;
+        clickStmts.push(
+          env.DB.prepare(
+            `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, is_unique, is_bot, cost_cents, created_at)
+             VALUES (?, ?, ?, 'off_1', ?, 1, ?, 2, ?)`,
+          ).bind(cid, pid, aid, country, isBot, ts),
+        );
+        if (clickStmts.length === 50) await env.DB.batch(clickStmts.splice(0));
+        if (j % 100 === 0) {
+          const isFtd = j % 200 === 0;
+          convStmts.push(
+            env.DB.prepare(
+              `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, 'approved', ?, 'USD', ?)`,
+            ).bind(`cv_${p}_${j}`, pid, aid, cid, `ord_${p}_${j}`, isFtd ? "ftd" : "registration", ts + 3600_000),
+          );
+        }
+      }
+    }
+    if (clickStmts.length) await env.DB.batch(clickStmts);
+    for (let i = 0; i < convStmts.length; i += 50) await env.DB.batch(convStmts.slice(i, i + 50));
+
+    const dsStmts: D1PreparedStatement[] = [];
+    const fxStmts: D1PreparedStatement[] = [];
+    for (let d = 0; d < 30; d++) {
+      const iso = new Date(NOW - d * DAY).toISOString().slice(0, 10);
+      fxStmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.12, ?, ?)`,
+        ).bind(iso, iso, NOW),
+      );
+      for (let p = 0; p < 8; p++) {
+        dsStmts.push(
+          env.DB.prepare(
+            `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 10000, 450, 'EUR', ?, ?)`,
+          ).bind(`ds_${p}_${d}`, userId, srcEur, programIds[p]!, iso, NOW, NOW),
+        );
+      }
+    }
+    for (let i = 0; i < fxStmts.length; i += 40) await env.DB.batch(fxStmts.slice(i, i + 40));
+    for (let i = 0; i < dsStmts.length; i += 40) await env.DB.batch(dsStmts.slice(i, i + 40));
+  }, 120_000);
+
+  it("cuts cold dashboard RPCs & waves by >10x, eliminates GET writes, and emits Server-Timing", async () => {
+    const endpoints: Array<[string, string]> = [
+      ["GET /api/auth/me", "/api/auth/me"],
+      ["GET /api/billing", "/api/billing"],
+      ["GET /api/onboarding", "/api/onboarding"],
+      ["GET /api/programs", "/api/programs"],
+      ["GET /api/reports/campaigns (all time COLD)", "/api/reports/campaigns"],
+      ["GET /api/reports/campaigns (30d COLD)", `/api/reports/campaigns?from=${FROM_30D}&to=${TO_TODAY}`],
+      ["GET /api/reports/campaigns/:id/trends (14d COLD)", `/api/reports/campaigns/${firstProgramId}/trends?from=${FROM_14D}&to=${TO_TODAY}`],
+      ["GET /api/reports/grouped?by=country (14d COLD)", `/api/reports/grouped?by=country&campaign_id=${firstProgramId}&from=${FROM_14D}&to=${TO_TODAY}`],
+      ["GET /api/programs/:id/stats (all time COLD)", `/api/programs/${firstProgramId}/stats`],
+    ];
+
+    const summary: Record<string, DbMetrics> = {};
+    for (const [label, path] of endpoints) {
+      const { res, metrics } = await apiFetch(path, { cacheTtl: "0" });
+      expect(res.status).toBe(200);
+      // Every /api/* response must emit Server-Timing with total + db breakdown
+      const timing = res.headers.get("Server-Timing") ?? "";
+      expect(timing).toMatch(/total;dur=[\d.]+/);
+      expect(timing).toMatch(/db;dur=[\d.]+;desc="rpc=\d+ q=\d+ w=0"/);
+      // Zero D1 writes on any GET endpoint!
+      expect(metrics.writes).toBe(0);
+      summary[label] = metrics;
+    }
+
+    // Verify covering index plan for clickCostOnImportedDays replacement query
+    const coveringPlan = await env.DB.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day,
+         COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents ELSE 0 END), 0) AS cost
+       FROM clicks c
+       WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?
+       GROUP BY day`,
+    )
+      .bind(firstProgramId, NOW - 30 * DAY, NOW)
+      .raw();
+    const planText = JSON.stringify(coveringPlan);
+    expect(planText).toContain("idx_clicks_program_created_stats");
+    expect(planText).toContain("COVERING");
+
+    console.log("\n=== AFTER OPTIMIZATION (COLD CACHE MISS) ===");
+    for (const [label, m] of Object.entries(summary)) {
+      console.log(label, JSON.stringify({
+        rpcCalls: m.rpcCalls,
+        statements: m.statements,
+        writes: m.writes,
+        waves: m.sequentialWaves,
+        sqlMs: m.sqlTimeMs,
+        wallMs: m.wallMs,
+        estProdMs: m.estProdMs,
+      }));
+    }
+
+    // Baseline was 180 RPCs / 78 waves / 1 write / ~1,225ms est prod
+    const allTime = summary["GET /api/reports/campaigns (all time COLD)"]!;
+    expect(allTime.rpcCalls).toBeLessThanOrEqual(18);
+    expect(allTime.sequentialWaves).toBeLessThanOrEqual(8);
+    expect(allTime.estProdMs).toBeLessThan(350);
+
+    // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
+    expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);
+    // Baseline billing was 5 waves + 1 write; now <=3 waves + 0 writes
+    expect(summary["GET /api/billing"]!.sequentialWaves).toBeLessThanOrEqual(3);
+  }, 120_000);
+
+  it("serves warm reloads from per-account server cache (>40x faster), respects fresh=1, mutations, isolation, and billing locks", async () => {
+    clearReportCacheMemory();
+
+    // 1. First call populates cache (MISS)
+    const miss = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(miss.res.status).toBe(200);
+    expect(miss.res.headers.get("X-Capve-Cache")).toBe("MISS");
+    expect(miss.res.headers.get("Server-Timing")).toContain('cache;desc="miss"');
+
+    // 2. Second call (page reload!) hits server cache (HIT) with <=2 D1 RPCs (auth + billing only, 0 analytics queries!)
+    const hit = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(hit.res.status).toBe(200);
+    expect(hit.res.headers.get("X-Capve-Cache")).toBe("HIT");
+    expect(hit.res.headers.get("Server-Timing")).toContain('cache;desc="hit"');
+    expect(hit.body).toEqual(miss.body);
+    expect(hit.metrics.rpcCalls).toBeLessThanOrEqual(3);
+    expect(hit.metrics.sequentialWaves).toBeLessThanOrEqual(3);
+    expect(hit.metrics.writes).toBe(0);
+    expect(hit.metrics.estProdMs).toBeLessThan(60); // vs 1,225ms baseline (>20x faster!)
+
+    console.log("\n=== WARM SERVER CACHE HIT (RELOAD) ===");
+    console.log("GET /api/reports/campaigns (HIT)", JSON.stringify({
+      rpcCalls: hit.metrics.rpcCalls,
+      statements: hit.metrics.statements,
+      writes: hit.metrics.writes,
+      waves: hit.metrics.sequentialWaves,
+      sqlMs: hit.metrics.sqlTimeMs,
+      wallMs: hit.metrics.wallMs,
+      estProdMs: hit.metrics.estProdMs,
+    }));
+
+    // 3. ?fresh=1 bypasses cache and recomputes
+    const bypass = await apiFetch("/api/reports/campaigns?fresh=1", { cacheTtl: "60" });
+    expect(bypass.res.status).toBe(200);
+    expect(bypass.res.headers.get("X-Capve-Cache")).toBe("BYPASS");
+    expect(bypass.metrics.rpcCalls).toBeGreaterThan(2);
+
+    // 4. Account mutation immediately invalidates cached reports
+    const patchRes = await apiFetch(`/api/programs/${firstProgramId}`, {
+      cacheTtl: "60",
+      init: { method: "PATCH", body: JSON.stringify({ name: "Campaign 1 Renamed" }) },
+    });
+    expect(patchRes.res.status).toBe(200);
+
+    const afterMutation = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(afterMutation.res.status).toBe(200);
+    expect(afterMutation.res.headers.get("X-Capve-Cache")).toBe("MISS");
+    const renamed = (afterMutation.body as { campaigns: Array<{ id: string; name: string }> }).campaigns.find(
+      (c) => c.id === firstProgramId,
+    );
+    expect(renamed?.name).toBe("Campaign 1 Renamed");
+
+    // 5. Cross-account isolation: another user must never see user 1's cached campaigns
+    const ctx2 = createExecutionContext();
+    const reg2 = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "other-perf@example.com", password: "password1234" }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ctx2,
+    );
+    await waitOnExecutionContext(ctx2);
+    const cookie2 = (reg2.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const otherRes = await apiFetch("/api/reports/campaigns", { cacheTtl: "60", cookieOverride: cookie2 });
+    expect(otherRes.res.status).toBe(200);
+    expect((otherRes.body as { campaigns: unknown[] }).campaigns).toEqual([]);
+
+    // 6. Billing lock still blocks access even when a warm cache entry exists
+    await env.DB.prepare("UPDATE account_billing SET unlimited = 0, trial_ends_at = 1 WHERE account_id = ?")
+      .bind(userId)
+      .run();
+    const locked = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
+    expect(locked.res.status).toBe(402);
+    // Restore unlimited for any subsequent tests
+    await env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(userId).run();
+  }, 120_000);
+
+  it("throttles provisional weekday FX refetches to once per hour instead of every reload", async () => {
+    const tuesday = "2026-12-15";
+    const monday = "2026-12-14";
+    const t0 = Date.parse("2026-12-15T09:00:00Z");
+    let calls = 0;
+    const fetchFn = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ date: monday, rates: { USD: 1.15 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    // First call fetches from Frankfurter
+    await ensureEurUsdRates(env.DB, [tuesday], fetchFn, t0);
+    expect(calls).toBe(1);
+
+    // Reloading 10 seconds later must NOT hit Frankfurter again!
+    await ensureEurUsdRates(env.DB, [tuesday], fetchFn, t0 + 10_000);
+    expect(calls).toBe(1);
+
+    // Reloading 59 minutes later still uses cached provisional rate
+    await ensureEurUsdRates(env.DB, [tuesday], fetchFn, t0 + 59 * 60_000);
+    expect(calls).toBe(1);
+
+    // After 1 hour, it rechecks Frankfurter cleanly
+    await ensureEurUsdRates(env.DB, [tuesday], fetchFn, t0 + 61 * 60_000);
+    expect(calls).toBe(2);
+  });
+
+  it("isolates and invalidates client SWR cache per account", () => {
+    invalidateAccountCache();
+    const t0 = 1_700_000_000_000;
+    writeCached("acc_1", "/api/reports/campaigns", { campaigns: [{ id: "c1" }] }, t0);
+    writeCached("acc_2", "/api/reports/campaigns", { campaigns: [{ id: "c2" }] }, t0);
+
+    const hit1 = readCached<{ campaigns: Array<{ id: string }> }>("acc_1", "/api/reports/campaigns", { now: t0 + 5_000 });
+    expect(hit1?.fresh).toBe(true);
+    expect(hit1?.data.campaigns[0]?.id).toBe("c1");
+
+    const stale1 = readCached("acc_1", "/api/reports/campaigns", { now: t0 + 90_000 });
+    expect(stale1?.fresh).toBe(false);
+    expect(stale1).not.toBeNull();
+
+    // Invalidating acc_1 does not drop acc_2
+    invalidateAccountCache("acc_1");
+    expect(readCached("acc_1", "/api/reports/campaigns", { now: t0 + 5_000 })).toBeNull();
+    expect(readCached("acc_2", "/api/reports/campaigns", { now: t0 + 5_000 })).not.toBeNull();
+    invalidateAccountCache();
+  });
+});

@@ -35,6 +35,8 @@ export type Env = {
   AUTH_EMAIL_LIMITER?: RateLimit;
   /** Days to keep raw clicks without conversions; unset/0 = keep forever. */
   RAW_CLICK_RETENTION_DAYS?: string;
+  /** Seconds to cache read-only analytics/report responses per account; unset/0 = disabled. */
+  REPORT_CACHE_TTL_SECONDS?: string;
   /**
    * Automatic tracking domain setup (Cloudflare for SaaS custom hostnames); all three are needed,
    * otherwise domains are set up by hand. See docs/tracking-domains.md.

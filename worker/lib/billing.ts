@@ -16,6 +16,9 @@ export type BillingRow = {
 };
 
 export async function billingRow(env: Env, accountId: string): Promise<BillingRow> {
+  const existing = await env.DB.prepare("SELECT * FROM account_billing WHERE account_id = ?")
+    .bind(accountId).first<BillingRow>();
+  if (existing) return existing;
   await env.DB.prepare(`INSERT OR IGNORE INTO account_billing
     (account_id, trial_started_at, trial_ends_at)
     SELECT id, created_at, created_at + ? FROM users WHERE id = ?`)
@@ -27,11 +30,16 @@ export async function billingRow(env: Env, accountId: string): Promise<BillingRo
 }
 
 export async function billingStatus(env: Env, accountId: string, now = Date.now()): Promise<BillingStatus> {
-  const row = await billingRow(env, accountId);
-  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS[0];
   const period = new Date(now).toISOString().slice(0, 7);
-  const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
-    .bind(accountId, period).first<{ clicks: number }>();
+  // Read billing + monthly usage in one read-only D1 round trip (no write on every GET).
+  const [billingRes, usageRes] = await env.DB.batch([
+    env.DB.prepare("SELECT * FROM account_billing WHERE account_id = ?").bind(accountId),
+    env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, period),
+  ]);
+  const existing = (billingRes.results?.[0] as BillingRow | undefined) ?? null;
+  const row = existing ?? await billingRow(env, accountId);
+  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS[0];
+  const usage = (usageRes.results?.[0] as { clicks: number } | undefined) ?? null;
   const clicks = usage?.clicks ?? 0;
   const enabled = env.BILLING_ENABLED === "true";
   const subscribed = ["active", "trialing"].includes(row.subscription_status ?? "") &&

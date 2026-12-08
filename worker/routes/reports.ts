@@ -3,7 +3,7 @@ import {
   EXPORT_MAX_ROWS,
   exportClickLogCsv,
   exportConversionsCsv,
-  getCampaignTrends,
+  getCampaignTrendsWithCurrency,
   getGroupedReport,
   GROUP_DIMENSIONS,
   isGroupDimension,
@@ -333,17 +333,8 @@ reports.get("/campaigns/:id/trends", async (c) => {
     onlyRange: true,
   });
 
-  const trends = await getCampaignTrends(c.env.DB, c.req.param("id"), session.account_id, filters);
-  const source = await c.env.DB
-    .prepare(
-      `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
-       FROM programs p
-       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
-       WHERE p.id = ? AND p.user_id = ?`,
-    )
-    .bind(c.req.param("id"), session.account_id)
-    .first<{ currency: string }>();
-  return c.json({ trends, cost_currency: source?.currency || "USD" });
+  const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, filters);
+  return c.json(result);
 });
 
 reports.get("/clicks.csv", async (c) => {

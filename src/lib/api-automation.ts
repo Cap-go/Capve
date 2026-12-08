@@ -104,7 +104,7 @@ function qs(params: Record<string, string | number | undefined>): string {
 const json = (body: unknown) => JSON.stringify(body);
 
 export const automationApi = {
-  drilldown: (params: { by: string[]; campaign_id?: string; from?: number; to?: number }) =>
+  drilldown: (params: { by: string[]; campaign_id?: string; from?: number | string; to?: number | string }) =>
     request<{ by: string[]; timezone: string; rows: DrilldownNode[] }>(
       `/api/reports/drilldown?${qs({ ...params, by: params.by.join(",") })}`,
     ),

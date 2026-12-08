@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type AccessibleAccount } from "../lib/api";
+import { api, cachedRequest, type AccessibleAccount } from "../lib/api";
+import { invalidateAccountCache, readCached, writeCachedUser } from "../lib/cache";
 import { useAuth } from "../lib/auth";
 import { Icon } from "./Icon";
 import { ErrorBox } from "./ui";
@@ -19,7 +20,10 @@ export function AccountAvatar({ label, tone = "dark" }: { label: string; tone?: 
 
 export function AccountSwitcher() {
   const { user } = useAuth();
-  const [accounts, setAccounts] = useState<AccessibleAccount[]>([]);
+  const accountId = user?.account_id ?? user?.id;
+  const [accounts, setAccounts] = useState<AccessibleAccount[]>(
+    () => readCached<{ accounts: AccessibleAccount[] }>(accountId, "/api/auth/accounts")?.data.accounts ?? [],
+  );
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState(false);
@@ -28,12 +32,11 @@ export function AccountSwitcher() {
   const trigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (user?.impersonating) return;
-    api
-      .accounts()
-      .then(({ accounts }) => setAccounts(accounts))
+    if (user?.impersonating || !accountId) return;
+    cachedRequest<{ accounts: AccessibleAccount[] }>("/api/auth/accounts")
+      .then(({ accounts: items }) => setAccounts(items))
       .catch((err) => setError(err instanceof Error ? err.message : "Could not load accounts"));
-  }, [user?.impersonating]);
+  }, [user?.impersonating, accountId]);
 
   useEffect(() => {
     if (!open) return;
@@ -76,6 +79,8 @@ export function AccountSwitcher() {
     try {
       await api.switchAccount(accountId);
       // Clear campaign selections, cached reports, and any unsaved forms together.
+      writeCachedUser(null);
+      invalidateAccountCache();
       window.location.assign("/app");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not switch accounts");
@@ -173,6 +178,8 @@ export function ImpersonationBanner() {
           setBusy(true);
           try {
             await api.stopImpersonation();
+            writeCachedUser(null);
+            invalidateAccountCache();
             window.location.assign("/app/admin");
           } catch (err) {
             setError(err instanceof Error ? err.message : "Could not exit impersonation");

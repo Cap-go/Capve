@@ -38,6 +38,16 @@ import { settings } from "./routes/settings";
 import { trackingDomains } from "./routes/tracking-domains";
 import { hostGate, isAppHost } from "./lib/host-gate";
 import { runScheduled } from "./cron";
+import { attachServerTiming, setRequestCacheStatus, withRequestTiming } from "./lib/timing";
+import {
+  buildReportCacheKey,
+  invalidateAccountReportCache,
+  isCacheableReportPath,
+  readReportCache,
+  reportCacheTtlSeconds,
+  writeReportCache,
+} from "./lib/report-cache";
+import { backgroundTasks } from "./lib/background";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -95,9 +105,12 @@ app.use("/api/*", async (c, next) => {
   await next();
   if (!audits || !actor) return;
   if (c.res.status < 200 || c.res.status >= 300) return;
-  await auditMutation(c.env.DB, actor, method, new URL(c.req.url).pathname, {
-    viaApi: Boolean(c.req.header("authorization")),
-  });
+  await Promise.all([
+    auditMutation(c.env.DB, actor, method, new URL(c.req.url).pathname, {
+      viaApi: Boolean(c.req.header("authorization")),
+    }),
+    invalidateAccountReportCache(actor.account_id),
+  ]);
 });
 
 app.route("/.well-known", discovery);
@@ -110,6 +123,47 @@ app.use("/api/reports/*", requireReports);
 for (const prefix of ["/api/programs", "/api/campaigns"]) {
   for (const suffix of ["stats", "clicks", "conversions"]) app.use(`${prefix}/:id/${suffix}`, requireReports);
 }
+
+// Per-account short-TTL report cache (runs AFTER requireReports so auth + billing locks always apply).
+app.use("/api/*", async (c, next) => {
+  if (c.req.method !== "GET") return next();
+  const url = new URL(c.req.url);
+  if (!isCacheableReportPath(url.pathname)) return next();
+  const ttl = reportCacheTtlSeconds(c.env);
+  if (ttl <= 0) return next();
+
+  const session = await requireUser(c);
+  if (!session) return next();
+
+  const bypass = url.searchParams.get("fresh") === "1";
+  const cacheKey = await buildReportCacheKey(session.account_id, url);
+
+  if (!bypass) {
+    const hit = await readReportCache(cacheKey);
+    if (hit) {
+      setRequestCacheStatus(c.req.raw, "hit");
+      return new Response(hit.body, {
+        status: 200,
+        headers: {
+          "Content-Type": hit.contentType,
+          "Cache-Control": "no-store",
+          "X-Capve-Cache": "HIT",
+        },
+      });
+    }
+  }
+
+  await next();
+  setRequestCacheStatus(c.req.raw, bypass ? "bypass" : "miss");
+
+  if (c.res.status === 200) {
+    const contentType = c.res.headers.get("Content-Type") ?? "";
+    if (contentType.includes("application/json")) {
+      const body = await c.res.clone().text();
+      backgroundTasks(c)(writeReportCache(cacheKey, body, contentType, ttl));
+    }
+  }
+});
 app.route("/api/onboarding", onboarding);
 // Reuse the MCP catalog with the browser's selected account, without minting a personal token.
 assistant.post("/mcp", (c) => handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
@@ -242,7 +296,16 @@ app.all("*", async (c) => {
 });
 
 export default {
-  fetch: app.fetch,
+  async fetch(request: Request, env?: unknown, ctx?: ExecutionContext) {
+    const typedEnv = env as Env;
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith("/api/") || !typedEnv?.DB) {
+      return app.fetch(request, typedEnv, ctx);
+    }
+    const { env: timedEnv, timing } = withRequestTiming(request, typedEnv);
+    const response = await app.fetch(request, timedEnv, ctx);
+    return attachServerTiming(response, timing);
+  },
   /** Cron triggers (wrangler.toml [triggers]) dispatched by worker/cron/index.ts. */
   scheduled: runScheduled,
 };

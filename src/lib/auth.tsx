@@ -1,6 +1,7 @@
 import { logoutSession } from "./logout";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, sessionUnreachable, sessionUserAfterMe, setRequestAccount, type User } from "./api";
+import { invalidateAccountCache, readCachedUser, writeCachedUser } from "./cache";
 
 type AuthState = {
   user: User | null;
@@ -27,17 +28,44 @@ function pause(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sameUser(a: User | null, b: User | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.email === b.email &&
+    a.role === b.role &&
+    a.account_id === b.account_id &&
+    a.account_email === b.account_email &&
+    Boolean(a.impersonating) === Boolean(b.impersonating) &&
+    Boolean(a.is_platform_admin) === Boolean(b.is_platform_admin) &&
+    Boolean(a.email_verified) === Boolean(b.email_verified)
+  );
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, updateUser] = useState<User | null>(null);
-  const userRef = useRef<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  // Hydrate synchronously from sessionStorage so reloads skip the sequential /api/auth/me waterfall;
+  // /api/auth/me still runs immediately in the background to verify the session and role.
+  const initialUser = useRef<User | null>(readCachedUser());
+  const [user, updateUser] = useState<User | null>(() => {
+    const cached = initialUser.current;
+    if (cached) setRequestAccount(cached.account_id ?? cached.id);
+    return cached;
+  });
+  const userRef = useRef<User | null>(initialUser.current);
+  const [loading, setLoading] = useState(() => initialUser.current === null);
   const [unreachable, setUnreachable] = useState(false);
   const refreshing = useRef<Promise<void> | null>(null);
 
   const applyUser = useCallback((next: User | null) => {
+    const prev = userRef.current;
     userRef.current = next;
-    setRequestAccount(next?.account_id ?? null);
-    updateUser(next);
+    setRequestAccount(next?.account_id ?? next?.id ?? null);
+    writeCachedUser(next);
+    if (prev && (!next || (prev.account_id ?? prev.id) !== (next.account_id ?? next.id))) {
+      invalidateAccountCache(prev.account_id ?? prev.id);
+    }
+    updateUser((current) => (sameUser(current, next) ? current : next));
   }, []);
 
   const refresh = useCallback(() => {
@@ -69,12 +97,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     await logoutSession(user?.id, "current").catch(() => undefined);
+    invalidateAccountCache();
     setUnreachable(false);
     applyUser(null);
   };
 
   const logoutAll = async () => {
     await logoutSession(user?.id, "all");
+    invalidateAccountCache();
     setUnreachable(false);
     applyUser(null);
   };

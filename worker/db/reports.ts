@@ -386,7 +386,32 @@ export type GroupedReportOptions = ReportFilters & {
    * are JSON arrays with one entry per dimension. See worker/db/drilldown.ts.
    */
   then_by?: GroupDimension[];
+  /** Optional preloaded campaign IDs (avoids re-querying programs when caller already loaded them). */
+  preloaded_program_ids?: string[];
+  /** Optional preloaded traffic-source currencies by program ID. */
+  preloaded_cost_currencies?: Map<string, string>;
 };
+
+/** Max statements per D1 batch() call so each RPC stays bounded while collapsing sequential RTTs. */
+const D1_BATCH_SIZE = 40;
+
+async function batchAll<T>(
+  db: D1Database,
+  queries: Array<{ sql: string; binds: Array<string | number> }>,
+): Promise<T[][]> {
+  if (queries.length === 0) return [];
+  const chunks: Array<Array<{ sql: string; binds: Array<string | number> }>> = [];
+  for (let offset = 0; offset < queries.length; offset += D1_BATCH_SIZE) {
+    chunks.push(queries.slice(offset, offset + D1_BATCH_SIZE));
+  }
+  const chunkResults = await mapPool(chunks, REPORT_QUERY_CONCURRENCY, async (chunk) => {
+    const responses = await db.batch<T>(
+      chunk.map((q) => db.prepare(q.sql).bind(...q.binds)),
+    );
+    return responses.map((res) => res.results ?? []);
+  });
+  return chunkResults.flat();
+}
 
 /** One composite dimension over several (JSON array keys/labels). */
 function combinedDimensionSql(dims: DimensionSql[]): DimensionSql {
@@ -562,13 +587,31 @@ export async function programTimeBounds(
   return to < from ? null : { from, to };
 }
 
-/** Click-time window for one campaign. All-time uses that campaign's own min/max. */
-async function programClickBounds(
+/** Click-time windows for many campaigns in one batched D1 round trip when range is open. */
+async function programsClickBounds(
   db: D1Database,
-  programId: string,
+  programIds: string[],
   options: GroupedReportOptions,
-): Promise<{ from: number; to: number } | null> {
-  return programTimeBounds(db, "clicks", programId, options);
+): Promise<Array<{ programId: string; bounds: { from: number; to: number } | null }>> {
+  if (programIds.length === 0) return [];
+  if (options.from != null && options.to != null) {
+    const bounds = options.to < options.from ? null : { from: options.from, to: options.to };
+    return programIds.map((programId) => ({ programId, bounds }));
+  }
+  const rowsByProgram = await batchAll<{ lo: number | null; hi: number | null }>(
+    db,
+    programIds.map((programId) => ({
+      sql: "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
+      binds: [programId],
+    })),
+  );
+  return programIds.map((programId, index) => {
+    const row = rowsByProgram[index]?.[0];
+    if (row?.lo == null || row.hi == null) return { programId, bounds: null };
+    const from = options.from ?? row.lo;
+    const to = options.to ?? row.hi;
+    return { programId, bounds: to < from ? null : { from, to } };
+  });
 }
 
 /**
@@ -635,11 +678,9 @@ export async function getGroupedReport(
   // Conversions are filtered by their own timestamp (when the postback was received).
   const convTime = conversionTimeClause(options, "cv");
   const label = dim.label ?? "NULL";
-  const programIds = await reportProgramIds(db, userId, options);
-  const bounds = await mapPool(programIds, REPORT_QUERY_CONCURRENCY, async (programId) => ({
-    programId,
-    bounds: await programClickBounds(db, programId, options),
-  }));
+  const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
+  if (programIds.length === 0) return [];
+  const bounds = await programsClickBounds(db, programIds, options);
   const windows = bounds.flatMap((item) =>
     item.bounds
       ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
@@ -650,42 +691,36 @@ export async function getGroupedReport(
       : [],
   );
 
-  const [clickParts, convertedParts, convRows, costCurrencies] = await Promise.all([
-    mapPool(windows, REPORT_QUERY_CONCURRENCY, async (window) => {
-      const scan = groupedClickQuery(
-        userId,
-        by,
-        { ...options, from: window.from, to: window.to },
-        window.programId,
-      );
-      const result = await db.prepare(scan.sql).bind(...scan.binds).all<{
-        k: string | null;
-        label: string | null;
-        clicks: number;
-        unique_clicks: number;
-        bot_clicks: number;
-        lp_clicks: number;
-        cost: number;
-      }>();
-      return { programId: window.programId, rows: result.results ?? [] };
-    }),
-    mapPool(programIds, REPORT_QUERY_CONCURRENCY, async (programId) => {
-      const scan = groupedConvertedQuery(userId, by, options, programId);
-      const result = await db.prepare(scan.sql).bind(...scan.binds).all<{
-        k: string | null;
-        label: string | null;
-        converted_clicks: number;
-        cpa_cost: number;
-      }>();
-      return { programId, rows: result.results ?? [] };
-    }),
+  const clickQueries = windows.map((window) =>
+    groupedClickQuery(userId, by, { ...options, from: window.from, to: window.to }, window.programId),
+  );
+  const convertedQueries = programIds.map((programId) =>
+    groupedConvertedQuery(userId, by, options, programId),
+  );
+
+  const [clickRowSets, convertedRowSets, convRows, costCurrencies] = await Promise.all([
+    batchAll<{
+      k: string | null;
+      label: string | null;
+      clicks: number;
+      unique_clicks: number;
+      bot_clicks: number;
+      lp_clicks: number;
+      cost: number;
+    }>(db, clickQueries),
+    batchAll<{
+      k: string | null;
+      label: string | null;
+      converted_clicks: number;
+      cpa_cost: number;
+    }>(db, convertedQueries),
     db
       .prepare(
-        `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes)} AS cur,
+        `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes, "cv", "c.offer_id")} AS cur,
           UPPER(COALESCE(ts.currency, 'USD')) AS cost_cur, MAX(${label}) AS label,
           COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
           SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
-          COALESCE(SUM(${effectiveRevenueCentsSql(options.tz_offset_minutes)}), 0) AS revenue,
+          COALESCE(SUM(${effectiveRevenueCentsSql(options.tz_offset_minutes, "cv", "c.offer_id")}), 0) AS revenue,
           COALESCE(SUM(CASE
             WHEN cv.click_id IS NULL AND ts.cost_type = 'cpa' THEN ts.default_cost_cents
             ELSE 0 END), 0) AS cpa_cost
@@ -709,8 +744,19 @@ export async function getGroupedReport(
         cpa_cost: number;
         cost_cur: string | null;
       }>(),
-    programCostCurrencies(db, programIds),
+    options.preloaded_cost_currencies
+      ? Promise.resolve(options.preloaded_cost_currencies)
+      : programCostCurrencies(db, programIds),
   ]);
+
+  const clickParts = windows.map((window, index) => ({
+    programId: window.programId,
+    rows: clickRowSets[index] ?? [],
+  }));
+  const convertedParts = programIds.map((programId, index) => ({
+    programId,
+    rows: convertedRowSets[index] ?? [],
+  }));
 
   type Acc = {
     key: string | null;
@@ -1038,19 +1084,43 @@ async function clickCostOnImportedDays(
 ): Promise<Map<string, number>> {
   const replaced = new Map<string, number>();
   const windows = importedClickWindows(stats, filters);
-  const parts = await mapPool(windows, REPORT_QUERY_CONCURRENCY, async (window) => {
-    const click = importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes);
-    const clickRows = await db.prepare(click.sql).bind(...click.binds).all<{ day: string | null; cost: number }>();
-    const cpa = importedDayCpaQuery(window.programId, window.from, window.to, filters.tz_offset_minutes);
-    const cpaRows = await db.prepare(cpa.sql).bind(...cpa.binds).all<{ day: string | null; cost: number }>();
-    return { dates: window.dates, programId: window.programId, clickRows: clickRows.results ?? [], cpaRows: cpaRows.results ?? [] };
-  });
-  for (const part of parts) {
-    for (const row of [...part.clickRows, ...part.cpaRows]) {
-      if (!row.day || !part.dates.has(row.day)) continue;
-      replaced.set(part.programId, (replaced.get(part.programId) ?? 0) + row.cost);
+  if (windows.length === 0) return replaced;
+
+  const clickQueries = windows.map((window) =>
+    importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes),
+  );
+  // Conversions are small; run one CPA query per program over its imported span instead of per 7-day click chunk.
+  const cpaSpans = new Map<string, { from: number; to: number; dates: Set<string> }>();
+  for (const window of windows) {
+    const cur = cpaSpans.get(window.programId);
+    if (!cur) {
+      cpaSpans.set(window.programId, { from: window.from, to: window.to, dates: window.dates });
+    } else {
+      if (window.from < cur.from) cur.from = window.from;
+      if (window.to > cur.to) cur.to = window.to;
     }
   }
+  const cpaEntries = [...cpaSpans.entries()];
+  const cpaQueries = cpaEntries.map(([programId, span]) =>
+    importedDayCpaQuery(programId, span.from, span.to, filters.tz_offset_minutes),
+  );
+  const [clickRowSets, cpaRowSets] = await Promise.all([
+    batchAll<{ day: string | null; cost: number }>(db, clickQueries),
+    batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
+  ]);
+
+  windows.forEach((window, index) => {
+    for (const row of clickRowSets[index] ?? []) {
+      if (!row.day || !window.dates.has(row.day)) continue;
+      replaced.set(window.programId, (replaced.get(window.programId) ?? 0) + row.cost);
+    }
+  });
+  cpaEntries.forEach(([programId, span], index) => {
+    for (const row of cpaRowSets[index] ?? []) {
+      if (!row.day || !span.dates.has(row.day)) continue;
+      replaced.set(programId, (replaced.get(programId) ?? 0) + row.cost);
+    }
+  });
   return replaced;
 }
 
@@ -1060,38 +1130,55 @@ export async function listCampaignReports(
   filters: ReportFilters & { tz_offset_minutes?: number },
 ): Promise<CampaignReportRow[]> {
   const where = programWhere(userId, filters);
-  const [{ results }, grouped] = await Promise.all([
-    db
-      .prepare(
-        `SELECT ${PROGRAM_COLUMNS},
-          g.name AS group_name,
-          ts.name AS traffic_source_name,
-          ts.cost_type,
-          ts.default_cost_cents,
-          UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency
-         FROM programs p
-         LEFT JOIN groups g ON g.id = p.group_id
-         LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
-         WHERE ${where.sql}
-         ORDER BY p.created_at DESC`,
-      )
-      .bind(...where.binds)
-      .all<ProgramRow>(),
-    getGroupedReport(db, userId, "campaign", filters),
+  const { results } = await db
+    .prepare(
+      `SELECT ${PROGRAM_COLUMNS},
+        g.name AS group_name,
+        ts.name AS traffic_source_name,
+        ts.cost_type,
+        ts.default_cost_cents,
+        UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency
+       FROM programs p
+       LEFT JOIN groups g ON g.id = p.group_id
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+       WHERE ${where.sql}
+       ORDER BY p.created_at DESC`,
+    )
+    .bind(...where.binds)
+    .all<ProgramRow>();
+
+  const programs = results ?? [];
+  if (programs.length === 0) return [];
+
+  const programIds = programs.map((p) => p.id);
+  const costCurrencies = new Map(
+    programs.map((p) => [p.id, (p.cost_currency || "USD").toUpperCase()]),
+  );
+
+  // Run grouped stats and daily-spend + FX + replaced click cost in parallel.
+  const [grouped, dailyBundle] = await Promise.all([
+    getGroupedReport(db, userId, "campaign", {
+      ...filters,
+      preloaded_program_ids: programIds,
+      preloaded_cost_currencies: costCurrencies,
+    }),
+    loadDailyStats(db, programIds, filters).then(async (dailyStatsMap) => {
+      const rateDates: string[] = [];
+      for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
+      const [replacedClickCost, fxRates] = await Promise.all([
+        clickCostOnImportedDays(db, dailyStatsMap, filters),
+        rateDates.length > 0 ? ensureEurUsdRates(db, rateDates) : Promise.resolve(new Map()),
+      ]);
+      return { dailyStatsMap, replacedClickCost, fxRates };
+    }),
   ]);
 
+  const { dailyStatsMap, replacedClickCost, fxRates } = dailyBundle;
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";
 
-  const programIds = (results ?? []).map((p) => p.id);
-  const dailyStatsMap = await loadDailyStats(db, programIds, filters);
-  const replacedClickCost = await clickCostOnImportedDays(db, dailyStatsMap, filters);
-  const rateDates: string[] = [];
-  for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
-  const fxRates = await ensureEurUsdRates(db, rateDates);
-
-  return (results ?? []).map((program) => {
+  return programs.map((program) => {
     const groupedRow = byCampaign.get(program.id);
     const clickMetrics = groupedRow?.metrics ?? empty;
     const dailyStats = dailyStatsMap.get(program.id);
@@ -1164,62 +1251,73 @@ export async function listCampaignReports(
   });
 }
 
-export async function getCampaignTrends(
+export async function getCampaignTrendsWithCurrency(
   db: D1Database,
   programId: string,
   userId: string,
   filters: ReportFilters & { tz_offset_minutes?: number },
-): Promise<TrendPoint[]> {
-  const rows = await getGroupedReport(db, userId, "date", {
-    from: filters.from,
-    to: filters.to,
-    campaign_id: programId,
-    tz_offset_minutes: filters.tz_offset_minutes,
-  });
-
-  // Fetch daily stats for each date, in the wallet currency stored on the row.
-  const dailyStatsMap = new Map<string, DailyStats>();
-  {
-    const binds: Array<string | number> = [programId];
-    const dateSql: string[] = [];
-    if (filters.from != null) {
-      dateSql.push("ds.date >= ?");
-      binds.push(new Date(filters.from).toISOString().slice(0, 10));
-    }
-    if (filters.to != null) {
-      dateSql.push("ds.date <= ?");
-      binds.push(new Date(filters.to).toISOString().slice(0, 10));
-    }
-    const { results: statsRows } = await db
-      .prepare(
-        `SELECT ds.date AS date,
-           UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD')) AS currency,
-           SUM(ds.impressions) AS impressions, SUM(ds.spend_cents) AS spend_cents
-         FROM traffic_source_daily_stats ds
-         LEFT JOIN traffic_sources ts ON ts.id = ds.traffic_source_id
-         WHERE ds.program_id = ?${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
-         GROUP BY ds.date, UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD'))`,
-      )
-      .bind(...binds)
-      .all<{ date: string; currency: string | null; impressions: number | null; spend_cents: number | null }>();
-    for (const row of statsRows ?? []) {
-      const stats = dailyStatsMap.get(row.date) ?? emptyDaily();
-      addSpend(stats, row.date, row.currency || "USD", row.impressions ?? 0, row.spend_cents ?? 0);
-      dailyStatsMap.set(row.date, stats);
-    }
+): Promise<{ trends: TrendPoint[]; cost_currency: string }> {
+  const binds: Array<string | number> = [programId];
+  const dateSql: string[] = [];
+  if (filters.from != null) {
+    dateSql.push("ds.date >= ?");
+    binds.push(new Date(filters.from).toISOString().slice(0, 10));
+  }
+  if (filters.to != null) {
+    dateSql.push("ds.date <= ?");
+    binds.push(new Date(filters.to).toISOString().slice(0, 10));
   }
 
-  const source = await db
-    .prepare(
-      `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
-       FROM programs p
-       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
-       WHERE p.id = ? AND p.user_id = ?`,
-    )
-    .bind(programId, userId)
-    .first<{ currency: string }>();
+  // Fetch source currency first in a single batch with daily stats, in parallel with grouped report.
+  const [metaBatch, rows] = await Promise.all([
+    db.batch([
+      db
+        .prepare(
+          `SELECT UPPER(COALESCE(ts.currency, 'USD')) AS currency
+           FROM programs p
+           LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+           WHERE p.id = ? AND p.user_id = ?`,
+        )
+        .bind(programId, userId),
+      db
+        .prepare(
+          `SELECT ds.date AS date,
+             UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD')) AS currency,
+             SUM(ds.impressions) AS impressions, SUM(ds.spend_cents) AS spend_cents
+           FROM traffic_source_daily_stats ds
+           LEFT JOIN traffic_sources ts ON ts.id = ds.traffic_source_id
+           WHERE ds.program_id = ?${dateSql.length ? ` AND ${dateSql.join(" AND ")}` : ""}
+           GROUP BY ds.date, UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD'))`,
+        )
+        .bind(...binds),
+    ]),
+    getGroupedReport(db, userId, "date", {
+      from: filters.from,
+      to: filters.to,
+      campaign_id: programId,
+      tz_offset_minutes: filters.tz_offset_minutes,
+    }),
+  ]);
+
+  const source = (metaBatch[0]?.results?.[0] as { currency: string } | undefined) ?? null;
+  const statsRows = (metaBatch[1]?.results ?? []) as Array<{
+    date: string;
+    currency: string | null;
+    impressions: number | null;
+    spend_cents: number | null;
+  }>;
+  const dailyStatsMap = new Map<string, DailyStats>();
+  for (const row of statsRows) {
+    const stats = dailyStatsMap.get(row.date) ?? emptyDaily();
+    addSpend(stats, row.date, row.currency || "USD", row.impressions ?? 0, row.spend_cents ?? 0);
+    dailyStatsMap.set(row.date, stats);
+  }
+
   const costCurrency = source?.currency || "USD";
-  const fxRates = await ensureEurUsdRates(db, [...dailyStatsMap.keys()]);
+  const fxRates =
+    dailyStatsMap.size > 0
+      ? await ensureEurUsdRates(db, [...dailyStatsMap.keys()])
+      : new Map();
   const dayView = (stats: DailyStats | undefined) => spendFromDaily(stats, fxRates);
 
   const points: TrendPoint[] = rows
@@ -1277,7 +1375,16 @@ export async function getCampaignTrends(
       cost_source: "daily_stats",
     });
   }
-  return points.sort((a, b) => a.date.localeCompare(b.date));
+  return { trends: points.sort((a, b) => a.date.localeCompare(b.date)), cost_currency: costCurrency };
+}
+
+export async function getCampaignTrends(
+  db: D1Database,
+  programId: string,
+  userId: string,
+  filters: ReportFilters & { tz_offset_minutes?: number },
+): Promise<TrendPoint[]> {
+  return (await getCampaignTrendsWithCurrency(db, programId, userId, filters)).trends;
 }
 
 /** Hard cap on rows per CSV export; exports are streamed in keyset-paginated pages. */

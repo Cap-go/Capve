@@ -8,18 +8,22 @@ export async function onboardingStatus(db: D1Database, accountId: string): Promi
 
 /** Keep the email clock and consent flags in the same database observation. */
 export async function onboardingSnapshot(db: D1Database, accountId: string): Promise<{ status: OnboardingStatus; consentAt: number | null }> {
-  const account = await db.prepare(`SELECT u.email_verified, o.dismissed, o.email_tips, o.consent_at
-    FROM users u LEFT JOIN account_onboarding o ON o.account_id = u.id WHERE u.id = ?`)
-    .bind(accountId).first<{ email_verified: number; dismissed: number | null; email_tips: number | null; consent_at: number | null }>();
-  // Prefer the furthest-along campaign so unrelated clicks/conversions cannot complete the funnel.
-  const campaign = await db.prepare(`SELECT p.id,
-    EXISTS (SELECT 1 FROM clicks c WHERE c.program_id = p.id AND c.is_bot = 0) AS has_click,
-    EXISTS (SELECT 1 FROM conversions v JOIN clicks c ON c.id = v.click_id
-      WHERE c.program_id = p.id AND v.program_id = p.id AND c.is_bot = 0
-        AND ${approvedStatusSql("v")}) AS has_conversion
-    FROM programs p WHERE p.user_id = ? AND p.status != 'archived'
-    ORDER BY has_conversion DESC, has_click DESC, p.created_at ASC, p.id ASC LIMIT 1`)
-    .bind(accountId).first<{ id: string; has_click: number; has_conversion: number }>();
+  const [accountRes, campaignRes] = await db.batch([
+    db.prepare(`SELECT u.email_verified, o.dismissed, o.email_tips, o.consent_at
+      FROM users u LEFT JOIN account_onboarding o ON o.account_id = u.id WHERE u.id = ?`)
+      .bind(accountId),
+    // Prefer the furthest-along campaign so unrelated clicks/conversions cannot complete the funnel.
+    db.prepare(`SELECT p.id,
+      EXISTS (SELECT 1 FROM clicks c WHERE c.program_id = p.id AND c.is_bot = 0) AS has_click,
+      EXISTS (SELECT 1 FROM conversions v JOIN clicks c ON c.id = v.click_id
+        WHERE c.program_id = p.id AND v.program_id = p.id AND c.is_bot = 0
+          AND ${approvedStatusSql("v")}) AS has_conversion
+      FROM programs p WHERE p.user_id = ? AND p.status != 'archived'
+      ORDER BY has_conversion DESC, has_click DESC, p.created_at ASC, p.id ASC LIMIT 1`)
+      .bind(accountId),
+  ]);
+  const account = (accountRes.results?.[0] as { email_verified: number; dismissed: number | null; email_tips: number | null; consent_at: number | null } | undefined) ?? null;
+  const campaign = (campaignRes.results?.[0] as { id: string; has_click: number; has_conversion: number } | undefined) ?? null;
   const steps = {
     verify: account?.email_verified === 1,
     campaign: !!campaign,
