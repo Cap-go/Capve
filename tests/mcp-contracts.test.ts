@@ -171,6 +171,8 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("add_note", { entity_type: "program", entity_id: campaign_id, body: "Contract test" });
     await call("list_notes", { entity_type: "program", entity_id: campaign_id });
     const member = item(await call("invite_team_member", { email: "contract@example.com", role: "viewer" }), "member");
+    await call("resend_team_invite", { member_id: member.id });
+    await call("list_notifications");
     await call("list_team");
     await call("remove_team_member", { member_id: member.id });
     await call("list_activity");

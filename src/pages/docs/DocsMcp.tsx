@@ -142,7 +142,7 @@ const TOOL_GROUPS: Array<[string, string[]]> = [
       "set_campaign_tracking_domain",
     ],
   ],
-  ["Team", ["whoami", "list_team", "invite_team_member", "remove_team_member", "list_activity"]],
+  ["Team", ["whoami", "list_team", "invite_team_member", "resend_team_invite", "remove_team_member", "list_notifications", "list_activity"]],
 ];
 
 export function DocsMcp() {

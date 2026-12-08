@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { BRAND_NAME } from "../lib/constants";
 import { AccountSwitcher, AccountAvatar, ImpersonationBanner } from "./AccountSwitcher";
 import { Icon, type IconName } from "./Icon";
+import { NotificationBell } from "./NotificationBell";
 
 export type AppNavItem<K extends string> = { key: K; label: string; icon: IconName; group: string };
 
@@ -129,6 +130,9 @@ export function AppShell<K extends string>({
           </svg>
         </button>
         <main className="app-main">
+          <div className="app-toolbar">
+            <NotificationBell />
+          </div>
           {(title || description || actions) && (
             <header className="app-page-header">
               {(title || description) && (

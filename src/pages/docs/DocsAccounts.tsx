@@ -31,7 +31,9 @@ export function DocsAccounts() {
       <p>
         Settings → Team lists everyone with access to the current account, including
         the owner. The team id on that card is the account id. Copy it when someone
-        needs to know which account they are in.
+        needs to know which account they are in. Pending invites also appear on the
+        notification bell. Until your email is verified, that bell only says an invite
+        is waiting and which role it offers.
       </p>
       <p>
         Settings → Activity records who changed this account: invites, campaign

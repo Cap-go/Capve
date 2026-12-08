@@ -2,6 +2,7 @@ import { useAuth } from "../lib/auth";
 import { FormEvent, useEffect, useState } from "react";
 import {
   api,
+  type AppNotification,
   type AuditEntry,
   type EntityNote,
   type PendingInvite,
@@ -9,6 +10,7 @@ import {
   type TeamRole,
   type Trigger,
 } from "../lib/api";
+import { NOTIFICATIONS_EVENT, notifyNotificationsChanged } from "../lib/notifications";
 import { ErrorBox, Field, CopyButton, confirmDelete } from "./ui";
 
 export function OpsPanel({ role, accountId }: { role: TeamRole; accountId: string }) {
@@ -87,11 +89,43 @@ function SessionsPanel() {
 
 function PendingInvitesPanel() {
   const [invites, setInvites] = useState<PendingInvite[]>([]);
+  const [locked, setLocked] = useState<AppNotification[]>([]);
+  const [needsVerification, setNeedsVerification] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    api.invites().then(({ invites: items }) => setInvites(items)).catch(() => {});
+    let stopped = false;
+    let request = 0;
+    async function load() {
+      const id = ++request;
+      try {
+        const data = await api.invites();
+        if (stopped || id !== request) return;
+        setInvites(data.invites);
+        if (data.verification_required) {
+          const notes = await api.notifications();
+          if (stopped || id !== request) return;
+          setNeedsVerification(true);
+          setLocked(notes.items.filter((item) => item.type === "team_invite" && item.locked));
+        } else {
+          setNeedsVerification(false);
+          setLocked([]);
+        }
+      } catch {
+        // Leave the card as it was; the next focus refresh can try again.
+      }
+    }
+    load();
+    const onChanged = () => {
+      void load();
+    };
+    window.addEventListener(NOTIFICATIONS_EVENT, onChanged);
+    return () => {
+      stopped = true;
+      window.removeEventListener(NOTIFICATIONS_EVENT, onChanged);
+    };
   }, []);
 
   async function respond(inviteId: string, accept: boolean) {
@@ -105,11 +139,49 @@ function PendingInvitesPanel() {
       }
       await api.declineInvite(inviteId);
       setInvites((prev) => prev.filter((i) => i.id !== inviteId));
+      notifyNotificationsChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not update invite");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function resendVerification() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await api.resendVerification();
+      setNotice(res.already_verified ? "Your email is already verified." : "Verification email sent.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send the email");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (needsVerification) {
+    if (locked.length === 0) return null;
+    return (
+      <div className="card p-5">
+        <h2 className="font-semibold">Pending invites</h2>
+        <p className="mt-1 text-sm text-[var(--velo-muted)]">Verify your email to accept.</p>
+        <ErrorBox message={error} />
+        {notice ? <p className="mt-2 text-sm text-[var(--velo-muted)]">{notice}</p> : null}
+        <ul className="mt-4 space-y-2">
+          {locked.map((item) => (
+            <li key={item.id} className="text-sm">
+              <span className="font-medium">{item.title}</span>
+              <span className="mt-1 block text-[var(--velo-muted)]">{item.body}</span>
+            </li>
+          ))}
+        </ul>
+        <button className="btn btn-primary mt-4" disabled={busy} onClick={resendVerification} type="button">
+          {busy ? "Sending…" : "Resend verification email"}
+        </button>
+      </div>
+    );
   }
 
   if (invites.length === 0) return null;
@@ -121,7 +193,7 @@ function PendingInvitesPanel() {
         Accepting switches your dashboard to the inviting account.
       </p>
       <ErrorBox message={error} />
-      <table className="table mt-4">
+      <table className="table ops-table mt-4">
         <thead>
           <tr>
             <th>From</th>
@@ -134,23 +206,25 @@ function PendingInvitesPanel() {
             <tr key={invite.id}>
               <td className="mono">{invite.owner_email ?? invite.owner_user_id}</td>
               <td>{invite.role}</td>
-              <td className="flex gap-2">
-                <button
-                  className="btn btn-primary text-xs"
-                  disabled={busy}
-                  onClick={() => respond(invite.id, true)}
-                  type="button"
-                >
-                  Accept
-                </button>
-                <button
-                  className="btn btn-secondary text-xs"
-                  disabled={busy}
-                  onClick={() => respond(invite.id, false)}
-                  type="button"
-                >
-                  Decline
-                </button>
+              <td>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    className="btn btn-primary text-xs"
+                    disabled={busy}
+                    onClick={() => respond(invite.id, true)}
+                    type="button"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    className="btn btn-secondary text-xs"
+                    disabled={busy}
+                    onClick={() => respond(invite.id, false)}
+                    type="button"
+                  >
+                    Decline
+                  </button>
+                </div>
               </td>
             </tr>
           ))}
@@ -230,6 +304,7 @@ function TeamPanel({ role, accountId }: { role: TeamRole; accountId: string }) {
   const [email, setEmail] = useState("");
   const [memberRole, setMemberRole] = useState<"admin" | "viewer">("viewer");
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -247,6 +322,20 @@ function TeamPanel({ role, accountId }: { role: TeamRole; accountId: string }) {
       setEmail("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not invite member");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resend(memberId: string) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await api.resendInvite(memberId);
+      setNotice("Invite email sent.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not resend invite");
     } finally {
       setBusy(false);
     }
@@ -279,7 +368,8 @@ function TeamPanel({ role, accountId }: { role: TeamRole; accountId: string }) {
         <CopyButton text={accountId} />
       </div>
       <ErrorBox message={error} />
-      <table className="table mt-4">
+      {notice ? <p className="mt-2 text-sm text-[var(--velo-muted)]">{notice}</p> : null}
+      <table className="table ops-table mt-4">
         <thead>
           <tr>
             <th>Email</th>
@@ -304,14 +394,26 @@ function TeamPanel({ role, accountId }: { role: TeamRole; accountId: string }) {
               {role === "owner" && (
                 <td>
                   {member.role !== "owner" && (
-                    <button
-                      className="btn btn-secondary text-xs"
-                      disabled={busy}
-                      onClick={() => remove(member.id, member.email)}
-                      type="button"
-                    >
-                      Remove
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      {!member.accepted_at && (
+                        <button
+                          className="btn btn-secondary text-xs"
+                          disabled={busy}
+                          onClick={() => resend(member.id)}
+                          type="button"
+                        >
+                          Resend invite
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-secondary text-xs"
+                        disabled={busy}
+                        onClick={() => remove(member.id, member.email)}
+                        type="button"
+                      >
+                        Remove
+                      </button>
+                    </div>
                   )}
                 </td>
               )}
