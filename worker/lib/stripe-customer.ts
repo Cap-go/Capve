@@ -6,20 +6,33 @@ const STRIPE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const STRIPE_MAX_NAME_LENGTH = 256;
 const STRIPE_MAX_METADATA_VALUE_LENGTH = 500;
 
+export const STRIPE_CUSTOMER_SYNC_BATCH_SIZE = 10;
+export const STRIPE_CUSTOMER_SYNC_QUERY_BUDGET = 32;
+export const STRIPE_CUSTOMER_SYNC_RUN_BUDGET_MS = 20_000;
+const CRON_STRIPE_TIMEOUT_MS = 10_000;
+const FIXED_SYNC_QUERY_OVERHEAD = 2; // 1 page read + up to 1 max-attempt lookup on first failure
+const PER_ACCOUNT_SYNC_QUERY_RESERVATION = 3; // optional billing row insert + update + optional race re-read
+
 function boundStripeName(value: string | null | undefined): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
   return Array.from(trimmed).slice(0, STRIPE_MAX_NAME_LENGTH).join("");
 }
 
-export const STRIPE_CUSTOMER_SYNC_BATCH_SIZE = 10;
-export const STRIPE_CUSTOMER_SYNC_QUERY_BUDGET = 32;
-const FIXED_SYNC_QUERY_OVERHEAD = 2; // 1 page read + up to 1 max-attempt lookup on first failure
-const PER_ACCOUNT_SYNC_QUERY_RESERVATION = 3; // optional billing row insert + update + optional race re-read
+function escapeStripeSearchValue(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+}
 
-export function stripeClient(env: Env): Stripe {
+export function stripeClient(
+  env: Env,
+  options: { timeout?: number; maxNetworkRetries?: number } = {},
+): Stripe {
   if (!env.STRIPE_SECRET_KEY) throw new Error("Stripe is not configured");
-  return new Stripe(env.STRIPE_SECRET_KEY, { httpClient: Stripe.createFetchHttpClient(), maxNetworkRetries: 2 });
+  return new Stripe(env.STRIPE_SECRET_KEY, {
+    httpClient: Stripe.createFetchHttpClient(),
+    maxNetworkRetries: options.maxNetworkRetries ?? 2,
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+  });
 }
 
 export function stripeCustomerSyncEnabled(env: Env): boolean {
@@ -34,19 +47,42 @@ function isEmailRejectedError(error: unknown): boolean {
   );
 }
 
-async function findExistingStripeCustomer(
-  stripe: Stripe,
-  accountId: string,
-  email: string,
-): Promise<string | null> {
-  if (!STRIPE_EMAIL_RE.test(email)) return null;
-  const listed = await stripe.customers.list({ email, limit: 100 });
-  const matches = listed.data.filter(
+function oldestMatchingCustomerId(customers: Stripe.Customer[], accountId: string): string | null {
+  const matches = customers.filter(
     (customer) => !customer.deleted && customer.metadata?.capve_account_id === accountId,
   );
   if (!matches.length) return null;
   matches.sort((a, b) => a.created - b.created);
   return matches[0].id;
+}
+
+async function findExistingStripeCustomerByMetadata(
+  stripe: Stripe,
+  accountId: string,
+): Promise<string | null> {
+  try {
+    const found = await stripe.customers.search({
+      query: `metadata['capve_account_id']:'${escapeStripeSearchValue(accountId)}'`,
+      limit: 10,
+    });
+    return oldestMatchingCustomerId(found.data, accountId);
+  } catch {
+    return null;
+  }
+}
+
+async function findExistingStripeCustomer(
+  stripe: Stripe,
+  accountId: string,
+  email: string,
+): Promise<string | null> {
+  if (STRIPE_EMAIL_RE.test(email)) {
+    const listed = await stripe.customers.list({ email, limit: 100 });
+    const byEmail = oldestMatchingCustomerId(listed.data, accountId);
+    if (byEmail) return byEmail;
+  }
+  // Covers no-email customers (legacy/invalid/rejected emails) whose idempotency key may have expired.
+  return findExistingStripeCustomerByMetadata(stripe, accountId);
 }
 
 async function persistStripeCustomerId(
@@ -118,6 +154,8 @@ async function createOrResolveStripeCustomer(
       throw error;
     }
     if (isEmailRejectedError(error)) {
+      const existing = await findExistingStripeCustomerByMetadata(stripe, accountId);
+      if (existing) return existing;
       return (await createWithoutEmail()).id;
     }
     throw error;
@@ -151,6 +189,7 @@ export async function syncMissingStripeCustomers(
   env: Env,
   limit = STRIPE_CUSTOMER_SYNC_BATCH_SIZE,
   queryBudget = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET,
+  runBudgetMs = STRIPE_CUSTOMER_SYNC_RUN_BUDGET_MS,
 ): Promise<{ synced: number; failed: number; queriesUsed: number }> {
   if (!stripeCustomerSyncEnabled(env)) return { synced: 0, failed: 0, queriesUsed: 0 };
   const maxAccounts = Math.min(
@@ -159,6 +198,7 @@ export async function syncMissingStripeCustomers(
   );
   if (maxAccounts <= 0) return { synced: 0, failed: 0, queriesUsed: 0 };
 
+  const startedAt = Date.now();
   let queriesUsed = 0;
   const countQuery = () => {
     queriesUsed++;
@@ -179,11 +219,13 @@ export async function syncMissingStripeCustomers(
 
   if (!page.results.length) return { synced: 0, failed: 0, queriesUsed };
 
-  const stripe = stripeClient(env);
+  // Bound per-request latency in cron so a Stripe outage cannot starve billingEmails.
+  const stripe = stripeClient(env, { timeout: CRON_STRIPE_TIMEOUT_MS, maxNetworkRetries: 0 });
   let synced = 0;
   let failed = 0;
   let nextRetryAt: number | null = null;
   for (const row of page.results) {
+    if (Date.now() - startedAt >= runBudgetMs) break;
     const reserveForMax = nextRetryAt === null ? 1 : 0;
     if (queriesUsed + PER_ACCOUNT_SYNC_QUERY_RESERVATION + reserveForMax > queryBudget) break;
 

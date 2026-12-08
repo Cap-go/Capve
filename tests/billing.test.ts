@@ -540,17 +540,27 @@ describe("hosted billing", () => {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
         .bind("usr_sync_legacy", "operator@instance", null, now),
-      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
-        .bind("usr_sync_existing", "already-in-stripe@example.com", "Existing", now + 1),
       env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
-        .bind("usr_sync_bad_tld", "probe@blockaid.invalid", null, now + 2),
+        .bind("usr_sync_legacy_existing", "legacy-existing@instance", null, now + 1),
       env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
-        .bind("usr_sync_fresh", "fresh-backfill@example.com", "Fresh User", now + 3),
+        .bind("usr_sync_existing", "already-in-stripe@example.com", "Existing", now + 2),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+        .bind("usr_sync_bad_tld", "probe@blockaid.invalid", null, now + 3),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_sync_fresh", "fresh-backfill@example.com", "Fresh User", now + 4),
     ]);
 
     const createdRequests: Array<{ body: string; idempotencyKey: string | null }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input));
+      if (url.pathname === "/v1/customers/search" && (init?.method ?? "GET") === "GET") {
+        if (url.searchParams.get("query")?.includes("usr_sync_legacy_existing")) {
+          return Response.json({
+            data: [{ id: "cus_reused_noemail", created: 90, metadata: { capve_account_id: "usr_sync_legacy_existing" } }],
+          });
+        }
+        return Response.json({ data: [] });
+      }
       if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
         if (url.searchParams.get("email") === "already-in-stripe@example.com") {
           return Response.json({
@@ -577,17 +587,18 @@ describe("hosted billing", () => {
 
     const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
     const result = await syncMissingStripeCustomers(configured, 10);
-    expect(result).toMatchObject({ synced: 4, failed: 0 });
+    expect(result).toMatchObject({ synced: 5, failed: 0 });
 
     const rows = await env.DB
-      .prepare("SELECT account_id, stripe_customer_id FROM account_billing WHERE account_id IN (?, ?, ?, ?) ORDER BY account_id")
-      .bind("usr_sync_legacy", "usr_sync_existing", "usr_sync_bad_tld", "usr_sync_fresh")
+      .prepare("SELECT account_id, stripe_customer_id FROM account_billing WHERE account_id IN (?, ?, ?, ?, ?) ORDER BY account_id")
+      .bind("usr_sync_legacy", "usr_sync_legacy_existing", "usr_sync_existing", "usr_sync_bad_tld", "usr_sync_fresh")
       .all<{ account_id: string; stripe_customer_id: string | null }>();
     expect(rows.results).toEqual([
       { account_id: "usr_sync_bad_tld", stripe_customer_id: "cus_for_usr_sync_bad_tld" },
       { account_id: "usr_sync_existing", stripe_customer_id: "cus_reused_1" },
       { account_id: "usr_sync_fresh", stripe_customer_id: "cus_for_usr_sync_fresh" },
       { account_id: "usr_sync_legacy", stripe_customer_id: "cus_for_usr_sync_legacy" },
+      { account_id: "usr_sync_legacy_existing", stripe_customer_id: "cus_reused_noemail" },
     ]);
 
     // Legacy invalid email never sent an email param to Stripe, and .invalid retried without email using -noemail key.
@@ -619,7 +630,7 @@ describe("hosted billing", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input));
-      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+      if ((url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search") && (init?.method ?? "GET") === "GET") {
         return Response.json({ data: [] });
       }
       if (url.pathname === "/v1/customers" && init?.method === "POST") {
@@ -662,7 +673,7 @@ describe("hosted billing", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = new URL(String(input));
-      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+      if ((url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search") && (init?.method ?? "GET") === "GET") {
         return Response.json({ data: [] });
       }
       if (url.pathname === "/v1/customers" && init?.method === "POST") {
@@ -700,5 +711,12 @@ describe("hosted billing", () => {
       .prepare("SELECT COUNT(*) AS count FROM account_billing WHERE account_id LIKE 'usr_budget_%' AND stripe_customer_id IS NOT NULL")
       .first<{ count: number }>();
     expect(syncedAfterSecond?.count).toBe(15);
+
+    // Stop starting new Stripe accounts once the per-run wall-clock deadline has elapsed.
+    await env.DB
+      .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+      .bind("usr_budget_deadline", "deadline@example.com", "Deadline", now + 99)
+      .run();
+    expect(await syncMissingStripeCustomers(combinedEnv, 10, 32, 0)).toMatchObject({ synced: 0, failed: 0 });
   });
 });
