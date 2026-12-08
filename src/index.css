@@ -2016,6 +2016,26 @@ a.campaign-item {
 .campaign-index-filters input {
   width: 220px;
 }
+.campaign-refresh {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  flex: 0 0 auto;
+}
+.campaign-refresh .icon-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: campaign-refresh-spin 0.7s linear infinite;
+}
+@keyframes campaign-refresh-spin {
+  to { transform: rotate(360deg); }
+}
+.campaign-refresh-error {
+  margin: 0 16px 10px;
+  color: var(--velo-negative);
+  font-size: 13px;
+}
 .campaign-create {
   /* Line the form up with the toolbar's 16px inset. */
   padding: 4px 16px 16px;
@@ -3623,5 +3643,8 @@ a.mk-card {
   .docs-audience > a:hover,
   a.mk-card:hover {
     transform: none;
+  }
+  .campaign-refresh .icon-spin {
+    animation: none;
   }
 }

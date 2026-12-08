@@ -58,6 +58,13 @@ import { appBaseUrl } from "../lib/constants";
 import { eventLabel, eventName, sortEvents } from "../lib/events";
 import { CampaignSourcePanel } from "../components/SourceTemplates";
 import { CampaignList } from "../components/CampaignList";
+import {
+  campaignReportPeriodKey,
+  fetchCampaignReport,
+  ReportRefreshMemory,
+  shouldApplyReportResult,
+  StatsRequestGate,
+} from "../lib/campaign-report-refresh";
 import { initialCampaignRange, type PeriodRange } from "../components/PeriodSelector";
 import { CampaignPerformance } from "../components/CampaignPerformance";
 import { CampaignCreatives } from "../components/CampaignCreatives";
@@ -199,6 +206,12 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [reportRows, setReportRows] = useState<CampaignReportRow[] | null>(null);
   const [reportPeriod, setReportPeriod] = useState<PeriodRange>(initialCampaignRange);
   const [reportsLoading, setReportsLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [reportsError, setReportsError] = useState("");
+  const [reportEpoch, setReportEpoch] = useState(0);
+  const reportGate = useRef(new StatsRequestGate());
+  const reportLoads = useRef(new ReportRefreshMemory());
+  const reportAccount = user?.account_id ?? user?.id ?? "";
 
   useEffect(() => {
     if (!user) return;
@@ -242,44 +255,73 @@ function DashboardContent({ page }: { page: DashboardView }) {
     setReportPeriod((prev) => (prev.from === range.from && prev.to === range.to ? prev : range));
   }, []);
 
+  const onRefreshReports = useCallback(() => {
+    if (reportsLocked || refreshing) return;
+    reportGate.current.abort();
+    setReportsError("");
+    setRefreshing(true);
+    setReportEpoch((epoch) => epoch + 1);
+  }, [reportsLocked, refreshing]);
+
   useEffect(() => {
+    const snapshot = {
+      epoch: reportEpoch,
+      period: campaignReportPeriodKey(reportPeriod),
+      account: reportAccount,
+      userId: user?.id ?? "",
+      inCampaign,
+      page,
+      locked: reportsLocked,
+    };
+    const keepRows = reportLoads.current.keepRows(snapshot);
     if (reportsLocked) {
+      reportGate.current.abort();
       setReportRows(null);
       setReportsLoading(false);
+      setRefreshing(false);
+      setReportsError("");
       return;
     }
-    if (!user || inCampaign || page !== "campaigns") return;
+    if (!user || inCampaign || page !== "campaigns") {
+      reportGate.current.abort();
+      setRefreshing(false);
+      return;
+    }
 
-    let cancelled = false;
-    setReportRows(null);
+    // A date change drops the previous period's numbers. A refresh keeps them
+    // until the new stats arrive, and a failed refresh must not blank the table.
+    if (!keepRows) setReportRows(null);
+
+    const { id, signal } = reportGate.current.begin();
     setReportsLoading(true);
-    const from = reportPeriod.from;
-    const to = reportPeriod.to;
-    // Keep the cells on "…" and try again. A failed response must not clear the
-    // table to an empty report, which would never recover into real numbers.
-    const waits = [400, 1000, 2000];
+    setReportsError("");
+    setRefreshing(keepRows);
+    let gone = false;
 
-    (async () => {
-      for (let attempt = 0; attempt <= waits.length; attempt++) {
-        if (cancelled) return;
-        try {
-          const { campaigns } = await api.campaignReports({ from, to });
-          if (cancelled) return;
-          setReportRows(campaigns);
-          setReportsLoading(false);
-          return;
-        } catch (err) {
-          console.error("Campaign reports failed:", err);
-          if (cancelled || attempt === waits.length) return;
-          await new Promise((resolve) => setTimeout(resolve, waits[attempt]));
-        }
+    void (async () => {
+      const result = await fetchCampaignReport(
+        (next) => api.campaignReports({ from: reportPeriod.from, to: reportPeriod.to }, next).then((body) => body.campaigns),
+        signal,
+      );
+      if (gone || !shouldApplyReportResult(reportGate.current, id, signal)) return;
+      if (!result.ok) {
+        if (result.aborted) return;
+        console.error("Campaign reports failed:", result.error);
+        setReportsLoading(false);
+        setRefreshing(false);
+        setReportsError(result.error);
+        return;
       }
+      setReportRows(result.rows);
+      setReportsLoading(false);
+      setRefreshing(false);
     })();
 
     return () => {
-      cancelled = true;
+      gone = true;
+      reportGate.current.abort();
     };
-  }, [user, inCampaign, page, reportsLocked, reportPeriod]);
+  }, [user, inCampaign, page, reportsLocked, reportPeriod, reportEpoch, reportAccount]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -523,6 +565,10 @@ function DashboardContent({ page }: { page: DashboardView }) {
           creating={creating}
           onToggleCreate={() => setCreating((open) => !open)}
           onPeriodChange={onPeriodChange}
+          onRefresh={onRefreshReports}
+          refreshing={refreshing}
+          refreshDisabled={reportsLocked}
+          reportsError={reportsError}
           createForm={
             canWrite && programsLoaded && (creating || programs.length === 0) ? (
               <form id="new-campaign" className="campaign-create space-y-3" onSubmit={createProgram}>
