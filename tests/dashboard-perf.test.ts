@@ -7,6 +7,7 @@ import {
   cacheGeneration,
   invalidateAccountCache,
   readCached,
+  readCachedTrends,
   writeCached,
 } from "../src/lib/cache";
 import { initSql } from "./schema";
@@ -503,6 +504,15 @@ describe("dashboard performance, caching & telemetry", () => {
     const genAfter = cacheGeneration("acc_1");
     expect(writeCached("acc_1", "/api/reports/campaigns", { fresh: true }, t0 + 7_000, genAfter)).toBe(true);
     expect(readCached<{ fresh: boolean }>("acc_1", "/api/reports/campaigns", { now: t0 + 7_000 })?.data.fresh).toBe(true);
+
+    // Legacy trends cache entries without revenue_currency are treated as cache misses
+    const trendsKey = "/api/reports/campaigns/p1/trends?from=2026-11-01&to=2026-11-14";
+    writeCached("acc_1", trendsKey, { trends: [], cost_currency: "EUR" }, t0 + 8_000);
+    expect(readCachedTrends("acc_1", trendsKey, { now: t0 + 8_000 })).toBeNull();
+    writeCached("acc_1", trendsKey, { trends: [], cost_currency: "EUR", revenue_currency: "EUR" }, t0 + 9_000);
+    const validTrends = readCachedTrends("acc_1", trendsKey, { now: t0 + 9_000 });
+    expect(validTrends?.fresh).toBe(true);
+    expect(validTrends?.data.revenue_currency).toBe("EUR");
     invalidateAccountCache();
   });
 

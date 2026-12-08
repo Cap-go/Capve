@@ -10,7 +10,7 @@ import {
   type GroupedReportRow,
   type TrendPoint,
 } from "../lib/api";
-import { cacheGeneration, readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, readCached, readCachedTrends, writeCached } from "../lib/cache";
 import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
@@ -436,11 +436,11 @@ export function CampaignPerformance({
     let cancelled = false;
     const accountId = getRequestAccount();
     const cacheKey = `/api/reports/campaigns/${programId}/trends?from=${apiFrom ?? ""}&to=${apiTo ?? ""}`;
-    const cached = readCached<{ trends: TrendPoint[]; cost_currency: string; revenue_currency?: string }>(accountId, cacheKey);
+    const cached = readCachedTrends<TrendPoint>(accountId, cacheKey);
     if (cached) {
       setPoints(cached.data.trends);
       setCostCurrency(cached.data.cost_currency || currency);
-      setRevenueCurrency(cached.data.revenue_currency || currency);
+      setRevenueCurrency(cached.data.revenue_currency);
       if (cached.fresh) return;
     } else {
       setPoints(null);

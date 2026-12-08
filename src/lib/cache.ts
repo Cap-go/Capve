@@ -104,6 +104,33 @@ export function readCached<T>(
   };
 }
 
+export type CachedTrendsPayload<T> = {
+  trends: T[];
+  cost_currency: string;
+  revenue_currency: string;
+};
+
+/**
+ * Read a cached campaign trends payload, treating legacy entries that predate `revenue_currency`
+ * as cache misses so the UI never displays a mismatched fallback currency as fresh.
+ */
+export function readCachedTrends<T>(
+  accountId: string | null | undefined,
+  key: string,
+  options?: { freshMs?: number; swrMs?: number; now?: number },
+): CachedResult<CachedTrendsPayload<T>> | null {
+  const hit = readCached<Partial<CachedTrendsPayload<T>>>(accountId, key, options);
+  if (
+    !hit ||
+    !Array.isArray(hit.data?.trends) ||
+    typeof hit.data.revenue_currency !== "string" ||
+    !hit.data.revenue_currency.trim()
+  ) {
+    return null;
+  }
+  return hit as CachedResult<CachedTrendsPayload<T>>;
+}
+
 export function writeCached<T>(
   accountId: string | null | undefined,
   key: string,
