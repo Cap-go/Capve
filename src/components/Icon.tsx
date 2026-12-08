@@ -34,6 +34,7 @@ const PATHS = {
   coin: "M12 21a9 9 0 100-18 9 9 0 000 18zM12 6v12M15 9.5c0-1.4-1.3-2.5-3-2.5s-3 1-3 2.3c0 3 6 1.7 6 4.7 0 1.3-1.3 2.5-3 2.5s-3-1.1-3-2.5",
   terminal: "M4 4h16v16H4zM8 9l3 3-3 3M13 15h3",
   refresh: "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5",
+  bell: "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10 21a2 2 0 0 0 4 0",
 } as const;
 
 export type IconName = keyof typeof PATHS;

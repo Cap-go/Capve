@@ -173,8 +173,8 @@ export function DocsClickIds() {
         For multiple deposits, send <code>event=deposit</code> with a distinct{" "}
         <code>tx_id</code> for each transaction. Reuse that transaction ID when
         retrying or updating the same deposit. Use unique transaction IDs across
-        your campaign. Capve records events and revenue; it does not calculate
-        affiliate commissions or make payouts.
+        your campaign. When a postback payout is missing or zero, an offer deal
+        supplies registration or FTD revenue. Capve does not pay affiliates.
       </p>
       <h2>Check a missing conversion</h2>
       <ul role="list">
@@ -199,8 +199,9 @@ export function DocsClickIds() {
         </li>
       </ul>
       <p>
-        Continue with <Link to="/docs/campaigns">multi-provider campaigns</Link>{" "}
-        or the <Link to="/docs/postback">complete postback reference</Link>.
+        Continue with <Link to="/docs/start-a-campaign">Start a campaign</Link>,{" "}
+        <Link to="/docs/campaigns">multi-provider campaigns</Link>, or the{" "}
+        <Link to="/docs/postback">complete postback reference</Link>.
       </p>
     </>
   );

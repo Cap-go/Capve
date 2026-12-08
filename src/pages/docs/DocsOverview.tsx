@@ -26,9 +26,10 @@ export function DocsOverview() {
           <kbd aria-hidden="true">⌘K</kbd>
         </button>
         <p className="docs-hero-popular">
-          Popular: <Link to="/docs/click-ids">click_id vs SubID</Link>
+          Popular: <Link to="/docs/start-a-campaign">Start a campaign</Link>
+          <Link to="/docs/click-ids">click_id vs SubID</Link>
           <Link to="/docs/postback">Postback URL</Link>
-          <Link to="/docs/campaigns">Several networks</Link>
+          <Link to="/docs/ab-test-creatives">A/B test creatives</Link>
           <Link to="/docs/glossary">Glossary</Link>
         </p>
       </div>
@@ -85,8 +86,26 @@ export function DocsOverview() {
       </div>
       <h2>Build your tracking setup</h2>
       <div className="docs-guide-grid">
+        <Link to="/docs/start-a-campaign">
+          <small>01 / First campaign</small>
+          <h3>Start a campaign</h3>
+          <p>
+            One brand URL, one traffic source, the tracking link, and the two
+            postbacks. Then test a click.
+          </p>
+          <span aria-hidden="true">↗</span>
+        </Link>
+        <Link to="/docs/ab-test-creatives">
+          <small>02 / Creatives</small>
+          <h3>A/B test landing URLs</h3>
+          <p>
+            Add each brand landing as its own creative, copy the cr= link, and
+            read the leader.
+          </p>
+          <span aria-hidden="true">↗</span>
+        </Link>
         <Link to="/docs/campaigns">
-          <small>01 / Campaign setup</small>
+          <small>03 / Campaign setup</small>
           <h3>Several providers, one campaign</h3>
           <p>
             Route to offers from different networks. Keep sources, IDs, and
@@ -95,7 +114,7 @@ export function DocsOverview() {
           <span aria-hidden="true">↗</span>
         </Link>
         <Link to="/docs/postback">
-          <small>02 / Conversion tracking</small>
+          <small>04 / Conversion tracking</small>
           <h3>Connect your postbacks</h3>
           <p>
             Receive registrations and sales, then send conversions back to the
@@ -104,7 +123,7 @@ export function DocsOverview() {
           <span aria-hidden="true">↗</span>
         </Link>
         <Link to="/docs/traffic-sources">
-          <small>03 / Traffic &amp; reporting</small>
+          <small>05 / Traffic &amp; reporting</small>
           <h3>Make your data useful</h3>
           <p>
             Map source tokens, track costs, and compare placements with
@@ -113,7 +132,7 @@ export function DocsOverview() {
           <span aria-hidden="true">↗</span>
         </Link>
         <Link to="/docs/mcp">
-          <small>04 / Work with an assistant</small>
+          <small>06 / Work with an assistant</small>
           <h3>Connect the MCP server</h3>
           <p>
             Create campaigns and explore reports from your AI assistant using a

@@ -21,6 +21,8 @@ import { entityBelongsTo } from "../db/entities";
 import { getProgram } from "../db/queries";
 import type { Env } from "../types";
 import { canWrite, requireUser, requireWrite } from "../lib/access";
+import { isRateLimited } from "../lib/rate-limit";
+import { queueTeamInvite } from "../lib/team-invite";
 import { buildPostbackUrl, parseHttpUrl } from "../lib/urls";
 import {
   ensurePostbackKey,
@@ -56,6 +58,9 @@ ops.post("/team", async (c) => {
   if (body.role !== "admin" && body.role !== "viewer") {
     return c.json({ error: "Role must be admin or viewer" }, 400);
   }
+  if (await isRateLimited(c.env, c.req.raw, "team-invite", session.email)) {
+    return c.json({ error: "Too many attempts. Try again in a minute." }, 429);
+  }
 
   const member = await addTeamMember(c.env.DB, session.account_id, email, body.role);
   await recordAudit(c.env.DB, {
@@ -64,7 +69,41 @@ ops.post("/team", async (c) => {
     actorEmail: session.email,
     action: `Invited ${member.email} as ${member.role}`,
   });
+  queueTeamInvite(c, {
+    accountId: session.account_id,
+    fallbackEmail: session.account_email,
+    to: member.email,
+    role: body.role,
+  });
   return c.json({ member }, 201);
+});
+
+ops.post("/team/:id/resend", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  if (session.role !== "owner") return c.json({ error: "Only owners can resend invites" }, 403);
+
+  const member = await getTeamMember(c.env.DB, c.req.param("id"), session.account_id);
+  if (!member) return c.json({ error: "Not found" }, 404);
+  if (member.accepted_at) return c.json({ error: "This invite was already accepted" }, 409);
+  if (member.role !== "admin" && member.role !== "viewer") return c.json({ error: "Not found" }, 404);
+  if (await isRateLimited(c.env, c.req.raw, "team-invite", session.email)) {
+    return c.json({ error: "Too many attempts. Try again in a minute." }, 429);
+  }
+
+  await recordAudit(c.env.DB, {
+    accountId: session.account_id,
+    actorUserId: session.id,
+    actorEmail: session.email,
+    action: `Resent the team invite to ${member.email}`,
+  });
+  queueTeamInvite(c, {
+    accountId: session.account_id,
+    fallbackEmail: session.account_email,
+    to: member.email,
+    role: member.role,
+  });
+  return c.json({ ok: true });
 });
 
 ops.get("/invites", async (c) => {

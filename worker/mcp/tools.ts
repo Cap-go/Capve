@@ -855,6 +855,38 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       body: pick(a, ["name", "url", "network_id", "payout_cents"]),
     }),
   },
+  {
+    name: "list_deals",
+    title: "List offer deals",
+    description:
+      "Read every version of an offer's deals (FTD and registration payouts). The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed.",
+    inputSchema: schema({ offer_id: str("Offer whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/entities/offers/${id(a, "offer_id")}/deals` }),
+  },
+  {
+    name: "change_deal",
+    title: "Change offer deal",
+    description:
+      "Set the payout for one offer event from a start date. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
+    inputSchema: schema(
+      {
+        offer_id: str("Offer this deal pays for; take its id from list_offers."),
+        event_type: enumOf(["ftd", "registration"], "Event this amount pays for. ftd is a first-time deposit. registration is a signup. revshare is not available yet."),
+        amount_cents: { ...int("Payout in cents for one approved event, such as 1500 for $15."), minimum: 0 },
+        currency: enumOf(["USD", "EUR"], "Currency of amount_cents. Capve does not convert it or add it to another currency."),
+        effective_from: str("First account-timezone day this version applies, YYYY-MM-DD. Can be in the past. Must be after the current version's start when one exists."),
+        note: str("Optional note stored on this version, up to 500 characters."),
+      },
+      ["offer_id", "event_type", "amount_cents", "currency", "effective_from"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/entities/offers/${id(a, "offer_id")}/deals`,
+      body: pick(a, ["event_type", "amount_cents", "currency", "effective_from", "note"]),
+    }),
+  },
 
   // Outgoing postbacks
   {
@@ -1362,7 +1394,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "invite_team_member",
     title: "Invite team member",
-    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only.",
+    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only. Sends an invite email with a sign-in link and no accept token.",
     inputSchema: schema(
       { email: str("Email to invite."), role: enumOf(["admin", "viewer"], "Access granted to the invitee: admin can edit account data; viewer can read it.") },
       ["email", "role"],
@@ -1377,6 +1409,22 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: schema({ member_id: str("Membership or pending invitation to remove; use members[].id from list_team, not a user id.") }, ["member_id"]),
     annotations: destroy,
     call: (a) => ({ method: "DELETE", path: `/api/ops/team/${id(a, "member_id")}` }),
+  },
+  {
+    name: "resend_team_invite",
+    title: "Resend team invite",
+    description: "Email a pending teammate again with a sign-in link. Owners only, and rate limited.",
+    inputSchema: schema({ member_id: str("Pending invitation id from list_team members[].id, not a user id.") }, ["member_id"]),
+    annotations: write,
+    call: (a) => ({ method: "POST", path: `/api/ops/team/${id(a, "member_id")}/resend` }),
+  },
+  {
+    name: "list_notifications",
+    title: "List notifications",
+    description: "List in-app notifications for the signed-in user. Pending team invites stay unread until accepted or declined. Unverified emails get a locked invite with the role only, not who invited them.",
+    inputSchema: schema({}),
+    annotations: read,
+    call: () => ({ method: "GET", path: "/api/notifications" }),
   },
 
   // Traffic source templates, tokens and cost (worker/mcp/tools-sources.ts)
@@ -1418,7 +1466,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
 // Annotations describe effects, including network calls and replacement of existing data.
 const EXTERNAL_TOOLS = new Set([
   "get_stripe_setup_status", "list_tracking_domains", "add_tracking_domain", "delete_tracking_domain",
-  "sync_traffic_source_cost", "run_automation_rule",
+  "sync_traffic_source_cost", "run_automation_rule", "invite_team_member", "resend_team_invite",
 ]);
 const OVERWRITE_TOOLS = new Set([
   "bulk_update_campaigns", "run_automation_rule", "invite_team_member",

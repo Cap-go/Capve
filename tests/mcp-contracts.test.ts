@@ -79,6 +79,8 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("update_lander", { lander_id: lander.id, name: "Updated lander" });
     const offer = item(await call("create_offer", { name: "Contract offer", url: "https://merchant.example.com/offer", payout_cents: 100, network_id: network.id }), "offer");
     await call("update_offer", { offer_id: offer.id, name: "Updated offer" });
+    await call("list_deals", { offer_id: offer.id });
+    await call("change_deal", { offer_id: offer.id, event_type: "ftd", amount_cents: 1500, currency: "USD", effective_from: "2026-01-01", note: "Contract FTD" });
     for (const name of ["list_groups", "list_traffic_sources", "list_networks", "list_landers", "list_offers"]) await call(name);
     const campaign = item(await call("create_campaign", { name: "Contract campaign", destination_url: "https://merchant.example.com/", group_id: group.id, traffic_source_id: source.id }), "program");
     const campaign_id = campaign.id;
@@ -171,6 +173,8 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("add_note", { entity_type: "program", entity_id: campaign_id, body: "Contract test" });
     await call("list_notes", { entity_type: "program", entity_id: campaign_id });
     const member = item(await call("invite_team_member", { email: "contract@example.com", role: "viewer" }), "member");
+    await call("resend_team_invite", { member_id: member.id });
+    await call("list_notifications");
     await call("list_team");
     await call("remove_team_member", { member_id: member.id });
     await call("list_activity");

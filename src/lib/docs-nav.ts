@@ -28,6 +28,13 @@ export const DOC_PAGES: DocPage[] = [
   },
   {
     group: "Get started",
+    slug: "start-a-campaign",
+    title: "Start a campaign",
+    description:
+      "The minimum setup: one brand URL, one traffic source, and both postbacks",
+  },
+  {
+    group: "Get started",
     slug: "campaigns",
     title: "Multi-provider campaigns",
     description:
@@ -45,6 +52,13 @@ export const DOC_PAGES: DocPage[] = [
     title: "Traffic sources & cost",
     description:
       "Source templates, named tokens, cost updates and cost API sync",
+  },
+  {
+    group: "Tracking & attribution",
+    slug: "ab-test-creatives",
+    title: "A/B test creatives",
+    description:
+      "One landing URL per creative, its own cr= link, and when the z-test picks a leader",
   },
   {
     group: "Tracking & attribution",

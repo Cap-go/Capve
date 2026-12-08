@@ -226,10 +226,12 @@ export function ResetPasswordPage() {
 }
 
 export function VerifyEmailPage() {
-  const { refresh } = useAuth();
+  const { user, loading, refresh } = useAuth();
   const token = new URLSearchParams(window.location.search).get("token") ?? "";
   const [state, setState] = useState<"working" | "done" | "error">(token ? "working" : "error");
-  const [error, setError] = useState(token ? "" : "Missing verification token.");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
   const started = useRef(false);
 
   useEffect(() => {
@@ -247,6 +249,19 @@ export function VerifyEmailPage() {
       });
   }, [token]);
 
+  async function resendVerification() {
+    setBusy(true);
+    setNotice("");
+    try {
+      const res = await api.resendVerification();
+      setNotice(res.already_verified ? "Your email is already verified." : "Verification email sent. Check your inbox.");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Could not send the email");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Shell cta={<Link className="btn btn-ghost" to="/app/getting-started">Dashboard</Link>}>
       <div className="mx-auto max-w-md px-6 py-16">
@@ -263,10 +278,21 @@ export function VerifyEmailPage() {
           </p>
         ) : (
           <div className="mt-4 space-y-3">
-            <ErrorBox message={error} />
-            <p className="text-sm text-[var(--velo-muted)]">
-              Sign in and use “Resend email” on the dashboard to get a new link.
-            </p>
+            {error ? <ErrorBox message={error} /> : (
+              <p className="text-[var(--velo-muted)]">Verify your email to accept a team invite.</p>
+            )}
+            {loading ? null : user ? (
+              <>
+                {notice ? <p className="text-sm">{notice}</p> : null}
+                <button className="btn btn-primary" disabled={busy} onClick={resendVerification} type="button">
+                  {busy ? "Sending…" : "Resend verification email"}
+                </button>
+              </>
+            ) : (
+              <p className="text-sm text-[var(--velo-muted)]">
+                {token ? "Sign in and use “Resend email” on the dashboard to get a new link." : "Sign in to resend the verification email."}
+              </p>
+            )}
           </div>
         )}
       </div>

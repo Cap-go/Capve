@@ -23,6 +23,7 @@ import type { Env } from "../types";
 import { requireUser, requireWrite } from "../lib/access";
 import { parseHttpUrl } from "../lib/urls";
 import { normalizeCurrency } from "../../shared/currency";
+import { changeDeal, DealError, listDeals } from "../db/deals";
 
 /** Optional money field: absent, or a finite number >= 0. */
 function isNonNegativeNumber(value: unknown): boolean {
@@ -310,6 +311,43 @@ entities.patch("/offers/:id", async (c) => {
   });
   if (!offer) return c.json({ error: "Not found" }, 404);
   return c.json({ offer });
+});
+
+entities.get("/offers/:id/deals", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  try {
+    return c.json(await listDeals(c.env.DB, session.account_id, c.req.param("id")));
+  } catch (error) {
+    if (error instanceof DealError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
+});
+
+entities.post("/offers/:id/deals", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const body = await c.req.json<{
+    event_type?: string;
+    amount_cents?: number;
+    currency?: string;
+    effective_from?: string;
+    note?: string | null;
+  }>().catch(() => null);
+  if (!body) return c.json({ error: "Expected a JSON body" }, 400);
+  try {
+    const result = await changeDeal(c.env.DB, session.account_id, session.id, c.req.param("id"), {
+      event_type: body.event_type ?? "",
+      amount_cents: body.amount_cents ?? Number.NaN,
+      currency: body.currency ?? "",
+      effective_from: body.effective_from ?? "",
+      note: body.note,
+    });
+    return c.json(result, 201);
+  } catch (error) {
+    if (error instanceof DealError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
 });
 
 entities.delete("/offers/:id", async (c) => {

@@ -108,7 +108,8 @@ CREATE TABLE account_billing (
   subscription_ends_at INTEGER,
   stripe_event_created INTEGER NOT NULL DEFAULT 0,
   reconciliation_revision INTEGER NOT NULL DEFAULT 0,
-  unlimited INTEGER NOT NULL DEFAULT 0 CHECK (unlimited IN (0, 1))
+  unlimited INTEGER NOT NULL DEFAULT 0 CHECK (unlimited IN (0, 1)),
+  stripe_sync_attempted_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE billing_usage (
   account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -619,6 +620,21 @@ CREATE TABLE IF NOT EXISTS fx_rates (
   fetched_at INTEGER NOT NULL,
   PRIMARY KEY (rate_date, pair)
 );
+
+CREATE TABLE IF NOT EXISTS deals (
+  id TEXT PRIMARY KEY,
+  offer_id TEXT NOT NULL REFERENCES offers(id),
+  event_type TEXT NOT NULL CHECK (event_type IN ('ftd', 'registration', 'revshare')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  currency TEXT NOT NULL CHECK (currency IN ('USD', 'EUR')),
+  effective_from TEXT NOT NULL,
+  effective_to TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  CHECK (effective_to IS NULL OR effective_to >= effective_from)
+);
+CREATE INDEX IF NOT EXISTS idx_deals_offer_event ON deals(offer_id, event_type, effective_from);
 
 CREATE TABLE IF NOT EXISTS campaign_creatives (
   id TEXT PRIMARY KEY,

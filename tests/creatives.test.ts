@@ -40,6 +40,7 @@ function stat(partial: Partial<CreativeStat> & Pick<CreativeStat, "key" | "click
     cost_cents: partial.cost_cents ?? 0,
     cost_currency: partial.cost_currency === undefined ? "USD" : partial.cost_currency,
     cost_by_currency: partial.cost_by_currency === undefined ? null : partial.cost_by_currency,
+    revenue_by_currency: partial.revenue_by_currency ?? {},
   };
 }
 
