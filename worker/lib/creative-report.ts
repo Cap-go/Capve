@@ -43,6 +43,7 @@ export type CreativeStat = {
   /** Approved conversion revenue. Zero when `revenue_by_currency` splits currencies. */
   revenue_cents?: number;
   revenue_currency?: string | null;
+  /** Approved revenue by currency, including offer deals. Never sum the values. */
   revenue_by_currency?: Record<string, number> | null;
   /** Campaign creative name. Absent for a network creative id. */
   name?: string | null;
@@ -69,7 +70,7 @@ export type CreativeReportRow = {
   revenue_cents: number;
   /** Currency of `revenue_cents`. Null when `revenue_by_currency` is set or there is no revenue. */
   revenue_currency: string | null;
-  /** Approved revenue by currency. Null when `revenue_currency` is set. Do not sum the values. */
+  /** Approved revenue by currency, including offer deals. Null when `revenue_currency` is set. Do not sum the values. */
   revenue_by_currency: Record<string, number> | null;
   /** Campaign creative name, or null when the row is a network creative id. */
   name: string | null;
@@ -332,6 +333,7 @@ export function statsFromGrouped(rows: GroupedCreativeRow[]): { stats: CreativeS
     registrations: row.events.registration ?? 0,
     ftds: row.events.ftd ?? 0,
     ...costFromGrouped(row),
+    revenue_by_currency: row.revenue_by_currency ?? {},
   }));
   return { stats, currency: sharedCostCurrency(stats) };
 }

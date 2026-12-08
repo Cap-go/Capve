@@ -49,6 +49,12 @@ const TERMS: { term: string; definition: string; link?: { to: string; label: str
     link: { to: "/docs/ab-test-creatives", label: "A/B test creatives" },
   },
   {
+    term: "Deal",
+    definition:
+      "The agreed payout for an offer event (registration or FTD), in USD or EUR, with a start date. Reports use the version in effect on the conversion day when the postback payout is missing or zero. A payout above zero is kept. Currencies are not added together.",
+    link: { to: "/docs/postback", label: "Postback URL" },
+  },
+  {
     term: "EPC",
     definition: "Earnings per click: revenue divided by human clicks.",
   },

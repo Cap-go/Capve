@@ -1,3 +1,4 @@
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
 import { id } from "../lib/utils";
@@ -308,12 +309,21 @@ export function creativeShadowClickQuery(programId: string, slot: string, from: 
  * CROSS JOIN keeps the click lookup on the primary key. The planner must not
  * turn this into a scan of clicks.
  */
-export function creativeEventQuery(programId: string, slot: string | null, from: number, to: number) {
+export function creativeEventQuery(
+  programId: string,
+  slot: string | null,
+  from: number,
+  to: number,
+  offsetMinutes?: number,
+) {
   const key = creativeKeySql(slot);
+  // The click is already joined, so the deal lookup uses c.offer_id instead of scanning clicks.
+  const revenue = effectiveRevenueCentsSql(offsetMinutes, "cv", "c.offer_id");
+  const currency = effectiveRevenueCurrencySql(offsetMinutes, "cv", "c.offer_id");
   return {
-    sql: `SELECT ${key} AS k, cv.event AS ev, UPPER(COALESCE(cv.currency, 'USD')) AS cur,
+    sql: `SELECT ${key} AS k, cv.event AS ev, ${currency} AS cur,
            cv.click_id AS click_id,
-           COALESCE(SUM(cv.amount_cents), 0) AS revenue
+           COALESCE(SUM(${revenue}), 0) AS revenue
          FROM conversions cv
          CROSS JOIN clicks c ON c.id = cv.click_id
          WHERE cv.program_id = ? AND c.program_id = cv.program_id
@@ -384,7 +394,7 @@ export async function creativeClickStats(
   db: D1Database,
   programId: string,
   slot: string | null,
-  range: { from?: number; to?: number },
+  range: { from?: number; to?: number; tz_offset_minutes?: number },
 ): Promise<{ rows: CreativeClickStat[]; currency: string }> {
   const chosen = safeSlot(slot);
   const [currencyRow, clickBounds, convBounds, convExtent] = await Promise.all([
@@ -439,7 +449,7 @@ export async function creativeClickStats(
 
   const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
   const eventParts = await mapPool(convWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
-    const query = creativeEventQuery(programId, chosen, window.from, window.to);
+    const query = creativeEventQuery(programId, chosen, window.from, window.to, range.tz_offset_minutes);
     const result = await db.prepare(query.sql).bind(...query.binds).all<{
       k: string | null;
       ev: string | null;

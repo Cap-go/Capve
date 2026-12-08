@@ -105,6 +105,9 @@ export type Conversion = {
 export type ConversionLogRow = Conversion & {
   affiliate_name: string;
   affiliate_code: string;
+  /** Report revenue: postback payout when it is greater than zero, otherwise the offer deal. */
+  revenue_cents: number;
+  revenue_currency: string;
 };
 
 export type Affiliate = {

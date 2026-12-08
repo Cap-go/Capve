@@ -13,6 +13,7 @@ import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
 import { useReportRowActions } from "./ReportRowActions";
+import { moneyEntries } from "../../shared/currency";
 import { conversionTitle, type SpendRateNote } from "../../shared/spend-fx";
 
 type Preset = "7d" | "14d" | "30d" | "this_month" | "custom";
@@ -467,6 +468,12 @@ export function CampaignPerformance({
     const clicks = list.reduce((sum, point) => sum + point.clicks, 0);
     const leads = list.reduce((sum, point) => sum + point.leads, 0);
     const revenue = list.reduce((sum, point) => sum + point.revenue_cents, 0);
+    const revenueBy: Record<string, number> = {};
+    for (const point of list) {
+      const source = point.revenue_by_currency ?? (point.revenue_cents ? { [currency]: point.revenue_cents } : {});
+      for (const [code, cents] of Object.entries(source)) revenueBy[code] = (revenueBy[code] ?? 0) + cents;
+    }
+    const revenueCodes = moneyEntries(revenueBy).map(([code]) => code);
     const clickCost = list.reduce((sum, point) => sum + (point.click_cost_cents ?? point.cost_cents), 0);
     const imported = list.filter((point) => point.imported_spend_cents != null);
     const spendEur = imported.length === 0 || imported.some((point) => point.spend_eur_cents == null)
@@ -479,12 +486,15 @@ export function CampaignPerformance({
     const usdNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "USD").flatMap((point) => point.spend_rates ?? []);
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
-    const sameCurrency = costCurrency === currency;
-    const profit = sameCurrency ? revenue - accounting : null;
+    const singleRevenue = revenueCodes.length === 1 ? revenueCodes[0] : revenueCodes.length === 0 ? currency : null;
+    const sameCurrency = singleRevenue != null && singleRevenue === costCurrency;
+    const profitRevenue = sameCurrency ? (revenueCodes.length === 1 ? revenueBy[revenueCodes[0]] ?? 0 : revenue) : null;
+    const profit = profitRevenue == null ? null : profitRevenue - accounting;
     return {
       clicks,
       leads,
       revenue,
+      revenueBy,
       clickCost,
       spendEur,
       spendUsd,
@@ -515,7 +525,12 @@ export function CampaignPerformance({
           Profit and ROI use imported API spend on days that have an import, and click cost on the other days. Cost is still the per-click sum.
         </p>
       )}
-      {points != null && costCurrency !== currency && (
+      {points != null && moneyEntries(totals.revenueBy).length > 1 && (
+        <p className="perf-note" role="status">
+          Revenue is in more than one currency. Those amounts are not added together, so profit and ROI are n/a.
+        </p>
+      )}
+      {points != null && costCurrency !== currency && moneyEntries(totals.revenueBy).length <= 1 && (
         <p className="perf-note" role="status">
           Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Click cost is not converted.
         </p>
@@ -600,7 +615,7 @@ export function CampaignPerformance({
             <Kpi label="CR" value={points ? formatPercent(totals.cr) : "…"} />
             <Kpi label="Conversions" value={points ? String(totals.leads) : "…"} />
             <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
-            <Kpi label="Revenue" value={points ? formatMoney(totals.revenue, currency) : "…"} />
+            <Kpi label="Revenue" value={points ? formatMoneyTotals(totals.revenueBy, currency) : "…"} />
             <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
             <Kpi label="Spend € (EUR)" value={points ? (totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR")) : "…"} title={totals.eurTitle} />
             <Kpi label="Spend $ (USD)" value={points ? (totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD")) : "…"} title={totals.usdTitle} />
@@ -657,7 +672,7 @@ export function CampaignPerformance({
                       <td key={name}>{row.events[name] ?? 0}</td>
                     ))}
                     <td>{formatPercent(row.metrics.cr)}</td>
-                    <td>{formatMoney(row.metrics.revenue_cents, row.currency)}</td>
+                    <td>{formatMoneyTotals(row.revenue_by_currency, row.currency)}</td>
                     <td>{formatMoneyTotals(row.cost_by_currency, row.cost_currency ?? costCurrency)}</td>
                     <td>{formatProfit(row.profit_by_currency, row.cost_currency ?? costCurrency)}</td>
                     <td>{row.metrics.roi == null ? "n/a" : formatPercent(row.metrics.roi)}</td>

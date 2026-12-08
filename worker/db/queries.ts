@@ -9,12 +9,15 @@ import type {
 } from "../types";
 import { campaignKeyFromName } from "./entities";
 import { affiliateCode, id, isUniqueConstraintError } from "../lib/utils";
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
 import {
   approvedStatusSql,
   computeEventMetrics,
   conversionRatePct,
   primaryCurrency,
 } from "../lib/metrics";
+import { getAccountTimezone } from "./settings";
+import { timeZoneOffsetMinutes } from "../lib/timezone";
 
 const PROGRAM_COLUMNS =
   "id, user_id, name, slug, api_key, destination_url, campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at";
@@ -609,17 +612,29 @@ export async function listClickLog(
   }));
 }
 
+async function programTzOffset(db: D1Database, programId: string, atMs: number): Promise<number> {
+  const program = await db
+    .prepare("SELECT user_id FROM programs WHERE id = ?")
+    .bind(programId)
+    .first<{ user_id: string }>();
+  if (!program) return 0;
+  return timeZoneOffsetMinutes(await getAccountTimezone(db, program.user_id), atMs);
+}
+
 export async function listConversionLog(
   db: D1Database,
   programId: string,
   page: LogPage = {},
 ): Promise<ConversionLogRow[]> {
   const { where, params } = logWindow("cv", programId, page);
+  const offset = await programTzOffset(db, programId, page.from ?? Date.now());
   const { results } = await db
     .prepare(
       `SELECT
         cv.id, cv.program_id, cv.affiliate_id, cv.click_id, cv.order_id,
         cv.amount_cents, cv.status, cv.status2, cv.event, cv.currency, cv.warning_flags, cv.created_at,
+        ${effectiveRevenueCentsSql(offset)} AS revenue_cents,
+        ${effectiveRevenueCurrencySql(offset)} AS revenue_currency,
         a.name AS affiliate_name, a.code AS affiliate_code
       FROM conversions cv
       JOIN affiliates a ON a.id = cv.affiliate_id
@@ -634,6 +649,9 @@ export async function listConversionLog(
 
 export async function getProgramStats(db: D1Database, program: Program): Promise<ProgramStats> {
   const affiliates = await listAffiliates(db, program.id);
+  const offset = timeZoneOffsetMinutes(await getAccountTimezone(db, program.user_id), Date.now());
+  const revenueCents = effectiveRevenueCentsSql(offset);
+  const revenueCurrency = effectiveRevenueCurrencySql(offset);
   const [clickRows, convertedRows, conversionRows] = await Promise.all([
     db
       .prepare(
@@ -653,19 +671,19 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
       .all<{ affiliate_id: string; count: number }>(),
     db
       .prepare(
-        `SELECT cv.affiliate_id, cv.event, UPPER(cv.currency) AS currency,
+        `SELECT cv.affiliate_id, cv.event, ${revenueCurrency} AS rev_cur,
            COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
            SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
-           COALESCE(SUM(cv.amount_cents), 0) AS revenue
+           COALESCE(SUM(${revenueCents}), 0) AS revenue
          FROM conversions cv
          WHERE cv.program_id = ? AND ${approvedStatusSql("cv")}
-         GROUP BY cv.affiliate_id, cv.event, UPPER(cv.currency)`,
+         GROUP BY cv.affiliate_id, cv.event, rev_cur`,
       )
       .bind(program.id)
       .all<{
         affiliate_id: string;
         event: string | null;
-        currency: string | null;
+        rev_cur: string | null;
         units: number;
         clickless: number;
         revenue: number;
@@ -693,7 +711,7 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
   const currencyCounts = new Map<string, number>();
   for (const row of conversionRows.results ?? []) {
     const acc = accFor(row.affiliate_id);
-    const currency = row.currency || "USD";
+    const currency = row.rev_cur || "USD";
     acc.count += row.clickless;
     acc.revenue_by_currency[currency] = (acc.revenue_by_currency[currency] ?? 0) + row.revenue;
     currencyCounts.set(currency, (currencyCounts.get(currency) ?? 0) + row.units);
