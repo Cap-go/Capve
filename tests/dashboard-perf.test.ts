@@ -10,8 +10,11 @@ import {
   onCacheInvalidated,
   readCached,
   readCachedTrends,
+  readCachedUser,
   writeCached,
+  writeCachedUser,
 } from "../src/lib/cache";
+import { request, setRequestAccount } from "../src/lib/api";
 import { initSql } from "./schema";
 
 type QueryRecord = {
@@ -547,6 +550,60 @@ describe("dashboard performance, caching & telemetry", () => {
       writeCached("acc_1", bigKey, { big: "x".repeat(600 * 1024) }, t0 + 11_000);
       expect(backing.size).toBe(0);
     } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      invalidateAccountCache();
+    }
+  });
+
+  it("401 during a detail load clears auth/cache without triggering mutation-restart listeners", async () => {
+    const backing = new Map<string, string>();
+    const mockStorage = {
+      get length() { return backing.size; },
+      key: (i: number) => [...backing.keys()][i] ?? null,
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, v); },
+      removeItem: (k: string) => { backing.delete(k); },
+      clear: () => { backing.clear(); },
+    } as Storage;
+    let authExpiredCount = 0;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = {
+      sessionStorage: mockStorage,
+      dispatchEvent: (ev: Event) => {
+        if (ev.type === "capve:auth-expired") authExpiredCount += 1;
+        return true;
+      },
+    };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+
+    setRequestAccount("acc_401");
+    writeCachedUser({ id: "acc_401", email: "u@example.com", email_verified: true });
+    writeCached("acc_401", "/api/programs/p1/stats", { cached: true });
+
+    let mutationRestarts = 0;
+    let authInvalidations = 0;
+    const unsub = onCacheInvalidated((_id, reason) => {
+      if (reason === "mutation") mutationRestarts += 1;
+      if (reason === "auth") authInvalidations += 1;
+    });
+
+    try {
+      await expect(request("/api/programs/p1/stats")).rejects.toThrow("Unauthorized");
+      expect(mutationRestarts).toBe(0);
+      expect(authInvalidations).toBe(1);
+      expect(authExpiredCount).toBe(1);
+      expect(readCachedUser()).toBeNull();
+      expect(readCached("acc_401", "/api/programs/p1/stats")).toBeNull();
+    } finally {
+      unsub();
+      setRequestAccount(null);
+      globalThis.fetch = prevFetch;
       if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
       else (globalThis as { window?: unknown }).window = prevWindow;
       invalidateAccountCache();

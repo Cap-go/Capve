@@ -406,7 +406,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   useEffect(() => {
     const restarted = detailVersion !== lastDetailVersion.current;
     lastDetailVersion.current = detailVersion;
-    if (!selectedId) {
+    if (!user || !accountId || !selectedId) {
       setStats(null);
       setTracking(null);
       return;
@@ -490,7 +490,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
         unsubscribe = null;
       }
     };
-  }, [selectedId, accountId, reportsLocked, needsStats, needsTracking, detailVersion]);
+  }, [user, selectedId, accountId, reportsLocked, needsStats, needsTracking, detailVersion]);
 
   const view = sessionView(loading, unreachable, user);
   if (view === "retrying" || view === "loading") {
