@@ -7,6 +7,7 @@ import type { Env } from "../worker/types";
 import { billingRow, billingStatus } from "../worker/lib/billing";
 import { ensureStripeCustomer, syncMissingStripeCustomers } from "../worker/lib/stripe-customer";
 import { billingEmails, BILLING_EMAIL_BATCH_SIZE, BILLING_EMAIL_QUERY_BUDGET } from "../worker/cron/billing-emails";
+import { runBillingCron } from "../worker/cron";
 import type { BillingStatus } from "../shared/billing";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
@@ -576,7 +577,7 @@ describe("hosted billing", () => {
 
     const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
     const result = await syncMissingStripeCustomers(configured, 10);
-    expect(result).toEqual({ synced: 4, failed: 0 });
+    expect(result).toMatchObject({ synced: 4, failed: 0 });
 
     const rows = await env.DB
       .prepare("SELECT account_id, stripe_customer_id FROM account_billing WHERE account_id IN (?, ?, ?, ?) ORDER BY account_id")
@@ -633,13 +634,71 @@ describe("hosted billing", () => {
 
     const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
     // Batch size 1: first tick fails on usr_rot_fail and rotates it behind untouched accounts.
-    expect(await syncMissingStripeCustomers(configured, 1)).toEqual({ synced: 0, failed: 1 });
+    expect(await syncMissingStripeCustomers(configured, 1)).toMatchObject({ synced: 0, failed: 1 });
     // Second tick must pick usr_rot_ok instead of retrying usr_rot_fail indefinitely.
-    expect(await syncMissingStripeCustomers(configured, 1)).toEqual({ synced: 1, failed: 0 });
+    expect(await syncMissingStripeCustomers(configured, 1)).toMatchObject({ synced: 1, failed: 0 });
     const okRow = await env.DB
       .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
       .bind("usr_rot_ok")
       .first<{ stripe_customer_id: string | null }>();
     expect(okRow?.stripe_customer_id).toBe("cus_for_usr_rot_ok");
+  });
+
+  it("keeps combined Stripe backfill and billing-email cron within the 50-query Workers Free budget", async () => {
+    const now = Date.now();
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_existing_other' WHERE stripe_customer_id IS NULL").run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at, stripe_customer_id)
+      SELECT id, created_at, created_at + 1209600000, 'cus_existing_other' FROM users`).run();
+    await env.DB.prepare("UPDATE billing_email_progress SET cursor = '', lease_token = NULL, lease_until = 0 WHERE id = 1").run();
+
+    // Seed 15 unsynced verified accounts (more than one batch) with no account_billing rows yet.
+    await env.DB.batch(
+      Array.from({ length: 15 }, (_, i) =>
+        env.DB
+          .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+          .bind(`usr_budget_${String(i).padStart(2, "0")}`, `budget-${i}@example.com`, `Budget ${i}`, now + i),
+      ),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        return Response.json({ id: `cus_budget_${params.get("metadata[capve_account_id]")}` });
+      }
+      return Response.json({ results: 1 });
+    });
+
+    const combinedEnv: Env = {
+      ...billingEnv,
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      BENTO_SITE_UUID: "test-site",
+      BENTO_PUBLISHABLE_KEY: "test-public",
+      BENTO_SECRET_KEY: "test-secret",
+    };
+
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const before = prepare.mock.calls.length;
+    await runBillingCron(combinedEnv, now);
+    const firstQueries = prepare.mock.calls.length - before;
+    expect(firstQueries).toBeLessThanOrEqual(BILLING_EMAIL_QUERY_BUDGET);
+
+    const syncedAfterFirst = await env.DB
+      .prepare("SELECT COUNT(*) AS count FROM account_billing WHERE account_id LIKE 'usr_budget_%' AND stripe_customer_id IS NOT NULL")
+      .first<{ count: number }>();
+    expect(syncedAfterFirst?.count).toBe(10);
+
+    // Second invocation syncs the remaining 5 accounts and still stays within 50 queries.
+    const beforeSecond = prepare.mock.calls.length;
+    await runBillingCron(combinedEnv, now);
+    expect(prepare.mock.calls.length - beforeSecond).toBeLessThanOrEqual(BILLING_EMAIL_QUERY_BUDGET);
+
+    const syncedAfterSecond = await env.DB
+      .prepare("SELECT COUNT(*) AS count FROM account_billing WHERE account_id LIKE 'usr_budget_%' AND stripe_customer_id IS NOT NULL")
+      .first<{ count: number }>();
+    expect(syncedAfterSecond?.count).toBe(15);
   });
 });

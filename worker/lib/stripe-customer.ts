@@ -4,6 +4,11 @@ import { billingRow } from "./billing";
 
 const STRIPE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+export const STRIPE_CUSTOMER_SYNC_BATCH_SIZE = 10;
+export const STRIPE_CUSTOMER_SYNC_QUERY_BUDGET = 32;
+const FIXED_SYNC_QUERY_OVERHEAD = 2; // 1 page read + up to 1 max-attempt lookup on first failure
+const PER_ACCOUNT_SYNC_QUERY_RESERVATION = 3; // optional billing row insert + update + optional race re-read
+
 export function stripeClient(env: Env): Stripe {
   if (!env.STRIPE_SECRET_KEY) throw new Error("Stripe is not configured");
   return new Stripe(env.STRIPE_SECRET_KEY, { httpClient: Stripe.createFetchHttpClient(), maxNetworkRetries: 2 });
@@ -40,12 +45,15 @@ async function persistStripeCustomerId(
   db: D1Database,
   accountId: string,
   customerId: string,
+  countQuery?: () => void,
 ): Promise<string> {
+  countQuery?.();
   const updated = await db
     .prepare("UPDATE account_billing SET stripe_customer_id = ? WHERE account_id = ? AND stripe_customer_id IS NULL")
     .bind(customerId, accountId)
     .run();
   if (!updated.meta.changes) {
+    countQuery?.();
     const current = await db
       .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
       .bind(accountId)
@@ -53,6 +61,54 @@ async function persistStripeCustomerId(
     if (current?.stripe_customer_id) return current.stripe_customer_id;
   }
   return customerId;
+}
+
+async function createOrResolveStripeCustomer(
+  stripe: Stripe,
+  accountId: string,
+  user: { email: string; name: string | null },
+  checkExisting: boolean,
+): Promise<string> {
+  if (checkExisting) {
+    const existing = await findExistingStripeCustomer(stripe, accountId, user.email);
+    if (existing) return existing;
+  }
+
+  const hasValidEmail = STRIPE_EMAIL_RE.test(user.email);
+  const createWithoutEmail = () =>
+    stripe.customers.create(
+      {
+        name: user.name || user.email,
+        metadata: { capve_account_id: accountId, account_email: user.email },
+      },
+      { idempotencyKey: `capve-customer-${accountId}-noemail` },
+    );
+
+  if (!hasValidEmail) {
+    return (await createWithoutEmail()).id;
+  }
+
+  try {
+    const created = await stripe.customers.create(
+      {
+        email: user.email,
+        ...(user.name ? { name: user.name } : {}),
+        metadata: { capve_account_id: accountId },
+      },
+      { idempotencyKey: `capve-customer-${accountId}` },
+    );
+    return created.id;
+  } catch (error) {
+    if (error instanceof Stripe.errors.StripeIdempotencyError) {
+      const existing = await findExistingStripeCustomer(stripe, accountId, user.email);
+      if (existing) return existing;
+      throw error;
+    }
+    if (isEmailRejectedError(error)) {
+      return (await createWithoutEmail()).id;
+    }
+    throw error;
+  }
 }
 
 export async function ensureStripeCustomer(
@@ -69,102 +125,108 @@ export async function ensureStripeCustomer(
     .first<{ email: string; name: string | null }>();
   if (!user) throw new Error("User not found");
 
-  const stripe = stripeClient(env);
-  if (options.checkExisting) {
-    const existing = await findExistingStripeCustomer(stripe, accountId, user.email);
-    if (existing) return persistStripeCustomerId(env.DB, accountId, existing);
-  }
-
-  const hasValidEmail = STRIPE_EMAIL_RE.test(user.email);
-  const createWithoutEmail = () =>
-    stripe.customers.create(
-      {
-        name: user.name || user.email,
-        metadata: { capve_account_id: accountId, account_email: user.email },
-      },
-      { idempotencyKey: `capve-customer-${accountId}-noemail` },
-    );
-
-  let customerId: string;
-  if (!hasValidEmail) {
-    customerId = (await createWithoutEmail()).id;
-  } else {
-    try {
-      const created = await stripe.customers.create(
-        {
-          email: user.email,
-          ...(user.name ? { name: user.name } : {}),
-          metadata: { capve_account_id: accountId },
-        },
-        { idempotencyKey: `capve-customer-${accountId}` },
-      );
-      customerId = created.id;
-    } catch (error) {
-      if (error instanceof Stripe.errors.StripeIdempotencyError) {
-        const existing = await findExistingStripeCustomer(stripe, accountId, user.email);
-        if (existing) {
-          customerId = existing;
-        } else {
-          throw error;
-        }
-      } else if (isEmailRejectedError(error)) {
-        customerId = (await createWithoutEmail()).id;
-      } else {
-        throw error;
-      }
-    }
-  }
-
+  const customerId = await createOrResolveStripeCustomer(
+    stripeClient(env),
+    accountId,
+    user,
+    Boolean(options.checkExisting),
+  );
   return persistStripeCustomerId(env.DB, accountId, customerId);
 }
-
-export const STRIPE_CUSTOMER_SYNC_BATCH_SIZE = 20;
 
 export async function syncMissingStripeCustomers(
   env: Env,
   limit = STRIPE_CUSTOMER_SYNC_BATCH_SIZE,
-): Promise<{ synced: number; failed: number }> {
-  if (!stripeCustomerSyncEnabled(env)) return { synced: 0, failed: 0 };
+  queryBudget = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET,
+): Promise<{ synced: number; failed: number; queriesUsed: number }> {
+  if (!stripeCustomerSyncEnabled(env)) return { synced: 0, failed: 0, queriesUsed: 0 };
+  const maxAccounts = Math.min(
+    limit,
+    Math.floor((queryBudget - FIXED_SYNC_QUERY_OVERHEAD) / PER_ACCOUNT_SYNC_QUERY_RESERVATION),
+  );
+  if (maxAccounts <= 0) return { synced: 0, failed: 0, queriesUsed: 0 };
+
+  let queriesUsed = 0;
+  const countQuery = () => {
+    queriesUsed++;
+  };
+
+  countQuery();
   const page = await env.DB
     .prepare(
-      `SELECT u.id
+      `SELECT u.id, u.email, u.name, ab.account_id IS NOT NULL AS has_billing_row
        FROM users u
        LEFT JOIN account_billing ab ON ab.account_id = u.id
        WHERE ab.stripe_customer_id IS NULL
        ORDER BY COALESCE(ab.stripe_sync_attempted_at, 0) ASC, u.created_at ASC, u.id ASC
        LIMIT ?`,
     )
-    .bind(limit)
-    .all<{ id: string }>();
+    .bind(maxAccounts)
+    .all<{ id: string; email: string; name: string | null; has_billing_row: number }>();
 
+  if (!page.results.length) return { synced: 0, failed: 0, queriesUsed };
+
+  const stripe = stripeClient(env);
   let synced = 0;
   let failed = 0;
   let nextRetryAt: number | null = null;
   for (const row of page.results) {
+    const reserveForMax = nextRetryAt === null ? 1 : 0;
+    if (queriesUsed + PER_ACCOUNT_SYNC_QUERY_RESERVATION + reserveForMax > queryBudget) break;
+
+    let hasBillingRow = row.has_billing_row === 1;
     try {
-      await ensureStripeCustomer(env, row.id, { checkExisting: true });
+      if (!hasBillingRow) {
+        countQuery();
+        await env.DB
+          .prepare(
+            `INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at)
+             SELECT id, created_at, created_at + ? FROM users WHERE id = ?`,
+          )
+          .bind(14 * 86400_000, row.id)
+          .run();
+        hasBillingRow = true;
+      }
+      const customerId = await createOrResolveStripeCustomer(stripe, row.id, row, true);
+      await persistStripeCustomerId(env.DB, row.id, customerId, countQuery);
       synced++;
     } catch (error) {
       failed++;
-      if (nextRetryAt === null) {
-        const maxRow = await env.DB
-          .prepare("SELECT COALESCE(MAX(stripe_sync_attempted_at), 0) AS max_attempted FROM account_billing WHERE stripe_customer_id IS NULL")
-          .first<{ max_attempted: number }>();
-        nextRetryAt = Math.max(Date.now(), Number(maxRow?.max_attempted ?? 0) + 1);
+      try {
+        if (nextRetryAt === null) {
+          countQuery();
+          const maxRow = await env.DB
+            .prepare(
+              "SELECT COALESCE(MAX(stripe_sync_attempted_at), 0) AS max_attempted FROM account_billing WHERE stripe_customer_id IS NULL",
+            )
+            .first<{ max_attempted: number }>();
+          nextRetryAt = Math.max(Date.now(), Number(maxRow?.max_attempted ?? 0) + 1);
+        }
+        if (!hasBillingRow) {
+          countQuery();
+          await env.DB
+            .prepare(
+              `INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at)
+               SELECT id, created_at, created_at + ? FROM users WHERE id = ?`,
+            )
+            .bind(14 * 86400_000, row.id)
+            .run();
+        }
+        countQuery();
+        await env.DB
+          .prepare(
+            "UPDATE account_billing SET stripe_sync_attempted_at = ? WHERE account_id = ? AND stripe_customer_id IS NULL",
+          )
+          .bind(nextRetryAt++, row.id)
+          .run();
+      } catch {
+        // Never allow retry bookkeeping failures to abort remaining accounts.
       }
-      await billingRow(env, row.id).catch(() => undefined);
-      await env.DB
-        .prepare(
-          "UPDATE account_billing SET stripe_sync_attempted_at = ? WHERE account_id = ? AND stripe_customer_id IS NULL",
-        )
-        .bind(nextRetryAt++, row.id)
-        .run()
-        .catch(() => undefined);
       console.error("[stripe-customers] Failed to sync Stripe customer", {
         accountId: row.id,
         error,
       });
     }
   }
-  return { synced, failed };
+  return { synced, failed, queriesUsed };
 }
