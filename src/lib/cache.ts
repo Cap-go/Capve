@@ -218,9 +218,13 @@ export function invalidateAccountCache(
   if (store) {
     try {
       const toRemove: string[] = [];
+      const onboardingPrefix = accountId ? `${ONBOARDING_KEY_PREFIX}${accountId}` : ONBOARDING_KEY_PREFIX;
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
         if (k?.startsWith(prefix)) toRemove.push(k);
+        else if (reason === "auth" && k && (accountId ? k === onboardingPrefix : k.startsWith(onboardingPrefix))) {
+          toRemove.push(k);
+        }
       }
       for (const k of toRemove) store.removeItem(k);
     } catch {

@@ -7,6 +7,8 @@ import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
   cacheGeneration,
   invalidateAccountCache,
+  isOnboardingDoneCached,
+  markOnboardingDoneCached,
   onCacheInvalidated,
   readCached,
   readCachedTrends,
@@ -14,7 +16,7 @@ import {
   writeCached,
   writeCachedUser,
 } from "../src/lib/cache";
-import { request, setRequestAccount } from "../src/lib/api";
+import { api, request, setRequestAccount } from "../src/lib/api";
 import { initSql } from "./schema";
 
 type QueryRecord = {
@@ -585,6 +587,7 @@ describe("dashboard performance, caching & telemetry", () => {
     setRequestAccount("acc_401");
     writeCachedUser({ id: "acc_401", email: "u@example.com", email_verified: true });
     writeCached("acc_401", "/api/programs/p1/stats", { cached: true });
+    markOnboardingDoneCached("acc_401", true);
 
     let mutationRestarts = 0;
     let authInvalidations = 0;
@@ -600,6 +603,18 @@ describe("dashboard performance, caching & telemetry", () => {
       expect(authExpiredCount).toBe(1);
       expect(readCachedUser()).toBeNull();
       expect(readCached("acc_401", "/api/programs/p1/stats")).toBeNull();
+      expect(isOnboardingDoneCached("acc_401")).toBe(false);
+
+      // Re-enabling onboarding via updateOnboarding({ dismissed: false }) clears the onboarding hint
+      markOnboardingDoneCached("acc_401", true);
+      expect(isOnboardingDoneCached("acc_401")).toBe(true);
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ complete: false, dismissed: false }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      await api.updateOnboarding({ dismissed: false });
+      expect(isOnboardingDoneCached("acc_401")).toBe(false);
     } finally {
       unsub();
       setRequestAccount(null);

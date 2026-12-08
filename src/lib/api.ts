@@ -2,7 +2,15 @@ import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboa
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
 import type { BillingStatus, PlanId } from "../../shared/billing";
 import { moneyEntries } from "../../shared/currency";
-import { cacheGeneration, dedupeInFlight, invalidateAccountCache, readCached, writeCached, writeCachedUser } from "./cache";
+import {
+  cacheGeneration,
+  dedupeInFlight,
+  invalidateAccountCache,
+  markOnboardingDoneCached,
+  readCached,
+  writeCached,
+  writeCachedUser,
+} from "./cache";
 import { installPerfInspector, recordApiPerf } from "./perf";
 export type TeamRole = "owner" | "admin" | "viewer";
 
@@ -677,7 +685,11 @@ export type ApiToken = {
 
 export const api = {
   onboarding: () => request<OnboardingStatus>("/api/onboarding"),
-  updateOnboarding: (body: OnboardingPreferences) => request<OnboardingStatus>("/api/onboarding", { method: "PUT", body: JSON.stringify(body) }),
+  updateOnboarding: async (body: OnboardingPreferences) => {
+    const status = await request<OnboardingStatus>("/api/onboarding", { method: "PUT", body: JSON.stringify(body) });
+    markOnboardingDoneCached(requestAccount, Boolean(status.complete || status.dismissed));
+    return status;
+  },
   billing: () => request<BillingStatus>("/api/billing"),
   billingCheckout: (plan: PlanId) => request<{ url: string }>("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan }) }),
   billingPortal: () => request<{ url: string }>("/api/billing/portal", { method: "POST" }),
