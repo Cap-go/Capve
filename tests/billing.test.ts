@@ -277,6 +277,9 @@ describe("hosted billing", () => {
     const checkoutBodies: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
       if (url.includes("/customers")) return Response.json({ id: "cus_checkout" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       if (init?.method === "POST") checkoutBodies.push(String(init.body));
@@ -347,8 +350,11 @@ describe("hosted billing", () => {
 
   it.each([400, 500])("releases only definitively rejected Stripe checkout reservations (HTTP %i)", async (status) => {
     const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter", STRIPE_PRICE_PRO: "price_pro" };
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
       if (url.includes("/customers")) return Response.json({ id: "cus_failed" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       return Response.json({ error: { type: status === 400 ? "invalid_request_error" : "api_error", message: "Checkout failed" } }, {
@@ -613,6 +619,60 @@ describe("hosted billing", () => {
     const beforeAgain = createdRequests.length;
     expect(await ensureStripeCustomer(configured, "usr_sync_fresh")).toBe("cus_for_usr_sync_fresh");
     expect(createdRequests.length).toBe(beforeAgain);
+
+    // Search failure must abort reconciliation instead of creating a duplicate customer.
+    await env.DB
+      .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+      .bind("usr_sync_search_err", "search-fail@instance", null, now + 5)
+      .run();
+    const beforeSearchErr = createdRequests.length;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers/search") {
+        return new Response("search unavailable", { status: 503 });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        createdRequests.push({ body: String(init.body ?? ""), idempotencyKey: null });
+        return Response.json({ id: "cus_should_not_create" });
+      }
+      return Response.json({ data: [] });
+    });
+    expect(await syncMissingStripeCustomers(configured, 10)).toMatchObject({ synced: 0, failed: 1 });
+    expect(createdRequests.length).toBe(beforeSearchErr);
+  });
+
+  it("reconciles an existing Stripe customer during checkout instead of creating a duplicate", async () => {
+    await env.DB
+      .prepare("UPDATE account_billing SET stripe_customer_id = NULL, stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?")
+      .bind(accountId)
+      .run();
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter" };
+    let createCalls = 0;
+    let checkoutCustomer: string | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+        return Response.json({
+          data: [{ id: "cus_reconciled_checkout", created: 100, metadata: { capve_account_id: accountId } }],
+        });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        createCalls++;
+        return Response.json({ id: "cus_duplicate" });
+      }
+      if (url.pathname === "/v1/subscriptions") return Response.json({ data: [] });
+      if (url.pathname === "/v1/checkout/sessions" && init?.method === "POST") {
+        checkoutCustomer = new URLSearchParams(String(init.body ?? "")).get("customer");
+        return Response.json({ id: "cs_reconciled", url: "https://checkout.stripe.com/reconciled", status: "open" });
+      }
+      return Response.json({ data: [] });
+    });
+
+    const response = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    expect(response.status).toBe(200);
+    expect(createCalls).toBe(0);
+    expect(checkoutCustomer).toBe("cus_reconciled_checkout");
   });
 
   it("rotates failed accounts out of the backfill batch so later accounts are not starved", async () => {

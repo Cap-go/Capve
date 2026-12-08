@@ -60,15 +60,11 @@ async function findExistingStripeCustomerByMetadata(
   stripe: Stripe,
   accountId: string,
 ): Promise<string | null> {
-  try {
-    const found = await stripe.customers.search({
-      query: `metadata['capve_account_id']:'${escapeStripeSearchValue(accountId)}'`,
-      limit: 10,
-    });
-    return oldestMatchingCustomerId(found.data, accountId);
-  } catch {
-    return null;
-  }
+  const found = await stripe.customers.search({
+    query: `metadata['capve_account_id']:'${escapeStripeSearchValue(accountId)}'`,
+    limit: 10,
+  });
+  return oldestMatchingCustomerId(found.data, accountId);
 }
 
 async function findExistingStripeCustomer(

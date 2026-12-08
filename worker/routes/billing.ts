@@ -44,7 +44,7 @@ billing.post("/checkout", async (c) => {
   if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.subscription_status ?? ""))
     return c.json({ error: "Use Manage subscription to change your existing plan" }, 409);
   const stripe = stripeClient(c.env);
-  const customer = await ensureStripeCustomer(c.env, session.account_id);
+  const customer = await ensureStripeCustomer(c.env, session.account_id, { checkExisting: true });
   // Stripe can have a subscription before its webhook reaches D1.
   const subscriptions = await stripe.subscriptions.list({ customer, status: "all", limit: 100 });
   if (subscriptions.data.some((sub) => !["canceled", "incomplete_expired"].includes(sub.status)))
