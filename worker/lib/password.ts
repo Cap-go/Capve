@@ -1,3 +1,6 @@
+// Production Workers reject PBKDF2 above 100_000 iterations. This count measured ~12ms
+// in workerd (second sample), so it is not the multi-second signup wait. verifyPassword
+// reads the iteration count stored in the hash, so existing passwords keep working.
 const ITERATIONS = 100_000;
 const SALT_BYTES = 16;
 

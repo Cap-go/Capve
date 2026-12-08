@@ -1,13 +1,13 @@
 import { isPlanId } from "../../shared/billing";
-import { billingRow } from "../lib/billing";
 import { Hono } from "hono";
+import type { Context } from "hono";
 import { ACCOUNT_CONTEXT_COOKIE } from "../lib/account-context";
 import type { SessionUser } from "../types-ops";
 import type { Env } from "../types";
 import { consumeAuthToken, createAuthToken, deleteAuthTokensForUser, isEmailTakenError } from "../db/auth";
 import {
   bumpSessionVersion,
-  createUser,
+  createAccount,
   getUserByEmail,
   getUserById,
   getUserPasswordHash,
@@ -15,6 +15,7 @@ import {
   updateUserPassword,
 } from "../db/queries";
 import { resolveOperator, sessionForUser } from "../lib/access";
+import { backgroundTasks } from "../lib/background";
 import { resetPasswordEmail, sendEmail, verifyEmailEmail } from "../lib/email";
 import { isRateLimited } from "../lib/rate-limit";
 import { hashPassword, verifyPassword } from "../lib/password";
@@ -62,12 +63,13 @@ function tooManyRequests(c: { json: (body: unknown, status: 429) => Response }) 
   return c.json({ error: "Too many attempts. Try again in a minute." }, 429);
 }
 
-async function sendVerification(env: Env, user: { id: string; email: string }) {
+/** Persists the link, then sends after the response. A slow provider must not hold signup. */
+async function queueVerification(c: Context<{ Bindings: Env }>, user: { id: string; email: string }) {
   const rawToken = crypto.randomUUID() + crypto.randomUUID();
-  await deleteAuthTokensForUser(env.DB, user.id, "verify");
-  await createAuthToken(env.DB, user.id, "verify", rawToken, Date.now() + VERIFY_TTL_MS);
-  const mail = verifyEmailEmail(env.APP_URL, rawToken);
-  await sendEmail(env, { to: user.email, ...mail }).catch(() => undefined);
+  await deleteAuthTokensForUser(c.env.DB, user.id, "verify");
+  await createAuthToken(c.env.DB, user.id, "verify", rawToken, Date.now() + VERIFY_TTL_MS);
+  const mail = verifyEmailEmail(c.env.APP_URL, rawToken);
+  backgroundTasks(c)(sendEmail(c.env, { to: user.email, ...mail }));
 }
 
 auth.get("/me", async (c) => {
@@ -95,33 +97,40 @@ auth.post("/register", async (c) => {
   const password_hash = await hashPassword(password);
   const userId = id("usr");
   const now = Date.now();
+  const plan = isPlanId(body?.plan) ? body.plan : "starter";
+  const emailTips = body?.emailTips === true;
 
   try {
-    await createUser(c.env.DB, {
+    await createAccount(c.env.DB, {
       id: userId,
       email,
       password_hash,
       name,
       created_at: now,
-    });
+    }, { emailTips, plan });
   } catch (error) {
     if (isEmailTakenError(error)) return c.json({ error: "Email already registered" }, 409);
     throw error;
   }
 
-  await c.env.DB.prepare("INSERT INTO account_onboarding (account_id, email_tips, consent_at, created_at) VALUES (?, ?, ?, ?)")
-    .bind(userId, Number(body?.emailTips === true), body?.emailTips === true ? now : null, now).run();
-  await billingRow(c.env, userId);
-  if (isPlanId(body?.plan)) await c.env.DB.prepare("UPDATE account_billing SET plan = ? WHERE account_id = ?")
-    .bind(body.plan, userId).run();
-  await sendVerification(c.env, { id: userId, email });
-
-  const token = await signSession(c.env, { sub: userId, email, sv: 0 });
+  // A new unverified user owns only their own account, so the session does not need another read.
+  const [token] = await Promise.all([
+    signSession(c.env, { sub: userId, email, sv: 0 }),
+    queueVerification(c, { id: userId, email }),
+  ]);
   const secure = isSecureRequest(new URL(c.req.url));
   c.header("Set-Cookie", sessionCookie(token, secure));
-
-  const session = await sessionForUser(c.env.DB, userId);
-  return c.json({ user: session ? publicUser(session) : null }, 201);
+  const session: SessionUser = {
+    id: userId,
+    email,
+    role: "owner",
+    account_id: userId,
+    account_email: email,
+    impersonating: false,
+    is_platform_admin: false,
+    email_verified: false,
+  };
+  return c.json({ user: publicUser(session) }, 201);
 });
 
 auth.post("/login", async (c) => {
@@ -176,7 +185,7 @@ auth.post("/forgot-password", async (c) => {
     await deleteAuthTokensForUser(c.env.DB, user.id, "reset");
     await createAuthToken(c.env.DB, user.id, "reset", rawToken, Date.now() + 60 * 60 * 1000);
     const mail = resetPasswordEmail(c.env.APP_URL, rawToken);
-    await sendEmail(c.env, { to: email, ...mail }).catch(() => undefined);
+    backgroundTasks(c)(sendEmail(c.env, { to: email, ...mail }));
   }
 
   return c.json({ ok: true, message: "If that email exists, we sent a reset link." });
@@ -240,7 +249,7 @@ auth.post("/resend-verification", async (c) => {
   if (session.email_verified) return c.json({ ok: true, already_verified: true });
   if (await isRateLimited(c.env, c.req.raw, "resend", session.email)) return tooManyRequests(c);
 
-  await sendVerification(c.env, { id: session.id, email: session.email });
+  await queueVerification(c, { id: session.id, email: session.email });
   return c.json({ ok: true });
 });
 

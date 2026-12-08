@@ -3,8 +3,9 @@ import { isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
-import { api } from "../lib/api";
+import { api, setRequestAccount } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { clearDashboardReads, loadOnboarding, preloadDashboard, prefetchDashboardReads } from "../lib/dashboard-preload";
 
 export function LoginPage() {
   const { user, setUser } = useAuth();
@@ -13,21 +14,38 @@ export function LoginPage() {
   useEffect(() => {
     if (user && returnTo) window.location.assign(returnTo);
   }, [user, returnTo]);
+  useEffect(() => {
+    if (!returnTo) void preloadDashboard().catch(() => undefined);
+  }, [returnTo]);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const nextPath = useRef<string | null>(null);
 
-  if (user) return returnTo ? <p className="p-6">Continuing to authorization…</p> : <Navigate to="/app" replace />;
+  if (user) return returnTo ? <p className="p-6">Continuing to authorization…</p> : <Navigate to={nextPath.current ?? "/app"} replace />;
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError("");
     try {
+      const chunk = returnTo ? null : preloadDashboard();
       const { user: next } = await api.login(email, password);
+      if (returnTo) {
+        setUser(next);
+        return;
+      }
+      setRequestAccount(next.account_id ?? next.id);
+      clearDashboardReads();
+      const statusPromise = loadOnboarding().catch(() => null);
+      prefetchDashboardReads();
+      await chunk?.catch(() => undefined);
+      const status = await statusPromise;
+      const path = !status || (!status.complete && !status.dismissed) ? "/app/getting-started" : "/app/campaigns";
+      nextPath.current = path;
       setUser(next);
-      if (!returnTo) navigate("/app");
+      navigate(path);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
     } finally {
@@ -55,7 +73,8 @@ export function LoginPage() {
             </Link>
           </div>
           <ErrorBox message={error} />
-          <button className="btn btn-primary w-full" type="submit" disabled={busy}>
+          <button className="btn btn-primary w-full" type="submit" disabled={busy} aria-busy={busy}>
+            {busy ? <span className="btn-spinner" aria-hidden="true" /> : null}
             {busy ? "Signing in…" : "Sign in"}
           </button>
         </form>
@@ -71,6 +90,9 @@ export function RegisterPage() {
   useEffect(() => {
     if (user && returnTo) window.location.assign(returnTo);
   }, [user, returnTo]);
+  useEffect(() => {
+    if (!returnTo) void preloadDashboard().catch(() => undefined);
+  }, [returnTo]);
   const selectedPlan = new URLSearchParams(window.location.search).get("plan");
   const plan = isPlanId(selectedPlan) ? selectedPlan : "starter";
   const [name, setName] = useState("");
@@ -87,7 +109,14 @@ export function RegisterPage() {
     setBusy(true);
     setError("");
     try {
+      const chunk = returnTo ? null : preloadDashboard();
       const { user: next } = await api.register({ email, password, name: name || undefined, plan, emailTips });
+      if (!returnTo) {
+        setRequestAccount(next.account_id ?? next.id);
+        clearDashboardReads();
+        prefetchDashboardReads();
+        await chunk?.catch(() => undefined);
+      }
       setUser(next);
       if (!returnTo) navigate("/app/getting-started");
     } catch (err) {
@@ -128,7 +157,8 @@ export function RegisterPage() {
             </Link>
             .
           </p>
-          <button className="btn btn-primary w-full" type="submit" disabled={busy}>
+          <button className="btn btn-primary w-full" type="submit" disabled={busy} aria-busy={busy}>
+            {busy ? <span className="btn-spinner" aria-hidden="true" /> : null}
             {busy ? "Creating…" : "Create account"}
           </button>
         </form>
@@ -180,6 +210,9 @@ export function ResetPasswordPage() {
   const { setUser } = useAuth();
   const navigate = useNavigate();
   const token = new URLSearchParams(window.location.search).get("token") ?? "";
+  useEffect(() => {
+    if (token) void preloadDashboard().catch(() => undefined);
+  }, [token]);
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -189,7 +222,12 @@ export function ResetPasswordPage() {
     setBusy(true);
     setError("");
     try {
+      const chunk = preloadDashboard();
       const { user } = await api.resetPassword(token, password);
+      setRequestAccount(user.account_id ?? user.id);
+      clearDashboardReads();
+      prefetchDashboardReads();
+      await chunk.catch(() => undefined);
       setUser(user);
       navigate("/app");
     } catch (err) {

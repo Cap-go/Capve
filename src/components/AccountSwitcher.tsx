@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type AccessibleAccount } from "../lib/api";
+import { loadAccounts } from "../lib/dashboard-preload";
 import { useAuth } from "../lib/auth";
 import { Icon } from "./Icon";
 import { ErrorBox } from "./ui";
@@ -29,9 +30,8 @@ export function AccountSwitcher() {
 
   useEffect(() => {
     if (user?.impersonating) return;
-    api
-      .accounts()
-      .then(({ accounts }) => setAccounts(accounts))
+    loadAccounts()
+      .then(({ accounts: next }) => setAccounts(Array.isArray(next) ? next : []))
       .catch((err) => setError(err instanceof Error ? err.message : "Could not load accounts"));
   }, [user?.impersonating]);
 
@@ -54,7 +54,8 @@ export function AccountSwitcher() {
   }, [open]);
 
   if (!user) return null;
-  const current = accounts.find((account) => account.account_id === user.account_id);
+  const list = Array.isArray(accounts) ? accounts : [];
+  const current = list.find((account) => account.account_id === user.account_id);
   const currentLabel = current?.name || user.account_email || user.email;
   const currentRole = user.impersonating
     ? "Support access"
@@ -63,8 +64,8 @@ export function AccountSwitcher() {
       : `Team · ${user.role ?? "member"}`;
   const terms = filter.toLowerCase().trim();
   const visible = terms
-    ? accounts.filter((account) => `${account.name ?? ""} ${account.email}`.toLowerCase().includes(terms))
-    : accounts;
+    ? list.filter((account) => `${account.name ?? ""} ${account.email}`.toLowerCase().includes(terms))
+    : list;
 
   async function changeAccount(accountId: string) {
     if (accountId === user?.account_id) {
@@ -106,7 +107,7 @@ export function AccountSwitcher() {
       {open && (
         <div id="account-menu" className="account-menu">
           <p className="account-menu-title">Switch account</p>
-          {accounts.length > 5 && (
+          {list.length > 5 && (
             <input
               className="account-menu-filter"
               type="search"
@@ -126,7 +127,7 @@ export function AccountSwitcher() {
                   <button
                     type="button"
                     aria-current={selected ? "true" : undefined}
-                    autoFocus={selected && accounts.length <= 5}
+                    autoFocus={selected && list.length <= 5}
                     onClick={() => void changeAccount(account.account_id)}
                   >
                     <AccountAvatar label={label} tone={selected ? "dark" : "light"} />

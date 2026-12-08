@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ONBOARDING_STEPS, type OnboardingStatus, type OnboardingStep } from "../../shared/onboarding";
 import { api, type User } from "../lib/api";
+import { loadOnboarding } from "../lib/dashboard-preload";
 import { campaignHref } from "../lib/campaign-route";
 import { ErrorBox } from "./ui";
 
@@ -38,17 +39,18 @@ export function GettingStartedPanel({ user }: { user: User }) {
   const owner = user.role === "owner" && !user.impersonating;
   useEffect(() => {
     let cancelled = false;
-    const refresh = () => {
+    const refresh = (force: boolean) => {
       if (saving.current) return;
       const request = ++revision.current;
-      return api.onboarding().then((value) => {
+      return loadOnboarding(force).then((value) => {
         if (!cancelled && request === revision.current) { setStatus(value); setError(""); }
       }).catch((err) => { if (!cancelled && request === revision.current) setError(err.message); });
     };
-    void refresh();
-    const interval = window.setInterval(refresh, 15_000);
-    window.addEventListener("focus", refresh);
-    return () => { cancelled = true; clearInterval(interval); window.removeEventListener("focus", refresh); };
+    void refresh(false);
+    const poll = () => refresh(true);
+    const interval = window.setInterval(poll, 15_000);
+    window.addEventListener("focus", poll);
+    return () => { cancelled = true; clearInterval(interval); window.removeEventListener("focus", poll); };
   }, []);
 
   async function preferences(patch: { dismissed?: boolean; emailTips?: boolean }) {
@@ -59,7 +61,8 @@ export function GettingStartedPanel({ user }: { user: User }) {
     finally { saving.current = false; setBusy(false); }
   }
 
-  const completed = status ? ONBOARDING_STEPS.filter((step) => status.steps[step]).length : 0;
+  const steps = status?.steps;
+  const completed = ONBOARDING_STEPS.filter((step) => Boolean(steps?.[step])).length;
   return <div className="space-y-6 max-w-4xl">
     <ErrorBox message={error} />
     {!status ? <p role="status">Loading your setup progress…</p> : <>
@@ -80,7 +83,7 @@ export function GettingStartedPanel({ user }: { user: User }) {
       </section>
       <ol className="space-y-3">
         {ONBOARDING_STEPS.map((step, index) => {
-          const done = status.steps[step];
+          const done = Boolean(steps?.[step]);
           const current = status.nextStep === step;
           const href = step === "campaign" || !status.campaignId ? "/app/campaigns" : campaignHref(status.campaignId, "tracking");
           return <li key={step} className="card p-5" aria-current={current ? "step" : undefined}>
@@ -108,13 +111,13 @@ export function GettingStartedPanel({ user }: { user: User }) {
         <p className="text-sm"><Link className="underline" to="/docs/postback">Postback setup guide</Link> · <Link className="underline" to="/docs">Quick start</Link></p>
         {owner && <>
           <label className="flex items-start gap-2 text-sm">
-            <input type="checkbox" checked={status.emailTips} disabled={busy} onChange={(e) => void preferences({ emailTips: e.target.checked })} />
+            <input type="checkbox" checked={Boolean(status.emailTips)} disabled={busy} onChange={(e) => void preferences({ emailTips: e.target.checked })} />
             Email me setup tips and reminders. Unsubscribe anytime; authentication and billing notices are separate.
           </label>
           <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => void preferences({ dismissed: !status.dismissed })}>
             {status.dismissed ? "Show this guide when I sign in" : "Skip this guide on sign-in"}
           </button>
-          {status.dismissed && <p className="text-sm text-[var(--velo-muted)]">You can always return from Getting started in the sidebar. Setup reminders are paused.</p>}
+          {status.dismissed ? <p className="text-sm text-[var(--velo-muted)]">You can always return from Getting started in the sidebar. Setup reminders are paused.</p> : null}
         </>}
       </section>
     </>}

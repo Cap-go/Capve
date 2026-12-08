@@ -59,7 +59,8 @@ export async function getUserPasswordHash(db: D1Database, email: string) {
     .first<{ password_hash: string | null }>();
 }
 
-export async function createUser(
+/** One round trip: user, onboarding consent, and the 14-day trial row. */
+export async function createAccount(
   db: D1Database,
   user: {
     id: string;
@@ -68,14 +69,20 @@ export async function createUser(
     name?: string | null;
     created_at: number;
   },
+  options: { emailTips: boolean; plan: "starter" | "pro" },
 ) {
   // New accounts start unverified; invites and platform admin need a verified email.
-  await db
-    .prepare(
+  await db.batch([
+    db.prepare(
       "INSERT INTO users (id, email, password_hash, name, email_verified, is_platform_admin, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)",
-    )
-    .bind(user.id, user.email.toLowerCase(), user.password_hash, user.name ?? null, user.created_at)
-    .run();
+    ).bind(user.id, user.email.toLowerCase(), user.password_hash, user.name ?? null, user.created_at),
+    db.prepare(
+      "INSERT INTO account_onboarding (account_id, email_tips, consent_at, created_at) VALUES (?, ?, ?, ?)",
+    ).bind(user.id, Number(options.emailTips), options.emailTips ? user.created_at : null, user.created_at),
+    db.prepare(
+      "INSERT INTO account_billing (account_id, plan, trial_started_at, trial_ends_at) VALUES (?, ?, ?, ?)",
+    ).bind(user.id, options.plan, user.created_at, user.created_at + 14 * 86400_000),
+  ]);
 }
 
 /** Sets the password and bumps session_version so every existing session is revoked. */

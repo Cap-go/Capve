@@ -30,6 +30,10 @@ for (const scrollReturn of ["native", "promise", "void"] as const) {
           "/api/auth/me": { user },
           "/api/auth/accounts": { accounts: [{ account_id: user.id, email: user.email, role: "owner" }] },
           "/api/billing": { enabled: false, reportsAllowed: true },
+          "/api/onboarding": {
+            accountId: user.id, campaignId: null, complete: false, dismissed: true, emailTips: false, nextStep: "campaign",
+            steps: { verify: true, campaign: false, click: false, conversion: false },
+          },
           "/api/programs": { programs: [] },
           "/api/entities/traffic-sources": { traffic_sources: [] },
           "/api/entities/groups": { groups: [] },

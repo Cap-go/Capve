@@ -1,6 +1,7 @@
 import { logoutSession } from "./logout";
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, setRequestAccount, type User } from "./api";
+import { prefetchDashboardReads } from "./dashboard-preload";
 
 type AuthState = {
   user: User | null;
@@ -15,18 +16,25 @@ const AuthContext = createContext<AuthState | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, updateUser] = useState<User | null>(null);
-  const setUser = (next: User | null) => {
+  const [loading, setLoading] = useState(true);
+  // A slow /api/auth/me from the first paint must not clear a user just registered.
+  const revision = useRef(0);
+  const publish = (next: User | null, rev: number) => {
+    if (rev !== revision.current) return;
     setRequestAccount(next?.account_id ?? null);
     updateUser(next);
   };
-  const [loading, setLoading] = useState(true);
+  const setUser = (next: User | null) => {
+    publish(next, ++revision.current);
+  };
 
   const refresh = async () => {
+    const rev = ++revision.current;
     try {
       const { user: next } = await api.me();
-      setUser(next);
+      publish(next, rev);
     } catch {
-      setUser(null);
+      publish(null, rev);
     }
   };
 
@@ -41,6 +49,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   useEffect(() => {
+    if (window.location.pathname.startsWith("/app")) prefetchDashboardReads();
     refresh().finally(() => setLoading(false));
   }, []);
 

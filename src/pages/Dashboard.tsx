@@ -50,6 +50,7 @@ import {
   type TrafficSource,
 } from "../lib/api";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
+import { loadBilling, loadPrograms } from "../lib/dashboard-preload";
 import { useAuth } from "../lib/auth";
 import { appBaseUrl } from "../lib/constants";
 import { eventLabel, eventName, sortEvents } from "../lib/events";
@@ -164,8 +165,11 @@ function DashboardContent({ page }: { page: DashboardView }) {
     if (!user) return;
     let cancelled = false;
     setBilling(null);
-    const refresh = () => api.billing().then((value) => { if (!cancelled) setBilling(value); }).catch(() => {});
-    void refresh();
+    const apply = (force: boolean) => {
+      loadBilling(force).then((value) => { if (!cancelled) setBilling(value); }).catch(() => {});
+    };
+    apply(false);
+    const refresh = () => apply(true);
     const interval = window.setInterval(refresh, 60_000);
     window.addEventListener("focus", refresh);
     window.addEventListener("capve:billing-changed", refresh);
@@ -201,8 +205,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
     if (!user) return;
     let cancelled = false;
     setProgramsLoaded(false);
-    api
-      .programs()
+    loadPrograms()
       .then(({ programs: items }) => {
         if (!cancelled) setPrograms(items);
       })
