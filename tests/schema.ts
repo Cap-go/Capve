@@ -237,6 +237,7 @@ CREATE TABLE IF NOT EXISTS clicks (
   path_id TEXT,
   lander_id TEXT,
   offer_id TEXT,
+  creative_id TEXT,
   country TEXT,
   region TEXT,
   city TEXT,
@@ -276,6 +277,15 @@ CREATE INDEX IF NOT EXISTS idx_clicks_program_created_stats
   ON clicks(program_id, created_at, is_bot, is_unique, cost_cents, lp_clicked_at);
 CREATE INDEX IF NOT EXISTS idx_clicks_program_visitor ON clicks(program_id, visitor_hash, created_at);
 CREATE INDEX IF NOT EXISTS idx_clicks_program_affiliate ON clicks(program_id, affiliate_id);
+CREATE INDEX IF NOT EXISTS idx_clicks_program_creative
+  ON clicks(program_id, creative_id)
+  WHERE creative_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_clicks_creative_stats
+  ON clicks(
+    program_id, created_at, creative_id, is_bot, cost_cents,
+    sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10
+  )
+  WHERE creative_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS rotations (
   id TEXT PRIMARY KEY,
@@ -624,4 +634,29 @@ CREATE TABLE IF NOT EXISTS deals (
   CHECK (effective_to IS NULL OR effective_to >= effective_from)
 );
 CREATE INDEX IF NOT EXISTS idx_deals_offer_event ON deals(offer_id, event_type, effective_from);
+
+CREATE TABLE IF NOT EXISTS campaign_creatives (
+  id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id),
+  name TEXT NOT NULL,
+  destination_url TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'off', 'archived')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_creatives_program_status
+  ON campaign_creatives(program_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS campaign_creative_history (
+  id TEXT PRIMARY KEY,
+  creative_id TEXT NOT NULL,
+  program_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('created', 'name', 'url', 'status')),
+  name TEXT NOT NULL,
+  destination_url TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_creative_history_creative
+  ON campaign_creative_history(creative_id, created_at);
 `;

@@ -400,10 +400,10 @@ function combinedDimensionSql(dims: DimensionSql[]): DimensionSql {
 }
 
 /** Seven days. One D1 statement never scans more click-time than this. */
-const CLICK_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
-const REPORT_QUERY_CONCURRENCY = 4;
+export const CLICK_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
+export const REPORT_QUERY_CONCURRENCY = 4;
 
-function chunkWindows(from: number, to: number): Array<{ from: number; to: number }> {
+export function chunkWindows(from: number, to: number): Array<{ from: number; to: number }> {
   if (to < from) return [];
   const windows: Array<{ from: number; to: number }> = [];
   let cursor = from;
@@ -416,7 +416,7 @@ function chunkWindows(from: number, to: number): Array<{ from: number; to: numbe
   return windows;
 }
 
-async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -537,23 +537,38 @@ async function reportProgramIds(
   return (results ?? []).map((row) => row.id);
 }
 
+/**
+ * Time window for one campaign. A set from and to are used as given.
+ * All-time (or an open end) uses that campaign's own min/max on the table,
+ * so a report never issues a scan without a created_at range.
+ * `table` is a fixed name, not request input.
+ */
+export async function programTimeBounds(
+  db: D1Database,
+  table: "clicks" | "conversions",
+  programId: string,
+  range: { from?: number; to?: number },
+): Promise<{ from: number; to: number } | null> {
+  if (range.from != null && range.to != null) {
+    return range.to < range.from ? null : { from: range.from, to: range.to };
+  }
+  const row = await db
+    .prepare(`SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM ${table} WHERE program_id = ?`)
+    .bind(programId)
+    .first<{ lo: number | null; hi: number | null }>();
+  if (row?.lo == null || row.hi == null) return null;
+  const from = range.from ?? row.lo;
+  const to = range.to ?? row.hi;
+  return to < from ? null : { from, to };
+}
+
 /** Click-time window for one campaign. All-time uses that campaign's own min/max. */
 async function programClickBounds(
   db: D1Database,
   programId: string,
   options: GroupedReportOptions,
 ): Promise<{ from: number; to: number } | null> {
-  if (options.from != null && options.to != null) {
-    return options.to < options.from ? null : { from: options.from, to: options.to };
-  }
-  const row = await db
-    .prepare("SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?")
-    .bind(programId)
-    .first<{ lo: number | null; hi: number | null }>();
-  if (row?.lo == null || row.hi == null) return null;
-  const from = options.from ?? row.lo;
-  const to = options.to ?? row.hi;
-  return to < from ? null : { from, to };
+  return programTimeBounds(db, "clicks", programId, options);
 }
 
 /**

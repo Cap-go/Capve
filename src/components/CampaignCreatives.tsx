@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, formatMoney, formatMoneyTotals, formatPercent, type CreativeReport } from "../lib/api";
+import { api, formatMoney, formatPercent, type CreativeReport } from "../lib/api";
 
 type Preset = "7d" | "14d" | "30d" | "all";
 
@@ -23,15 +23,35 @@ function rangeFor(preset: Preset, now = new Date()): { from?: number; to?: numbe
   return { from: startOfDay(now) - (days - 1) * DAY_MS, to: now.getTime() };
 }
 
-function formatCost(row: CreativeReport["rows"][number], shared: string | null): string {
-  const parts = Object.entries(row.cost_by_currency ?? {}).filter(([, cents]) => cents !== 0);
-  if (row.currency == null && parts.length > 1) {
+function formatSplit(
+  cents: number,
+  currency: string | null,
+  byCurrency: Record<string, number> | null,
+  shared: string | null,
+): string {
+  const parts = Object.entries(byCurrency ?? {}).filter(([, amount]) => amount !== 0);
+  if (currency == null && parts.length > 1) {
     return parts
       .sort(([a], [b]) => a.localeCompare(b))
-      .map(([code, cents]) => formatMoney(cents, code))
+      .map(([code, amount]) => formatMoney(amount, code))
       .join(" + ");
   }
-  return formatMoney(row.cost_cents, row.currency ?? shared ?? "USD");
+  return formatMoney(cents, currency ?? shared ?? "USD");
+}
+
+function formatCost(row: CreativeReport["rows"][number], shared: string | null): string {
+  return formatSplit(row.cost_cents, row.currency, row.cost_by_currency, shared);
+}
+
+function formatRevenue(row: CreativeReport["rows"][number], shared: string | null): string {
+  return formatSplit(row.revenue_cents, row.revenue_currency, row.revenue_by_currency, shared);
+}
+
+function statusLabel(status: CreativeReport["rows"][number]["status"]): string {
+  if (status === "active") return "On";
+  if (status === "off") return "Off";
+  if (status === "archived") return "Archived";
+  return "—";
 }
 
 export function CampaignCreatives({ programId }: { programId: string }) {
@@ -67,9 +87,11 @@ export function CampaignCreatives({ programId }: { programId: string }) {
     <div className="card min-w-0 p-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="font-semibold">Creatives</h2>
+          <h2 className="font-semibold">Creatives A/B</h2>
           <p className="mt-1 text-sm text-[var(--velo-muted)]">
-            One row per creative id. CR (reg) is registrations / clicks. CR (FTD) is FTDs / registrations.
+            One row per creative. Campaign creatives show their name and on/off status. A network
+            creative id (Adcash, PropellerAds) still appears when the click has no <span className="mono">cr</span>.
+            CR (reg) is registrations / clicks. CR (FTD) is FTDs / registrations.
             Bot clicks are left out of clicks and both rates.
           </p>
         </div>
@@ -101,6 +123,7 @@ export function CampaignCreatives({ programId }: { programId: string }) {
           <thead>
             <tr>
               <th>Creative</th>
+              <th>Status</th>
               <th>Clicks</th>
               <th>Reg</th>
               <th>FTD</th>
@@ -113,12 +136,12 @@ export function CampaignCreatives({ programId }: { programId: string }) {
           <tbody>
             {report == null && !error && (
               <tr>
-                <td colSpan={8} className="text-[var(--velo-muted)]">Loading creatives…</td>
+                <td colSpan={9} className="text-[var(--velo-muted)]">Loading creatives…</td>
               </tr>
             )}
             {report && report.rows.length === 0 && (
               <tr>
-                <td colSpan={8} className="text-[var(--velo-muted)]">
+                <td colSpan={9} className="text-[var(--velo-muted)]">
                   {report.verdict.status === "no_token"
                     ? "Add a Creative parameter on the traffic source to start this breakdown."
                     : "No creatives in this period."}
@@ -129,14 +152,18 @@ export function CampaignCreatives({ programId }: { programId: string }) {
               <tr key={row.creative ?? "__none"} className={row.leader ? "creative-leader" : undefined}>
                 <td className="font-medium">
                   {row.label}
+                  {row.name && row.creative && row.name !== row.creative && (
+                    <span className="mono ml-2 text-xs text-[var(--velo-muted)]">{row.creative}</span>
+                  )}
                   {row.leader && <span className="creative-badge">Leader</span>}
                 </td>
+                <td>{statusLabel(row.status)}</td>
                 <td>{row.clicks}</td>
                 <td>{row.registrations}</td>
                 <td>{row.ftds}</td>
                 <td>{formatPercent(row.reg_cr)}</td>
                 <td>{formatPercent(row.ftd_cr)}</td>
-                <td>{formatMoneyTotals(row.revenue_by_currency)}</td>
+                <td>{formatRevenue(row, report.currency)}</td>
                 <td>{formatCost(row, report.currency)}</td>
               </tr>
             ))}

@@ -14,7 +14,8 @@ import { formatMoneyTotalsPlain, singleCurrencyCode } from "../../shared/currenc
 import { eventCostCents, formatEventCostAmount } from "../../shared/event-cost";
 import { conversionTitle } from "../../shared/spend-fx";
 import { csvEscape, toCsv, type EventMetrics } from "../lib/metrics";
-import { buildCreativeReport, statsFromGrouped } from "../lib/creative-report";
+import { creativeClickStats, listCreativeCatalog } from "../db/creatives";
+import { buildCreativeReport, type CreativeStat } from "../lib/creative-report";
 import { creativeToken } from "../lib/source-templates";
 import { zonedReportFilters } from "../lib/report-range";
 import { requireUser } from "../lib/access";
@@ -271,16 +272,57 @@ reports.get("/creatives", async (c) => {
     ? await getSourceTokens(c.env.DB, program.traffic_source_id)
     : [];
   const token = creativeToken(tokens);
+  const slot = token && isGroupDimension(token.slot) ? token.slot : null;
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
-  if (!token || !isGroupDimension(token.slot)) {
-    return c.json(buildCreativeReport({ campaignId, token: undefined, stats: [], currency: "USD" }));
-  }
-  const grouped = await getGroupedReport(c.env.DB, session.account_id, token.slot, {
-    ...filters,
-    campaign_id: campaignId,
+  const [loaded, catalog] = await Promise.all([
+    creativeClickStats(c.env.DB, campaignId, slot, filters),
+    listCreativeCatalog(c.env.DB, campaignId),
+  ]);
+  const byId = new Map(catalog.map((row) => [row.id, row]));
+  const seen = new Set<string>();
+  const stats: CreativeStat[] = loaded.rows.map((row) => {
+    if (row.key) seen.add(row.key);
+    const known = row.key ? byId.get(row.key) : undefined;
+    const revenueCodes = Object.entries(row.revenue_by_currency).filter(([, cents]) => cents !== 0);
+    return {
+      key: row.key,
+      clicks: Math.max(0, row.clicks - row.bot_clicks),
+      bot_clicks: row.bot_clicks,
+      registrations: row.registrations,
+      ftds: row.ftds,
+      cost_cents: row.cost_cents,
+      cost_currency: loaded.currency,
+      cost_by_currency: null,
+      revenue_cents: revenueCodes.length === 1 ? revenueCodes[0][1] : 0,
+      revenue_currency: revenueCodes.length === 1 ? revenueCodes[0][0] : null,
+      revenue_by_currency: revenueCodes.length > 1 ? Object.fromEntries(revenueCodes) : null,
+      name: known?.name ?? null,
+      status: known?.status ?? null,
+    };
   });
-  const { stats, currency } = statsFromGrouped(grouped);
-  return c.json(buildCreativeReport({ campaignId, token, stats, currency }));
+  for (const creative of catalog) {
+    if (seen.has(creative.id)) continue;
+    stats.push({
+      key: creative.id,
+      clicks: 0,
+      bot_clicks: 0,
+      registrations: 0,
+      ftds: 0,
+      cost_cents: 0,
+      cost_currency: loaded.currency,
+      cost_by_currency: null,
+      revenue_cents: 0,
+      revenue_currency: null,
+      revenue_by_currency: null,
+      name: creative.name,
+      status: creative.status,
+    });
+  }
+  const usableToken = slot ? token : undefined;
+  if (!usableToken && stats.length === 0) {
+    return c.json(buildCreativeReport({ campaignId, token: undefined, stats: [], currency: loaded.currency }));
+  }
+  return c.json(buildCreativeReport({ campaignId, token: usableToken, stats, currency: loaded.currency }));
 });
 
 reports.get("/campaigns/:id/trends", async (c) => {

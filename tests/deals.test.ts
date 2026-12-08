@@ -285,10 +285,18 @@ describe("offer deals", () => {
     expect(byDate["2026-01-15"]).toEqual({ USD: 1500 });
     expect(byDate["2026-02-15"]).toEqual({ USD: 2000 });
 
-    const creatives = await json<{ rows: Array<{ creative: string | null; revenue_by_currency: Record<string, number> }> }>(
-      await api("GET", `/api/reports/creatives?campaign_id=${yes.program.id}&from=2026-01-01&to=2026-02-28`),
-    );
-    expect(creatives.rows.find((row) => row.creative === "banner-a")?.revenue_by_currency).toEqual({ USD: 5700 });
+    const creatives = await json<{
+      rows: Array<{
+        creative: string | null;
+        revenue_cents: number;
+        revenue_currency: string | null;
+        revenue_by_currency: Record<string, number> | null;
+      }>;
+    }>(await api("GET", `/api/reports/creatives?campaign_id=${yes.program.id}&from=2026-01-01&to=2026-02-28`));
+    const banner = creatives.rows.find((row) => row.creative === "banner-a");
+    expect(banner?.revenue_cents).toBe(5700);
+    expect(banner?.revenue_currency).toBe("USD");
+    expect(banner?.revenue_by_currency).toBeNull();
 
     const log = await json<{
       conversions: Array<{ click_id: string | null; amount_cents: number; revenue_cents: number; revenue_currency: string }>;

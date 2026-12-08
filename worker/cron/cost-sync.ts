@@ -8,7 +8,8 @@ import {
 } from "../db/sources";
 import {
   getCampaignMapping,
-  upsertDailyStats,
+  listCampaignMappings,
+  replaceSourceDailyStats,
 } from "../db/traffic-source-stats";
 import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
@@ -64,9 +65,29 @@ export async function syncSourceCost(
   const now = options.now ?? Date.now();
   const days = options.days ?? [utcDate(now - DAY_MS), utcDate(now)];
   const sorted = [...days].sort();
+  const mappings = await listCampaignMappings(env.DB, settings.traffic_source_id);
+  const linkedIds = [...new Set(mappings.map((mapping) => mapping.external_campaign_id.trim()).filter((id) => /^\d+$/.test(id)))];
+  if (mappings.length > 0 && linkedIds.length === 0) {
+    return {
+      traffic_source_id: settings.traffic_source_id,
+      provider: provider.id,
+      days,
+      rows: 0,
+      updates: 0,
+      clicks_updated: 0,
+      total_cents: 0,
+      daily_stats_created: 0,
+      total_impressions: 0,
+      warning: "Linked campaign ids are not numeric, so spend was not imported and existing daily rows were kept.",
+    };
+  }
   const rows = await provider.fetchSpend(
     apiKey,
-    { from: sorted[0], to: sorted[sorted.length - 1] },
+    {
+      from: sorted[0],
+      to: sorted[sorted.length - 1],
+      ...(mappings.length > 0 ? { campaignIds: linkedIds } : {}),
+    },
     options.fetchFn,
   );
 
@@ -143,21 +164,23 @@ export async function syncSourceCost(
   }
   result.warning = notes.length > 0 ? notes.join(" ") : null;
 
-  // Store daily stats in the provider wallet currency. The cents are the raw amount.
+  // Replace each synced day in full so a dropped zone cannot keep yesterday's cents.
   const spendCurrency = providerSpendCurrency(provider.id) ?? "USD";
-  for (const stats of dailyStatsMap.values()) {
-    await upsertDailyStats(env.DB, {
-      userId: settings.user_id,
+  await replaceSourceDailyStats(env.DB, {
+    userId: settings.user_id,
+    trafficSourceId: settings.traffic_source_id,
+    dates: days,
+    rows: [...dailyStatsMap.values()].map((stats) => ({
       programId: stats.programId,
-      trafficSourceId: settings.traffic_source_id,
       date: stats.date,
       externalCampaignId: stats.externalCampaignId,
       externalZoneId: stats.externalZoneId,
       impressions: stats.impressions,
       spendCents: stats.cents,
       currency: spendCurrency,
-      origin: "api",
-    });
+    })),
+  });
+  for (const stats of dailyStatsMap.values()) {
     result.daily_stats_created += 1;
     result.total_impressions += stats.impressions;
   }

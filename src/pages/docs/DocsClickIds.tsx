@@ -199,8 +199,9 @@ export function DocsClickIds() {
         </li>
       </ul>
       <p>
-        Continue with <Link to="/docs/campaigns">multi-provider campaigns</Link>{" "}
-        or the <Link to="/docs/postback">complete postback reference</Link>.
+        Continue with <Link to="/docs/start-a-campaign">Start a campaign</Link>,{" "}
+        <Link to="/docs/campaigns">multi-provider campaigns</Link>, or the{" "}
+        <Link to="/docs/postback">complete postback reference</Link>.
       </p>
     </>
   );

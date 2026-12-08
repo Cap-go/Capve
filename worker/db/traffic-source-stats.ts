@@ -125,6 +125,111 @@ export async function upsertDailyStats(
   return stats;
 }
 
+export type DailyStatsReplacement = {
+  programId: string;
+  date: string;
+  externalCampaignId?: string;
+  externalZoneId?: string;
+  impressions: number;
+  spendCents: number;
+  currency: string;
+};
+
+/**
+ * One `db.batch()` is one SQL transaction. Cloudflare's own example runs 2,000
+ * statements in a single batch, and that call counts as one Worker query.
+ * Stay under that so a sync is one transaction when it fits, and never split a day.
+ */
+export const D1_BATCH_STATEMENTS = 1_000;
+
+/** Pack whole groups into batches. A group larger than `limit` is refused instead of split. */
+export function packStatementGroups<T>(groups: T[][], limit = D1_BATCH_STATEMENTS): T[][] {
+  for (const group of groups) {
+    if (group.length > limit) {
+      throw new Error(`One day needs ${group.length} statements, above the D1 batch limit of ${limit}.`);
+    }
+  }
+  const batches: T[][] = [];
+  let current: T[] = [];
+  for (const group of groups) {
+    if (current.length > 0 && current.length + group.length > limit) {
+      batches.push(current);
+      current = [];
+    }
+    current = current.concat(group);
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+/**
+ * Replace one traffic source's API rows for the given UTC days.
+ * Manual rows (`origin = 'manual'`) are left in place.
+ * A day the API does not return is cleared of API rows, so a dropped zone cannot keep stale cents.
+ * Each day's delete and inserts share one batch, so a failure rolls that day back.
+ */
+export async function replaceSourceDailyStats(
+  db: D1Database,
+  input: {
+    userId: string;
+    trafficSourceId: string;
+    dates: string[];
+    rows: DailyStatsReplacement[];
+    origin?: string;
+  },
+): Promise<void> {
+  const now = Date.now();
+  const origin = input.origin ?? "api";
+  const byDate = new Map<string, DailyStatsReplacement[]>();
+  for (const date of input.dates) byDate.set(date, byDate.get(date) ?? []);
+  for (const row of input.rows) {
+    const list = byDate.get(row.date) ?? [];
+    list.push(row);
+    byDate.set(row.date, list);
+  }
+  const groups: D1PreparedStatement[][] = [];
+  for (const [date, rows] of byDate) {
+    const statements: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `DELETE FROM traffic_source_daily_stats
+           WHERE traffic_source_id = ? AND date = ? AND origin = 'api'`,
+        )
+        .bind(input.trafficSourceId, date),
+    ];
+    for (const row of rows) {
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO traffic_source_daily_stats
+             (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
+              impressions, spend_cents, currency, origin, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            id("tss"),
+            input.userId,
+            row.programId,
+            input.trafficSourceId,
+            row.date,
+            row.externalCampaignId ?? null,
+            row.externalZoneId ?? null,
+            row.impressions,
+            row.spendCents,
+            row.currency,
+            origin,
+            now,
+            now,
+          ),
+      );
+    }
+    groups.push(statements);
+  }
+  for (const batch of packStatementGroups(groups)) {
+    await db.batch(batch);
+  }
+}
+
 /**
  * Get daily stats for a campaign in a date range.
  */

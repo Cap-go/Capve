@@ -25,8 +25,8 @@ export function conversionDaySql(offsetMinutes: number | undefined, alias = "cv"
   return `strftime('%Y-%m-%d', ${alias}.created_at / 1000, 'unixepoch'${tz})`;
 }
 
-function dealMatchSql(daySql: string, alias: string): string {
-  return `d2.offer_id = (SELECT offer_id FROM clicks WHERE id = ${alias}.click_id)
+function dealMatchSql(daySql: string, alias: string, offerIdSql: string): string {
+  return `d2.offer_id = ${offerIdSql}
     AND d2.event_type = ${alias}.event
     AND ${alias}.event IN (${DEAL_EVENTS_SQL})
     AND d2.effective_from <= ${daySql}
@@ -34,13 +34,17 @@ function dealMatchSql(daySql: string, alias: string): string {
 }
 
 /** Cents: postback payout when it is greater than zero, otherwise the covering deal. */
-export function effectiveRevenueCentsSql(offsetMinutes: number | undefined, alias = "cv"): string {
+export function effectiveRevenueCentsSql(
+  offsetMinutes: number | undefined,
+  alias = "cv",
+  offerIdSql = `(SELECT offer_id FROM clicks WHERE id = ${alias}.click_id)`,
+): string {
   const day = conversionDaySql(offsetMinutes, alias);
   return `CASE
     WHEN ${alias}.amount_cents > 0 THEN ${alias}.amount_cents
     ELSE COALESCE((
       SELECT d2.amount_cents FROM deals d2
-      WHERE ${dealMatchSql(day, alias)}
+      WHERE ${dealMatchSql(day, alias, offerIdSql)}
       ORDER BY d2.effective_from DESC
       LIMIT 1
     ), ${alias}.amount_cents)
@@ -48,14 +52,18 @@ export function effectiveRevenueCentsSql(offsetMinutes: number | undefined, alia
 }
 
 /** Currency of effectiveRevenueCentsSql. Deal currency only when the deal fills a zero payout. */
-export function effectiveRevenueCurrencySql(offsetMinutes: number | undefined, alias = "cv"): string {
+export function effectiveRevenueCurrencySql(
+  offsetMinutes: number | undefined,
+  alias = "cv",
+  offerIdSql = `(SELECT offer_id FROM clicks WHERE id = ${alias}.click_id)`,
+): string {
   const day = conversionDaySql(offsetMinutes, alias);
   const posted = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
   return `CASE
     WHEN ${alias}.amount_cents > 0 THEN ${posted}
     ELSE COALESCE((
       SELECT UPPER(d2.currency) FROM deals d2
-      WHERE ${dealMatchSql(day, alias)}
+      WHERE ${dealMatchSql(day, alias, offerIdSql)}
       ORDER BY d2.effective_from DESC
       LIMIT 1
     ), ${posted})

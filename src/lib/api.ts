@@ -439,8 +439,33 @@ export type CreativeReport = {
     currency: string | null;
     /** Click cost by currency. Null when this row has one currency. Do not sum the values. */
     cost_by_currency: Record<string, number> | null;
-    revenue_by_currency: Record<string, number>;
+    revenue_cents: number;
+    revenue_currency: string | null;
+    revenue_by_currency: Record<string, number> | null;
+    name: string | null;
+    status: "active" | "off" | "archived" | null;
     leader: boolean;
+  }>;
+};
+
+export type CampaignCreative = {
+  id: string;
+  program_id: string;
+  name: string;
+  destination_url: string;
+  status: "active" | "off" | "archived";
+  created_at: number;
+  updated_at: number;
+  has_clicks: boolean;
+  tracking_url: string | null;
+  history?: Array<{
+    id: string;
+    creative_id: string;
+    action: "created" | "name" | "url" | "status";
+    name: string;
+    destination_url: string;
+    status: string;
+    created_at: number;
   }>;
 };
 
@@ -877,6 +902,26 @@ export const api = {
     }
     return request<{ by: string; rows: GroupedReportRow[] }>(`/api/reports/grouped?${params}`);
   },
+  campaignCreatives: (campaignId: string) =>
+    request<{ creatives: CampaignCreative[]; can_write: boolean }>(`/api/campaigns/${campaignId}/creatives`),
+  createCampaignCreative: (campaignId: string, body: { name: string; destination_url: string }) =>
+    request<{ creative: CampaignCreative }>(`/api/campaigns/${campaignId}/creatives`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateCampaignCreative: (
+    campaignId: string,
+    creativeId: string,
+    body: { name?: string; destination_url?: string; status?: CampaignCreative["status"] },
+  ) =>
+    request<{ creative: CampaignCreative }>(`/api/campaigns/${campaignId}/creatives/${creativeId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteCampaignCreative: (campaignId: string, creativeId: string) =>
+    request<{ ok: boolean; archived: boolean }>(`/api/campaigns/${campaignId}/creatives/${creativeId}`, {
+      method: "DELETE",
+    }),
   creativeReport: (campaignId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
     const params = new URLSearchParams({ campaign_id: campaignId });
     if (filters.from != null) params.set("from", String(filters.from));

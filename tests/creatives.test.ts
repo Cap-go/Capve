@@ -53,7 +53,13 @@ function groupedRow(input: {
   costBy?: Record<string, number>;
   includeCost?: boolean;
 }): GroupedCreativeRow {
-  const row = {
+  const revenueCurrency = input.revenueCurrency ?? "USD";
+  const costCurrency = input.includeCost === false
+    ? null
+    : input.costCurrency === undefined
+      ? "USD"
+      : input.costCurrency;
+  const row: GroupedCreativeRow = {
     key: input.key,
     label: input.key ?? "(none)",
     unique_clicks: input.clicks,
@@ -67,12 +73,16 @@ function groupedRow(input: {
     }),
     events: {},
     event_metrics: {},
-    currency: input.revenueCurrency ?? "USD",
-    revenue_by_currency: { [input.revenueCurrency ?? "USD"]: 0 },
-  } as GroupedCreativeRow;
-  if (input.includeCost !== false) {
-    row.cost_currency = input.costCurrency === undefined ? "USD" : input.costCurrency;
-    row.cost_by_currency = input.costBy ?? { [row.cost_currency ?? "USD"]: input.cost };
+    currency: revenueCurrency,
+    revenue_by_currency: { [revenueCurrency]: 0 },
+    cost_currency: costCurrency,
+    cost_by_currency: input.costBy ?? (costCurrency ? { [costCurrency]: input.cost } : {}),
+    profit_by_currency: null,
+  };
+  if (input.includeCost === false) {
+    const legacy: Partial<GroupedCreativeRow> = row;
+    delete legacy.cost_currency;
+    delete legacy.cost_by_currency;
   }
   return row;
 }
@@ -291,9 +301,11 @@ describe("creative report API", () => {
       reg_cr: 0,
       ftd_cr: null,
       cost_cents: 50,
+      currency: "EUR",
+      cost_by_currency: null,
     });
-    expect(report.rows[2]).toMatchObject({ clicks: 1, registrations: 0, ftds: 0, cost_cents: 10 });
-    expect(report.rows[3]).toMatchObject({ label: "No creative id", clicks: 1, cost_cents: 10 });
+    expect(report.rows[2]).toMatchObject({ clicks: 1, registrations: 0, ftds: 0, cost_cents: 10, currency: "EUR", cost_by_currency: null });
+    expect(report.rows[3]).toMatchObject({ label: "No creative id", clicks: 1, cost_cents: 10, currency: "EUR", cost_by_currency: null });
 
     const missing = await api<{ error: string }>("GET", "/api/reports/creatives", undefined, 400);
     expect(missing.error).toContain("campaign_id");

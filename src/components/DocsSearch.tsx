@@ -10,6 +10,8 @@ type SearchState = { kind: "loading" } | { kind: "error" } | { kind: "ready"; en
 export const OPEN_DOCS_SEARCH = "capve:open-docs-search";
 
 const SUGGESTED = [
+  { title: "Start a campaign", detail: "The minimum setup, then a test click", href: "/docs/start-a-campaign" },
+  { title: "A/B test creatives", detail: "One link per landing URL, and the leader", href: "/docs/ab-test-creatives" },
   { title: "Click IDs & SubIDs", detail: "Which ID to pass, and where", href: "/docs/click-ids" },
   { title: "Connect an affiliate network", detail: "Offer URL + postback, tested end to end", href: "/docs/networks" },
   { title: "Multi-provider campaigns", detail: "Several networks behind one source", href: "/docs/campaigns" },

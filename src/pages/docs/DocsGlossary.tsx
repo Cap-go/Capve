@@ -43,6 +43,12 @@ const TERMS: { term: string; definition: string; link?: { to: string; label: str
     definition: "Conversion rate: conversions divided by human clicks, as a percentage.",
   },
   {
+    term: "Creative",
+    definition:
+      "A landing URL on a campaign, with its own tracking link (cr=). The Creatives A/B table also lists a network creative id when the click has no cr.",
+    link: { to: "/docs/ab-test-creatives", label: "A/B test creatives" },
+  },
+  {
     term: "Deal",
     definition:
       "The agreed payout for an offer event (registration or FTD), in USD or EUR, with a start date. Reports use the version in effect on the conversion day when the postback payout is missing or zero. A payout above zero is kept. Currencies are not added together.",

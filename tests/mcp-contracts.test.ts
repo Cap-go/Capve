@@ -112,6 +112,18 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     const block = row(await call("add_to_blocklist", { kind: "ip", values: ["192.0.2.1"] }), "entries");
     await call("list_blocklist");
     await call("remove_from_blocklist", { entry_id: block.id });
+    const creative = item(
+      await call("create_campaign_creative", {
+        campaign_id,
+        name: "Landing A",
+        destination_url: "https://merchant.example.com/a?cid={clickid}",
+      }),
+      "creative",
+    );
+    expect(String(creative.tracking_url)).toContain(`cr=${creative.id}`);
+    await call("list_campaign_creatives", { campaign_id });
+    await call("update_campaign_creative", { campaign_id, creative_id: creative.id, name: "Landing A2" });
+    await call("delete_campaign_creative", { campaign_id, creative_id: creative.id });
     await call("get_campaign_tracking", { campaign_id });
     await call("get_postback_key");
     await call("set_postback_key_required", { required: false });

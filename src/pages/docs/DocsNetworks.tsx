@@ -435,7 +435,8 @@ export function DocsNetworks() {
       </table>
 
       <p>
-        Next: <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link>,{" "}
+        Next: <Link to="/docs/start-a-campaign">start a campaign</Link> with this network,{" "}
+        <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link>,{" "}
         <Link to="/docs/campaigns">several networks in one campaign</Link>, or the full{" "}
         <Link to="/docs/postback">postback parameter reference</Link>.
       </p>
