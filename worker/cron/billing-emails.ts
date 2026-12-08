@@ -11,8 +11,9 @@ const ACCOUNT_QUERY_RESERVATION = 5 + 2 * 4 + 1;
 const RUN_BUDGET_MS = 20_000;
 
 /** Event scheduling uses the stored trial dates, including manual extensions. */
-export async function billingEmails(env: Env, now = Date.now()) {
+export async function billingEmails(env: Env, now = Date.now(), queryBudget = BILLING_EMAIL_QUERY_BUDGET) {
   if (env.BILLING_ENABLED !== "true" || !bentoConfigured(env)) return;
+  if (queryBudget < 3 + ACCOUNT_QUERY_RESERVATION) return;
   const startedAt = Date.now();
   const lease = crypto.randomUUID();
   const progress = await env.DB.prepare(`UPDATE billing_email_progress SET lease_token = ?, lease_until = ?
@@ -24,7 +25,7 @@ export async function billingEmails(env: Env, now = Date.now()) {
     const page = await env.DB.prepare("SELECT id, email FROM users WHERE id > ? AND email_verified = 1 ORDER BY id LIMIT ?")
       .bind(cursor, BILLING_EMAIL_BATCH_SIZE).all<{ id: string; email: string }>();
     let processed = 0;
-    let remainingQueries = BILLING_EMAIL_QUERY_BUDGET - 3;
+    let remainingQueries = queryBudget - 3;
     for (const user of page.results) {
       if (Date.now() - startedAt >= RUN_BUDGET_MS || remainingQueries < ACCOUNT_QUERY_RESERVATION) break;
       remainingQueries -= ACCOUNT_QUERY_RESERVATION;
