@@ -154,7 +154,7 @@ export function DashboardPage({ page }: { page: DashboardView }) {
   useEffect(() => {
     const refresh = (event: Event) => {
       if (accountId && (event as CustomEvent<{ accountId: string }>).detail?.accountId === accountId) {
-        invalidateAccountCache(accountId);
+        invalidateAccountCache(accountId, "mutation");
         setRevision(value => value + 1);
       }
     };
@@ -476,8 +476,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
     }
 
     if (pending > 0) {
-      unsubscribe = onCacheInvalidated((invalidated) => {
-        if (!cancelled && (!invalidated || invalidated === accountId)) {
+      unsubscribe = onCacheInvalidated((invalidated, reason) => {
+        if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
           setDetailVersion((v) => v + 1);
         }
       });

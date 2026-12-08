@@ -16,7 +16,7 @@ import {
   type TrafficSource,
   type TrendPoint,
 } from "../lib/api";
-import { cacheGeneration, readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
 import { ErrorBox } from "./ui";
 import { SpendAmount } from "./SpendAmount";
 import { EventCostAmount } from "./EventCost";
@@ -162,6 +162,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   const [trends, setTrends] = useState<TrendPoint[]>([]);
   const [groupBy, setGroupBy] = useState("country");
   const [groupedRows, setGroupedRows] = useState<GroupedReportRow[]>([]);
+  const [trendsVersion, setTrendsVersion] = useState(0);
   const [groupedVersion, setGroupedVersion] = useState(0);
   const campaignEvents = useMemo(() => eventColumns(campaigns), [campaigns]);
 
@@ -231,8 +232,13 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       if (cached.fresh) return;
     }
     const gen = cacheGeneration(accountId);
+    let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
+      if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
+        setTrendsVersion((v) => v + 1);
+      }
+    });
     api
-      .campaignTrends(selectedId, { from: filters.from, to: filters.to })
+      .campaignTrends(selectedId, { from: filters.from, to: filters.to, fresh: trendsVersion > 0 })
       .then((payload) => {
         if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
@@ -241,11 +247,21 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       })
       .catch(() => {
         if (!cancelled && !cached) setTrends([]);
+      })
+      .finally(() => {
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
       });
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
-  }, [selectedId, filters.from, filters.to]);
+  }, [selectedId, filters.from, filters.to, trendsVersion]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -261,6 +277,11 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       if (cached.fresh) return;
     }
     const gen = cacheGeneration(accountId);
+    let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
+      if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
+        setGroupedVersion((v) => v + 1);
+      }
+    });
     api
       .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: groupedVersion > 0 })
       .then((payload) => {
@@ -271,9 +292,19 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       })
       .catch(() => {
         if (!cancelled && !cached) setGroupedRows([]);
+      })
+      .finally(() => {
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
       });
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
   }, [selectedId, groupBy, filters.from, filters.to, groupedVersion]);
 

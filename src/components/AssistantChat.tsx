@@ -95,7 +95,7 @@ function Chat({ userId, accountId, accountName }: { userId: string; accountId: s
         accessToken, accountId, signal: abort.signal, messages: next,
         context: { path: pathname, accountId, accountName }, confirm, pendingConfirmations,
         onMutation: () => {
-          invalidateAccountCache(accountId);
+          invalidateAccountCache(accountId, "mutation");
           window.dispatchEvent(new CustomEvent("capve:assistant-mutation", { detail: { accountId } }));
         },
       });

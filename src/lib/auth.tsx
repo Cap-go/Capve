@@ -63,7 +63,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setRequestAccount(next?.account_id ?? next?.id ?? null);
     writeCachedUser(next);
     if (prev && (!next || (prev.account_id ?? prev.id) !== (next.account_id ?? next.id))) {
-      invalidateAccountCache(prev.account_id ?? prev.id);
+      invalidateAccountCache(prev.account_id ?? prev.id, "auth");
     }
     updateUser((current) => (sameUser(current, next) ? current : next));
   }, []);
@@ -97,17 +97,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     await logoutSession(user?.id, "current").catch(() => undefined);
-    invalidateAccountCache();
+    invalidateAccountCache(undefined, "auth");
     setUnreachable(false);
     applyUser(null);
   };
 
   const logoutAll = async () => {
     await logoutSession(user?.id, "all");
-    invalidateAccountCache();
+    invalidateAccountCache(undefined, "auth");
     setUnreachable(false);
     applyUser(null);
   };
+
+  useEffect(() => {
+    const onExpired = () => {
+      setUnreachable(false);
+      applyUser(null);
+    };
+    window.addEventListener("capve:auth-expired", onExpired);
+    return () => window.removeEventListener("capve:auth-expired", onExpired);
+  }, [applyUser]);
 
   useEffect(() => {
     let cancelled = false;

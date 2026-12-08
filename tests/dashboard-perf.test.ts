@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
 import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
 import { ensureEurUsdRates } from "../worker/lib/fx";
+import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
   cacheGeneration,
   invalidateAccountCache,
@@ -515,12 +516,18 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(validTrends?.fresh).toBe(true);
     expect(validTrends?.data.revenue_currency).toBe("EUR");
 
-    // Invalidation listeners are notified and oversized writes remove stale sessionStorage entries
-    const events: Array<string | null | undefined> = [];
-    const unsub = onCacheInvalidated((id) => events.push(id));
+    // Invalidation listeners distinguish mutation vs auth/clear reasons and oversized writes remove stale sessionStorage entries
+    const events: Array<{ id: string | null | undefined; reason: string }> = [];
+    const unsub = onCacheInvalidated((id, reason) => events.push({ id, reason }));
+    invalidateAccountCache("acc_1", "mutation");
+    invalidateAccountCache(undefined, "auth");
     invalidateAccountCache("acc_1");
     unsub();
-    expect(events).toEqual(["acc_1"]);
+    expect(events).toEqual([
+      { id: "acc_1", reason: "mutation" },
+      { id: undefined, reason: "auth" },
+      { id: "acc_1", reason: "clear" },
+    ]);
 
     const backing = new Map<string, string>();
     const mockStorage = {
@@ -662,7 +669,8 @@ describe("dashboard performance, caching & telemetry", () => {
     expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).cost_currency).toBe("EUR");
     expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).revenue_currency).toBe("EUR");
 
-    // 4. UTC+2 account selecting a single day (2026-12-08) must NOT pull in 2026-12-07 imported spend
+    // 4. UTC+2 account: date-only 2026-12-08 does not pull in 2026-12-07, AND numeric UTC ms
+    //    covering 2026-12-08 UTC does not pull in 2026-12-09 imported spend.
     await env.DB.prepare("UPDATE account_settings SET timezone = 'Europe/Bucharest' WHERE user_id = ?").bind(userId).run();
     const utcPlus2Trends = await apiFetch(
       `/api/reports/campaigns/${firstProgramId}/trends?from=2026-12-08&to=2026-12-08`,
@@ -682,8 +690,61 @@ describe("dashboard performance, caching & telemetry", () => {
     );
     expect(camp0?.spend_eur_cents).toBe(450);
 
-    // Clean up test click & restore UTC timezone
-    await env.DB.prepare("DELETE FROM clicks WHERE id = 'clk_tz_ny'").run();
-    await env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId).run();
+    // Seed Dec 9 imported spend (900 cents) and query Dec 8 via numeric UTC ms
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+       VALUES ('ds_dec9_tz', ?, 'src_eur', ?, '2026-12-09', 5000, 900, 'EUR', ?, ?)`,
+    )
+      .bind(userId, firstProgramId, NOW, NOW)
+      .run();
+    const dec8Start = Date.UTC(2026, 11, 8, 0, 0, 0);
+    const dec8End = Date.UTC(2026, 11, 8, 23, 59, 59, 999);
+    const numericCampaigns = await apiFetch(
+      `/api/reports/campaigns?from=${dec8Start}&to=${dec8End}`,
+      { cacheTtl: "0" },
+    );
+    expect(numericCampaigns.res.status).toBe(200);
+    const camp0Num = (numericCampaigns.body as { campaigns: Array<{ id: string; spend_eur_cents: number | null }> }).campaigns.find(
+      (c) => c.id === firstProgramId,
+    );
+    expect(camp0Num?.spend_eur_cents).toBe(450);
+
+    // 5. DST nonexistent local midnight (America/Santiago 2026-09-06 starts at 04:00Z, not 03:00Z)
+    expect(zonedMidnightMs("2026-09-06", "America/Santiago")).toBe(Date.parse("2026-09-06T04:00:00Z"));
+    await env.DB.prepare("UPDATE account_settings SET timezone = 'America/Santiago' WHERE user_id = ?").bind(userId).run();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, is_unique, is_bot, cost_cents, created_at)
+         VALUES ('clk_scl_sep5', ?, 'aff_perf_00', 'off_1', 'CL', 1, 0, 2, ?)`,
+      ).bind(firstProgramId, Date.parse("2026-09-06T03:30:00Z")),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, is_unique, is_bot, cost_cents, created_at)
+         VALUES ('clk_scl_sep6', ?, 'aff_perf_00', 'off_1', 'CL', 1, 0, 2, ?)`,
+      ).bind(firstProgramId, Date.parse("2026-09-06T04:30:00Z")),
+    ]);
+    const sclUpdate = await apiFetch(`/api/campaigns/${firstProgramId}/costs`, {
+      cacheTtl: "0",
+      init: {
+        method: "POST",
+        body: JSON.stringify({
+          date: "2026-09-06",
+          total_cents: 555,
+          filter_dim: "country",
+          filter_value: "CL",
+        }),
+      },
+    });
+    expect(sclUpdate.res.status).toBe(201);
+    const sep5Row = await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'clk_scl_sep5'").first<{ cost_cents: number }>();
+    const sep6Row = await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'clk_scl_sep6'").first<{ cost_cents: number }>();
+    expect(sep5Row?.cost_cents).toBe(2);
+    expect(sep6Row?.cost_cents).toBe(555);
+
+    // Clean up test rows & restore UTC timezone
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM clicks WHERE id IN ('clk_tz_ny', 'clk_scl_sep5', 'clk_scl_sep6')"),
+      env.DB.prepare("DELETE FROM traffic_source_daily_stats WHERE id = 'ds_dec9_tz'"),
+      env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId),
+    ]);
   });
 });

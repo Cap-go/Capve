@@ -574,15 +574,18 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     if (res.status === 401) {
       writeCachedUser(null);
-      invalidateAccountCache();
+      invalidateAccountCache(undefined, "auth");
+      if (typeof window !== "undefined" && path !== "/api/auth/me") {
+        window.dispatchEvent(new Event("capve:auth-expired"));
+      }
     }
     if (res.status === 402) {
-      invalidateAccountCache(requestAccount);
+      invalidateAccountCache(requestAccount, "clear");
       window.dispatchEvent(new Event("capve:billing-changed"));
     }
     if (res.status === 409 && data && typeof data === "object" && "code" in data && data.code === "account_changed") {
       writeCachedUser(null);
-      invalidateAccountCache();
+      invalidateAccountCache(undefined, "clear");
       window.location.assign("/app");
     }
     const error = new Error((data as { error?: string }).error ?? "Request failed") as Error & { status: number };
@@ -591,7 +594,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   // Any successful write invalidates cached dashboard reads for the current account.
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-    invalidateAccountCache(requestAccount);
+    invalidateAccountCache(requestAccount, "mutation");
   }
   return data as T;
 }

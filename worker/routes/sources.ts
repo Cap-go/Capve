@@ -37,7 +37,7 @@ import {
   tokenLabels,
   trackingUrlWithMacros,
 } from "../lib/source-templates";
-import { parseRangeBoundary } from "../lib/timezone";
+import { isValidCalendarDate, parseRangeBoundary } from "../lib/timezone";
 import { buildCampaignUrl } from "../lib/urls";
 import type { Env } from "../types";
 import { normalizeCurrency, providerSpendCurrency } from "../../shared/currency";
@@ -315,21 +315,6 @@ campaignCosts.get("/:id/costs", async (c) => {
     ),
   });
 });
-
-function isValidCalendarDate(text: string): boolean {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const check = new Date(Date.UTC(year, month - 1, day));
-  return (
-    check.getUTCFullYear() === year &&
-    check.getUTCMonth() + 1 === month &&
-    check.getUTCDate() === day
-  );
-}
 
 /** Unix ms, or ISO date/time. A date-only string resolves in the account timezone (matching reports). */
 function parseTime(value: unknown, timezone: string, endOfDay = false): number | null {

@@ -31,14 +31,18 @@ export type CachedResult<T> = {
   fresh: boolean;
 };
 
+export type CacheInvalidationReason = "mutation" | "auth" | "clear";
+
 const mem = new Map<string, StoredEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
-const invalidationListeners = new Set<(accountId?: string | null) => void>();
+const invalidationListeners = new Set<(accountId: string | null | undefined, reason: CacheInvalidationReason) => void>();
 let globalGeneration = 0;
 const accountGenerations = new Map<string, number>();
 
 /** Subscribe to account cache invalidations (returns unsubscribe callback). */
-export function onCacheInvalidated(listener: (accountId?: string | null) => void): () => void {
+export function onCacheInvalidated(
+  listener: (accountId: string | null | undefined, reason: CacheInvalidationReason) => void,
+): () => void {
   invalidationListeners.add(listener);
   return () => {
     invalidationListeners.delete(listener);
@@ -194,7 +198,10 @@ export function writeCached<T>(
   return true;
 }
 
-export function invalidateAccountCache(accountId?: string | null): void {
+export function invalidateAccountCache(
+  accountId?: string | null,
+  reason: CacheInvalidationReason = "clear",
+): void {
   if (accountId) {
     accountGenerations.set(accountId, (accountGenerations.get(accountId) ?? 0) + 1);
   } else {
@@ -222,7 +229,7 @@ export function invalidateAccountCache(accountId?: string | null): void {
   }
   for (const listener of invalidationListeners) {
     try {
-      listener(accountId);
+      listener(accountId, reason);
     } catch {
       // ignore listener errors
     }
