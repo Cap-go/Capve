@@ -21,7 +21,11 @@ export class ErrorBoundary extends Component<Props, State> {
       <div className={this.props.compact ? "assistant-error" : "app-frame"} role="alert">
         <div className={this.props.compact ? "assistant-error-card" : "app-loading"}>
           <div className="card space-y-3 p-6 text-center">
-            <h1 className="text-xl font-semibold">Something went wrong</h1>
+            {this.props.compact ? (
+              <p className="text-base font-semibold">Something went wrong</p>
+            ) : (
+              <h1 className="text-xl font-semibold">Something went wrong</h1>
+            )}
             <button className="btn btn-primary" type="button" onClick={() => globalThis.location.reload()}>
               Reload
             </button>
