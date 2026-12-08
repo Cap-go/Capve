@@ -184,6 +184,20 @@ export type Offer = {
   created_at: number;
 };
 
+export type Deal = {
+  id: string;
+  offer_id: string;
+  event_type: "ftd" | "registration" | string;
+  amount_cents: number;
+  currency: string;
+  effective_from: string;
+  effective_to: string | null;
+  note: string | null;
+  created_at: number;
+  created_by: string;
+  created_by_label: string;
+};
+
 export type Group = {
   id: string;
   user_id: string;
@@ -214,6 +228,9 @@ export type ConversionLogRow = {
   status2: string | null;
   event: string | null;
   currency: string;
+  /** Report revenue. Postback payout when it is above zero, otherwise the offer deal. */
+  revenue_cents: number;
+  revenue_currency: string;
   warning_flags: string | null;
   created_at: number;
   affiliate_name: string;
@@ -388,6 +405,8 @@ export type TrendPoint = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
+  /** Revenue by currency for this day. Absent on locally padded empty days. */
+  revenue_by_currency?: Record<string, number>;
   /** Chart cost for this day. Imported spend when the day has a row, otherwise click cost. */
   cost_cents: number;
   events: EventCounts;
@@ -717,6 +736,22 @@ export const api = {
     }),
   deleteOffer: (offerId: string) =>
     request<{ ok: boolean }>(`/api/entities/offers/${offerId}`, { method: "DELETE" }),
+  deals: (offerId: string) =>
+    request<{ timezone: string; deals: Deal[] }>(`/api/entities/offers/${offerId}/deals`),
+  changeDeal: (
+    offerId: string,
+    data: {
+      event_type: "ftd" | "registration";
+      amount_cents: number;
+      currency: "USD" | "EUR";
+      effective_from: string;
+      note?: string;
+    },
+  ) =>
+    request<{ deal: Deal; closed: Deal | null }>(`/api/entities/offers/${offerId}/deals`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   createOffer: (data: {
     name: string;
     url: string;

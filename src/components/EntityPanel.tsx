@@ -1,5 +1,6 @@
 import { FormEvent, Fragment, useEffect, useState } from "react";
 import { ErrorBox, Field, SavedNote, SelectField, confirmDelete, useSaveState } from "../components/ui";
+import { OfferDeals } from "./OfferDeals";
 import { PostbackList } from "./PostbackList";
 import { NetworkTemplatePicker, SourceSettingsPanel, SourceTemplatePicker } from "./SourceTemplates";
 import { CURRENCY_CODES } from "../../shared/currency";
@@ -74,6 +75,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   const [groups, setGroups] = useState<Group[]>([]);
   const [postbackCounts, setPostbackCounts] = useState<Record<string, number>>({});
   const [openId, setOpenId] = useState<string | null>(null);
+  const [dealsOfferId, setDealsOfferId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; draft: Draft } | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState("");
   const save = useSaveState();
@@ -104,6 +106,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
 
   useEffect(() => {
     setOpenId(null);
+    setDealsOfferId(null);
     setEditing(null);
     setError("");
     setDraft(EMPTY_DRAFT);
@@ -217,7 +220,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
     1 +
     (kind === "sources" ? 5 : 0) +
     (kind === "networks" ? 1 : 0) +
-    (kind === "offers" ? 3 : 0) +
+    (kind === "offers" ? 4 : 0) +
     (kind === "landers" ? 1 : 0) +
     (canWrite ? 1 : 0);
 
@@ -338,6 +341,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                   <>
                     <th>Network</th>
                     <th>Payout</th>
+                    <th>Deals</th>
                   </>
                 )}
                 {(kind === "sources" || kind === "networks") && <th>Postbacks</th>}
@@ -433,6 +437,11 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                       <td className="mono break-all text-xs">{row.url}</td>
                       <td>{networks.find((n) => n.id === row.network_id)?.name ?? "—"}</td>
                       <td>{formatMoney(row.payout_cents)}</td>
+                      <td>
+                        <button className="underline" onClick={() => setDealsOfferId(dealsOfferId === row.id ? null : row.id)} type="button">
+                          {dealsOfferId === row.id ? "Close" : "Deals"}
+                        </button>
+                      </td>
                       {actions(row.id, row.name, () =>
                         startEdit(row.id, {
                           name: row.name,
@@ -443,6 +452,13 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                       )}
                     </tr>
                     {editRow(row.id)}
+                    {dealsOfferId === row.id && (
+                      <tr>
+                        <td colSpan={columns}>
+                          <OfferDeals offerId={row.id} offerName={row.name} canWrite={canWrite} />
+                        </td>
+                      </tr>
+                    )}
                   </Fragment>
                 ))}
               {kind === "landers" &&

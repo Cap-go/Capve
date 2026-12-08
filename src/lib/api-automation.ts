@@ -12,6 +12,7 @@ export type DrilldownNode = {
   metrics: CampaignMetrics;
   events: EventCounts;
   currency?: string;
+  revenue_by_currency?: Record<string, number>;
   cost_currency?: string | null;
   cost_by_currency?: Record<string, number>;
   profit_by_currency?: Record<string, number> | null;

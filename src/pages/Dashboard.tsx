@@ -35,6 +35,7 @@ const DESTINATION_EXAMPLE = "https://network.example/offer?subid1={click_id}";
 import {
   api,
   formatMoney,
+  formatMoneyTotals,
   formatPercent,
   otherCurrencies,
   type Affiliate,
@@ -876,7 +877,7 @@ function OverviewPanel({
                           {eventNames.map((name) => (
                             <td key={name}>{metrics?.events[name] ?? 0}</td>
                           ))}
-                          <td>{metrics ? formatMoney(metrics.revenue_cents, visibleStats.currency) : "—"}</td>
+                          <td>{metrics ? formatMoneyTotals(metrics.revenue_by_currency, visibleStats.currency) : "—"}</td>
                           <td>{metrics ? formatPercent(metrics.conversion_rate) : "—"}</td>
                         </>
                       )}
@@ -1288,7 +1289,7 @@ function ConversionsTable({ programId, onError }: { programId: string; onError: 
                   {row.status}
                   {row.status2 ? ` / ${row.status2}` : ""}
                 </td>
-                <td>{formatMoney(row.amount_cents)}</td>
+                <td>{formatMoney(row.revenue_cents ?? row.amount_cents, row.revenue_currency || row.currency)}</td>
                 <td className="text-xs">
                   {row.warning_flags ? (
                     <span className="rounded bg-yellow-100 px-1.5 py-0.5 text-yellow-800" title={row.warning_flags.split(",").join(", ")}>
