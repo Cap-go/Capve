@@ -15,8 +15,9 @@ export function DocsTrafficSources() {
       </p>
 
       <p>
-        Read <Link to="/docs/campaigns">multi-provider campaigns</Link> for a complete example,
-        and <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link> before mapping your source's ID.
+        Read <Link to="/docs/start-a-campaign">Start a campaign</Link> for the minimum setup,{" "}
+        <Link to="/docs/campaigns">multi-provider campaigns</Link> for several offers, and{" "}
+        <Link to="/docs/click-ids">Click IDs &amp; SubIDs</Link> before mapping your source's ID.
       </p>
       <h2>Cost currency</h2>
       <p>
@@ -86,7 +87,9 @@ export function DocsTrafficSources() {
         If it is off, archived or unknown, the click follows paths, rules, the safe page and the
         campaign destination, the same as a click without <code>cr</code>. The click still stores
         the id that came in. Archiving keeps the creative and its history. Network creative ids
-        keep working on clicks that do not use <code>cr</code>.
+        keep working on clicks that do not use <code>cr</code>.{" "}
+        <Link to="/docs/ab-test-creatives">A/B test creatives</Link> walks through adding the URLs,
+        copying each link, and reading the leader.
       </p>
       <p>
         On each click the mapped params are copied into their slot, so <code>Group by → Zone (sub1)</code>{" "}

@@ -16,8 +16,11 @@ export function DocsTrackingLinks() {
       <h2>Campaign links</h2>
       <p>
         Campaigns also have a public <code>/c/:key</code> link. Copy the campaign's generated
-        traffic source link to include its source macros. See <Link to="/docs/campaigns">multi-provider
-        campaigns</Link> to combine several networks and offers.
+        traffic source link to include its source macros.{" "}
+        <Link to="/docs/start-a-campaign">Start a campaign</Link> is the minimum setup. See{" "}
+        <Link to="/docs/campaigns">multi-provider campaigns</Link> to combine several networks and
+        offers, or <Link to="/docs/ab-test-creatives">A/B test creatives</Link> when each landing
+        URL needs its own <code>cr=</code> link.
       </p>
       <CodeBlock>{`${base}/c/{campaign_key}`}</CodeBlock>
       <h2>Affiliate link format</h2>

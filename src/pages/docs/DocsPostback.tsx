@@ -32,6 +32,8 @@ export function DocsPostback() {
       <div className="docs-callout">
         <strong>Setting up a network for the first time?</strong>
         <p>
+          <Link to="/docs/start-a-campaign">Start a campaign</Link> puts the brand postback and
+          the Adcash or PropellerAds postback in one table.{" "}
           <Link to="/docs/networks">Connect an affiliate network</Link> walks one click through
           the offer URL and postback with real values, with a cheat sheet per network and a
           5-minute test.
