@@ -929,52 +929,129 @@ async function loadDailyStats(
 }
 
 /**
- * Non-bot click cost (CPC/CPM plus the click's CPA snapshot) on days that have
- * an imported row. The date bucket matches the report chart (account timezone).
- * Click-less CPA is not on a click, so it stays in the campaign click total.
+ * Click cost on one campaign and one window, grouped by account-local day.
+ * Reads only columns in `idx_clicks_program_created_stats` (no `cpa_cost_cents`),
+ * so D1 can answer it from the covering index. Exported so tests explain this SQL.
+ */
+export function importedDayClickCostQuery(
+  programId: string,
+  from: number,
+  to: number,
+  tzOffsetMinutes?: number,
+): { sql: string; binds: Array<string | number> } {
+  const tz = tzModifier(tzOffsetMinutes);
+  return {
+    sql: `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
+          COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
+         FROM clicks c
+         WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?
+         GROUP BY day`,
+    binds: [programId, from, to],
+  };
+}
+
+/**
+ * CPA snapshot once per converted click, for the same window and day bucket.
+ * Driven from conversions and the click primary key, same as the report total.
+ */
+export function importedDayCpaQuery(
+  programId: string,
+  from: number,
+  to: number,
+  tzOffsetMinutes?: number,
+): { sql: string; binds: Array<string | number> } {
+  const tz = tzModifier(tzOffsetMinutes);
+  const day = `strftime('%Y-%m-%d', cf.created_at / 1000, 'unixepoch'${tz})`;
+  return {
+    sql: `SELECT day, COALESCE(SUM(cpa_cost), 0) AS cost
+         FROM (
+           SELECT ${day} AS day,
+             MAX(CASE WHEN cf.is_bot = 0 THEN COALESCE(cf.cpa_cost_cents, 0) ELSE 0 END) AS cpa_cost
+           FROM conversions cv
+           JOIN clicks cf ON cf.id = cv.click_id
+           WHERE cv.click_id IS NOT NULL
+             AND ${approvedStatusSql("cv")}
+             AND cv.program_id = cf.program_id
+             AND cv.program_id = ?
+             AND cf.program_id = ?
+             AND cf.created_at >= ? AND cf.created_at <= ?
+           GROUP BY cv.click_id
+         )
+         GROUP BY day`,
+    binds: [programId, programId, from, to],
+  };
+}
+
+function nextIsoDay(date: string): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Consecutive UTC dates become one range, so a gap is not scanned. */
+function consecutiveDateRanges(dates: Iterable<string>): Array<{ from: string; to: string }> {
+  const sorted = [...new Set(dates)].filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+  const ranges: Array<{ from: string; to: string }> = [];
+  for (const date of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && nextIsoDay(last.to) === date) last.to = date;
+    else ranges.push({ from: date, to: date });
+  }
+  return ranges;
+}
+
+/**
+ * Click instants that can fall on an imported local day.
+ * `ds.date` is a UTC day string. The report buckets clicks in the account timezone,
+ * so the window is shifted by that offset and then clipped to the report range.
+ */
+function importedClickWindows(
+  stats: Map<string, DailyStats>,
+  filters: ReportFilters & { tz_offset_minutes?: number },
+): Array<{ programId: string; from: number; to: number; dates: Set<string> }> {
+  const offsetMs = Math.trunc(Number(filters.tz_offset_minutes) || 0) * 60_000;
+  const windows: Array<{ programId: string; from: number; to: number; dates: Set<string> }> = [];
+  for (const [programId, daily] of stats) {
+    for (const range of consecutiveDateRanges(daily.dates)) {
+      let from = Date.parse(`${range.from}T00:00:00.000Z`) - offsetMs;
+      let to = Date.parse(`${range.to}T23:59:59.999Z`) - offsetMs;
+      if (filters.from != null) from = Math.max(from, filters.from);
+      if (filters.to != null) to = Math.min(to, filters.to);
+      if (to < from) continue;
+      for (const chunk of chunkWindows(from, to)) {
+        windows.push({ programId, from: chunk.from, to: chunk.to, dates: daily.dates });
+      }
+    }
+  }
+  return windows;
+}
+
+/**
+ * The part of the campaign click total that sits on days with an imported row.
+ * That total is non-bot `cost_cents` plus CPA once per converted click. This reads
+ * the same two ways, and only inside the imported days: an all-time report must
+ * not scan every historical click. `cpa_cost_cents` is not on the clicks covering
+ * index, so it is not read from a clicks scan.
  */
 async function clickCostOnImportedDays(
   db: D1Database,
   stats: Map<string, DailyStats>,
   filters: ReportFilters & { tz_offset_minutes?: number },
 ): Promise<Map<string, number>> {
-  const ids = [...stats.keys()];
   const replaced = new Map<string, number>();
-  const tz = tzModifier(filters.tz_offset_minutes);
-  const time = timeClause(filters, "c.created_at");
-  for (let offset = 0; offset < ids.length; offset += D1_BIND_CHUNK) {
-    const chunk = ids.slice(offset, offset + D1_BIND_CHUNK);
-    const { results } = await db
-      .prepare(
-        `SELECT c.program_id AS program_id,
-          strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
-          COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
-         FROM clicks c
-         WHERE c.program_id IN (${chunk.map(() => "?").join(",")})${time.sql}
-         GROUP BY c.program_id, day`,
-      )
-      .bind(...chunk, ...time.binds)
-      .all<{ program_id: string; day: string | null; cost: number }>();
-    for (const row of results ?? []) {
-      if (!row.day || !stats.get(row.program_id)?.dates.has(row.day)) continue;
-      replaced.set(row.program_id, (replaced.get(row.program_id) ?? 0) + row.cost);
+  const windows = importedClickWindows(stats, filters);
+  const parts = await mapPool(windows, REPORT_QUERY_CONCURRENCY, async (window) => {
+    const click = importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes);
+    const clickRows = await db.prepare(click.sql).bind(...click.binds).all<{ day: string | null; cost: number }>();
+    const cpa = importedDayCpaQuery(window.programId, window.from, window.to, filters.tz_offset_minutes);
+    const cpaRows = await db.prepare(cpa.sql).bind(...cpa.binds).all<{ day: string | null; cost: number }>();
+    return { dates: window.dates, programId: window.programId, clickRows: clickRows.results ?? [], cpaRows: cpaRows.results ?? [] };
+  });
+  for (const part of parts) {
+    for (const row of [...part.clickRows, ...part.cpaRows]) {
+      if (!row.day || !part.dates.has(row.day)) continue;
+      replaced.set(part.programId, (replaced.get(part.programId) ?? 0) + row.cost);
     }
   }
   return replaced;
-}
-
-function timeClause(filters: ReportFilters, column: string) {
-  const clauses: string[] = [];
-  const binds: number[] = [];
-  if (filters.from != null) {
-    clauses.push(`${column} >= ?`);
-    binds.push(filters.from);
-  }
-  if (filters.to != null) {
-    clauses.push(`${column} <= ?`);
-    binds.push(filters.to);
-  }
-  return { sql: clauses.length ? ` AND ${clauses.join(" AND ")}` : "", binds };
 }
 
 export async function listCampaignReports(
