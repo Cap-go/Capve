@@ -53,7 +53,7 @@ import {
   type ProgramTracking,
   type TrafficSource,
 } from "../lib/api";
-import { cacheGeneration, readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, invalidateAccountCache, readCached, writeCached } from "../lib/cache";
 import { recordViewReady } from "../lib/perf";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
 import { useAuth } from "../lib/auth";
@@ -153,8 +153,10 @@ export function DashboardPage({ page }: { page: DashboardView }) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const refresh = (event: Event) => {
-      if (accountId && (event as CustomEvent<{ accountId: string }>).detail?.accountId === accountId)
+      if (accountId && (event as CustomEvent<{ accountId: string }>).detail?.accountId === accountId) {
+        invalidateAccountCache(accountId);
         setRevision(value => value + 1);
+      }
     };
     window.addEventListener("capve:assistant-mutation", refresh);
     return () => window.removeEventListener("capve:assistant-mutation", refresh);
