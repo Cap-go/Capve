@@ -136,6 +136,21 @@ describe("security hardening", () => {
       expect(accept.status).toBe(403);
       const decline = await api(`/api/ops/invites/${inviteId}/decline`, squatter.authHeaders, "POST");
       expect(decline.status).toBe(403);
+
+      const notes = await json<{
+        unread: number;
+        items: Array<{ title: string; locked: boolean; role?: string; href: string; invite_id?: string }>;
+      }>(await api("/api/notifications", squatter.authHeaders));
+      expect(notes.unread).toBe(1);
+      expect(notes.items[0]?.locked).toBe(true);
+      expect(notes.items[0]?.role).toBe("admin");
+      expect(notes.items[0]?.title).toBe("You have a pending team invite");
+      expect(notes.items[0]?.href).toBe("/verify-email");
+      expect(notes.items[0]?.invite_id).toBeUndefined();
+      const serialized = JSON.stringify(notes);
+      expect(serialized).not.toContain(owner.email);
+      expect(serialized).not.toContain("owner_email");
+      expect(serialized).not.toContain("owner_name");
     });
   });
 

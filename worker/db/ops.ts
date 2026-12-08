@@ -1,6 +1,14 @@
 import type { EntityNote, PendingInvite, TeamMember, Trigger } from "../types-ops";
 import { id } from "../lib/utils";
 
+export type PendingInviteNotice = {
+  id: string;
+  role: "admin" | "viewer";
+  created_at: number;
+  owner_email: string | null;
+  owner_name: string | null;
+};
+
 export async function findTeamMembership(
   db: D1Database,
   email: string,
@@ -30,6 +38,24 @@ export async function listPendingInvites(
     )
     .bind(email.toLowerCase())
     .all<PendingInvite>();
+  return results ?? [];
+}
+
+/** Pending invites for this email, newest first. Uses idx_team_members_email_accepted. */
+export async function listPendingInviteNotices(
+  db: D1Database,
+  email: string,
+): Promise<PendingInviteNotice[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT tm.id, tm.role, tm.created_at, u.email AS owner_email, u.name AS owner_name
+       FROM team_members tm
+       LEFT JOIN users u ON u.id = tm.owner_user_id
+       WHERE tm.email = ? AND tm.accepted_at IS NULL
+       ORDER BY tm.created_at DESC`,
+    )
+    .bind(email.toLowerCase())
+    .all<PendingInviteNotice>();
   return results ?? [];
 }
 

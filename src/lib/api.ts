@@ -63,6 +63,18 @@ export type PendingInvite = {
   created_at: number;
 };
 
+export type AppNotification = {
+  id: string;
+  type: string;
+  title: string;
+  body: string;
+  href: string;
+  created_at: number;
+  locked: boolean;
+  role?: "admin" | "viewer";
+  invite_id?: string;
+};
+
 export type EntityNote = {
   id: string;
   user_id: string;
@@ -946,7 +958,11 @@ export const api = {
     }),
   deleteApiToken: (tokenId: string) =>
     request<{ ok: boolean }>(`/api/tokens/${tokenId}`, { method: "DELETE" }),
-  invites: () => request<{ invites: PendingInvite[] }>("/api/ops/invites"),
+  invites: () =>
+    request<{ invites: PendingInvite[]; verification_required?: boolean }>("/api/ops/invites"),
+  notifications: () => request<{ unread: number; items: AppNotification[] }>("/api/notifications"),
+  resendInvite: (memberId: string) =>
+    request<{ ok: boolean }>(`/api/ops/team/${memberId}/resend`, { method: "POST" }),
   acceptInvite: (inviteId: string) =>
     request<{ ok: boolean }>(`/api/ops/invites/${inviteId}/accept`, { method: "POST" }),
   declineInvite: (inviteId: string) =>

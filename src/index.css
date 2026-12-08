@@ -234,6 +234,36 @@ button,
   background: #fafaf9;
 }
 
+/* Team tables stay inside the card on a phone: each row stacks so Accept,
+   Decline, and Resend invite stay on screen. */
+@media (max-width: 640px) {
+  .ops-table,
+  .ops-table tbody,
+  .ops-table tr,
+  .ops-table td {
+    display: block;
+    width: auto;
+  }
+  .ops-table thead {
+    display: none;
+  }
+  .ops-table tr {
+    padding: 10px 0;
+    border-bottom: 1px solid #efefec;
+  }
+  .ops-table tr:last-child {
+    border-bottom: 0;
+  }
+  .ops-table td {
+    border-bottom: 0;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+  }
+  .ops-table td:first-child {
+    min-width: 0;
+  }
+}
+
 /* macOS draws a divider and an empty arrow well inside a native select.
    Drop that chrome everywhere and paint one chevron. The status pill keeps
    its own colored mark. Later rules can still replace the image. */
@@ -1249,6 +1279,120 @@ select:disabled:not(.status-select) {
   margin-top: 4px;
   font-size: 14px;
   color: var(--velo-muted);
+}
+.app-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  max-width: 1280px;
+  margin: 0 auto 8px;
+}
+.notif {
+  position: relative;
+}
+.notif-bell {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--velo-border);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--velo-ink);
+  box-shadow: 0 1px 2px #0000000a;
+  cursor: pointer;
+  transition: background 150ms ease, transform 160ms var(--ease-out);
+}
+.notif-bell:hover {
+  background: #f4f4f2;
+}
+.notif-bell:active {
+  transform: scale(0.97);
+}
+.notif-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--velo-negative);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 18px;
+  text-align: center;
+}
+.notif-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  width: min(360px, 100%);
+  max-height: min(420px, 70dvh);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--velo-border);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 12px 32px #0000001f;
+}
+.app-toolbar .notif-menu {
+  width: min(360px, calc(100vw - 32px));
+}
+.notif-menu-title {
+  margin: 4px 8px 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.notif-empty,
+.notif-error {
+  margin: 4px 8px 8px;
+  font-size: 13px;
+  color: var(--velo-muted);
+}
+.notif-error {
+  color: var(--velo-negative);
+}
+.notif-menu ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.notif-item {
+  display: block;
+  padding: 8px;
+  border-radius: 8px;
+  text-decoration: none;
+}
+.notif-item:hover {
+  background: #f4f4f2;
+}
+.notif-item strong,
+.notif-item span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.notif-item strong {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.notif-item span {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--velo-muted);
+}
+.notif-actions {
+  display: flex;
+  gap: 8px;
+  padding: 0 8px 8px;
+}
+@media (pointer: coarse) {
+  .notif-bell {
+    width: 44px;
+    height: 44px;
+  }
 }
 .app-content {
   max-width: 1280px;
@@ -3474,6 +3618,7 @@ a.mk-card {
 /* Keep last: same-specificity hover/press transforms above would otherwise win. */
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled),
+  .notif-bell:active,
   .campaign-index-table .col-sort:active,
   .docs-audience > a:hover,
   a.mk-card:hover {

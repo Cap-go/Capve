@@ -555,6 +555,23 @@ const contracts: Record<string, Schema> = {
     action: describe(text, "Human-readable description of the recorded account action."), created_at: timestamp,
   }), "Recent account audit entries, newest first; excludes click traffic.") }),
   invite_team_member: object({ member }),
+  resend_team_invite: object({
+    ok: describe(boolean, "True when the invite email was queued."),
+  }),
+  list_notifications: object({
+    unread: describe(integer, "Notifications still waiting on the user. Pending team invites count until accepted or declined."),
+    items: array(object({
+      id: describe(text, "Stable notification id."),
+      type: describe(text, "Notification kind. team_invite is implemented; later kinds use the same shape."),
+      title: describe(text, "Short text shown for this notification."),
+      body: describe(text, "Detail text. Locked team invites omit who sent them."),
+      href: describe(text, "App path where the user acts on this notification."),
+      created_at: timestamp,
+      locked: describe(boolean, "True when the address must be verified before the sender is shown or the invite can be accepted."),
+      role: describe(text, "Team role on a team_invite: admin or viewer."),
+      invite_id: describe(text, "Pending team_members id when the invite can be accepted. Omitted while locked."),
+    }, ["id", "type", "title", "body", "href", "created_at", "locked"]), "Notifications for the signed-in user, newest first."),
+  }),
   list_source_templates: object({
     traffic_sources: array(object({
       id: describe(text, "Preset id accepted by create_traffic_source_from_template."), name: describe(text, "Traffic-source preset name."),

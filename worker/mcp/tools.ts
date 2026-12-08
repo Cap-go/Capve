@@ -1394,7 +1394,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "invite_team_member",
     title: "Invite team member",
-    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only.",
+    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only. Sends an invite email with a sign-in link and no accept token.",
     inputSchema: schema(
       { email: str("Email to invite."), role: enumOf(["admin", "viewer"], "Access granted to the invitee: admin can edit account data; viewer can read it.") },
       ["email", "role"],
@@ -1409,6 +1409,22 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: schema({ member_id: str("Membership or pending invitation to remove; use members[].id from list_team, not a user id.") }, ["member_id"]),
     annotations: destroy,
     call: (a) => ({ method: "DELETE", path: `/api/ops/team/${id(a, "member_id")}` }),
+  },
+  {
+    name: "resend_team_invite",
+    title: "Resend team invite",
+    description: "Email a pending teammate again with a sign-in link. Owners only, and rate limited.",
+    inputSchema: schema({ member_id: str("Pending invitation id from list_team members[].id, not a user id.") }, ["member_id"]),
+    annotations: write,
+    call: (a) => ({ method: "POST", path: `/api/ops/team/${id(a, "member_id")}/resend` }),
+  },
+  {
+    name: "list_notifications",
+    title: "List notifications",
+    description: "List in-app notifications for the signed-in user. Pending team invites stay unread until accepted or declined. Unverified emails get a locked invite with the role only, not who invited them.",
+    inputSchema: schema({}),
+    annotations: read,
+    call: () => ({ method: "GET", path: "/api/notifications" }),
   },
 
   // Traffic source templates, tokens and cost (worker/mcp/tools-sources.ts)
@@ -1450,7 +1466,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
 // Annotations describe effects, including network calls and replacement of existing data.
 const EXTERNAL_TOOLS = new Set([
   "get_stripe_setup_status", "list_tracking_domains", "add_tracking_domain", "delete_tracking_domain",
-  "sync_traffic_source_cost", "run_automation_rule",
+  "sync_traffic_source_cost", "run_automation_rule", "invite_team_member", "resend_team_invite",
 ]);
 const OVERWRITE_TOOLS = new Set([
   "bulk_update_campaigns", "run_automation_rule", "invite_team_member",

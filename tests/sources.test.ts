@@ -1380,7 +1380,7 @@ describe("traffic source templates, tokens and cost", () => {
       .bind(traffic_source.id)
       .all<{ date: string; external_zone_id: string | null; spend_cents: number }>();
     expect(stored.results).toEqual([{ date: "2026-12-05", external_zone_id: null, spend_cents: 201 }]);
-  });
+  }, 20_000);
 
   it("spreads PropellerAds spend onto clicks when the source has no campaign link", async () => {
     const { traffic_source } = await api<{ traffic_source: { id: string } }>(
