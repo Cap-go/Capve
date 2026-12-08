@@ -1,5 +1,6 @@
 import { onboardingEmails } from "./onboarding-emails";
 import { billingEmails } from "./billing-emails";
+import { syncMissingStripeCustomers } from "../lib/stripe-customer";
 import { purgeOAuth } from "../lib/oauth";
 import type { Env } from "../types";
 import { runRetention } from "../lib/retention";
@@ -24,7 +25,10 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
   "*/15 * * * *": [automationJob],
   "7,22,37,52 * * * *": [{ name: "onboarding-emails", run: (env) => onboardingEmails(env) }],
   // Separate invocation so billing's D1 query budget is independent of automation.
-  "2,17,32,47 * * * *": [{ name: "billing-emails", run: (env) => billingEmails(env) }],
+  "2,17,32,47 * * * *": [
+    { name: "billing-emails", run: (env) => billingEmails(env) },
+    { name: "stripe-customers", run: (env) => syncMissingStripeCustomers(env) },
+  ],
   // Hourly: pull today's and yesterday's spend from traffic source cost APIs (Adcash, ...), and
   // retry deleting Cloudflare custom hostnames left without a tracking domain.
   "17 * * * *": [
