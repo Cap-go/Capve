@@ -1268,9 +1268,7 @@ export async function getCampaignTrendsWithCurrency(
     binds.push(new Date(filters.to).toISOString().slice(0, 10));
   }
 
-  // Fetch source currency, fallback historical revenue currency, and daily stats in one batch,
-  // concurrently with the grouped report.
-  const revCurrencySql = effectiveRevenueCurrencySql(filters.tz_offset_minutes, "cv", "c.offer_id");
+  // Fetch source currency and daily stats in one batch, concurrently with the grouped report.
   const [metaBatch, rows] = await Promise.all([
     db.batch([
       db
@@ -1292,18 +1290,6 @@ export async function getCampaignTrendsWithCurrency(
            GROUP BY ds.date, UPPER(COALESCE(NULLIF(ds.currency, ''), ts.currency, 'USD'))`,
         )
         .bind(...binds),
-      db
-        .prepare(
-          `SELECT ${revCurrencySql} AS cur, COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units
-           FROM conversions cv
-           JOIN programs p ON p.id = cv.program_id
-           LEFT JOIN clicks c ON c.id = cv.click_id
-           WHERE cv.program_id = ? AND p.user_id = ? AND ${approvedStatusSql("cv")}
-           GROUP BY cur
-           ORDER BY units DESC, CASE WHEN cur = 'USD' THEN 0 ELSE 1 END ASC, cur ASC
-           LIMIT 1`,
-        )
-        .bind(programId, userId),
     ]),
     getGroupedReport(db, userId, "date", {
       from: filters.from,
@@ -1320,7 +1306,6 @@ export async function getCampaignTrendsWithCurrency(
     impressions: number | null;
     spend_cents: number | null;
   }>;
-  const histCurrencyRow = (metaBatch[2]?.results?.[0] as { cur: string | null } | undefined) ?? null;
   const dailyStatsMap = new Map<string, DailyStats>();
   for (const row of statsRows) {
     const stats = dailyStatsMap.get(row.date) ?? emptyDaily();
@@ -1330,13 +1315,30 @@ export async function getCampaignTrendsWithCurrency(
 
   const costCurrency = source?.currency || "USD";
   const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
+  const [fxRates, histCurrencyRow] = await Promise.all([
+    dailyStatsMap.size > 0
+      ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])
+      : Promise.resolve(new Map()),
+    hasPeriodRevenue
+      ? Promise.resolve(null)
+      : db
+          .prepare(
+            `SELECT ${effectiveRevenueCurrencySql(filters.tz_offset_minutes, "cv", "c.offer_id")} AS cur,
+               COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units
+             FROM conversions cv
+             JOIN programs p ON p.id = cv.program_id
+             LEFT JOIN clicks c ON c.id = cv.click_id
+             WHERE cv.program_id = ? AND p.user_id = ? AND ${approvedStatusSql("cv")}
+             GROUP BY cur
+             ORDER BY units DESC, CASE WHEN cur = 'USD' THEN 0 ELSE 1 END ASC, cur ASC
+             LIMIT 1`,
+          )
+          .bind(programId, userId)
+          .first<{ cur: string | null }>(),
+  ]);
   const revenueCurrency = hasPeriodRevenue
     ? (rows[0]?.currency || "USD")
     : (histCurrencyRow?.cur || "USD");
-  const fxRates =
-    dailyStatsMap.size > 0
-      ? await ensureEurUsdRates(db, [...dailyStatsMap.keys()])
-      : new Map();
   const dayView = (stats: DailyStats | undefined) => spendFromDaily(stats, fxRates);
 
   const points: TrendPoint[] = rows

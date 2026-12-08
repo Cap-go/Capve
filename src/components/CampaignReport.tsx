@@ -200,7 +200,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     api
       .campaignReports(filters)
       .then((payload) => {
-        if (!cancelled) {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setCampaigns(payload.campaigns);
           if (!selectedId && payload.campaigns[0]) setSelectedId(payload.campaigns[0].id);
@@ -234,7 +234,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     api
       .campaignTrends(selectedId, { from: filters.from, to: filters.to })
       .then((payload) => {
-        if (!cancelled) {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setTrends(payload.trends);
         }
@@ -264,7 +264,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     api
       .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: groupedVersion > 0 })
       .then((payload) => {
-        if (!cancelled) {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setGroupedRows(payload.rows);
         }

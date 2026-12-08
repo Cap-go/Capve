@@ -6,6 +6,7 @@ import { ensureEurUsdRates } from "../worker/lib/fx";
 import {
   cacheGeneration,
   invalidateAccountCache,
+  onCacheInvalidated,
   readCached,
   readCachedTrends,
   writeCached,
@@ -513,7 +514,36 @@ describe("dashboard performance, caching & telemetry", () => {
     const validTrends = readCachedTrends("acc_1", trendsKey, { now: t0 + 9_000 });
     expect(validTrends?.fresh).toBe(true);
     expect(validTrends?.data.revenue_currency).toBe("EUR");
-    invalidateAccountCache();
+
+    // Invalidation listeners are notified and oversized writes remove stale sessionStorage entries
+    const events: Array<string | null | undefined> = [];
+    const unsub = onCacheInvalidated((id) => events.push(id));
+    invalidateAccountCache("acc_1");
+    unsub();
+    expect(events).toEqual(["acc_1"]);
+
+    const backing = new Map<string, string>();
+    const mockStorage = {
+      get length() { return backing.size; },
+      key: (i: number) => [...backing.keys()][i] ?? null,
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, v); },
+      removeItem: (k: string) => { backing.delete(k); },
+      clear: () => { backing.clear(); },
+    } as Storage;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { sessionStorage: mockStorage };
+    try {
+      const bigKey = "/api/reports/campaigns";
+      writeCached("acc_1", bigKey, { small: true }, t0 + 10_000);
+      expect(backing.size).toBe(1);
+      writeCached("acc_1", bigKey, { big: "x".repeat(600 * 1024) }, t0 + 11_000);
+      expect(backing.size).toBe(0);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      invalidateAccountCache();
+    }
   });
 
   it("preserves repeated query param order in report cache keys while canonicalizing distinct keys", async () => {
@@ -592,7 +622,30 @@ describe("dashboard performance, caching & telemetry", () => {
     const updatedRow = await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'clk_tz_ny'").first<{ cost_cents: number }>();
     expect(updatedRow?.cost_cents).toBe(777);
 
-    // 2. Make Campaign 0 strictly majority-EUR historically (21 EUR vs 20 USD); an empty future
+    // Invalid calendar dates must be rejected with 400 (never normalized by Date.UTC)
+    for (const badDate of ["2026-00-01", "2026-02-30", "2026-13-01"]) {
+      const badRes = await apiFetch(`/api/campaigns/${firstProgramId}/costs`, {
+        cacheTtl: "0",
+        init: {
+          method: "POST",
+          body: JSON.stringify({
+            date: badDate,
+            total_cents: 100,
+          }),
+        },
+      });
+      expect(badRes.res.status).toBe(400);
+    }
+
+    // 2. When a trends period already has revenue, no historical conversions scan should run
+    const nonEmptyTrends = await apiFetch(
+      `/api/reports/campaigns/${firstProgramId}/trends?from=${FROM_14D}&to=${TO_TODAY}`,
+      { cacheTtl: "0" },
+    );
+    expect(nonEmptyTrends.res.status).toBe(200);
+    expect(nonEmptyTrends.metrics.queries.some((q) => q.sql.includes("ORDER BY units DESC"))).toBe(false);
+
+    // 3. Make Campaign 0 strictly majority-EUR historically (21 EUR vs 20 USD); an empty future
     //    range with 0 clicks/conversions must still report revenue_currency: "EUR" (no false USD mismatch).
     await env.DB.prepare(
       `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)

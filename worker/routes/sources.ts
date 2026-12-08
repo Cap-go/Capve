@@ -316,6 +316,21 @@ campaignCosts.get("/:id/costs", async (c) => {
   });
 });
 
+function isValidCalendarDate(text: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() + 1 === month &&
+    check.getUTCDate() === day
+  );
+}
+
 /** Unix ms, or ISO date/time. A date-only string resolves in the account timezone (matching reports). */
 function parseTime(value: unknown, timezone: string, endOfDay = false): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -323,6 +338,7 @@ function parseTime(value: unknown, timezone: string, endOfDay = false): number |
   const text = value.trim();
   if (/^\d+$/.test(text)) return Number(text);
   if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    if (!isValidCalendarDate(text)) return null;
     const zoned = parseRangeBoundary(text, timezone, endOfDay ? "to" : "from");
     return zoned ?? null;
   }

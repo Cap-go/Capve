@@ -33,8 +33,17 @@ export type CachedResult<T> = {
 
 const mem = new Map<string, StoredEntry<unknown>>();
 const inFlight = new Map<string, Promise<unknown>>();
+const invalidationListeners = new Set<(accountId?: string | null) => void>();
 let globalGeneration = 0;
 const accountGenerations = new Map<string, number>();
+
+/** Subscribe to account cache invalidations (returns unsubscribe callback). */
+export function onCacheInvalidated(listener: (accountId?: string | null) => void): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
 
 /** Monotonic invalidation token for an account so pre-mutation GET responses cannot repopulate cache. */
 export function cacheGeneration(accountId: string | null | undefined): number {
@@ -157,7 +166,10 @@ export function writeCached<T>(
   if (!store) return true;
   try {
     const serialized = JSON.stringify(entry);
-    if (serialized.length > MAX_STORAGE_BYTES) return true;
+    if (serialized.length > MAX_STORAGE_BYTES) {
+      store.removeItem(fullKey);
+      return true;
+    }
     store.setItem(fullKey, serialized);
   } catch {
     // QuotaExceededError: evict older Capve cache keys once and retry
@@ -172,7 +184,11 @@ export function writeCached<T>(
       }
       store.setItem(fullKey, JSON.stringify(entry));
     } catch {
-      // private mode or tight quota; memory cache still works
+      try {
+        store.removeItem(fullKey);
+      } catch {
+        // private mode or tight quota; memory cache still works
+      }
     }
   }
   return true;
@@ -192,16 +208,24 @@ export function invalidateAccountCache(accountId?: string | null): void {
     if (key.startsWith(prefix)) inFlight.delete(key);
   }
   const store = getStorage();
-  if (!store) return;
-  try {
-    const toRemove: string[] = [];
-    for (let i = 0; i < store.length; i++) {
-      const k = store.key(i);
-      if (k?.startsWith(prefix)) toRemove.push(k);
+  if (store) {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k?.startsWith(prefix)) toRemove.push(k);
+      }
+      for (const k of toRemove) store.removeItem(k);
+    } catch {
+      // ignore
     }
-    for (const k of toRemove) store.removeItem(k);
-  } catch {
-    // ignore
+  }
+  for (const listener of invalidationListeners) {
+    try {
+      listener(accountId);
+    } catch {
+      // ignore listener errors
+    }
   }
 }
 

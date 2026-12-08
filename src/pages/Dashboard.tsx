@@ -53,7 +53,7 @@ import {
   type ProgramTracking,
   type TrafficSource,
 } from "../lib/api";
-import { cacheGeneration, invalidateAccountCache, readCached, writeCached } from "../lib/cache";
+import { cacheGeneration, invalidateAccountCache, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
 import { recordViewReady } from "../lib/perf";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
 import { useAuth } from "../lib/auth";
@@ -400,8 +400,12 @@ function DashboardContent({ page }: { page: DashboardView }) {
   // Previously these ran unconditionally on Performance, triggering an unbounded all-time clicks scan.
   const needsStats = Boolean(selectedId) && section === "tracking";
   const needsTracking = Boolean(selectedId) && (section === "tracking" || section === "paths");
+  const [detailVersion, setDetailVersion] = useState(0);
+  const lastDetailVersion = useRef(0);
 
   useEffect(() => {
+    const restarted = detailVersion !== lastDetailVersion.current;
+    lastDetailVersion.current = detailVersion;
     if (!selectedId) {
       setStats(null);
       setTracking(null);
@@ -409,16 +413,26 @@ function DashboardContent({ page }: { page: DashboardView }) {
     }
 
     let cancelled = false;
+    let pending = 0;
+    let unsubscribe: (() => void) | null = null;
+    const finishPending = () => {
+      pending -= 1;
+      if (pending <= 0 && unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+    };
 
     if (needsStats && !reportsLocked) {
       const statsKey = `/api/programs/${selectedId}/stats`;
       const cachedStats = readCached<ProgramStats>(accountId, statsKey);
       if (cachedStats) {
         setStats(cachedStats.data);
-      } else {
+      } else if (!restarted) {
         setStats(null);
       }
       if (!cachedStats?.fresh) {
+        pending += 1;
         const gen = cacheGeneration(accountId);
         api
           .stats(selectedId)
@@ -430,7 +444,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
           })
           .catch((err) => {
             if (!cancelled && !cachedStats) setError(err instanceof Error ? err.message : "Failed to load stats");
-          });
+          })
+          .finally(finishPending);
       }
     }
 
@@ -439,10 +454,11 @@ function DashboardContent({ page }: { page: DashboardView }) {
       const cachedTracking = readCached<{ tracking: ProgramTracking }>(accountId, trackingKey);
       if (cachedTracking) {
         setTracking(cachedTracking.data.tracking);
-      } else {
+      } else if (!restarted) {
         setTracking(null);
       }
       if (!cachedTracking?.fresh) {
+        pending += 1;
         const gen = cacheGeneration(accountId);
         api
           .tracking(selectedId)
@@ -454,14 +470,27 @@ function DashboardContent({ page }: { page: DashboardView }) {
           })
           .catch(() => {
             if (!cancelled && !cachedTracking) setTracking(null);
-          });
+          })
+          .finally(finishPending);
       }
+    }
+
+    if (pending > 0) {
+      unsubscribe = onCacheInvalidated((invalidated) => {
+        if (!cancelled && (!invalidated || invalidated === accountId)) {
+          setDetailVersion((v) => v + 1);
+        }
+      });
     }
 
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
-  }, [selectedId, accountId, reportsLocked, needsStats, needsTracking]);
+  }, [selectedId, accountId, reportsLocked, needsStats, needsTracking, detailVersion]);
 
   const view = sessionView(loading, unreachable, user);
   if (view === "retrying" || view === "loading") {
