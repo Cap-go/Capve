@@ -9,6 +9,11 @@ export function DocsCampaigns() {
         Buy traffic from one source, route it to offers from several networks,
         and keep each conversion tied to the offer that received the click.
       </p>
+      <p>
+        For one brand URL and no paths, use{" "}
+        <Link to="/docs/start-a-campaign">Start a campaign</Link>. For several landing URLs
+        from the same brand, use <Link to="/docs/ab-test-creatives">A/B test creatives</Link>.
+      </p>
       <h2>What does provider mean?</h2>
       <p>
         A <strong>traffic source</strong> sends visitors, such as an ad
@@ -191,6 +196,8 @@ export function DocsCampaigns() {
       </CodeBlock>
       <p>
         Next:{" "}
+        <Link to="/docs/start-a-campaign">start a campaign</Link>,{" "}
+        <Link to="/docs/ab-test-creatives">A/B test creatives</Link>,{" "}
         <Link to="/docs/click-ids">understand Click IDs &amp; SubIDs</Link>,{" "}
         <Link to="/docs/traffic-sources">configure source tokens</Link>, or{" "}
         <Link to="/docs/postback">set up postbacks</Link>.

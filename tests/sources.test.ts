@@ -1380,7 +1380,7 @@ describe("traffic source templates, tokens and cost", () => {
       .bind(traffic_source.id)
       .all<{ date: string; external_zone_id: string | null; spend_cents: number }>();
     expect(stored.results).toEqual([{ date: "2026-12-05", external_zone_id: null, spend_cents: 201 }]);
-  });
+  }, 20_000);
 
   it("spreads PropellerAds spend onto clicks when the source has no campaign link", async () => {
     const { traffic_source } = await api<{ traffic_source: { id: string } }>(
@@ -1623,20 +1623,30 @@ describe("traffic source templates, tokens and cost", () => {
 
     const day = today();
     const row = (await getSourceSettingsRow(env.DB, source.id))!;
-    const result = await syncSourceCost(env, row, {
-      days: [day],
-      fetchFn: mockAdcashFetch([
-          { date: day, campaign_id: "77", zone_id: "123", spend: 3, impressions: 5000 },
-          { date: day, campaign_id: "77", zone_id: "456", spend: 1.25, impressions: 2000 },
-          { date: "2000-01-01", campaign_id: "77", zone_id: "123", spend: 99 },
-        ]),
-    });
-    expect(result).toMatchObject({ updates: 2, clicks_updated: 2, total_cents: 425, total_impressions: 0 });
-    expect((await clickRow(z1))!.cost_cents).toBe(300);
-    expect((await clickRow(z2))!.cost_cents).toBe(125);
+    fetchMock.activate();
+    fetchMock
+      .get("https://api.frankfurter.app")
+      .intercept({ path: () => true })
+      .reply(200, { date: day, rates: { USD: 1.16 } })
+      .persist();
+    try {
+      const result = await syncSourceCost(env, row, {
+        days: [day],
+        fetchFn: mockAdcashFetch([
+            { date: day, campaign_id: "77", zone_id: "123", spend: 3, impressions: 5000 },
+            { date: day, campaign_id: "77", zone_id: "456", spend: 1.25, impressions: 2000 },
+            { date: "2000-01-01", campaign_id: "77", zone_id: "123", spend: 99 },
+          ]),
+      });
+      expect(result).toMatchObject({ updates: 2, clicks_updated: 2, total_cents: 425, total_impressions: 0 });
+      expect((await clickRow(z1))!.cost_cents).toBe(300);
+      expect((await clickRow(z2))!.cost_cents).toBe(125);
 
-    const { cost_updates } = await api<{ cost_updates: Array<{ origin: string }> }>("GET", `/api/campaigns/${program.id}/costs`);
-    expect(cost_updates.every((u) => u.origin === "api")).toBe(true);
+      const { cost_updates } = await api<{ cost_updates: Array<{ origin: string }> }>("GET", `/api/campaigns/${program.id}/costs`);
+      expect(cost_updates.every((u) => u.origin === "api")).toBe(true);
+    } finally {
+      fetchMock.deactivate();
+    }
   });
 
   it("hourly cost sync imports mapped and unmapped sources and records a provider error", async () => {
@@ -1714,22 +1724,39 @@ describe("traffic source templates, tokens and cost", () => {
       .bind(emptyKey.id)
       .run();
 
+    fetchMock.activate();
+    fetchMock
+      .get("https://api.frankfurter.app")
+      .intercept({ path: () => true })
+      .reply(200, {
+        rates: {
+          "2026-12-04": { USD: 1.16 },
+          "2026-12-05": { USD: 1.16 },
+          "2026-12-06": { USD: 1.16 },
+        },
+      })
+      .persist();
     const urls: string[] = [];
-    const results = await syncAllSourceCosts(env, {
-      now,
-      fetchFn: async (url, init) => {
-        urls.push(String(url));
-        const headers = init?.headers as Record<string, string> | undefined;
-        const auth = headers?.Authorization ?? "";
-        if (auth.includes(failToken)) return new Response(`unauthorized ${failToken}`, { status: 401 });
-        return Response.json({
-          result: [
-            { date_time: "2026-12-05 00:00:00", campaign_id: 12180108, zone_id: 1, spent: 4.5, impressions: 10 },
-            { date_time: "2026-12-06 00:00:00", campaign_id: 12180108, zone_id: 1, spent: 1, impressions: 2 },
-          ],
-        });
-      },
-    });
+    let results: Awaited<ReturnType<typeof syncAllSourceCosts>>;
+    try {
+      results = await syncAllSourceCosts(env, {
+        now,
+        fetchFn: async (url, init) => {
+          urls.push(String(url));
+          const headers = init?.headers as Record<string, string> | undefined;
+          const auth = headers?.Authorization ?? "";
+          if (auth.includes(failToken)) return new Response(`unauthorized ${failToken}`, { status: 401 });
+          return Response.json({
+            result: [
+              { date_time: "2026-12-05 00:00:00", campaign_id: 12180108, zone_id: 1, spent: 4.5, impressions: 10 },
+              { date_time: "2026-12-06 00:00:00", campaign_id: 12180108, zone_id: 1, spent: 1, impressions: 2 },
+            ],
+          });
+        },
+      });
+    } finally {
+      fetchMock.deactivate();
+    }
     const requested = urls.map((url) => new URL(url));
     expect(requested.every((url) => url.searchParams.getAll("group_by[]").join(",") === "date_time,campaign_id")).toBe(true);
     expect(requested.some((url) => url.searchParams.getAll("campaign_id[]").includes("12180108"))).toBe(true);

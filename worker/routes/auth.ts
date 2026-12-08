@@ -1,5 +1,7 @@
 import { isPlanId } from "../../shared/billing";
 import { billingRow } from "../lib/billing";
+import { backgroundTasks } from "../lib/background";
+import { ensureStripeCustomer, stripeCustomerSyncEnabled } from "../lib/stripe-customer";
 import { Hono } from "hono";
 import { ACCOUNT_CONTEXT_COOKIE } from "../lib/account-context";
 import type { SessionUser } from "../types-ops";
@@ -114,6 +116,9 @@ auth.post("/register", async (c) => {
   await billingRow(c.env, userId);
   if (isPlanId(body?.plan)) await c.env.DB.prepare("UPDATE account_billing SET plan = ? WHERE account_id = ?")
     .bind(body.plan, userId).run();
+  if (stripeCustomerSyncEnabled(c.env)) {
+    backgroundTasks(c)(ensureStripeCustomer(c.env, userId));
+  }
   await sendVerification(c.env, { id: userId, email });
 
   const token = await signSession(c.env, { sub: userId, email, sv: 0 });

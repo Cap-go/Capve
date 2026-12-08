@@ -2,6 +2,7 @@ import { getProgram, listPrograms, updateProgram } from "../db/queries";
 import { createPath, createRule, getOrCreateRotation, getRotationConfig } from "../db/routing";
 import type { PathWithEntities } from "../types-routing";
 import { getTrafficFilter, saveTrafficFilter } from "./antifraud";
+import { copyCampaignCreatives } from "./creatives";
 import { withUniqueCampaignKey } from "./entities";
 import { copyCampaignPostbacks } from "./postbacks";
 import type { Program } from "../types";
@@ -60,6 +61,7 @@ export async function cloneProgram(
   });
 
   await copyCampaignPostbacks(db, source.id, program.id);
+  await copyCampaignCreatives(db, source.id, program.id, Date.now());
   const filter = await getTrafficFilter(db, source.id);
   await saveTrafficFilter(db, { ...filter, program_id: program.id });
 

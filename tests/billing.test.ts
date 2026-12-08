@@ -5,7 +5,9 @@ import { beforeAll, describe, expect, it, vi, afterEach } from "vitest";
 import worker from "../worker";
 import type { Env } from "../worker/types";
 import { billingRow, billingStatus } from "../worker/lib/billing";
+import { ensureStripeCustomer, syncMissingStripeCustomers } from "../worker/lib/stripe-customer";
 import { billingEmails, BILLING_EMAIL_BATCH_SIZE, BILLING_EMAIL_QUERY_BUDGET } from "../worker/cron/billing-emails";
+import { runBillingCron } from "../worker/cron";
 import type { BillingStatus } from "../shared/billing";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
@@ -275,6 +277,9 @@ describe("hosted billing", () => {
     const checkoutBodies: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
       if (url.includes("/customers")) return Response.json({ id: "cus_checkout" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       if (init?.method === "POST") checkoutBodies.push(String(init.body));
@@ -345,8 +350,11 @@ describe("hosted billing", () => {
 
   it.each([400, 500])("releases only definitively rejected Stripe checkout reservations (HTTP %i)", async (status) => {
     const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter", STRIPE_PRICE_PRO: "price_pro" };
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
       if (url.includes("/customers")) return Response.json({ id: "cus_failed" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       return Response.json({ error: { type: status === 400 ? "invalid_request_error" : "api_error", message: "Checkout failed" } }, {
@@ -455,5 +463,320 @@ describe("hosted billing", () => {
     expect((await call("/api/billing/webhook", { method: "POST", body: "{}" }, configured)).status).toBe(400);
     expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "unknown" }) }, configured)).status).toBe(400);
     expect((await call("/api/billing/checkout", { method: "POST", headers: { Origin: "https://attacker.example" }, body: "{}" }, configured)).status).toBe(403);
+  });
+
+  it("creates a Stripe customer asynchronously on registration without blocking signup on Stripe failures", async () => {
+    const stripeCalls: Array<{ url: string; method: string; body: string; idempotencyKey: string | null }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("api.stripe.com/v1/customers")) {
+        const headers = new Headers(init?.headers);
+        stripeCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          body: String(init?.body ?? ""),
+          idempotencyKey: headers.get("idempotency-key"),
+        });
+        if (String(init?.body ?? "").includes("fail-stripe%40example.com")) {
+          return new Response("upstream unavailable", { status: 500 });
+        }
+        return Response.json({ id: "cus_async_signup" });
+      }
+      return Response.json({ results: 1 });
+    });
+
+    const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
+    const register = async (email: string, name: string, bindings: Env) => {
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(
+        new Request("http://localhost/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password: "password1234", name }),
+        }),
+        bindings,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      return response;
+    };
+
+    const okRes = await register("async-signup@example.com", "A".repeat(300), configured);
+    expect(okRes.status).toBe(201);
+    const okUser = (await okRes.json<{ user: { id: string } }>()).user;
+    const okBilling = await env.DB
+      .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
+      .bind(okUser.id)
+      .first<{ stripe_customer_id: string | null }>();
+    expect(okBilling?.stripe_customer_id).toBe("cus_async_signup");
+    expect(stripeCalls).toHaveLength(1);
+    const params = new URLSearchParams(stripeCalls[0].body);
+    expect(params.get("email")).toBe("async-signup@example.com");
+    expect(params.get("name")).toBe("A".repeat(256));
+    expect(params.get("metadata[capve_account_id]")).toBe(okUser.id);
+    expect(stripeCalls[0].idempotencyKey).toBe(`capve-customer-${okUser.id}`);
+
+    // A Stripe error in waitUntil must never fail registration.
+    const failRes = await register("fail-stripe@example.com", "Fail User", configured);
+    expect(failRes.status).toBe(201);
+    const failUser = (await failRes.json<{ user: { id: string } }>()).user;
+    const failBilling = await env.DB
+      .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
+      .bind(failUser.id)
+      .first<{ stripe_customer_id: string | null }>();
+    expect(failBilling?.stripe_customer_id).toBeNull();
+
+    // When billing is disabled, registration must not contact Stripe.
+    const beforeDisabled = stripeCalls.length;
+    const disabledRes = await register("selfhosted@example.com", "Self Hosted", {
+      ...configured,
+      BILLING_ENABLED: "false",
+    });
+    expect(disabledRes.status).toBe(201);
+    expect(stripeCalls.length).toBe(beforeDisabled);
+  });
+
+  it("backfills missing Stripe customers, reuses existing matches, and handles invalid legacy emails", async () => {
+    const now = Date.now();
+    // Clean up any leftover unsynced rows from earlier tests so our batch is deterministic.
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_existing_other' WHERE stripe_customer_id IS NULL").run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at, stripe_customer_id)
+      SELECT id, created_at, created_at + 1209600000, 'cus_existing_other' FROM users`).run();
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+        .bind("usr_sync_legacy", "operator@instance", null, now),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+        .bind("usr_sync_legacy_existing", "legacy-existing@instance", null, now + 1),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_sync_existing", "already-in-stripe@example.com", "Existing", now + 2),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+        .bind("usr_sync_bad_tld", "probe@blockaid.invalid", null, now + 3),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_sync_fresh", "fresh-backfill@example.com", "Fresh User", now + 4),
+    ]);
+
+    const createdRequests: Array<{ body: string; idempotencyKey: string | null }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers/search" && (init?.method ?? "GET") === "GET") {
+        if (url.searchParams.get("query")?.includes("usr_sync_legacy_existing")) {
+          return Response.json({
+            data: [{ id: "cus_reused_noemail", created: 90, metadata: { capve_account_id: "usr_sync_legacy_existing" } }],
+          });
+        }
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+        if (url.searchParams.get("email") === "already-in-stripe@example.com") {
+          return Response.json({
+            data: [{ id: "cus_reused_1", created: 100, metadata: { capve_account_id: "usr_sync_existing" } }],
+          });
+        }
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        const body = String(init.body ?? "");
+        const idempotencyKey = new Headers(init.headers).get("idempotency-key");
+        createdRequests.push({ body, idempotencyKey });
+        const params = new URLSearchParams(body);
+        if (params.get("email") === "probe@blockaid.invalid") {
+          return Response.json(
+            { error: { type: "invalid_request_error", param: "email", message: "Invalid email address" } },
+            { status: 400 },
+          );
+        }
+        return Response.json({ id: `cus_for_${params.get("metadata[capve_account_id]")}` });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
+    const result = await syncMissingStripeCustomers(configured, 10);
+    expect(result).toMatchObject({ synced: 5, failed: 0 });
+
+    const rows = await env.DB
+      .prepare("SELECT account_id, stripe_customer_id FROM account_billing WHERE account_id IN (?, ?, ?, ?, ?) ORDER BY account_id")
+      .bind("usr_sync_legacy", "usr_sync_legacy_existing", "usr_sync_existing", "usr_sync_bad_tld", "usr_sync_fresh")
+      .all<{ account_id: string; stripe_customer_id: string | null }>();
+    expect(rows.results).toEqual([
+      { account_id: "usr_sync_bad_tld", stripe_customer_id: "cus_for_usr_sync_bad_tld" },
+      { account_id: "usr_sync_existing", stripe_customer_id: "cus_reused_1" },
+      { account_id: "usr_sync_fresh", stripe_customer_id: "cus_for_usr_sync_fresh" },
+      { account_id: "usr_sync_legacy", stripe_customer_id: "cus_for_usr_sync_legacy" },
+      { account_id: "usr_sync_legacy_existing", stripe_customer_id: "cus_reused_noemail" },
+    ]);
+
+    // Legacy invalid email never sent an email param to Stripe, and .invalid retried without email using -noemail key.
+    const legacyCall = createdRequests.find((r) => r.idempotencyKey === "capve-customer-usr_sync_legacy-noemail");
+    expect(legacyCall).toBeDefined();
+    expect(new URLSearchParams(legacyCall!.body).has("email")).toBe(false);
+    const badTldFallback = createdRequests.find((r) => r.idempotencyKey === "capve-customer-usr_sync_bad_tld-noemail");
+    expect(badTldFallback).toBeDefined();
+    expect(new URLSearchParams(badTldFallback!.body).has("email")).toBe(false);
+
+    // Calling ensureStripeCustomer again is a no-op once persisted.
+    const beforeAgain = createdRequests.length;
+    expect(await ensureStripeCustomer(configured, "usr_sync_fresh")).toBe("cus_for_usr_sync_fresh");
+    expect(createdRequests.length).toBe(beforeAgain);
+
+    // Search failure must abort reconciliation instead of creating a duplicate customer.
+    await env.DB
+      .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 0, ?)")
+      .bind("usr_sync_search_err", "search-fail@instance", null, now + 5)
+      .run();
+    const beforeSearchErr = createdRequests.length;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers/search") {
+        return new Response("search unavailable", { status: 503 });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        createdRequests.push({ body: String(init.body ?? ""), idempotencyKey: null });
+        return Response.json({ id: "cus_should_not_create" });
+      }
+      return Response.json({ data: [] });
+    });
+    expect(await syncMissingStripeCustomers(configured, 10)).toMatchObject({ synced: 0, failed: 1 });
+    expect(createdRequests.length).toBe(beforeSearchErr);
+  });
+
+  it("reconciles an existing Stripe customer during checkout instead of creating a duplicate", async () => {
+    await env.DB
+      .prepare("UPDATE account_billing SET stripe_customer_id = NULL, stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?")
+      .bind(accountId)
+      .run();
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter" };
+    let createCalls = 0;
+    let checkoutCustomer: string | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/customers" && (init?.method ?? "GET") === "GET") {
+        return Response.json({
+          data: [{ id: "cus_reconciled_checkout", created: 100, metadata: { capve_account_id: accountId } }],
+        });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        createCalls++;
+        return Response.json({ id: "cus_duplicate" });
+      }
+      if (url.pathname === "/v1/subscriptions") return Response.json({ data: [] });
+      if (url.pathname === "/v1/checkout/sessions" && init?.method === "POST") {
+        checkoutCustomer = new URLSearchParams(String(init.body ?? "")).get("customer");
+        return Response.json({ id: "cs_reconciled", url: "https://checkout.stripe.com/reconciled", status: "open" });
+      }
+      return Response.json({ data: [] });
+    });
+
+    const response = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    expect(response.status).toBe(200);
+    expect(createCalls).toBe(0);
+    expect(checkoutCustomer).toBe("cus_reconciled_checkout");
+  });
+
+  it("rotates failed accounts out of the backfill batch so later accounts are not starved", async () => {
+    const now = Date.now();
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_existing_other' WHERE stripe_customer_id IS NULL").run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at, stripe_customer_id)
+      SELECT id, created_at, created_at + 1209600000, 'cus_existing_other' FROM users`).run();
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_rot_fail", "rot-fail@example.com", "Rot Fail", now),
+      env.DB.prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+        .bind("usr_rot_ok", "rot-ok@example.com", "Rot Ok", now + 1),
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if ((url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search") && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        if (params.get("email") === "rot-fail@example.com") {
+          return new Response("upstream unavailable", { status: 500 });
+        }
+        return Response.json({ id: `cus_for_${params.get("metadata[capve_account_id]")}` });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    const configured: Env = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake" };
+    // Batch size 1: first tick fails on usr_rot_fail and rotates it behind untouched accounts.
+    expect(await syncMissingStripeCustomers(configured, 1)).toMatchObject({ synced: 0, failed: 1 });
+    // Second tick must pick usr_rot_ok instead of retrying usr_rot_fail indefinitely.
+    expect(await syncMissingStripeCustomers(configured, 1)).toMatchObject({ synced: 1, failed: 0 });
+    const okRow = await env.DB
+      .prepare("SELECT stripe_customer_id FROM account_billing WHERE account_id = ?")
+      .bind("usr_rot_ok")
+      .first<{ stripe_customer_id: string | null }>();
+    expect(okRow?.stripe_customer_id).toBe("cus_for_usr_rot_ok");
+  });
+
+  it("keeps combined Stripe backfill and billing-email cron within the 50-query Workers Free budget", async () => {
+    const now = Date.now();
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_existing_other' WHERE stripe_customer_id IS NULL").run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO account_billing (account_id, trial_started_at, trial_ends_at, stripe_customer_id)
+      SELECT id, created_at, created_at + 1209600000, 'cus_existing_other' FROM users`).run();
+    await env.DB.prepare("UPDATE billing_email_progress SET cursor = '', lease_token = NULL, lease_until = 0 WHERE id = 1").run();
+
+    // Seed 15 unsynced verified accounts (more than one batch) with no account_billing rows yet.
+    await env.DB.batch(
+      Array.from({ length: 15 }, (_, i) =>
+        env.DB
+          .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+          .bind(`usr_budget_${String(i).padStart(2, "0")}`, `budget-${i}@example.com`, `Budget ${i}`, now + i),
+      ),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if ((url.pathname === "/v1/customers" || url.pathname === "/v1/customers/search") && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/v1/customers" && init?.method === "POST") {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        return Response.json({ id: `cus_budget_${params.get("metadata[capve_account_id]")}` });
+      }
+      return Response.json({ results: 1 });
+    });
+
+    const combinedEnv: Env = {
+      ...billingEnv,
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      BENTO_SITE_UUID: "test-site",
+      BENTO_PUBLISHABLE_KEY: "test-public",
+      BENTO_SECRET_KEY: "test-secret",
+    };
+
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const before = prepare.mock.calls.length;
+    await runBillingCron(combinedEnv, now);
+    const firstQueries = prepare.mock.calls.length - before;
+    expect(firstQueries).toBeLessThanOrEqual(BILLING_EMAIL_QUERY_BUDGET);
+
+    const syncedAfterFirst = await env.DB
+      .prepare("SELECT COUNT(*) AS count FROM account_billing WHERE account_id LIKE 'usr_budget_%' AND stripe_customer_id IS NOT NULL")
+      .first<{ count: number }>();
+    expect(syncedAfterFirst?.count).toBe(10);
+
+    // Second invocation syncs the remaining 5 accounts and still stays within 50 queries.
+    const beforeSecond = prepare.mock.calls.length;
+    await runBillingCron(combinedEnv, now);
+    expect(prepare.mock.calls.length - beforeSecond).toBeLessThanOrEqual(BILLING_EMAIL_QUERY_BUDGET);
+
+    const syncedAfterSecond = await env.DB
+      .prepare("SELECT COUNT(*) AS count FROM account_billing WHERE account_id LIKE 'usr_budget_%' AND stripe_customer_id IS NOT NULL")
+      .first<{ count: number }>();
+    expect(syncedAfterSecond?.count).toBe(15);
+
+    // Stop starting new Stripe accounts once the per-run wall-clock deadline has elapsed.
+    await env.DB
+      .prepare("INSERT INTO users (id, email, name, email_verified, created_at) VALUES (?, ?, ?, 1, ?)")
+      .bind("usr_budget_deadline", "deadline@example.com", "Deadline", now + 99)
+      .run();
+    expect(await syncMissingStripeCustomers(combinedEnv, 10, 32, 0)).toMatchObject({ synced: 0, failed: 0 });
   });
 });

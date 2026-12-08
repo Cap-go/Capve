@@ -4,11 +4,9 @@ import { isPlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser, resolveIdentity } from "../lib/access";
 import { billingRow, billingStatus } from "../lib/billing";
+import { ensureStripeCustomer, stripeClient } from "../lib/stripe-customer";
 
-export function stripeClient(env: Env): Stripe {
-  if (!env.STRIPE_SECRET_KEY) throw new Error("Stripe is not configured");
-  return new Stripe(env.STRIPE_SECRET_KEY, { httpClient: Stripe.createFetchHttpClient(), maxNetworkRetries: 2 });
-}
+export { stripeClient };
 
 const billing = new Hono<{ Bindings: Env }>();
 billing.get("/", async (c) => {
@@ -46,11 +44,7 @@ billing.post("/checkout", async (c) => {
   if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.subscription_status ?? ""))
     return c.json({ error: "Use Manage subscription to change your existing plan" }, 409);
   const stripe = stripeClient(c.env);
-  const customer = row.stripe_customer_id ?? (await stripe.customers.create({
-    email: session.account_email, metadata: { capve_account_id: session.account_id },
-  }, { idempotencyKey: `capve-customer-${session.account_id}` })).id;
-  await c.env.DB.prepare("UPDATE account_billing SET stripe_customer_id = ? WHERE account_id = ?")
-    .bind(customer, session.account_id).run();
+  const customer = await ensureStripeCustomer(c.env, session.account_id, { checkExisting: true });
   // Stripe can have a subscription before its webhook reaches D1.
   const subscriptions = await stripe.subscriptions.list({ customer, status: "all", limit: 100 });
   if (subscriptions.data.some((sub) => !["canceled", "incomplete_expired"].includes(sub.status)))

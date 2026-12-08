@@ -36,6 +36,7 @@ for (const scrollReturn of ["native", "promise", "void"] as const) {
           "/api/reports/campaigns": { campaigns: [] },
           "/api/assistant/mcp": { result: { tools: [] } },
           "/api/assistant/models": { models: [] },
+          "/api/notifications": { unread: 0, items: [] },
         };
         if (path === "/api/assistant/responses") {
           const event = { type: "response.completed", response: { output: [{ type: "message", content: [{ type: "output_text", text: `Reply ${++replies}` }] }] } };

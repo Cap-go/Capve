@@ -79,3 +79,32 @@ export function verifyEmailEmail(appUrl: string, token: string) {
     html: `<p><a href="${link}">Confirm your email address</a></p><p>This link expires in 24 hours. If you did not create a Capve account, ignore this email.</p><p>— Capve</p>`,
   };
 }
+
+/** One line of display text: the account name when it is set, otherwise the email. */
+export function inviteLabel(name: string | null | undefined, email: string): string {
+  const clean = (value: string) => value.replace(/[\u0000-\u001F\u007F]+/g, " ").replace(/\s+/g, " ").trim();
+  return (clean(name ?? "") || clean(email) || "Someone").slice(0, 120);
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/** Invite notice with a sign-in link and no accept token. The link follows APP_URL (https://capve.app/login in production). */
+export function teamInviteEmail(appUrl: string, input: { inviter: string; role: "admin" | "viewer" }) {
+  const inviter = inviteLabel(input.inviter, input.inviter);
+  const role = input.role === "admin" ? "admin" : "viewer";
+  const link = `${appUrl.replace(/\/$/, "")}/login`;
+  const safeInviter = escapeHtml(inviter);
+  const safeLink = escapeHtml(link);
+  return {
+    disableTracking: true,
+    subject: `${inviter} invited you to their Capve team`,
+    text: `${inviter} invited you to their Capve team as ${role}.\n\nSign in to accept or decline: ${link}\n\n— Capve`,
+    html: `<p>${safeInviter} invited you to their Capve team as ${role}.</p><p><a href="${safeLink}">Sign in to accept or decline</a></p><p>— Capve</p>`,
+  };
+}

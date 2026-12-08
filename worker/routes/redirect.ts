@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { markLpClick, recordClick } from "../db/queries";
 import { getTriggersForEvent } from "../db/ops";
+import { getCreativeById } from "../db/creatives";
 import { getAffiliateLinkTarget, getCampaignLinkTarget, getLpClickTarget } from "../db/redirect";
 import { getOrCreateCampaignAffiliate, getRotationConfig } from "../db/routing";
 import type { Env } from "../types";
@@ -17,6 +18,7 @@ import {
 import { backgroundTasks } from "../lib/background";
 import { fireTriggerWebhooks } from "../lib/triggers";
 import { id } from "../lib/utils";
+import { activeCreativeDestination, readCreativeParam } from "../lib/creatives";
 import { parseHttpUrl, resolveRedirectTarget, withQueryParam } from "../lib/urls";
 import { buildClickContext, SUB_KEYS } from "../lib/click-context";
 import { applySourceTokens } from "../lib/source-templates";
@@ -59,6 +61,7 @@ async function handleClickRedirect(
     tracking_hostname?: string | null;
   },
   affiliate: { id: string; code: string },
+  creativeParam?: string | null,
 ) {
   const defer = backgroundTasks(c);
   // Destination is optional: campaigns can route only through paths. The same-host
@@ -99,15 +102,33 @@ async function handleClickRedirect(
     subs: Object.fromEntries(SUB_KEYS.map((key) => [key, clickContext[key]])),
   };
 
-  // Anti-fraud verdict and rotation config are independent lookups: run them in parallel.
-  const [config, traffic] = await Promise.all([
+  // Anti-fraud, rotation and (only when cr= is present) the creative are independent lookups.
+  // Without cr the creative query is skipped, so this path stays the same as before.
+  const requestedCreative = readCreativeParam(creativeParam);
+  const [config, traffic, creativeHit] = await Promise.all([
     getRotationConfig(c.env.DB, program.id),
     evaluateTraffic(c.env.DB, program.id, c.req.raw, clickContext),
+    requestedCreative ? getCreativeById(c.env.DB, requestedCreative) : Promise.resolve(null),
   ]);
   let destination = fallbackDestination(baseDestination, ctx);
   let pathId: string | null = null;
   let landerId: string | null = null;
   let offerId: string | null = null;
+  let skipPaths = false;
+
+  // Only an active creative on this campaign replaces the destination and skips paths.
+  // Off, archived, unknown or an unusable URL leave path rotation, rules, the safe page
+  // and the campaign destination exactly as a click without cr. The id is still stored.
+  if (requestedCreative) {
+    const creativeUrl = activeCreativeDestination(program.id, creativeHit);
+    if (creativeUrl) {
+      const resolved = fallbackDestination(creativeUrl, ctx);
+      if (!("error" in resolved)) {
+        destination = resolved;
+        skipPaths = true;
+      }
+    }
+  }
 
   // Anti-fraud verdict + routing rules: flagged traffic may go to the campaign's configured
   // safe page; otherwise the first matching rule's paths replace the default pool.
@@ -115,7 +136,7 @@ async function handleClickRedirect(
 
   if (traffic.safe_page) {
     destination = { url: traffic.safe_page, path_id: null, lander_id: null, offer_id: null };
-  } else if (pool.length > 0) {
+  } else if (!skipPaths && pool.length > 0) {
     const path = await selectPath(c.env.DB, config.rotation, pool, {
       programId: program.id,
       visitorKey,
@@ -153,6 +174,7 @@ async function handleClickRedirect(
     path_id: pathId,
     lander_id: landerId,
     offer_id: offerId,
+    creative_id: requestedCreative,
     unique_since: now - UNIQUE_WINDOW_MS,
     is_bot,
     created_at: now,
@@ -216,6 +238,7 @@ campaign.get("/:key", async (c) => {
     c,
     { ...program, campaign_key: program.campaign_key ?? key },
     affiliate,
+    c.req.query("cr"),
   );
 });
 

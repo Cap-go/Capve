@@ -63,6 +63,18 @@ export type PendingInvite = {
   created_at: number;
 };
 
+export type AppNotification = {
+  id: string;
+  type: string;
+  title: string;
+  body: string;
+  href: string;
+  created_at: number;
+  locked: boolean;
+  role?: "admin" | "viewer";
+  invite_id?: string;
+};
+
 export type EntityNote = {
   id: string;
   user_id: string;
@@ -172,6 +184,20 @@ export type Offer = {
   created_at: number;
 };
 
+export type Deal = {
+  id: string;
+  offer_id: string;
+  event_type: "ftd" | "registration" | string;
+  amount_cents: number;
+  currency: string;
+  effective_from: string;
+  effective_to: string | null;
+  note: string | null;
+  created_at: number;
+  created_by: string;
+  created_by_label: string;
+};
+
 export type Group = {
   id: string;
   user_id: string;
@@ -202,6 +228,9 @@ export type ConversionLogRow = {
   status2: string | null;
   event: string | null;
   currency: string;
+  /** Report revenue. Postback payout when it is above zero, otherwise the offer deal. */
+  revenue_cents: number;
+  revenue_currency: string;
   warning_flags: string | null;
   created_at: number;
   affiliate_name: string;
@@ -376,6 +405,8 @@ export type TrendPoint = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
+  /** Revenue by currency for this day. Absent on locally padded empty days. */
+  revenue_by_currency?: Record<string, number>;
   /** Chart cost for this day. Imported spend when the day has a row, otherwise click cost. */
   cost_cents: number;
   events: EventCounts;
@@ -420,7 +451,33 @@ export type CreativeReport = {
     currency: string | null;
     /** Click cost by currency. Null when this row has one currency. Do not sum the values. */
     cost_by_currency: Record<string, number> | null;
+    revenue_cents: number;
+    revenue_currency: string | null;
+    revenue_by_currency: Record<string, number> | null;
+    name: string | null;
+    status: "active" | "off" | "archived" | null;
     leader: boolean;
+  }>;
+};
+
+export type CampaignCreative = {
+  id: string;
+  program_id: string;
+  name: string;
+  destination_url: string;
+  status: "active" | "off" | "archived";
+  created_at: number;
+  updated_at: number;
+  has_clicks: boolean;
+  tracking_url: string | null;
+  history?: Array<{
+    id: string;
+    creative_id: string;
+    action: "created" | "name" | "url" | "status";
+    name: string;
+    destination_url: string;
+    status: string;
+    created_at: number;
   }>;
 };
 
@@ -709,6 +766,22 @@ export const api = {
     }),
   deleteOffer: (offerId: string) =>
     request<{ ok: boolean }>(`/api/entities/offers/${offerId}`, { method: "DELETE" }),
+  deals: (offerId: string) =>
+    request<{ timezone: string; deals: Deal[] }>(`/api/entities/offers/${offerId}/deals`),
+  changeDeal: (
+    offerId: string,
+    data: {
+      event_type: "ftd" | "registration";
+      amount_cents: number;
+      currency: "USD" | "EUR";
+      effective_from: string;
+      note?: string;
+    },
+  ) =>
+    request<{ deal: Deal; closed: Deal | null }>(`/api/entities/offers/${offerId}/deals`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   createOffer: (data: {
     name: string;
     url: string;
@@ -871,6 +944,26 @@ export const api = {
     }
     return request<{ by: string; rows: GroupedReportRow[] }>(`/api/reports/grouped?${params}`);
   },
+  campaignCreatives: (campaignId: string) =>
+    request<{ creatives: CampaignCreative[]; can_write: boolean }>(`/api/campaigns/${campaignId}/creatives`),
+  createCampaignCreative: (campaignId: string, body: { name: string; destination_url: string }) =>
+    request<{ creative: CampaignCreative }>(`/api/campaigns/${campaignId}/creatives`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateCampaignCreative: (
+    campaignId: string,
+    creativeId: string,
+    body: { name?: string; destination_url?: string; status?: CampaignCreative["status"] },
+  ) =>
+    request<{ creative: CampaignCreative }>(`/api/campaigns/${campaignId}/creatives/${creativeId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteCampaignCreative: (campaignId: string, creativeId: string) =>
+    request<{ ok: boolean; archived: boolean }>(`/api/campaigns/${campaignId}/creatives/${creativeId}`, {
+      method: "DELETE",
+    }),
   creativeReport: (campaignId: string, filters: Pick<ReportFilters, "from" | "to"> = {}) => {
     const params = new URLSearchParams({ campaign_id: campaignId });
     if (filters.from != null) params.set("from", String(filters.from));
@@ -895,7 +988,11 @@ export const api = {
     }),
   deleteApiToken: (tokenId: string) =>
     request<{ ok: boolean }>(`/api/tokens/${tokenId}`, { method: "DELETE" }),
-  invites: () => request<{ invites: PendingInvite[] }>("/api/ops/invites"),
+  invites: () =>
+    request<{ invites: PendingInvite[]; verification_required?: boolean }>("/api/ops/invites"),
+  notifications: () => request<{ unread: number; items: AppNotification[] }>("/api/notifications"),
+  resendInvite: (memberId: string) =>
+    request<{ ok: boolean }>(`/api/ops/team/${memberId}/resend`, { method: "POST" }),
   acceptInvite: (inviteId: string) =>
     request<{ ok: boolean }>(`/api/ops/invites/${inviteId}/accept`, { method: "POST" }),
   declineInvite: (inviteId: string) =>

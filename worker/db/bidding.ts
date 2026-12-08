@@ -1,6 +1,9 @@
 import { BIDDING_DEFAULTS, BIDDING_MODEL, type BiddingConfig, type BiddingResult, type BiddingRun } from "../../shared/bidding";
 import { BiddingError, modelDecisions, parseBiddingConfig, ruleDecision, type ZoneEvidence } from "../lib/bidding";
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
+import { getAccountTimezone } from "./settings";
+import { timeZoneOffsetMinutes } from "../lib/timezone";
 import type { Env } from "../types";
 
 export async function biddingSettings(db: D1Database, campaignId: string) {
@@ -31,17 +34,21 @@ export async function analyzeBidding(env: Env, campaignId: string, accountId: st
 
   const to = now - config.conversion_lag_hours * 3600_000;
   const from = to - config.window_hours * 3600_000;
+  const offset = timeZoneOffsetMinutes(await getAccountTimezone(env.DB, accountId), from);
+  const revenueCents = effectiveRevenueCentsSql(offset, "conv");
+  const revenueCurrency = effectiveRevenueCurrencySql(offset, "conv");
   // Pre-aggregate conversions per click so multiple events never multiply spend or converted clicks.
   // All observations belong to the same mature click cohort, including later-arriving conversions.
+  // Revenue uses the deal when the postback payout is empty or zero. Currencies are not added.
   const rows = await env.DB.prepare(`WITH cohort AS (
     SELECT * FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at < ? AND is_bot = 0
       AND ${config.dimension} IS NOT NULL AND TRIM(${config.dimension}) != ''
   ), cv AS (
-    SELECT click_id, COUNT(*) AS conversions,
-      SUM(CASE WHEN currency = ? THEN amount_cents ELSE 0 END) AS revenue_cents,
-      SUM(CASE WHEN currency != ? THEN 1 ELSE 0 END) AS foreign_revenue
-    FROM conversions WHERE click_id IN (SELECT id FROM cohort) AND program_id = ? AND created_at <= ? AND ${approvedStatusSql("conversions")}
-      AND LOWER(TRIM(status)) NOT IN ('pending', 'hold') GROUP BY click_id
+    SELECT conv.click_id AS click_id, COUNT(*) AS conversions,
+      SUM(CASE WHEN ${revenueCurrency} = ? THEN ${revenueCents} ELSE 0 END) AS revenue_cents,
+      SUM(CASE WHEN ${revenueCurrency} != ? THEN 1 ELSE 0 END) AS foreign_revenue
+    FROM conversions conv WHERE conv.click_id IN (SELECT id FROM cohort) AND conv.program_id = ? AND conv.created_at <= ? AND ${approvedStatusSql("conv")}
+      AND LOWER(TRIM(conv.status)) NOT IN ('pending', 'hold') GROUP BY conv.click_id
   ) SELECT c.${config.dimension} AS zone, COUNT(*) AS clicks,
     SUM(CASE WHEN cv.conversions > 0 THEN 1 ELSE 0 END) AS conversions,
     COALESCE(SUM(c.cost_cents), 0) AS cost_cents,

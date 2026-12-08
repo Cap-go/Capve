@@ -334,6 +334,9 @@ export async function deleteEntity(
   }
 
   const statements: D1PreparedStatement[] = [deleteNotesStatement(db, userId, kind, entityId)];
+  if (kind === "offer") {
+    statements.push(db.prepare("DELETE FROM deals WHERE offer_id = ?").bind(entityId));
+  }
   if (kind === "traffic_source" || kind === "network") {
     const column = kind === "traffic_source" ? "traffic_source_id" : "network_id";
     statements.push(

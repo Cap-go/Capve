@@ -1,6 +1,7 @@
 import type { Program } from "../types";
 import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
 import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
 import { ensureEurUsdRates } from "../lib/fx";
 import {
   accountingCostCents,
@@ -59,6 +60,8 @@ export type TrendPoint = {
   lp_clicks: number;
   leads: number;
   revenue_cents: number;
+  /** Approved revenue in cents by currency. Never sum the values. */
+  revenue_by_currency: Record<string, number>;
   /**
    * Cost drawn on the performance chart and used for that day's share of
    * profit and ROI. Imported spend when this day has a daily-stats row
@@ -397,10 +400,10 @@ function combinedDimensionSql(dims: DimensionSql[]): DimensionSql {
 }
 
 /** Seven days. One D1 statement never scans more click-time than this. */
-const CLICK_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
-const REPORT_QUERY_CONCURRENCY = 4;
+export const CLICK_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
+export const REPORT_QUERY_CONCURRENCY = 4;
 
-function chunkWindows(from: number, to: number): Array<{ from: number; to: number }> {
+export function chunkWindows(from: number, to: number): Array<{ from: number; to: number }> {
   if (to < from) return [];
   const windows: Array<{ from: number; to: number }> = [];
   let cursor = from;
@@ -413,7 +416,7 @@ function chunkWindows(from: number, to: number): Array<{ from: number; to: numbe
   return windows;
 }
 
-async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -534,23 +537,38 @@ async function reportProgramIds(
   return (results ?? []).map((row) => row.id);
 }
 
+/**
+ * Time window for one campaign. A set from and to are used as given.
+ * All-time (or an open end) uses that campaign's own min/max on the table,
+ * so a report never issues a scan without a created_at range.
+ * `table` is a fixed name, not request input.
+ */
+export async function programTimeBounds(
+  db: D1Database,
+  table: "clicks" | "conversions",
+  programId: string,
+  range: { from?: number; to?: number },
+): Promise<{ from: number; to: number } | null> {
+  if (range.from != null && range.to != null) {
+    return range.to < range.from ? null : { from: range.from, to: range.to };
+  }
+  const row = await db
+    .prepare(`SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM ${table} WHERE program_id = ?`)
+    .bind(programId)
+    .first<{ lo: number | null; hi: number | null }>();
+  if (row?.lo == null || row.hi == null) return null;
+  const from = range.from ?? row.lo;
+  const to = range.to ?? row.hi;
+  return to < from ? null : { from, to };
+}
+
 /** Click-time window for one campaign. All-time uses that campaign's own min/max. */
 async function programClickBounds(
   db: D1Database,
   programId: string,
   options: GroupedReportOptions,
 ): Promise<{ from: number; to: number } | null> {
-  if (options.from != null && options.to != null) {
-    return options.to < options.from ? null : { from: options.from, to: options.to };
-  }
-  const row = await db
-    .prepare("SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?")
-    .bind(programId)
-    .first<{ lo: number | null; hi: number | null }>();
-  if (row?.lo == null || row.hi == null) return null;
-  const from = options.from ?? row.lo;
-  const to = options.to ?? row.hi;
-  return to < from ? null : { from, to };
+  return programTimeBounds(db, "clicks", programId, options);
 }
 
 /**
@@ -663,11 +681,11 @@ export async function getGroupedReport(
     }),
     db
       .prepare(
-        `SELECT ${dim.conv} AS k, cv.event AS ev, UPPER(cv.currency) AS cur,
+        `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes)} AS cur,
           UPPER(COALESCE(ts.currency, 'USD')) AS cost_cur, MAX(${label}) AS label,
           COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
           SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
-          COALESCE(SUM(cv.amount_cents), 0) AS revenue,
+          COALESCE(SUM(${effectiveRevenueCentsSql(options.tz_offset_minutes)}), 0) AS revenue,
           COALESCE(SUM(CASE
             WHEN cv.click_id IS NULL AND ts.cost_type = 'cpa' THEN ts.default_cost_cents
             ELSE 0 END), 0) AS cpa_cost
@@ -1219,6 +1237,7 @@ export async function getCampaignTrends(
         lp_clicks: row.metrics.lp_clicks,
         leads: row.metrics.leads,
         revenue_cents: row.metrics.revenue_cents,
+        revenue_by_currency: row.revenue_by_currency,
         // This day only. A neighbouring imported day does not zero this click cost.
         // A different currency is not substituted for the click cost.
         cost_cents: accountingCostCents(click_cost_cents, folded),
@@ -1245,6 +1264,7 @@ export async function getCampaignTrends(
       lp_clicks: 0,
       leads: 0,
       revenue_cents: 0,
+      revenue_by_currency: {},
       cost_cents: folded ?? 0,
       events: {},
       click_cost_cents: 0,
@@ -1363,12 +1383,14 @@ export async function* exportConversionsCsv(
   db: D1Database,
   programId: string,
   userId: string,
-  filters: ReportFilters,
+  filters: ReportFilters & { tz_offset_minutes?: number },
   options: ExportOptions = {},
 ): AsyncGenerator<CsvRow[]> {
   if (!(await ownsProgram(db, programId, userId))) return;
 
   const convTime = conversionTimeClause(filters, "cv");
+  const revenueCents = effectiveRevenueCentsSql(filters.tz_offset_minutes);
+  const revenueCurrency = effectiveRevenueCurrencySql(filters.tz_offset_minutes);
   const pages = keysetPages(async (after, limit) => {
     const cursorSql = after ? " AND (cv.created_at < ? OR (cv.created_at = ? AND cv.id < ?))" : "";
     const cursorBinds = after ? [after.created_at, after.created_at, after.row_key] : [];
@@ -1376,7 +1398,10 @@ export async function* exportConversionsCsv(
       .prepare(
         `SELECT
           cv.id AS row_key, cv.order_id, cv.click_id, cv.created_at, cv.amount_cents, cv.status,
-          cv.status2, cv.event, cv.currency, a.code AS affiliate_code, a.name AS affiliate_name
+          cv.status2, cv.event, cv.currency,
+          ${revenueCents} AS revenue_cents,
+          ${revenueCurrency} AS revenue_currency,
+          a.code AS affiliate_code, a.name AS affiliate_name
          FROM conversions cv
          JOIN affiliates a ON a.id = cv.affiliate_id
          WHERE cv.program_id = ?${convTime.sql}${cursorSql}
@@ -1394,6 +1419,8 @@ export async function* exportConversionsCsv(
         status2: string | null;
         event: string | null;
         currency: string;
+        revenue_cents: number;
+        revenue_currency: string;
         affiliate_code: string;
         affiliate_name: string;
       }>();
@@ -1405,11 +1432,13 @@ export async function* exportConversionsCsv(
       row.order_id,
       row.click_id ?? "",
       new Date(row.created_at).toISOString(),
+      (row.revenue_cents / 100).toFixed(2),
+      row.revenue_currency,
       (row.amount_cents / 100).toFixed(2),
+      row.currency,
       row.status,
       row.status2 ?? "",
       row.event ?? "",
-      row.currency,
       row.affiliate_code,
       row.affiliate_name,
     ]);

@@ -304,7 +304,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "clone_campaign",
     title: "Clone campaign",
-    description: "Copy a campaign with its rotation and paths.",
+    description: "Copy a campaign with its rotation, paths and creatives. Copied creatives get new ids and new tracking links.",
     inputSchema: schema({ campaign_id: campaignId, name: str("Display name for the copied campaign; omission uses the original name followed by (copy).") }, [
       "campaign_id",
     ]),
@@ -313,6 +313,75 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       method: "POST",
       path: `/api/ops/programs/${id(a, "campaign_id")}/clone`,
       body: pick(a, ["name"]),
+    }),
+  },
+  {
+    name: "list_campaign_creatives",
+    title: "List campaign creatives",
+    description:
+      "List a campaign's creatives: name, destination URL, on/off/archived status, whether any click used the id, the ready-to-paste tracking link (campaign link plus cr=<id>, keeping the traffic source macros) and the append-only change history.",
+    inputSchema: schema({ campaign_id: campaignId }, ["campaign_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/campaigns/${id(a, "campaign_id")}/creatives` }),
+  },
+  {
+    name: "create_campaign_creative",
+    title: "Create campaign creative",
+    description:
+      "Add a creative to a campaign. destination_url is the landing page for that creative and accepts the same {clickid} macros as the campaign destination. Returns the creative and its tracking link.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        name: str("Name shown on the creative, for example Brand X - landing A."),
+        destination_url: str("http(s) landing URL for this creative. {clickid}, {click_id} and the other campaign macros are filled on the redirect."),
+      },
+      ["campaign_id", "name", "destination_url"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives`,
+      body: pick(a, ["name", "destination_url"]),
+    }),
+  },
+  {
+    name: "update_campaign_creative",
+    title: "Update campaign creative",
+    description:
+      "Change a creative's name, destination URL or status (active, off, archived). Each change is appended to its history. Clicks already stored keep the creative id they arrived with.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        creative_id: str("Creative id (cr_…). Take it from list_campaign_creatives."),
+        name: str("New display name."),
+        destination_url: str("New http(s) landing URL. The same macros as the campaign destination are filled on the redirect."),
+        status: enumOf(["active", "off", "archived"], "active sends clicks to this URL and skips paths. off and archived follow paths, rules and the campaign destination, and the click still stores the id."),
+      },
+      ["campaign_id", "creative_id"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "PATCH",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives/${id(a, "creative_id")}`,
+      body: pick(a, ["name", "destination_url", "status"]),
+    }),
+  },
+  {
+    name: "delete_campaign_creative",
+    title: "Archive campaign creative",
+    description:
+      "Archive a creative. It stays on the campaign with its history, even when no click has used it. Clicks that already stored this id keep it. A later click follows paths, rules and the campaign destination and still records the id.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        creative_id: str("Creative id (cr_…). Take it from list_campaign_creatives."),
+      },
+      ["campaign_id", "creative_id"],
+    ),
+    annotations: destroy,
+    call: (a) => ({
+      method: "DELETE",
+      path: `/api/campaigns/${id(a, "campaign_id")}/creatives/${id(a, "creative_id")}`,
     }),
   },
   {
@@ -786,6 +855,38 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       body: pick(a, ["name", "url", "network_id", "payout_cents"]),
     }),
   },
+  {
+    name: "list_deals",
+    title: "List offer deals",
+    description:
+      "Read every version of an offer's deals (FTD and registration payouts). The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed.",
+    inputSchema: schema({ offer_id: str("Offer whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/entities/offers/${id(a, "offer_id")}/deals` }),
+  },
+  {
+    name: "change_deal",
+    title: "Change offer deal",
+    description:
+      "Set the payout for one offer event from a start date. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
+    inputSchema: schema(
+      {
+        offer_id: str("Offer this deal pays for; take its id from list_offers."),
+        event_type: enumOf(["ftd", "registration"], "Event this amount pays for. ftd is a first-time deposit. registration is a signup. revshare is not available yet."),
+        amount_cents: { ...int("Payout in cents for one approved event, such as 1500 for $15."), minimum: 0 },
+        currency: enumOf(["USD", "EUR"], "Currency of amount_cents. Capve does not convert it or add it to another currency."),
+        effective_from: str("First account-timezone day this version applies, YYYY-MM-DD. Can be in the past. Must be after the current version's start when one exists."),
+        note: str("Optional note stored on this version, up to 500 characters."),
+      },
+      ["offer_id", "event_type", "amount_cents", "currency", "effective_from"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "POST",
+      path: `/api/entities/offers/${id(a, "offer_id")}/deals`,
+      body: pick(a, ["event_type", "amount_cents", "currency", "effective_from", "note"]),
+    }),
+  },
 
   // Outgoing postbacks
   {
@@ -924,7 +1025,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "report_creatives",
     title: "Creative breakdown",
     description:
-      "Clicks, registrations, FTDs, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. Cost uses the traffic source's currency (cost_currency on the grouped row when that field exists) and is never converted. Costs in different currencies are not added together. The Creative token (creativeid, or a manual creative=A/B/C landing URL) supplies the id. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
+      "Clicks, registrations, FTDs, revenue, registration/click CR, FTD/registration CR and click cost for each creative on one campaign. A campaign creative (cr= on its tracking link) is labeled with its name and on/off/archived status. Clicks without cr still group by the network creative id (creativeid, Adcash [ban], PropellerAds {bannerid}, or a manual creative=A/B/C landing URL). Cost and revenue stay in their own currencies and are never converted or added across currencies. The verdict names the leader and a two-proportion z-test hint (100 clicks each, 95% threshold 1.96). Bot clicks are left out of clicks and CR.",
     inputSchema: schema(
       {
         campaign_id: campaignId,
@@ -1293,7 +1394,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "invite_team_member",
     title: "Invite team member",
-    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only.",
+    description: "Invite someone by email as admin (can edit) or viewer (read only). Owners only. Sends an invite email with a sign-in link and no accept token.",
     inputSchema: schema(
       { email: str("Email to invite."), role: enumOf(["admin", "viewer"], "Access granted to the invitee: admin can edit account data; viewer can read it.") },
       ["email", "role"],
@@ -1308,6 +1409,22 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: schema({ member_id: str("Membership or pending invitation to remove; use members[].id from list_team, not a user id.") }, ["member_id"]),
     annotations: destroy,
     call: (a) => ({ method: "DELETE", path: `/api/ops/team/${id(a, "member_id")}` }),
+  },
+  {
+    name: "resend_team_invite",
+    title: "Resend team invite",
+    description: "Email a pending teammate again with a sign-in link. Owners only, and rate limited.",
+    inputSchema: schema({ member_id: str("Pending invitation id from list_team members[].id, not a user id.") }, ["member_id"]),
+    annotations: write,
+    call: (a) => ({ method: "POST", path: `/api/ops/team/${id(a, "member_id")}/resend` }),
+  },
+  {
+    name: "list_notifications",
+    title: "List notifications",
+    description: "List in-app notifications for the signed-in user. Pending team invites stay unread until accepted or declined. Unverified emails get a locked invite with the role only, not who invited them.",
+    inputSchema: schema({}),
+    annotations: read,
+    call: () => ({ method: "GET", path: "/api/notifications" }),
   },
 
   // Traffic source templates, tokens and cost (worker/mcp/tools-sources.ts)
@@ -1349,7 +1466,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
 // Annotations describe effects, including network calls and replacement of existing data.
 const EXTERNAL_TOOLS = new Set([
   "get_stripe_setup_status", "list_tracking_domains", "add_tracking_domain", "delete_tracking_domain",
-  "sync_traffic_source_cost", "run_automation_rule",
+  "sync_traffic_source_cost", "run_automation_rule", "invite_team_member", "resend_team_invite",
 ]);
 const OVERWRITE_TOOLS = new Set([
   "bulk_update_campaigns", "run_automation_rule", "invite_team_member",

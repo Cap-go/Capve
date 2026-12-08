@@ -37,6 +37,7 @@ import {
   formatMoney,
   SESSION_RETRYING_LABEL,
   sessionView,
+  formatMoneyTotals,
   formatPercent,
   otherCurrencies,
   type Affiliate,
@@ -60,6 +61,7 @@ import { CampaignList } from "../components/CampaignList";
 import { initialCampaignRange, type PeriodRange } from "../components/PeriodSelector";
 import { CampaignPerformance } from "../components/CampaignPerformance";
 import { CampaignCreatives } from "../components/CampaignCreatives";
+import { CampaignCreativeList } from "../components/CampaignCreativeList";
 import {
   CAMPAIGN_SECTIONS,
   CAMPAIGNS_LIST_PATH,
@@ -566,8 +568,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
                 {programs.length === 0 && (
                   <p className="text-sm text-[var(--velo-muted)]">
                     A campaign gives you a tracking link and a postback URL.{" "}
-                    <Link className="underline" to="/docs/campaigns">
-                      Read the campaign guide
+                    <Link className="underline" to="/docs/start-a-campaign">
+                      Start a campaign
                     </Link>
                   </p>
                 )}
@@ -878,7 +880,7 @@ function OverviewPanel({
                           {eventNames.map((name) => (
                             <td key={name}>{metrics?.events[name] ?? 0}</td>
                           ))}
-                          <td>{metrics ? formatMoney(metrics.revenue_cents, visibleStats.currency) : "—"}</td>
+                          <td>{metrics ? formatMoneyTotals(metrics.revenue_by_currency, visibleStats.currency) : "—"}</td>
                           <td>{metrics ? formatPercent(metrics.conversion_rate) : "—"}</td>
                         </>
                       )}
@@ -975,10 +977,11 @@ function OverviewPanel({
                       <p className="text-sm text-[var(--velo-muted)]">
                         Creative id is the <span className="mono">creativeid</span> parameter. Adcash replaces{" "}
                         <span className="mono">[ban]</span>, PropellerAds replaces{" "}
-                        <span className="mono">{"{bannerid}"}</span>. If the format has no creative macro, give
-                        each creative its own copy of this URL with <span className="mono">creative=A</span>,{" "}
-                        <span className="mono">creative=B</span> or <span className="mono">creative=C</span>.
-                        Compare them on the Creatives tab.
+                        <span className="mono">{"{bannerid}"}</span>. For a landing page of your own, add it
+                        on the Creatives tab. Each one gets this link plus <span className="mono">cr=</span> and
+                        its id. If the format has no creative macro, you can still mark a copy with{" "}
+                        <span className="mono">creative=A</span>, <span className="mono">creative=B</span> or{" "}
+                        <span className="mono">creative=C</span>. Compare them on the Creatives tab.
                       </p>
                     )}
                   </>
@@ -1097,7 +1100,12 @@ function OverviewPanel({
         </>
       )}
       {section === "budget" && <CampaignSourcePanel programId={selectedId} canWrite={canWrite} />}
-      {section === "creatives" && !reportsLocked && <CampaignCreatives key={selectedId} programId={selectedId} />}
+      {section === "creatives" && (
+        <>
+          <CampaignCreativeList key={selectedId} programId={selectedId} canWrite={canWrite} />
+          {!reportsLocked && <CampaignCreatives key={`${selectedId}-report`} programId={selectedId} />}
+        </>
+      )}
       {section === "clicklog" && !reportsLocked && <ClicklogTable programId={selectedId} onError={onError} />}
       {section === "conversions" && !reportsLocked && <ConversionsTable programId={selectedId} onError={onError} />}
     </div>
@@ -1284,7 +1292,7 @@ function ConversionsTable({ programId, onError }: { programId: string; onError: 
                   {row.status}
                   {row.status2 ? ` / ${row.status2}` : ""}
                 </td>
-                <td>{formatMoney(row.amount_cents)}</td>
+                <td>{formatMoney(row.revenue_cents ?? row.amount_cents, row.revenue_currency || row.currency)}</td>
                 <td className="text-xs">
                   {row.warning_flags ? (
                     <span className="rounded bg-yellow-100 px-1.5 py-0.5 text-yellow-800" title={row.warning_flags.split(",").join(", ")}>

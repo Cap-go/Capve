@@ -42,6 +42,19 @@ const source = describe(object({
   currency: describe(text, "ISO 4217 code of this source’s click cost and imported API spend. Capve does not convert it."),
 }), "Stored traffic-source configuration.");
 const lander = describe(object({ ...entityFields, url: describe(text, "Landing-page destination URL used by campaign paths.") }), "Reusable landing-page record.");
+const deal = describe(object({
+  id: describe(text, "Deal version id."),
+  offer_id: describe(text, "Offer this payout agreement belongs to."),
+  event_type: describe(text, "Conversion event this amount pays for: ftd or registration. revshare is reserved and not accepted yet."),
+  amount_cents: describe(integer, "Payout in cents for one approved event during this period."),
+  currency: describe(text, "USD or EUR. Revenue in this currency is never added to another currency."),
+  effective_from: describe(text, "First account-timezone day this version applies, YYYY-MM-DD, inclusive."),
+  effective_to: describe(nullableText, "Last account-timezone day this version applies, inclusive. Null while it is the current deal."),
+  note: describe(nullableText, "Optional note stored with this version."),
+  created_at: describe(timestamp, "When this version was saved, in Unix milliseconds."),
+  created_by: describe(text, "User id that saved this version."),
+  created_by_label: describe(text, "Name or email of the user that saved this version."),
+}), "One version of an offer deal. Changing a deal closes this row and inserts another.");
 const offer = describe(object({
   ...entityFields, network_id: describe(nullableText, "Affiliate network grouping this offer, or null when unassigned."),
   url: describe(text, "Offer destination URL, which may contain tracking macros."),
@@ -357,10 +370,13 @@ const contracts: Record<string, Schema> = {
     affiliate_id: describe(text, "Affiliate credited with the conversion."),
     click_id: describe(nullableText, "Attributed click id, or null for a conversion without a click."),
     order_id: describe(text, "Order or transaction reference supplied with the conversion."),
-    amount_cents: describe(cents, "Recorded conversion payout in cents in currency."),
+    amount_cents: describe(cents, "Postback payout in cents. Zero when the postback omitted a payout or sent zero. Reports then use the offer deal."),
     status: describe(text, "Stored conversion approval status."), status2: describe(nullableText, "Additional status supplied by the sender, or null."),
     event: describe(nullableText, "Conversion event name, or null for an unspecified event."),
-    currency: describe(text, "Currency of amount_cents."), created_at: timestamp,
+    currency: describe(text, "Currency of the postback payout."),
+    revenue_cents: describe(cents, "Report revenue in cents: the postback payout when it is greater than zero, otherwise the offer deal for this event on the conversion's account-timezone day."),
+    revenue_currency: describe(text, "Currency of revenue_cents. The deal currency when a deal fills a missing or zero payout."),
+    created_at: timestamp,
     affiliate_name: describe(text, "Affiliate display name."), affiliate_code: describe(text, "Affiliate’s public tracking code."),
   }), "Requested page of campaign conversion records, newest first.") }),
   list_affiliates: object({ affiliates: array(affiliate, "Affiliates registered for the selected campaign.") }),
@@ -388,6 +404,14 @@ const contracts: Record<string, Schema> = {
   create_lander: object({ lander }),
   update_lander: object({ lander }),
   list_offers: object({ offers: array(offer, "Reusable offers owned by this account.") }),
+  list_deals: object({
+    timezone: describe(text, "Account IANA timezone. Deal dates are calendar days in this timezone."),
+    deals: array(deal, "Every version of this offer's deals, newest period first. Amounts are not edited in place."),
+  }),
+  change_deal: object({
+    deal: describe(deal, "The new open version."),
+    closed: describe(nullable(deal), "The previous open version, now closed the day before the new start. Null when this is the first deal for the event."),
+  }),
   create_offer: object({ offer }),
   update_offer: object({ offer }),
   list_postbacks: object({ postbacks: array(postback, "Outgoing postbacks matching the owner filters.") }),
@@ -448,13 +472,19 @@ const contracts: Record<string, Schema> = {
       cost_cents: describe(cents, "Click cost for this creative, in currency. Zero when cost_by_currency lists more than one currency."),
       currency: describe(nullableText, "Traffic-source currency of cost_cents. Null when this creative's cost is split across currencies."),
       cost_by_currency: describe(nullable(dictionary(cents, "Click cost in cents for one currency.")), "Per-currency click cost when this creative mixes currencies. Null when currency is set. Do not sum the values and do not convert them."),
+      revenue_cents: describe(cents, "Approved conversion revenue in cents, in revenue_currency. Zero when revenue_by_currency lists more than one currency. A postback payout above zero wins; a missing or zero payout uses the offer deal."),
+      revenue_currency: describe(nullableText, "Currency of revenue_cents. Null when this creative's revenue is split across currencies or there is none."),
+      revenue_by_currency: describe(nullable(dictionary(cents, "Approved revenue in cents for one currency, including the offer deal when the postback payout is missing or zero.")), "Per-currency revenue when this creative mixes currencies. Null when revenue_currency is set. Do not sum the values."),
+      name: describe(nullableText, "Campaign creative name. Null when this row is a network creative id with no matching creative."),
+      status: describe(nullableText, "active, off or archived for a campaign creative. Null for a network creative id."),
       leader: describe(boolean, "True for the creative named in verdict.leader."),
     }), "One row per creative id, leader first."),
   }),
   report_trends: object({ trends: array(object({
     date: describe(text, "Report day in the account timezone, formatted YYYY-MM-DD."),
     clicks: metricFields.clicks, lp_clicks: metricFields.lp_clicks, leads: metricFields.leads,
-    revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits its code; use report_grouped by date for currency metadata."),
+    revenue_cents: describe(cents, "Approved revenue in cents in the most-used report currency. This endpoint omits that code on revenue_cents; revenue_by_currency lists every currency and they are never summed."),
+    revenue_by_currency: dictionary(cents, "Approved revenue in cents by currency for this day, including offer deals. Never sum different currencies."),
     cost_cents: describe(cents, "Chart cost in cents for this day. Imported spend when the day has a daily-stats row, otherwise the click cost. One imported day does not zero the others, so the series sums to the campaign accounting cost."),
     click_cost_cents: describe(cents, "Per-click cost summed for this day. Not replaced by imported spend."),
     imported_spend_cents: describe(nullableNumber, "Imported API spend for this day, in the wallet currency stored on the row (Adcash EUR, PropellerAds USD), or null when the day has no daily-stats row or mixes EUR and USD."),
@@ -525,6 +555,23 @@ const contracts: Record<string, Schema> = {
     action: describe(text, "Human-readable description of the recorded account action."), created_at: timestamp,
   }), "Recent account audit entries, newest first; excludes click traffic.") }),
   invite_team_member: object({ member }),
+  resend_team_invite: object({
+    ok: describe(boolean, "True when the invite email was queued."),
+  }),
+  list_notifications: object({
+    unread: describe(integer, "Notifications still waiting on the user. Pending team invites count until accepted or declined."),
+    items: array(object({
+      id: describe(text, "Stable notification id."),
+      type: describe(text, "Notification kind. team_invite is implemented; later kinds use the same shape."),
+      title: describe(text, "Short text shown for this notification."),
+      body: describe(text, "Detail text. Locked team invites omit who sent them."),
+      href: describe(text, "App path where the user acts on this notification."),
+      created_at: timestamp,
+      locked: describe(boolean, "True when the address must be verified before the sender is shown or the invite can be accepted."),
+      role: describe(text, "Team role on a team_invite: admin or viewer."),
+      invite_id: describe(text, "Pending team_members id when the invite can be accepted. Omitted while locked."),
+    }, ["id", "type", "title", "body", "href", "created_at", "locked"]), "Notifications for the signed-in user, newest first."),
+  }),
   list_source_templates: object({
     traffic_sources: array(object({
       id: describe(text, "Preset id accepted by create_traffic_source_from_template."), name: describe(text, "Traffic-source preset name."),
@@ -626,6 +673,47 @@ contracts.list_campaign_mappings = object({
   mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),
 });
 contracts.create_campaign_mapping = object({ mapping: campaignMapping });
+
+const creativeHistory = object({
+  id: describe(text, "History row id."),
+  creative_id: describe(text, "Creative this change belongs to."),
+  program_id: describe(text, "Campaign id."),
+  action: describe(text, "created, name, url or status."),
+  name: describe(text, "Creative name after this change."),
+  destination_url: describe(text, "Destination URL after this change."),
+  status: describe(text, "active, off or archived after this change."),
+  created_at: timestamp,
+});
+const creativeFields = {
+  id: describe(text, "Stable creative id used as cr= on the tracking link."),
+  program_id: describe(text, "Campaign id."),
+  name: describe(text, "Display name, for example Brand X - landing A."),
+  destination_url: describe(text, "Landing URL for this creative. Click macros are filled on the redirect."),
+  status: describe(text, "active sends traffic to destination_url and skips paths. off and archived stay listed; the click follows paths, rules and the campaign destination."),
+  created_at: timestamp,
+  updated_at: timestamp,
+};
+const creativeSaved = object({
+  ...creativeFields,
+  has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+  tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
+});
+contracts.list_campaign_creatives = object({
+  can_write: describe(boolean, "Whether this session can add or edit creatives."),
+  creatives: array(object({
+    ...creativeFields,
+    has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+    tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
+    history: array(creativeHistory, "Append-only changes, newest first."),
+  }), "Creatives on this campaign, oldest first, including archived ones."),
+});
+contracts.create_campaign_creative = object({ creative: creativeSaved });
+contracts.update_campaign_creative = contracts.create_campaign_creative;
+contracts.delete_campaign_creative = object({
+  ok: describe(boolean, "True when the creative was archived."),
+  archived: describe(boolean, "Always true. The creative and its history stay."),
+  creative: describe(object(creativeFields), "The archived creative."),
+});
 
 for (const name of [
   "delete_campaign", "delete_path", "delete_rule", "remove_from_blocklist", "delete_group",
