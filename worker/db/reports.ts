@@ -3,6 +3,7 @@ import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/curr
 import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
 import { ensureEurUsdRates } from "../lib/fx";
+import { timeZoneOffsetMinutes } from "../lib/timezone";
 import {
   accountingCostCents,
   approvedStatusSql,
@@ -933,25 +934,33 @@ function spendFromDaily(
   };
 }
 
-/** Imported spend by campaign and UTC day. Days with a row count even when spend is 0. */
+/** Convert a boundary instant to its account-local calendar day (YYYY-MM-DD). */
+function localDateYmd(ms: number, timezone?: string, tzOffsetMinutes?: number): string {
+  const offset = timezone
+    ? timeZoneOffsetMinutes(timezone, ms)
+    : Math.trunc(Number(tzOffsetMinutes) || 0);
+  return new Date(ms + offset * 60_000).toISOString().slice(0, 10);
+}
+
+/** Imported spend by campaign and calendar day. Days with a row count even when spend is 0. */
 async function loadDailyStats(
   db: D1Database,
   programIds: string[],
-  filters: ReportFilters,
+  filters: ReportFilters & { timezone?: string; tz_offset_minutes?: number },
 ): Promise<Map<string, DailyStats>> {
   const byProgram = new Map<string, DailyStats>();
   for (let offset = 0; offset < programIds.length; offset += D1_BIND_CHUNK) {
     const ids = programIds.slice(offset, offset + D1_BIND_CHUNK);
     const binds: Array<string | number> = [...ids];
     const dateSql: string[] = [];
-    // All-time reports omit from/to. A bounded range uses the UTC dates of those instants.
+    // All-time reports omit from/to. Bounded ranges align imported day bounds with account-local calendar days.
     if (filters.from != null) {
       dateSql.push("ds.date >= ?");
-      binds.push(new Date(filters.from).toISOString().slice(0, 10));
+      binds.push(localDateYmd(filters.from, filters.timezone, filters.tz_offset_minutes));
     }
     if (filters.to != null) {
       dateSql.push("ds.date <= ?");
-      binds.push(new Date(filters.to).toISOString().slice(0, 10));
+      binds.push(localDateYmd(filters.to, filters.timezone, filters.tz_offset_minutes));
     }
     const { results } = await db
       .prepare(
@@ -1127,7 +1136,7 @@ async function clickCostOnImportedDays(
 export async function listCampaignReports(
   db: D1Database,
   userId: string,
-  filters: ReportFilters & { tz_offset_minutes?: number },
+  filters: ReportFilters & { timezone?: string; tz_offset_minutes?: number },
 ): Promise<CampaignReportRow[]> {
   const where = programWhere(userId, filters);
   const { results } = await db
@@ -1255,17 +1264,17 @@ export async function getCampaignTrendsWithCurrency(
   db: D1Database,
   programId: string,
   userId: string,
-  filters: ReportFilters & { tz_offset_minutes?: number },
+  filters: ReportFilters & { timezone?: string; tz_offset_minutes?: number },
 ): Promise<{ trends: TrendPoint[]; cost_currency: string; revenue_currency: string }> {
   const binds: Array<string | number> = [programId];
   const dateSql: string[] = [];
   if (filters.from != null) {
     dateSql.push("ds.date >= ?");
-    binds.push(new Date(filters.from).toISOString().slice(0, 10));
+    binds.push(localDateYmd(filters.from, filters.timezone, filters.tz_offset_minutes));
   }
   if (filters.to != null) {
     dateSql.push("ds.date <= ?");
-    binds.push(new Date(filters.to).toISOString().slice(0, 10));
+    binds.push(localDateYmd(filters.to, filters.timezone, filters.tz_offset_minutes));
   }
 
   // Fetch source currency and daily stats in one batch, concurrently with the grouped report.
@@ -1407,7 +1416,7 @@ export async function getCampaignTrends(
   db: D1Database,
   programId: string,
   userId: string,
-  filters: ReportFilters & { tz_offset_minutes?: number },
+  filters: ReportFilters & { timezone?: string; tz_offset_minutes?: number },
 ): Promise<TrendPoint[]> {
   return (await getCampaignTrendsWithCurrency(db, programId, userId, filters)).trends;
 }

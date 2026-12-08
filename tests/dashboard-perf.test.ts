@@ -662,6 +662,26 @@ describe("dashboard performance, caching & telemetry", () => {
     expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).cost_currency).toBe("EUR");
     expect((emptyTrends.body as { cost_currency: string; revenue_currency: string }).revenue_currency).toBe("EUR");
 
+    // 4. UTC+2 account selecting a single day (2026-12-08) must NOT pull in 2026-12-07 imported spend
+    await env.DB.prepare("UPDATE account_settings SET timezone = 'Europe/Bucharest' WHERE user_id = ?").bind(userId).run();
+    const utcPlus2Trends = await apiFetch(
+      `/api/reports/campaigns/${firstProgramId}/trends?from=2026-12-08&to=2026-12-08`,
+      { cacheTtl: "0" },
+    );
+    expect(utcPlus2Trends.res.status).toBe(200);
+    const trendDates = (utcPlus2Trends.body as { trends: Array<{ date: string; imported_spend_cents?: number | null }> }).trends.map((p) => p.date);
+    expect(trendDates).toEqual(["2026-12-08"]);
+
+    const utcPlus2Campaigns = await apiFetch(
+      `/api/reports/campaigns?from=2026-12-08&to=2026-12-08`,
+      { cacheTtl: "0" },
+    );
+    expect(utcPlus2Campaigns.res.status).toBe(200);
+    const camp0 = (utcPlus2Campaigns.body as { campaigns: Array<{ id: string; spend_eur_cents: number | null }> }).campaigns.find(
+      (c) => c.id === firstProgramId,
+    );
+    expect(camp0?.spend_eur_cents).toBe(450);
+
     // Clean up test click & restore UTC timezone
     await env.DB.prepare("DELETE FROM clicks WHERE id = 'clk_tz_ny'").run();
     await env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId).run();
