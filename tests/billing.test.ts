@@ -495,7 +495,7 @@ describe("hosted billing", () => {
       return response;
     };
 
-    const okRes = await register("async-signup@example.com", "Async User", configured);
+    const okRes = await register("async-signup@example.com", "A".repeat(300), configured);
     expect(okRes.status).toBe(201);
     const okUser = (await okRes.json<{ user: { id: string } }>()).user;
     const okBilling = await env.DB
@@ -506,7 +506,7 @@ describe("hosted billing", () => {
     expect(stripeCalls).toHaveLength(1);
     const params = new URLSearchParams(stripeCalls[0].body);
     expect(params.get("email")).toBe("async-signup@example.com");
-    expect(params.get("name")).toBe("Async User");
+    expect(params.get("name")).toBe("A".repeat(256));
     expect(params.get("metadata[capve_account_id]")).toBe(okUser.id);
     expect(stripeCalls[0].idempotencyKey).toBe(`capve-customer-${okUser.id}`);
 

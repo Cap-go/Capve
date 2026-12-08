@@ -3,6 +3,14 @@ import type { Env } from "../types";
 import { billingRow } from "./billing";
 
 const STRIPE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const STRIPE_MAX_NAME_LENGTH = 256;
+const STRIPE_MAX_METADATA_VALUE_LENGTH = 500;
+
+function boundStripeName(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  return Array.from(trimmed).slice(0, STRIPE_MAX_NAME_LENGTH).join("");
+}
 
 export const STRIPE_CUSTOMER_SYNC_BATCH_SIZE = 10;
 export const STRIPE_CUSTOMER_SYNC_QUERY_BUDGET = 32;
@@ -75,11 +83,16 @@ async function createOrResolveStripeCustomer(
   }
 
   const hasValidEmail = STRIPE_EMAIL_RE.test(user.email);
+  const boundedName = boundStripeName(user.name);
+  const fallbackName = boundStripeName(user.name || user.email);
   const createWithoutEmail = () =>
     stripe.customers.create(
       {
-        name: user.name || user.email,
-        metadata: { capve_account_id: accountId, account_email: user.email },
+        ...(fallbackName ? { name: fallbackName } : {}),
+        metadata: {
+          capve_account_id: accountId,
+          account_email: user.email.slice(0, STRIPE_MAX_METADATA_VALUE_LENGTH),
+        },
       },
       { idempotencyKey: `capve-customer-${accountId}-noemail` },
     );
@@ -92,7 +105,7 @@ async function createOrResolveStripeCustomer(
     const created = await stripe.customers.create(
       {
         email: user.email,
-        ...(user.name ? { name: user.name } : {}),
+        ...(boundedName ? { name: boundedName } : {}),
         metadata: { capve_account_id: accountId },
       },
       { idempotencyKey: `capve-customer-${accountId}` },
