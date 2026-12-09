@@ -2,8 +2,8 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
 import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
-import { boundedChunkMs, chunkWindows, CLICK_CHUNK_MS, MAX_CLICK_SCAN_QUERIES } from "../worker/db/reports";
-import { ensureEurUsdRates } from "../worker/lib/fx";
+import { chunkWindows, CLICK_CHUNK_MS, D1QueryBudget, MAX_REPORT_D1_QUERIES } from "../worker/db/reports";
+import { ensureEurUsdRates, maxFxRateD1Calls } from "../worker/lib/fx";
 import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
   cacheGeneration,
@@ -384,16 +384,16 @@ describe("dashboard performance, caching & telemetry", () => {
     // Lightweight metadata & conversion queries remain batched (15 programs -> 1 batch each)
     expect(allTime.queries.some((q) => (q.batchSqls?.length ?? 0) === 15)).toBe(true);
 
-    // Adaptive chunk sizing keeps normal reports at 7-day chunks and caps all-time multi-campaign
-    // window counts <= MAX_CLICK_SCAN_QUERIES (strictly under D1's 1,000 queries/invocation limit).
-    const normalRanges = Array.from({ length: 15 }, () => ({ from: NOW - 30 * DAY, to: NOW }));
-    expect(boundedChunkMs(normalRanges)).toBe(CLICK_CHUNK_MS);
-    for (const numCampaigns of [19, 200]) {
-      const yearRanges = Array.from({ length: numCampaigns }, () => ({ from: NOW - 365 * DAY, to: NOW }));
-      const chunkMs = boundedChunkMs(yearRanges);
-      const totalWindows = yearRanges.reduce((sum, r) => sum + chunkWindows(r.from, r.to, chunkMs).length, 0);
-      expect(totalWindows).toBeLessThanOrEqual(MAX_CLICK_SCAN_QUERIES);
+    // Every click scan chunk stays strictly <= 7 days (never widened to multi-month scans),
+    // and whole-invocation D1QueryBudget caps all phases strictly under D1's 1,000-query limit.
+    const yearWindows = chunkWindows(NOW - 365 * DAY, NOW);
+    expect(yearWindows.length).toBeGreaterThan(50);
+    for (const w of yearWindows) {
+      expect(w.to - w.from).toBeLessThan(CLICK_CHUNK_MS);
     }
+    const simBudget = new D1QueryBudget();
+    expect(() => simBudget.reserve(MAX_REPORT_D1_QUERIES + 1)).toThrow();
+    expect(maxFxRateD1Calls(365)).toBe(Math.ceil(365 / 80) + Math.ceil((365 * 2) / 40));
 
     // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
     expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);
@@ -872,5 +872,109 @@ describe("dashboard performance, caching & telemetry", () => {
       env.DB.prepare("DELETE FROM traffic_source_daily_stats WHERE id = 'ds_dec9_tz'"),
       env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId),
     ]);
+  });
+
+  it("enforces whole-invocation D1QueryBudget on large multi-campaign accounts without widening or batching click scans", async () => {
+    const ctx = createExecutionContext();
+    const regRes = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "large-acct-budget@example.com",
+          password: "password1234",
+          name: "Large Account",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(regRes.status).toBe(201);
+    const largeUserId = ((await regRes.json()) as { user: { id: string } }).user.id;
+    const largeCookie = (regRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(largeUserId),
+      env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(largeUserId),
+      env.DB.prepare(
+        "INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES ('src_large_eur', ?, 'Adcash', 'cpc', 2, 'EUR', ?)",
+      ).bind(largeUserId, NOW - 400 * DAY),
+    ]);
+
+    // 20 campaigns spanning 365 days -> 20 * 53 = 1,060 seven-day click windows (> MAX_REPORT_D1_QUERIES = 850).
+    const NUM_LARGE = 20;
+    const seedStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < NUM_LARGE; i++) {
+      const pid = `prg_large_${String(i).padStart(2, "0")}`;
+      const aid = `aff_large_${String(i).padStart(2, "0")}`;
+      seedStmts.push(
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, traffic_source_id, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'https://example.com/dest', ?, ?, 'src_large_eur', 'active', ?)`,
+        ).bind(pid, largeUserId, `Large ${i + 1}`, `large-${i}`, `lkey_${i}`, `lsec_${i}`, `lck_${i}`, NOW - 370 * DAY + i * 1000),
+        env.DB.prepare(
+          `INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES (?, ?, 'Direct', ?, ?)`,
+        ).bind(aid, pid, `lcode_${i}`, NOW - 370 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`lclk_${i}_old`, pid, aid, NOW - 365 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`lclk_${i}_new`, pid, aid, NOW),
+        env.DB.prepare(
+          `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+           VALUES (?, ?, 'src_large_eur', ?, ?, 1000, 100, 'EUR', ?, ?)`,
+        ).bind(`lds_${i}`, largeUserId, pid, TO_TODAY, NOW, NOW),
+      );
+    }
+    for (let i = 0; i < seedStmts.length; i += 40) await env.DB.batch(seedStmts.slice(i, i + 40));
+
+    // 1. All-time report across 20 x 365d campaigns fails fast with 400 BEFORE launching click scans.
+    const oversizedCampaigns = await apiFetch("/api/reports/campaigns", {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(oversizedCampaigns.res.status).toBe(400);
+    expect((oversizedCampaigns.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(oversizedCampaigns.metrics.rpcCalls).toBeLessThan(50);
+
+    // 2. All-time grouped report on the same large account also fails fast with 400.
+    const oversizedGrouped = await apiFetch("/api/reports/grouped?by=country", {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(oversizedGrouped.res.status).toBe(400);
+    expect((oversizedGrouped.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(oversizedGrouped.metrics.rpcCalls).toBeLessThan(50);
+
+    // 3. Narrowed 30d report on the same 20-campaign account succeeds with 200, stays well within
+    //    the whole-invocation budget (< MAX_REPORT_D1_QUERIES), and runs every 7-day click scan
+    //    as a single statement (never packed into multi-statement db.batch()).
+    const narrowed = await apiFetch(`/api/reports/campaigns?from=${FROM_30D}&to=${TO_TODAY}`, {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(narrowed.res.status).toBe(200);
+    expect((narrowed.body as { campaigns: unknown[] }).campaigns).toHaveLength(NUM_LARGE);
+    expect(narrowed.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+    const batchedClickScans = narrowed.metrics.queries.filter(
+      (q) =>
+        (q.batchSqls?.length ?? 0) > 1 &&
+        q.batchSqls!.some((sql) => /\bFROM\s+clicks\b/i.test(sql) && /\bGROUP\s+BY\b/i.test(sql)),
+    );
+    expect(batchedClickScans).toEqual([]);
+
+    // 4. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    const hugeAccountBudget = new D1QueryBudget();
+    hugeAccountBudget.reserve(1); // programs query
+    hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats
+    hugeAccountBudget.reserve(Math.ceil(2000 / 40)); // programsClickBounds
+    expect(() =>
+      hugeAccountBudget.reserve(
+        2000 * 53 + Math.ceil(2000 / 40) + 1 + maxFxRateD1Calls(365),
+      ),
+    ).toThrow();
   });
 });
