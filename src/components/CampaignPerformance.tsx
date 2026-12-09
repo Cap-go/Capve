@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
+  getRequestAccount,
   formatMoney,
   formatMoneyTotals,
   formatProfit,
@@ -9,6 +10,7 @@ import {
   type GroupedReportRow,
   type TrendPoint,
 } from "../lib/api";
+import { cacheGeneration, readCached, readCachedTrends, writeCached } from "../lib/cache";
 import { smoothPath } from "../lib/smoothPath";
 import { dimensionLabel, REPORT_DIMENSIONS } from "../lib/report-dimensions";
 import { eventLabel, sortEvents } from "../lib/events";
@@ -66,19 +68,29 @@ function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
-function rangeFor(preset: Preset, custom: { from: string; to: string }, now = new Date()): { from?: number; to?: number } {
+function rangeFor(
+  preset: Preset,
+  custom: { from: string; to: string },
+  now = new Date(),
+): { from?: number; to?: number; fromQuery?: string; toQuery?: string } {
   if (preset === "custom") {
     return {
       from: custom.from ? new Date(`${custom.from}T00:00:00`).getTime() : undefined,
       to: custom.to ? new Date(`${custom.to}T23:59:59.999`).getTime() : undefined,
+      fromQuery: custom.from || undefined,
+      toQuery: custom.to || undefined,
     };
   }
+  const todayStr = isoLocal(startOfDay(now));
   if (preset === "this_month") {
-    return { from: new Date(now.getFullYear(), now.getMonth(), 1).getTime(), to: now.getTime() };
+    const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    return { from: start, to: now.getTime(), fromQuery: isoLocal(start), toQuery: todayStr };
   }
   const days = preset === "7d" ? 7 : preset === "30d" ? 30 : 14;
-  const today = startOfDay(now);
-  return { from: today - (days - 1) * DAY_MS, to: now.getTime() };
+  // Calendar subtraction avoids shifting a whole day across DST transitions.
+  const startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
+  const start = startDate.getTime();
+  return { from: start, to: now.getTime(), fromQuery: isoLocal(start), toQuery: todayStr };
 }
 
 function formatDay(ms: number, withYear = false): string {
@@ -404,6 +416,7 @@ export function CampaignPerformance({
   const [dimension, setDimension] = useState("country");
   const [points, setPoints] = useState<TrendPoint[] | null>(null);
   const [costCurrency, setCostCurrency] = useState(currency);
+  const [revenueCurrency, setRevenueCurrency] = useState(currency);
   const [rows, setRows] = useState<GroupedReportRow[]>([]);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -412,6 +425,8 @@ export function CampaignPerformance({
     () => rangeFor(preset, { from: customFrom, to: customTo }),
     [preset, customFrom, customTo],
   );
+  const apiFrom = range.fromQuery ?? range.from;
+  const apiTo = range.toQuery ?? range.to;
   const series = SERIES.find((item) => item.id === seriesId) ?? SERIES[0];
   const dims = DIM_ORDER.map((value) => REPORT_DIMENSIONS.find((dim) => dim.value === value)).filter(
     (dim): dim is (typeof REPORT_DIMENSIONS)[number] => dim != null,
@@ -419,17 +434,30 @@ export function CampaignPerformance({
 
   useEffect(() => {
     let cancelled = false;
-    setPoints(null);
+    const accountId = getRequestAccount();
+    const cacheKey = `/api/reports/campaigns/${programId}/trends?from=${apiFrom ?? ""}&to=${apiTo ?? ""}`;
+    const cached = readCachedTrends<TrendPoint>(accountId, cacheKey);
+    if (cached) {
+      setPoints(cached.data.trends);
+      setCostCurrency(cached.data.cost_currency || currency);
+      setRevenueCurrency(cached.data.revenue_currency);
+      if (cached.fresh) return;
+    } else {
+      setPoints(null);
+    }
+    const gen = cacheGeneration(accountId);
     api
-      .campaignTrends(programId, range)
-      .then(({ trends, cost_currency }) => {
+      .campaignTrends(programId, { from: apiFrom, to: apiTo })
+      .then((payload) => {
         if (!cancelled) {
-          setPoints(trends);
-          if (cost_currency) setCostCurrency(cost_currency);
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
+          setPoints(payload.trends);
+          setCostCurrency(payload.cost_currency || currency);
+          setRevenueCurrency(payload.revenue_currency || currency);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !cached) {
           setPoints([]);
           setError(err instanceof Error ? err.message : "Failed to load the chart");
         }
@@ -437,28 +465,41 @@ export function CampaignPerformance({
     return () => {
       cancelled = true;
     };
-  }, [programId, range.from, range.to]);
+  }, [programId, apiFrom, apiTo]);
 
   useEffect(() => {
     let cancelled = false;
+    const accountId = getRequestAccount();
+    const cacheKey = `/api/reports/grouped?by=${dimension}&campaign_id=${programId}&from=${apiFrom ?? ""}&to=${apiTo ?? ""}`;
+    const cached = version === 0 ? readCached<{ by: string; rows: GroupedReportRow[] }>(accountId, cacheKey) : null;
+    if (cached) {
+      setRows(cached.data.rows);
+      if (cached.fresh) return;
+    }
+    const gen = cacheGeneration(accountId);
     api
-      .groupedReport(dimension, { campaign_id: programId, from: range.from, to: range.to })
-      .then(({ rows: next }) => {
-        if (!cancelled) setRows(next);
+      .groupedReport(dimension, { campaign_id: programId, from: apiFrom, to: apiTo, fresh: version > 0 })
+      .then((payload) => {
+        if (!cancelled) {
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
+          setRows(payload.rows);
+        }
       })
       .catch(() => {
-        if (!cancelled) setRows([]);
+        if (!cancelled && !cached) setRows([]);
       });
     return () => {
       cancelled = true;
     };
-  }, [programId, dimension, range.from, range.to, version]);
+  }, [programId, dimension, apiFrom, apiTo, version]);
+
+  const effectiveCurrency = revenueCurrency;
 
   const actions = useReportRowActions({
     campaignId: programId,
     groupBy: dimension,
-    from: range.from,
-    to: range.to,
+    from: apiFrom,
+    to: apiTo,
     onChanged: () => setVersion((value) => value + 1),
     onError: setError,
   });
@@ -470,7 +511,7 @@ export function CampaignPerformance({
     const revenue = list.reduce((sum, point) => sum + point.revenue_cents, 0);
     const revenueBy: Record<string, number> = {};
     for (const point of list) {
-      const source = point.revenue_by_currency ?? (point.revenue_cents ? { [currency]: point.revenue_cents } : {});
+      const source = point.revenue_by_currency ?? (point.revenue_cents ? { [effectiveCurrency]: point.revenue_cents } : {});
       for (const [code, cents] of Object.entries(source)) revenueBy[code] = (revenueBy[code] ?? 0) + cents;
     }
     const revenueCodes = moneyEntries(revenueBy).map(([code]) => code);
@@ -486,7 +527,7 @@ export function CampaignPerformance({
     const usdNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "USD").flatMap((point) => point.spend_rates ?? []);
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
-    const singleRevenue = revenueCodes.length === 1 ? revenueCodes[0] : revenueCodes.length === 0 ? currency : null;
+    const singleRevenue = revenueCodes.length === 1 ? revenueCodes[0] : revenueCodes.length === 0 ? effectiveCurrency : null;
     const sameCurrency = singleRevenue != null && singleRevenue === costCurrency;
     const profitRevenue = sameCurrency ? (revenueCodes.length === 1 ? revenueBy[revenueCodes[0]] ?? 0 : revenue) : null;
     const profit = profitRevenue == null ? null : profitRevenue - accounting;
@@ -507,7 +548,7 @@ export function CampaignPerformance({
       epc: clicks > 0 ? revenue / clicks : 0,
       roi: sameCurrency && accounting > 0 && profit != null ? (profit / accounting) * 100 : null,
     };
-  }, [points, costCurrency, currency]);
+  }, [points, costCurrency, effectiveCurrency]);
 
   const events = sortEvents([...new Set(rows.flatMap((row) => Object.keys(row.events)))]);
   const showActions = canWrite && actions.hasActions;
@@ -530,9 +571,9 @@ export function CampaignPerformance({
           Revenue is in more than one currency. Those amounts are not added together, so profit and ROI are n/a.
         </p>
       )}
-      {points != null && costCurrency !== currency && moneyEntries(totals.revenueBy).length <= 1 && (
+      {points != null && costCurrency !== effectiveCurrency && moneyEntries(totals.revenueBy).length <= 1 && (
         <p className="perf-note" role="status">
-          Profit and ROI are n/a because revenue is {currency} and cost is {costCurrency}. Click cost is not converted.
+          Profit and ROI are n/a because revenue is {effectiveCurrency} and cost is {costCurrency}. Click cost is not converted.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -614,12 +655,12 @@ export function CampaignPerformance({
             <Kpi label="Clicks" value={points ? String(totals.clicks) : "…"} />
             <Kpi label="CR" value={points ? formatPercent(totals.cr) : "…"} />
             <Kpi label="Conversions" value={points ? String(totals.leads) : "…"} />
-            <Kpi label="EPC" value={points ? formatMoney(totals.epc, currency) : "…"} />
-            <Kpi label="Revenue" value={points ? formatMoneyTotals(totals.revenueBy, currency) : "…"} />
+            <Kpi label="EPC" value={points ? formatMoney(totals.epc, effectiveCurrency) : "…"} />
+            <Kpi label="Revenue" value={points ? formatMoneyTotals(totals.revenueBy, effectiveCurrency) : "…"} />
             <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
             <Kpi label="Spend € (EUR)" value={points ? (totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR")) : "…"} title={totals.eurTitle} />
             <Kpi label="Spend $ (USD)" value={points ? (totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD")) : "…"} title={totals.usdTitle} />
-            <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, currency)) : "…"} />
+            <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, effectiveCurrency)) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>
           {points == null ? (
@@ -629,7 +670,7 @@ export function CampaignPerformance({
               points={withZeros(points, range)}
               leftKey={series.left}
               rightKey={series.right}
-              currencyFor={(key) => (key === "cost" ? costCurrency : currency)}
+              currencyFor={(key) => (key === "cost" ? costCurrency : effectiveCurrency)}
             />
           )}
           <div className="perf-table-wrap">

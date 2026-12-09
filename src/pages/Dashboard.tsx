@@ -34,6 +34,7 @@ import { snippetScriptTag } from "../lib/integration-examples";
 const DESTINATION_EXAMPLE = "https://network.example/offer?subid1={click_id}";
 import {
   api,
+  cachedRequest,
   formatMoney,
   SESSION_RETRYING_LABEL,
   sessionView,
@@ -52,6 +53,8 @@ import {
   type ProgramTracking,
   type TrafficSource,
 } from "../lib/api";
+import { cacheGeneration, invalidateAccountCache, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
+import { recordViewReady } from "../lib/perf";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
 import { useAuth } from "../lib/auth";
 import { appBaseUrl } from "../lib/constants";
@@ -150,8 +153,10 @@ export function DashboardPage({ page }: { page: DashboardView }) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const refresh = (event: Event) => {
-      if (accountId && (event as CustomEvent<{ accountId: string }>).detail?.accountId === accountId)
+      if (accountId && (event as CustomEvent<{ accountId: string }>).detail?.accountId === accountId) {
+        invalidateAccountCache(accountId, "mutation");
         setRevision(value => value + 1);
+      }
     };
     window.addEventListener("capve:assistant-mutation", refresh);
     return () => window.removeEventListener("capve:assistant-mutation", refresh);
@@ -161,35 +166,55 @@ export function DashboardPage({ page }: { page: DashboardView }) {
   return <DashboardContent key={`${user?.id}:${accountId}:${revision}`} page={page} />;
 }
 
+function campaignReportCacheKey(range: PeriodRange): string {
+  const params = new URLSearchParams();
+  if (range.from != null) params.set("from", String(range.from));
+  if (range.to != null) params.set("to", String(range.to));
+  const qs = params.toString();
+  return `/api/reports/campaigns${qs ? `?${qs}` : ""}`;
+}
+
 function DashboardContent({ page }: { page: DashboardView }) {
   const { user, loading, logout, unreachable } = useAuth();
+  const accountId = user?.account_id ?? user?.id ?? null;
   const navigate = useNavigate();
   const { section: sectionParam, campaignId = "" } = useParams();
   const section: CampaignSection = isCampaignSection(sectionParam) ? sectionParam : "performance";
   const inCampaign = Boolean(campaignId);
 
-  const [billing, setBilling] = useState<BillingStatus | null>(null);
+  const [billing, setBilling] = useState<BillingStatus | null>(
+    () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
+  );
   const reportsLocked = billing?.reportsAllowed === false;
   useEffect(() => {
-    if (!user) return;
+    if (!user || !accountId) return;
     let cancelled = false;
-    setBilling(null);
-    const refresh = () => api.billing().then((value) => { if (!cancelled) setBilling(value); }).catch(() => {});
-    void refresh();
-    const interval = window.setInterval(refresh, 60_000);
-    window.addEventListener("focus", refresh);
-    window.addEventListener("capve:billing-changed", refresh);
+    const refresh = (fresh = false) =>
+      cachedRequest<BillingStatus>("/api/billing", { fresh })
+        .then((value) => { if (!cancelled) setBilling(value); })
+        .catch(() => {});
+    void refresh(false);
+    const interval = window.setInterval(() => void refresh(true), 60_000);
+    const onFocus = () => void refresh(false);
+    const onChanged = () => void refresh(true);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("capve:billing-changed", onChanged);
     return () => {
       cancelled = true; window.clearInterval(interval);
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("capve:billing-changed", refresh);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("capve:billing-changed", onChanged);
     };
-  }, [user]);
+  }, [user, accountId]);
 
-  const [programs, setPrograms] = useState<Program[]>([]);
-  const [programsLoaded, setProgramsLoaded] = useState(false);
-  const [sources, setSources] = useState<TrafficSource[]>([]);
-  const [groups, setGroups] = useState<Group[]>([]);
+  const initialPrograms = readCached<{ programs: Program[] }>(accountId, "/api/programs");
+  const [programs, setPrograms] = useState<Program[]>(() => initialPrograms?.data.programs ?? []);
+  const [programsLoaded, setProgramsLoaded] = useState(() => Boolean(initialPrograms));
+  const [sources, setSources] = useState<TrafficSource[]>(
+    () => readCached<{ traffic_sources: TrafficSource[] }>(accountId, "/api/entities/traffic-sources")?.data.traffic_sources ?? [],
+  );
+  const [groups, setGroups] = useState<Group[]>(
+    () => readCached<{ groups: Group[] }>(accountId, "/api/entities/groups")?.data.groups ?? [],
+  );
   const selectedId = campaignId;
   const [stats, setStats] = useState<ProgramStats | null>(null);
   const [tracking, setTracking] = useState<ProgramTracking | null>(null);
@@ -203,8 +228,14 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [reportRows, setReportRows] = useState<CampaignReportRow[] | null>(null);
   const [reportPeriod, setReportPeriod] = useState<PeriodRange>(initialCampaignRange);
+  const initialReport = readCached<{ campaigns: CampaignReportRow[] }>(
+    accountId,
+    campaignReportCacheKey(reportPeriod),
+  );
+  const [reportRows, setReportRows] = useState<CampaignReportRow[] | null>(
+    () => initialReport?.data.campaigns ?? null,
+  );
   const [reportsLoading, setReportsLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [reportsError, setReportsError] = useState("");
@@ -212,18 +243,25 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const reportGate = useRef(new StatsRequestGate());
   const reportLoads = useRef(new ReportRefreshMemory());
   const reportAccount = user?.account_id ?? user?.id ?? "";
+  const mountedAtRef = useRef(typeof performance !== "undefined" ? performance.now() : 0);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !accountId) return;
     let cancelled = false;
-    setProgramsLoaded(false);
-    api
-      .programs()
+    const cached = readCached<{ programs: Program[] }>(accountId, "/api/programs");
+    if (cached) {
+      setPrograms(cached.data.programs);
+      setProgramsLoaded(true);
+      if (cached.fresh) return;
+    } else {
+      setProgramsLoaded(false);
+    }
+    cachedRequest<{ programs: Program[] }>("/api/programs", { fresh: Boolean(cached) })
       .then(({ programs: items }) => {
         if (!cancelled) setPrograms(items);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load campaigns");
+        if (!cancelled && !cached) setError(err instanceof Error ? err.message : "Failed to load campaigns");
       })
       .finally(() => {
         if (!cancelled) setProgramsLoaded(true);
@@ -231,14 +269,18 @@ function DashboardContent({ page }: { page: DashboardView }) {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, accountId]);
 
-  // Source and group pickers; reloaded when returning to campaigns so new entities show up.
+  // Source and group pickers; backed by client SWR cache so navigating back to campaigns is instant.
   useEffect(() => {
-    if (!user || page !== "campaigns") return;
-    api.trafficSources().then(({ traffic_sources }) => setSources(traffic_sources)).catch(() => {});
-    api.groups().then(({ groups: items }) => setGroups(items)).catch(() => {});
-  }, [user, page]);
+    if (!user || !accountId || page !== "campaigns") return;
+    cachedRequest<{ traffic_sources: TrafficSource[] }>("/api/entities/traffic-sources")
+      .then(({ traffic_sources }) => setSources(traffic_sources))
+      .catch(() => {});
+    cachedRequest<{ groups: Group[] }>("/api/entities/groups")
+      .then(({ groups: items }) => setGroups(items))
+      .catch(() => {});
+  }, [user, accountId, page]);
 
   // A stale error from another section or campaign must not linger.
   useEffect(() => {
@@ -282,25 +324,48 @@ function DashboardContent({ page }: { page: DashboardView }) {
       setReportsError("");
       return;
     }
-    if (!user || inCampaign || page !== "campaigns") {
+    if (!user || !accountId || inCampaign || page !== "campaigns") {
       reportGate.current.abort();
       setRefreshing(false);
       return;
     }
 
-    // A date change drops the previous period's numbers. A refresh keeps them
-    // until the new stats arrive, and a failed refresh must not blank the table.
-    if (!keepRows) setReportRows(null);
+    const cacheKey = campaignReportCacheKey(reportPeriod);
+    const forceFresh = keepRows;
+    const cached = !forceFresh ? readCached<{ campaigns: CampaignReportRow[] }>(accountId, cacheKey) : null;
+
+    if (cached) {
+      setReportRows(cached.data.campaigns);
+      setReportsLoading(false);
+      setReportsError("");
+      recordViewReady(
+        "campaigns",
+        (typeof performance !== "undefined" ? performance.now() : 0) - mountedAtRef.current,
+        cached.fresh ? "client-cache" : "client-swr",
+      );
+      if (cached.fresh) {
+        setRefreshing(false);
+        return;
+      }
+    } else if (!keepRows) {
+      // A date change drops the previous period's numbers. A refresh keeps them
+      // until the new stats arrive, and a failed refresh must not blank the table.
+      setReportRows(null);
+    }
 
     const { id, signal } = reportGate.current.begin();
-    setReportsLoading(true);
+    setReportsLoading(!cached);
     setReportsError("");
-    setRefreshing(keepRows);
+    setRefreshing(keepRows || Boolean(cached));
     let gone = false;
 
+    const gen = cacheGeneration(accountId);
     void (async () => {
       const result = await fetchCampaignReport(
-        (next) => api.campaignReports({ from: reportPeriod.from, to: reportPeriod.to }, next).then((body) => body.campaigns),
+        (next) =>
+          api
+            .campaignReports({ from: reportPeriod.from, to: reportPeriod.to, fresh: forceFresh }, next)
+            .then((body) => body.campaigns),
         signal,
       );
       if (gone || !shouldApplyReportResult(reportGate.current, id, signal)) return;
@@ -309,53 +374,123 @@ function DashboardContent({ page }: { page: DashboardView }) {
         console.error("Campaign reports failed:", result.error);
         setReportsLoading(false);
         setRefreshing(false);
-        setReportsError(result.error);
+        if (!cached) setReportsError(result.error);
         return;
       }
+      writeCached(accountId, cacheKey, { campaigns: result.rows }, Date.now(), gen);
       setReportRows(result.rows);
       setReportsLoading(false);
       setRefreshing(false);
+      if (!cached) {
+        recordViewReady(
+          "campaigns",
+          (typeof performance !== "undefined" ? performance.now() : 0) - mountedAtRef.current,
+          "origin",
+        );
+      }
     })();
 
     return () => {
       gone = true;
       reportGate.current.abort();
     };
-  }, [user, inCampaign, page, reportsLocked, reportPeriod, reportEpoch, reportAccount]);
+  }, [user, accountId, inCampaign, page, reportsLocked, reportPeriod, reportEpoch, reportAccount]);
+
+  // Only fetch all-time affiliate stats on the Tracking tab, and tracking metadata on Tracking/Paths tabs.
+  // Previously these ran unconditionally on Performance, triggering an unbounded all-time clicks scan.
+  const needsStats = Boolean(selectedId) && section === "tracking";
+  const needsTracking = Boolean(selectedId) && (section === "tracking" || section === "paths");
+  const [detailVersion, setDetailVersion] = useState(0);
+  const lastDetailVersion = useRef(0);
 
   useEffect(() => {
-    if (!selectedId) {
+    const restarted = detailVersion !== lastDetailVersion.current;
+    lastDetailVersion.current = detailVersion;
+    if (!user || !accountId || !selectedId) {
       setStats(null);
       setTracking(null);
       return;
     }
 
     let cancelled = false;
-    setStats(null);
-    setTracking(null);
+    let pending = 0;
+    let unsubscribe: (() => void) | null = null;
+    const finishPending = () => {
+      pending -= 1;
+      if (pending <= 0 && unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+    };
 
-    if (!reportsLocked) api
-      .stats(selectedId)
-      .then((data) => {
-        if (!cancelled) setStats(data);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load stats");
-      });
+    if (needsStats && !reportsLocked) {
+      const statsKey = `/api/programs/${selectedId}/stats`;
+      const cachedStats = readCached<ProgramStats>(accountId, statsKey);
+      if (cachedStats) {
+        setStats(cachedStats.data);
+      } else if (!restarted) {
+        setStats(null);
+      }
+      if (!cachedStats?.fresh) {
+        pending += 1;
+        const gen = cacheGeneration(accountId);
+        api
+          .stats(selectedId)
+          .then((data) => {
+            if (!cancelled && cacheGeneration(accountId) === gen) {
+              writeCached(accountId, statsKey, data, Date.now(), gen);
+              setStats(data);
+            }
+          })
+          .catch((err) => {
+            if (!cancelled && !cachedStats) setError(err instanceof Error ? err.message : "Failed to load stats");
+          })
+          .finally(finishPending);
+      }
+    }
 
-    api
-      .tracking(selectedId)
-      .then(({ tracking: t }) => {
-        if (!cancelled) setTracking(t);
-      })
-      .catch(() => {
-        if (!cancelled) setTracking(null);
+    if (needsTracking) {
+      const trackingKey = `/api/programs/${selectedId}/tracking`;
+      const cachedTracking = readCached<{ tracking: ProgramTracking }>(accountId, trackingKey);
+      if (cachedTracking) {
+        setTracking(cachedTracking.data.tracking);
+      } else if (!restarted) {
+        setTracking(null);
+      }
+      if (!cachedTracking?.fresh) {
+        pending += 1;
+        const gen = cacheGeneration(accountId);
+        api
+          .tracking(selectedId)
+          .then((payload) => {
+            if (!cancelled && cacheGeneration(accountId) === gen) {
+              writeCached(accountId, trackingKey, payload, Date.now(), gen);
+              setTracking(payload.tracking);
+            }
+          })
+          .catch(() => {
+            if (!cancelled && !cachedTracking) setTracking(null);
+          })
+          .finally(finishPending);
+      }
+    }
+
+    if (pending > 0) {
+      unsubscribe = onCacheInvalidated((invalidated, reason) => {
+        if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
+          setDetailVersion((v) => v + 1);
+        }
       });
+    }
 
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
-  }, [selectedId, reportsLocked]);
+  }, [user, selectedId, accountId, reportsLocked, needsStats, needsTracking, detailVersion]);
 
   const view = sessionView(loading, unreachable, user);
   if (view === "retrying" || view === "loading") {

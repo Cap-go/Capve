@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "../lib/auth";
+import { invalidateAccountCache } from "../lib/cache";
 import { AssistantMarkdown } from "./AssistantMarkdown";
 import { Icon } from "./Icon";
 import { runAssistant, AssistantUpstreamError } from "../lib/assistant/agent";
@@ -93,7 +94,10 @@ function Chat({ userId, accountId, accountName }: { userId: string; accountId: s
       const result = await runAssistant({
         accessToken, accountId, signal: abort.signal, messages: next,
         context: { path: pathname, accountId, accountName }, confirm, pendingConfirmations,
-        onMutation: () => window.dispatchEvent(new CustomEvent("capve:assistant-mutation", { detail: { accountId } })),
+        onMutation: () => {
+          invalidateAccountCache(accountId, "mutation");
+          window.dispatchEvent(new CustomEvent("capve:assistant-mutation", { detail: { accountId } }));
+        },
       });
       if (!abort.signal.aborted) setMessages([...next, { role: "assistant", content: result.reply, ...result }]);
     } catch (err) {

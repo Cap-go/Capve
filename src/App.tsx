@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, SESSION_RETRYING_LABEL, sessionView } from "./lib/api";
 import { useAuth } from "./lib/auth";
+import { isOnboardingDoneCached, markOnboardingDoneCached } from "./lib/cache";
 import { DOC_CONTENT } from "./lib/docs-content";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { DocsLayout } from "./components/DocsLayout";
@@ -121,13 +122,18 @@ function LegacyDashboardRedirect() {
 function DashboardEntry() {
   const { search, hash } = useLocation();
   const { user, loading, unreachable } = useAuth();
-  const [target, setTarget] = useState<{ accountId: string; showOnboarding: boolean } | null>(null);
   const accountId = user?.account_id ?? user?.id;
+  const cachedDone = isOnboardingDoneCached(accountId);
+  const [target, setTarget] = useState<{ accountId: string; showOnboarding: boolean } | null>(() =>
+    accountId && cachedDone ? { accountId, showOnboarding: false } : null,
+  );
   useEffect(() => {
-    if (!accountId) return;
+    if (!accountId || isOnboardingDoneCached(accountId)) return;
     let cancelled = false;
     api.onboarding().then((status) => {
-      if (!cancelled) setTarget({ accountId, showOnboarding: !status.complete && !status.dismissed });
+      const showOnboarding = !status.complete && !status.dismissed;
+      if (!showOnboarding) markOnboardingDoneCached(accountId, true);
+      if (!cancelled) setTarget({ accountId, showOnboarding });
     }).catch(() => { if (!cancelled) setTarget({ accountId, showOnboarding: true }); });
     return () => { cancelled = true; };
   }, [accountId]);
@@ -135,6 +141,7 @@ function DashboardEntry() {
   if (view === "retrying") return <p className="p-6" role="status">{SESSION_RETRYING_LABEL}</p>;
   if (view === "loading") return <p className="p-6" role="status">Loading…</p>;
   if (view === "login" || !user) return <Navigate to="/login" replace />;
+  if (cachedDone) return <Navigate to={dashboardEntryHref(false, search, hash)} replace />;
   if (!target || target.accountId !== accountId) return <p className="p-6" role="status">Loading your account…</p>;
   return <Navigate to={dashboardEntryHref(target.showOnboarding, search, hash)} replace />;
 }

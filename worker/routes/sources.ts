@@ -6,6 +6,7 @@ import {
 } from "../db/entities";
 import { createPostback } from "../db/postbacks";
 import { getProgram } from "../db/queries";
+import { getAccountTimezone } from "../db/settings";
 import { getCampaignTrackingDomain } from "../db/tracking-domains";
 import {
   COST_FILTER_DIMS,
@@ -36,6 +37,7 @@ import {
   tokenLabels,
   trackingUrlWithMacros,
 } from "../lib/source-templates";
+import { isValidCalendarDate, parseRangeBoundary } from "../lib/timezone";
 import { buildCampaignUrl } from "../lib/urls";
 import type { Env } from "../types";
 import { normalizeCurrency, providerSpendCurrency } from "../../shared/currency";
@@ -314,15 +316,19 @@ campaignCosts.get("/:id/costs", async (c) => {
   });
 });
 
-/** Unix ms, or ISO date/time. A date-only `to` means the end of that UTC day. */
-function parseTime(value: unknown, endOfDay = false): number | null {
+/** Unix ms, or ISO date/time. A date-only string resolves in the account timezone (matching reports). */
+function parseTime(value: unknown, timezone: string, endOfDay = false): number | null {
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value !== "string" || !value.trim()) return null;
   const text = value.trim();
   if (/^\d+$/.test(text)) return Number(text);
-  const ms = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00:00Z` : text);
-  if (Number.isNaN(ms)) return null;
-  return endOfDay && /^\d{4}-\d{2}-\d{2}$/.test(text) ? ms + 86_400_000 - 1 : ms;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    if (!isValidCalendarDate(text)) return null;
+    const zoned = parseRangeBoundary(text, timezone, endOfDay ? "to" : "from");
+    return zoned ?? null;
+  }
+  const ms = Date.parse(text);
+  return Number.isNaN(ms) ? null : ms;
 }
 
 campaignCosts.post("/:id/costs", async (c) => {
@@ -343,8 +349,9 @@ campaignCosts.post("/:id/costs", async (c) => {
     .catch(() => null);
   if (!body) return c.json({ error: "Invalid JSON" }, 400);
 
-  const from = parseTime(body.date ?? body.from);
-  const to = parseTime(body.date ?? body.to, true);
+  const timezone = await getAccountTimezone(c.env.DB, session.account_id);
+  const from = parseTime(body.date ?? body.from, timezone);
+  const to = parseTime(body.date ?? body.to, timezone, true);
   if (from == null || to == null || to < from) {
     return c.json({ error: "Give date (YYYY-MM-DD) or from/to (ISO or Unix ms), with from <= to" }, 400);
   }

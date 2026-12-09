@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
+  cachedRequest,
+  getRequestAccount,
   formatMoney,
   formatMoneyTotals,
   formatPercent,
@@ -14,6 +16,7 @@ import {
   type TrafficSource,
   type TrendPoint,
 } from "../lib/api";
+import { cacheGeneration, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
 import { ErrorBox } from "./ui";
 import { SpendAmount } from "./SpendAmount";
 import { EventCostAmount } from "./EventCost";
@@ -86,37 +89,47 @@ const GROUP_BY_OPTIONS = REPORT_DIMENSIONS.filter((d) => d.value !== "campaign")
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Date presets use the browser's local calendar days, like the custom range. */
+function isoLocalDate(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+/** Date presets use stable YYYY-MM-DD strings so browser & Worker caches hit across reloads. */
 function presetRange(
   preset: DatePreset,
   custom: { from: string; to: string },
   now = new Date(),
-): { from?: number; to?: number } {
-  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const today = startOfDay(now);
+): { from?: string; to?: string } {
+  const todayStr = isoLocalDate(now);
   switch (preset) {
     case "all":
       return {};
     case "custom":
       return {
-        from: custom.from ? new Date(`${custom.from}T00:00:00`).getTime() : undefined,
-        to: custom.to ? new Date(`${custom.to}T23:59:59.999`).getTime() : undefined,
+        from: custom.from || undefined,
+        to: custom.to || undefined,
       };
     case "today":
-      return { from: today, to: now.getTime() };
+      return { from: todayStr, to: todayStr };
     case "yesterday": {
-      const yesterday = startOfDay(new Date(today - 1));
-      return { from: yesterday, to: today - 1 };
+      const yesterday = new Date(now);
+      yesterday.setDate(yesterday.getDate() - 1);
+      const yStr = isoLocalDate(yesterday);
+      return { from: yStr, to: yStr };
     }
     case "this_month":
-      return { from: new Date(now.getFullYear(), now.getMonth(), 1).getTime(), to: now.getTime() };
+      return { from: isoLocalDate(new Date(now.getFullYear(), now.getMonth(), 1)), to: todayStr };
     case "last_month": {
-      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
-      return { from: start, to: new Date(now.getFullYear(), now.getMonth(), 1).getTime() - 1 };
+      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const end = new Date(now.getFullYear(), now.getMonth(), 0);
+      return { from: isoLocalDate(start), to: isoLocalDate(end) };
     }
     default: {
       const days = preset === "7d" ? 7 : 30;
-      return { from: now.getTime() - days * DAY_MS, to: now.getTime() };
+      const start = new Date(now);
+      start.setDate(start.getDate() - (days - 1));
+      return { from: isoLocalDate(start), to: todayStr };
     }
   }
 }
@@ -149,7 +162,10 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   const [trends, setTrends] = useState<TrendPoint[]>([]);
   const [groupBy, setGroupBy] = useState("country");
   const [groupedRows, setGroupedRows] = useState<GroupedReportRow[]>([]);
+  const [trendsVersion, setTrendsVersion] = useState(0);
   const [groupedVersion, setGroupedVersion] = useState(0);
+  const lastTrendsVersion = useRef(0);
+  const lastGroupedVersion = useRef(0);
   const campaignEvents = useMemo(() => eventColumns(campaigns), [campaigns]);
 
   const filters = useMemo(() => {
@@ -164,23 +180,37 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   }, [preset, customFrom, customTo, groupId, sourceId, status]);
 
   useEffect(() => {
-    api.groups().then(({ groups: items }) => setGroups(items)).catch(() => {});
-    api.trafficSources().then(({ traffic_sources }) => setSources(traffic_sources)).catch(() => {});
+    cachedRequest<{ groups: Group[] }>("/api/entities/groups").then(({ groups: items }) => setGroups(items)).catch(() => {});
+    cachedRequest<{ traffic_sources: TrafficSource[] }>("/api/entities/traffic-sources").then(({ traffic_sources }) => setSources(traffic_sources)).catch(() => {});
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setBusy(true);
+    const accountId = getRequestAccount();
+    const cacheKey = `/api/reports/campaigns${queryString(filters)}`;
+    const cached = readCached<{ campaigns: CampaignReportRow[] }>(accountId, cacheKey);
+    if (cached) {
+      setCampaigns(cached.data.campaigns);
+      if (!selectedId && cached.data.campaigns[0]) setSelectedId(cached.data.campaigns[0].id);
+      if (cached.fresh) {
+        setBusy(false);
+        return;
+      }
+    } else {
+      setBusy(true);
+    }
+    const gen = cacheGeneration(accountId);
     api
       .campaignReports(filters)
-      .then(({ campaigns: rows }) => {
-        if (!cancelled) {
-          setCampaigns(rows);
-          if (!selectedId && rows[0]) setSelectedId(rows[0].id);
+      .then((payload) => {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
+          setCampaigns(payload.campaigns);
+          if (!selectedId && payload.campaigns[0]) setSelectedId(payload.campaigns[0].id);
         }
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load report");
+        if (!cancelled && !cached) setError(err instanceof Error ? err.message : "Failed to load report");
       })
       .finally(() => {
         if (!cancelled) setBusy(false);
@@ -191,40 +221,96 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   }, [filters]);
 
   useEffect(() => {
+    const forceFresh = trendsVersion !== lastTrendsVersion.current;
+    lastTrendsVersion.current = trendsVersion;
     if (!selectedId) {
       setTrends([]);
       return;
     }
     let cancelled = false;
+    const accountId = getRequestAccount();
+    const cacheKey = `/api/reports/campaigns/${selectedId}/trends${queryString({ from: filters.from, to: filters.to })}`;
+    const cached = !forceFresh ? readCached<{ trends: TrendPoint[]; cost_currency: string }>(accountId, cacheKey) : null;
+    if (cached) {
+      setTrends(cached.data.trends);
+      if (cached.fresh) return;
+    }
+    const gen = cacheGeneration(accountId);
+    let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
+      if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
+        setTrendsVersion((v) => v + 1);
+      }
+    });
     api
-      .campaignTrends(selectedId, { from: filters.from, to: filters.to })
-      .then(({ trends: points }) => {
-        if (!cancelled) setTrends(points);
+      .campaignTrends(selectedId, { from: filters.from, to: filters.to, fresh: forceFresh })
+      .then((payload) => {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
+          setTrends(payload.trends);
+        }
       })
       .catch(() => {
-        if (!cancelled) setTrends([]);
+        if (!cancelled && !cached) setTrends([]);
+      })
+      .finally(() => {
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
       });
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
-  }, [selectedId, filters.from, filters.to]);
+  }, [selectedId, filters.from, filters.to, trendsVersion]);
 
   useEffect(() => {
+    const forceFresh = groupedVersion !== lastGroupedVersion.current;
+    lastGroupedVersion.current = groupedVersion;
     if (!selectedId) {
       setGroupedRows([]);
       return;
     }
     let cancelled = false;
+    const accountId = getRequestAccount();
+    const cacheKey = `/api/reports/grouped${queryString({ by: groupBy, campaign_id: selectedId, from: filters.from, to: filters.to })}`;
+    const cached = !forceFresh ? readCached<{ by: string; rows: GroupedReportRow[] }>(accountId, cacheKey) : null;
+    if (cached) {
+      setGroupedRows(cached.data.rows);
+      if (cached.fresh) return;
+    }
+    const gen = cacheGeneration(accountId);
+    let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
+      if (!cancelled && reason === "mutation" && (!invalidated || invalidated === accountId)) {
+        setGroupedVersion((v) => v + 1);
+      }
+    });
     api
-      .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to })
-      .then(({ rows }) => {
-        if (!cancelled) setGroupedRows(rows);
+      .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: forceFresh })
+      .then((payload) => {
+        if (!cancelled && cacheGeneration(accountId) === gen) {
+          writeCached(accountId, cacheKey, payload, Date.now(), gen);
+          setGroupedRows(payload.rows);
+        }
       })
       .catch(() => {
-        if (!cancelled) setGroupedRows([]);
+        if (!cancelled && !cached) setGroupedRows([]);
+      })
+      .finally(() => {
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
       });
     return () => {
       cancelled = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
     };
   }, [selectedId, groupBy, filters.from, filters.to, groupedVersion]);
 

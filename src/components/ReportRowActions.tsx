@@ -11,8 +11,8 @@ const ZONE_DIMS = new Set([...Array.from({ length: 10 }, (_, i) => `sub${i + 1}`
 type Options = {
   campaignId: string;
   groupBy: string;
-  from?: number;
-  to?: number;
+  from?: number | string;
+  to?: number | string;
   /** Reload the report after a change. */
   onChanged: () => void;
   onError: (message: string) => void;
@@ -78,7 +78,8 @@ export function useReportRowActions({ campaignId, groupBy, from, to, onChanged, 
     if (!Number.isFinite(total) || total < 0) return onError("Enter a cost of 0 or more");
     return run(key, async () => {
       await sourcesApi.updateCost(campaignId, {
-        // "All time" has no range: cover every click up to now.
+        // "All time" has no range: cover every click up to now. Date strings (YYYY-MM-DD) are
+        // passed through verbatim so the server resolves them in the account timezone like reports.
         from: from ?? 0,
         to: to ?? Date.now(),
         total_cents: Math.round(total * 100),

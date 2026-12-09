@@ -648,18 +648,20 @@ export async function listConversionLog(
 }
 
 export async function getProgramStats(db: D1Database, program: Program): Promise<ProgramStats> {
-  const affiliates = await listAffiliates(db, program.id);
-  const offset = timeZoneOffsetMinutes(await getAccountTimezone(db, program.user_id), Date.now());
-  const revenueCents = effectiveRevenueCentsSql(offset);
-  const revenueCurrency = effectiveRevenueCurrencySql(offset);
-  const [clickRows, convertedRows, conversionRows] = await Promise.all([
+  // Batch the independent reads (affiliates, account timezone, click totals, converted counts) into 1 D1 round trip.
+  const [affiliatesRes, tzRes, clickRes, convertedRes] = await db.batch([
+    db
+      .prepare(
+        "SELECT id, program_id, name, code, created_at FROM affiliates WHERE program_id = ? ORDER BY created_at DESC",
+      )
+      .bind(program.id),
+    db.prepare("SELECT timezone FROM account_settings WHERE user_id = ?").bind(program.user_id),
     db
       .prepare(
         `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
          FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
       )
-      .bind(program.id)
-      .all<{ affiliate_id: string; count: number; bots: number }>(),
+      .bind(program.id),
     db
       .prepare(
         `SELECT cv.affiliate_id, COUNT(DISTINCT cv.click_id) AS count
@@ -667,28 +669,35 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
          WHERE cv.program_id = ? AND cv.click_id IS NOT NULL AND ${approvedStatusSql("cv")}
          GROUP BY cv.affiliate_id`,
       )
-      .bind(program.id)
-      .all<{ affiliate_id: string; count: number }>(),
-    db
-      .prepare(
-        `SELECT cv.affiliate_id, cv.event, ${revenueCurrency} AS rev_cur,
-           COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
-           SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
-           COALESCE(SUM(${revenueCents}), 0) AS revenue
-         FROM conversions cv
-         WHERE cv.program_id = ? AND ${approvedStatusSql("cv")}
-         GROUP BY cv.affiliate_id, cv.event, rev_cur`,
-      )
-      .bind(program.id)
-      .all<{
-        affiliate_id: string;
-        event: string | null;
-        rev_cur: string | null;
-        units: number;
-        clickless: number;
-        revenue: number;
-      }>(),
+      .bind(program.id),
   ]);
+  const affiliates = (affiliatesRes.results ?? []) as Affiliate[];
+  const tzRow = (tzRes.results?.[0] as { timezone?: string } | undefined) ?? null;
+  const clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
+  const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
+  const offset = timeZoneOffsetMinutes(tzRow?.timezone || "UTC", Date.now());
+  const revenueCents = effectiveRevenueCentsSql(offset, "cv", "c.offer_id");
+  const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", "c.offer_id");
+  const conversionRows = await db
+    .prepare(
+      `SELECT cv.affiliate_id, cv.event, ${revenueCurrency} AS rev_cur,
+         COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
+         SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
+         COALESCE(SUM(${revenueCents}), 0) AS revenue
+       FROM conversions cv
+       LEFT JOIN clicks c ON c.id = cv.click_id
+       WHERE cv.program_id = ? AND ${approvedStatusSql("cv")}
+       GROUP BY cv.affiliate_id, cv.event, rev_cur`,
+    )
+    .bind(program.id)
+    .all<{
+      affiliate_id: string;
+      event: string | null;
+      rev_cur: string | null;
+      units: number;
+      clickless: number;
+      revenue: number;
+    }>();
 
   type EventAcc = { count: number; revenue_by_currency: Record<string, number> };
   type ConvAcc = {
