@@ -219,10 +219,12 @@ describe("campaign stats loading", () => {
     expect(legacyPlan).not.toContain("COVERING");
 
     const cpa = importedDayCpaQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999));
-    expect(cpa.sql).toContain("JOIN clicks cf ON cf.id = cv.click_id");
+    expect(cpa.sql).toContain("CROSS JOIN clicks cf ON cf.id = cv.click_id");
     expect(cpa.sql).toContain("cf.created_at >=");
     const cpaPlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${cpa.sql}`).bind(...cpa.binds).raw());
-    expect(cpaPlan).not.toContain("idx_clicks_program_created_stats");
+    expect(cpaPlan).toContain("idx_conversions_program_created");
+    expect(cpaPlan).toContain("sqlite_autoindex_clicks_1");
+    expect(cpaPlan).not.toContain("idx_clicks_program_created");
 
     const reportRes = await SELF.fetch("http://localhost/api/reports/campaigns", { headers });
     expect(reportRes.status).toBe(200);
@@ -310,16 +312,18 @@ describe("campaign stats loading", () => {
       { from: fromMs, to: toMs },
       program.id,
     );
-    expect(converted.sql).toContain("JOIN clicks cf ON cf.id = cv.click_id");
+    expect(converted.sql).toContain("CROSS JOIN clicks cf ON cf.id = cv.click_id");
     expect(converted.sql).toContain("cv.program_id = cf.program_id");
     expect(converted.sql).not.toContain("FROM clicks c");
     const convertedPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN ${converted.sql}`)
       .bind(...converted.binds)
       .raw();
     const convertedPlanText = JSON.stringify(convertedPlan);
+    expect(convertedPlanText).toContain("idx_conversions_program_created");
+    expect(convertedPlanText).toContain("sqlite_autoindex_clicks_1");
+    expect(convertedPlanText).not.toContain("idx_clicks_program_created");
     expect(convertedPlanText).not.toContain("SCAN cf");
     expect(convertedPlanText).not.toContain("SCAN clicks");
-    expect(convertedPlanText).not.toContain("idx_clicks_program_created_stats");
     expect(convertedPlanText.toLowerCase()).not.toContain("correlated");
 
     const started = Date.now();

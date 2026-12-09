@@ -647,18 +647,21 @@ export function groupedConvertedQuery(
   const label = aliasClickProgram(dim.label ?? "NULL", "cf", "pc");
   const join = dim.clickJoin ? aliasClickProgram(dim.clickJoin, "cf", "pc") : "";
 
+  // CROSS JOIN locks SQLite's join order so it drives from conversions (`idx_conversions_program_created`)
+  // and probes clicks by primary key (`sqlite_autoindex_clicks_1`) instead of scanning every click in range.
   const sql = `SELECT k, MAX(label) AS label, COUNT(*) AS converted_clicks, COALESCE(SUM(cpa_cost), 0) AS cpa_cost
          FROM (
            SELECT ${key} AS k, MAX(${label}) AS label,
              MAX(CASE WHEN cf.is_bot = 0 THEN COALESCE(cf.cpa_cost_cents, 0) ELSE 0 END) AS cpa_cost
            FROM conversions cv
-           JOIN clicks cf ON cf.id = cv.click_id
+           CROSS JOIN clicks cf ON cf.id = cv.click_id
            JOIN programs pc ON pc.id = cf.program_id
            ${join}
            WHERE cv.click_id IS NOT NULL
              AND ${approvedStatusSql("cv")}
              AND ${where.sql}${campaignSql}
              AND cv.program_id = cf.program_id
+             AND cv.program_id = ?
              AND cf.program_id = ?${clickTime.sql}
            GROUP BY cv.click_id
          )
@@ -666,7 +669,7 @@ export function groupedConvertedQuery(
 
   return {
     sql,
-    binds: [...where.binds, ...campaignBinds, programId, ...clickTime.binds],
+    binds: [...where.binds, ...campaignBinds, programId, programId, ...clickTime.binds],
   };
 }
 
@@ -1201,13 +1204,15 @@ export function importedDayCpaQuery(
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
   const day = `strftime('%Y-%m-%d', cf.created_at / 1000, 'unixepoch'${tz})`;
+  // CROSS JOIN locks SQLite's join order so it drives from conversions (`idx_conversions_program_created`)
+  // and probes clicks by primary key instead of scanning every click in the imported range.
   return {
     sql: `SELECT day, COALESCE(SUM(cpa_cost), 0) AS cost
          FROM (
            SELECT ${day} AS day,
              MAX(CASE WHEN cf.is_bot = 0 THEN COALESCE(cf.cpa_cost_cents, 0) ELSE 0 END) AS cpa_cost
            FROM conversions cv
-           JOIN clicks cf ON cf.id = cv.click_id
+           CROSS JOIN clicks cf ON cf.id = cv.click_id
            WHERE cv.click_id IS NOT NULL
              AND ${approvedStatusSql("cv")}
              AND cv.program_id = cf.program_id
