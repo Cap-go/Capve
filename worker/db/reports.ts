@@ -627,16 +627,29 @@ export function groupedClickQuery(
 }
 
 /**
- * Converted-click count and CPA cost for one campaign. Driven from conversions
- * (small) and the click primary key, so a month of clicks is never probed once
- * per row. A click counts when any non-rejected conversion points at it, whatever
- * day the postback arrived. CPA is applied once per click, not once per event.
+ * Threshold for choosing clicks-first vs conversions-first join order in converted-click / CPA
+ * queries. When a campaign has few clicks in the requested range (e.g. a 1-day report on a
+ * campaign with 100k historical conversions), driving from `clicks` avoids scanning historical
+ * conversions; for broad ranges (>500 clicks), driving from `conversions` avoids scanning
+ * hundreds of thousands of wide `clicks` rows. Neither path bounds `cv.created_at`, so delayed
+ * postbacks are always included.
+ */
+export const SELECTIVE_CONVERTED_CLICK_THRESHOLD = 500;
+
+export type ConvertedScanStrategy = "conversions" | "clicks";
+
+/**
+ * Converted-click count and CPA cost for one campaign. Uses `CROSS JOIN` to lock SQLite's
+ * join order to either conversions-first (broad ranges) or clicks-first (selective ranges).
+ * A click counts when any non-rejected conversion points at it, whatever day the postback
+ * arrived. CPA is applied once per click, not once per event.
  */
 export function groupedConvertedQuery(
   userId: string,
   by: GroupDimension,
   options: GroupedReportOptions,
   programId: string,
+  strategy: ConvertedScanStrategy = "conversions",
 ): { sql: string; binds: Array<string | number> } {
   const dim = reportDimension(by, options);
   const where = programWhere(userId, options, "pc", Boolean(options.campaign_id));
@@ -647,21 +660,31 @@ export function groupedConvertedQuery(
   const label = aliasClickProgram(dim.label ?? "NULL", "cf", "pc");
   const join = dim.clickJoin ? aliasClickProgram(dim.clickJoin, "cf", "pc") : "";
 
-  // CROSS JOIN locks SQLite's join order so it drives from conversions (`idx_conversions_program_created`)
-  // and probes clicks by primary key (`sqlite_autoindex_clicks_1`) instead of scanning every click in range.
+  const fromJoin =
+    strategy === "clicks"
+      ? `FROM clicks cf
+           CROSS JOIN conversions cv ON cv.click_id = cf.id`
+      : `FROM conversions cv
+           CROSS JOIN clicks cf ON cf.id = cv.click_id`;
+  // In clicks-first mode, `+cv.program_id` disables index selection on `cv.program_id` so SQLite
+  // always probes `idx_conversions_click (click_id=?)` instead of scanning `idx_conversions_program_created`.
+  const convProgramFilter =
+    strategy === "clicks"
+      ? "AND +cv.program_id = cf.program_id"
+      : "AND cv.program_id = cf.program_id\n             AND cv.program_id = ?";
+  const programBinds = strategy === "clicks" ? [programId] : [programId, programId];
+
   const sql = `SELECT k, MAX(label) AS label, COUNT(*) AS converted_clicks, COALESCE(SUM(cpa_cost), 0) AS cpa_cost
          FROM (
            SELECT ${key} AS k, MAX(${label}) AS label,
              MAX(CASE WHEN cf.is_bot = 0 THEN COALESCE(cf.cpa_cost_cents, 0) ELSE 0 END) AS cpa_cost
-           FROM conversions cv
-           CROSS JOIN clicks cf ON cf.id = cv.click_id
+           ${fromJoin}
            JOIN programs pc ON pc.id = cf.program_id
            ${join}
            WHERE cv.click_id IS NOT NULL
              AND ${approvedStatusSql("cv")}
              AND ${where.sql}${campaignSql}
-             AND cv.program_id = cf.program_id
-             AND cv.program_id = ?
+             ${convProgramFilter}
              AND cf.program_id = ?${clickTime.sql}
            GROUP BY cv.click_id
          )
@@ -669,7 +692,7 @@ export function groupedConvertedQuery(
 
   return {
     sql,
-    binds: [...where.binds, ...campaignBinds, programId, programId, ...clickTime.binds],
+    binds: [...where.binds, ...campaignBinds, ...programBinds, ...clickTime.binds],
   };
 }
 
@@ -867,9 +890,6 @@ export async function getGroupedReport(
   const clickQueries = windows.map((window) =>
     groupedClickQuery(userId, by, { ...options, from: window.from, to: window.to }, window.programId),
   );
-  const convertedQueries = programIds.map((programId) =>
-    groupedConvertedQuery(userId, by, options, programId),
-  );
 
   // Reserve the entire grouped-report phase up front before launching parallel D1 calls so an
   // oversized all-time query fails cleanly with 400 before issuing any heavy click scans.
@@ -878,12 +898,12 @@ export async function getGroupedReport(
     : Math.ceil(programIds.length / D1_BIND_CHUNK);
   budget.reserve(
     clickQueries.length +
-      Math.ceil(convertedQueries.length / D1_META_BATCH_SIZE) +
+      Math.ceil(programIds.length / D1_META_BATCH_SIZE) +
       1 +
       costCurrencyCalls,
   );
 
-  const [clickRowSets, convertedRowSets, convRows, costCurrencies] = await Promise.all([
+  const [clickRowSets, convRows, costCurrencies] = await Promise.all([
     runClickScanQueries<{
       k: string | null;
       label: string | null;
@@ -893,12 +913,6 @@ export async function getGroupedReport(
       lp_clicks: number;
       cost: number;
     }>(db, clickQueries),
-    batchAll<{
-      k: string | null;
-      label: string | null;
-      converted_clicks: number;
-      cpa_cost: number;
-    }>(db, convertedQueries),
     db
       .prepare(
         `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes, "cv", "c.offer_id")} AS cur,
@@ -938,7 +952,30 @@ export async function getGroupedReport(
     programId: window.programId,
     rows: clickRowSets[index] ?? [],
   }));
-  const convertedParts = programIds.map((programId, index) => ({
+  const clicksByProgram = new Map<string, number>();
+  for (const part of clickParts) {
+    let total = clicksByProgram.get(part.programId) ?? 0;
+    for (const row of part.rows) total += row.clicks;
+    clicksByProgram.set(part.programId, total);
+  }
+  // Choose join direction per campaign from its actual in-range click count: selective ranges
+  // probe clicks -> conversions (avoiding historical conversion scans), while broad ranges
+  // probe conversions -> clicks (avoiding wide click scans). Campaigns with 0 clicks are skipped.
+  const convertedProgramIds = programIds.filter((id) => (clicksByProgram.get(id) ?? 0) > 0);
+  const convertedQueries = convertedProgramIds.map((programId) => {
+    const strategy: ConvertedScanStrategy =
+      (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD
+        ? "clicks"
+        : "conversions";
+    return groupedConvertedQuery(userId, by, options, programId, strategy);
+  });
+  const convertedRowSets = await batchAll<{
+    k: string | null;
+    label: string | null;
+    converted_clicks: number;
+    cpa_cost: number;
+  }>(db, convertedQueries);
+  const convertedParts = convertedProgramIds.map((programId, index) => ({
     programId,
     rows: convertedRowSets[index] ?? [],
   }));
@@ -1201,28 +1238,36 @@ export function importedDayCpaQuery(
   from: number,
   to: number,
   tzOffsetMinutes?: number,
+  strategy: ConvertedScanStrategy = "conversions",
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
   const day = `strftime('%Y-%m-%d', cf.created_at / 1000, 'unixepoch'${tz})`;
-  // CROSS JOIN locks SQLite's join order so it drives from conversions (`idx_conversions_program_created`)
-  // and probes clicks by primary key instead of scanning every click in the imported range.
+  const fromJoin =
+    strategy === "clicks"
+      ? `FROM clicks cf
+           CROSS JOIN conversions cv ON cv.click_id = cf.id`
+      : `FROM conversions cv
+           CROSS JOIN clicks cf ON cf.id = cv.click_id`;
+  const convProgramFilter =
+    strategy === "clicks"
+      ? "AND +cv.program_id = cf.program_id"
+      : "AND cv.program_id = cf.program_id\n             AND cv.program_id = ?";
+  const programBinds = strategy === "clicks" ? [programId] : [programId, programId];
   return {
     sql: `SELECT day, COALESCE(SUM(cpa_cost), 0) AS cost
          FROM (
            SELECT ${day} AS day,
              MAX(CASE WHEN cf.is_bot = 0 THEN COALESCE(cf.cpa_cost_cents, 0) ELSE 0 END) AS cpa_cost
-           FROM conversions cv
-           CROSS JOIN clicks cf ON cf.id = cv.click_id
+           ${fromJoin}
            WHERE cv.click_id IS NOT NULL
              AND ${approvedStatusSql("cv")}
-             AND cv.program_id = cf.program_id
-             AND cv.program_id = ?
+             ${convProgramFilter}
              AND cf.program_id = ?
              AND cf.created_at >= ? AND cf.created_at <= ?
            GROUP BY cv.click_id
          )
          GROUP BY day`,
-    binds: [programId, programId, from, to],
+    binds: [...programBinds, from, to],
   };
 }
 
@@ -1279,7 +1324,7 @@ type ImportedClickCostPlan = {
   windows: Array<{ programId: string; from: number; to: number; dates: Set<string> }>;
   clickQueries: Array<{ sql: string; binds: Array<string | number> }>;
   cpaEntries: Array<[string, { from: number; to: number; dates: Set<string> }]>;
-  cpaQueries: Array<{ sql: string; binds: Array<string | number> }>;
+  tzOffsetMinutes?: number;
   d1Calls: number;
 };
 
@@ -1294,13 +1339,19 @@ function planImportedClickCost(
 ): ImportedClickCostPlan {
   const windows = importedClickWindows(stats, filters);
   if (windows.length === 0) {
-    return { windows, clickQueries: [], cpaEntries: [], cpaQueries: [], d1Calls: 0 };
+    return {
+      windows,
+      clickQueries: [],
+      cpaEntries: [],
+      tzOffsetMinutes: filters.tz_offset_minutes,
+      d1Calls: 0,
+    };
   }
 
   const clickQueries = windows.map((window) =>
     importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes),
   );
-  // Conversions are small; run one CPA query per program over its imported span instead of per 7-day click chunk.
+  // Run at most one CPA query per program over its imported span instead of per 7-day click chunk.
   const cpaSpans = new Map<string, { from: number; to: number; dates: Set<string> }>();
   for (const window of windows) {
     const cur = cpaSpans.get(window.programId);
@@ -1312,23 +1363,32 @@ function planImportedClickCost(
     }
   }
   const cpaEntries = [...cpaSpans.entries()];
-  const cpaQueries = cpaEntries.map(([programId, span]) =>
-    importedDayCpaQuery(programId, span.from, span.to, filters.tz_offset_minutes),
-  );
-  const d1Calls = clickQueries.length + Math.ceil(cpaQueries.length / D1_META_BATCH_SIZE);
-  return { windows, clickQueries, cpaEntries, cpaQueries, d1Calls };
+  const d1Calls = clickQueries.length + Math.ceil(cpaEntries.length / D1_META_BATCH_SIZE);
+  return { windows, clickQueries, cpaEntries, tzOffsetMinutes: filters.tz_offset_minutes, d1Calls };
 }
 
 async function runImportedClickCost(
   db: D1Database,
   plan: ImportedClickCostPlan,
+  clicksByProgram: Map<string, number>,
 ): Promise<Map<string, number>> {
   const replaced = new Map<string, number>();
   if (plan.windows.length === 0) return replaced;
 
+  const activeCpaEntries = plan.cpaEntries.filter(
+    ([programId]) => (clicksByProgram.get(programId) ?? 0) > 0,
+  );
+  const cpaQueries = activeCpaEntries.map(([programId, span]) => {
+    const strategy: ConvertedScanStrategy =
+      (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD
+        ? "clicks"
+        : "conversions";
+    return importedDayCpaQuery(programId, span.from, span.to, plan.tzOffsetMinutes, strategy);
+  });
+
   const [clickRowSets, cpaRowSets] = await Promise.all([
     runClickScanQueries<{ day: string | null; cost: number }>(db, plan.clickQueries),
-    batchAll<{ day: string | null; cost: number }>(db, plan.cpaQueries),
+    batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
   ]);
 
   plan.windows.forEach((window, index) => {
@@ -1337,7 +1397,7 @@ async function runImportedClickCost(
       replaced.set(window.programId, (replaced.get(window.programId) ?? 0) + row.cost);
     }
   });
-  plan.cpaEntries.forEach(([programId, span], index) => {
+  activeCpaEntries.forEach(([programId, span], index) => {
     for (const row of cpaRowSets[index] ?? []) {
       if (!row.day || !span.dates.has(row.day)) continue;
       replaced.set(programId, (replaced.get(programId) ?? 0) + row.cost);
@@ -1415,12 +1475,16 @@ export async function listCampaignReports(
     preloaded_click_bounds: bounds,
     query_budget: budget,
   });
+  const byCampaign = new Map(grouped.map((row) => [row.key, row]));
+  const clicksByProgram = new Map<string, number>();
+  for (const row of grouped) {
+    if (row.key != null) clicksByProgram.set(row.key, row.metrics.clicks);
+  }
   budget.reserve(importedPlan.d1Calls + fxCalls);
   const [replacedClickCost, fxRates] = await Promise.all([
-    runImportedClickCost(db, importedPlan),
+    runImportedClickCost(db, importedPlan, clicksByProgram),
     rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
   ]);
-  const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";
 
