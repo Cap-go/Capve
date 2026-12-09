@@ -3,7 +3,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
 import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
 import { chunkWindows, CLICK_CHUNK_MS, D1QueryBudget, MAX_REPORT_D1_QUERIES } from "../worker/db/reports";
+import { runAutomationRules } from "../worker/cron/alerts";
 import { ensureEurUsdRates, maxFxRateD1Calls } from "../worker/lib/fx";
+import type { Env } from "../worker/types";
 import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
   cacheGeneration,
@@ -1225,7 +1227,54 @@ describe("dashboard performance, caching & telemetry", () => {
     }
     expect(fortyBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
 
-    // 10. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 10. Scheduled automation shares one configured D1QueryBudget across due rules in a cron run:
+    //     Five due alert rules with window_hours=720 under REPORT_MAX_D1_QUERIES=35 (Workers Free)
+    //     run only the rules that fit (3 rules = 1 + 3*11 = 34 RPCs <= 35) and cleanly defer the
+    //     remaining 2 rules to the next tick without hitting D1's 50-query Free limit.
+    const ruleStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 5; i++) {
+      ruleStmts.push(
+        env.DB.prepare(
+          `INSERT INTO automation_rules (id, user_id, program_id, name, kind, window_hours, spend_above_cents, enabled, created_at)
+           VALUES (?, ?, ?, ?, 'alert', 720, 999999, 1, ?)`,
+        ).bind(`rule_free_${i}`, ddUserId, `prg_dd_0${i}`, `Free Alert ${i}`, NOW - 10 * DAY),
+      );
+    }
+    await env.DB.batch(ruleStmts);
+    const cronInst1 = instrumentDb(env.DB);
+    const cronEnv1 = {
+      ...env,
+      DB: cronInst1.db,
+      APP_URL: "http://localhost:5173",
+      REPORT_MAX_D1_QUERIES: "35",
+    } as unknown as Env;
+    const cronRun1 = await runAutomationRules(cronEnv1, NOW);
+    const cronMetrics1 = cronInst1.finish(0);
+    expect(cronRun1).toHaveLength(3);
+    expect(cronMetrics1.rpcCalls).toBeLessThanOrEqual(35);
+    const deferredRows = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(deferredRows?.cnt).toBe(2);
+
+    // Next cron tick picks up the 2 deferred rules (least recently run first) within budget.
+    const cronInst2 = instrumentDb(env.DB);
+    const cronEnv2 = {
+      ...env,
+      DB: cronInst2.db,
+      APP_URL: "http://localhost:5173",
+      REPORT_MAX_D1_QUERIES: "35",
+    } as unknown as Env;
+    const cronRun2 = await runAutomationRules(cronEnv2, NOW + 15 * 60 * 1000);
+    const cronMetrics2 = cronInst2.finish(0);
+    expect(cronRun2.length).toBeGreaterThanOrEqual(2);
+    expect(cronMetrics2.rpcCalls).toBeLessThanOrEqual(35);
+    const remainingDeferred = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(remainingDeferred?.cnt).toBe(0);
+
+    // 11. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats

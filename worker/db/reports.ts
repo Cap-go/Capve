@@ -428,10 +428,14 @@ export class D1QueryBudget {
     return this.used;
   }
 
+  /** True when `calls` fits in the remaining budget without throwing. */
+  canReserve(calls: number): boolean {
+    return calls <= 0 || this.used + calls <= this.limit;
+  }
+
   /** Verify `calls` fits in the remaining budget without consuming it (for multi-level prechecks). */
   assertAvailable(calls: number): void {
-    if (calls <= 0) return;
-    if (this.used + calls > this.limit) {
+    if (!this.canReserve(calls)) {
       throw new HTTPException(400, {
         res: Response.json(
           {

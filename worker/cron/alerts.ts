@@ -4,7 +4,13 @@ import {
   markRuleRun,
   type AutomationRule,
 } from "../db/automation";
-import { getGroupedReport } from "../db/reports";
+import {
+  chunkWindows,
+  createReportQueryBudget,
+  D1QueryBudget,
+  getGroupedReport,
+  getReportQueryBudget,
+} from "../db/reports";
 import { getAccountTimezone } from "../db/settings";
 import { timeZoneOffsetMinutes } from "../lib/timezone";
 import { sendEmail } from "../lib/email";
@@ -67,18 +73,34 @@ async function notify(
   return sent;
 }
 
+function estimateRuleD1Calls(rule: AutomationRule, now: number): number {
+  const from = now - rule.window_hours * HOUR_MS;
+  const clickChunks = chunkWindows(from, now).length;
+  const runsReport =
+    (rule.kind === "zone_blacklist" && Boolean(rule.dimension)) || rule.kind === "alert";
+  // reportProgramIds (1) + 7d click scans + convertedQueries (1) + convRows (1) + costCurrencies (1)
+  const reportCalls = runsReport ? 1 + clickChunks + 3 : 0;
+  const blacklistCalls = rule.kind === "zone_blacklist" && rule.dimension ? 1 : 0;
+  // getAccountTimezone (1) + report + optional addZonesToBlacklist + markRuleRun (1)
+  return 1 + reportCalls + blacklistCalls + 1;
+}
+
 /** Evaluates one rule over its last `window_hours`, blacklists zones and sends alerts. */
 export async function evaluateAutomationRule(
   env: Env,
   rule: AutomationRule,
   now = Date.now(),
+  budget: D1QueryBudget = getReportQueryBudget(env),
 ): Promise<RuleEvaluation> {
+  budget.assertAvailable(estimateRuleD1Calls(rule, now));
   const from = now - rule.window_hours * HOUR_MS;
+  budget.reserve(1);
   const window = {
     campaign_id: rule.program_id,
     from,
     to: now,
     tz_offset_minutes: timeZoneOffsetMinutes(await getAccountTimezone(env.DB, rule.user_id), from),
+    query_budget: budget,
   };
   const result: RuleEvaluation = {
     rule_id: rule.id,
@@ -97,6 +119,7 @@ export async function evaluateAutomationRule(
       return conversions === 0;
     });
     const goal = rule.event ?? "conversions";
+    if (losers.length > 0) budget.reserve(1);
     result.blacklisted = await addZonesToBlacklist(
       env.DB,
       { user_id: rule.user_id, program_id: rule.program_id, dimension: rule.dimension, rule_id: rule.id },
@@ -134,17 +157,24 @@ export async function evaluateAutomationRule(
     }
   }
 
+  budget.reserve(1);
   await markRuleRun(env.DB, rule.id, now, result.fired);
   return result;
 }
 
-/** Cron entry point: evaluates due rules of active campaigns. */
+/** Cron entry point: evaluates due rules of active campaigns within the configured D1 budget. */
 export async function runAutomationRules(env: Env, now = Date.now()): Promise<RuleEvaluation[]> {
+  const budget = createReportQueryBudget(env.REPORT_MAX_D1_QUERIES);
+  if (!budget.canReserve(1)) return [];
+  budget.reserve(1);
   const rules = await listDueAutomationRules(env.DB, RULES_PER_RUN);
   const results: RuleEvaluation[] = [];
   for (const rule of rules) {
+    // Defer rules that do not fit in the remaining invocation budget so `last_run_at` stays
+    // untouched and the next scheduled tick picks them up first.
+    if (!budget.canReserve(estimateRuleD1Calls(rule, now))) continue;
     try {
-      results.push(await evaluateAutomationRule(env, rule, now));
+      results.push(await evaluateAutomationRule(env, rule, now, budget));
     } catch (err) {
       console.error(`[automation] rule ${rule.id} failed`, err);
     }
