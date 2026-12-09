@@ -1109,7 +1109,64 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(freeSingleTrends.res.status).toBe(200);
     expect(freeSingleTrends.metrics.rpcCalls).toBeLessThanOrEqual(35);
 
-    // 7. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 7. Legacy MCP batch shares one invocation D1QueryBudget across concurrent report tool calls:
+    //    Two concurrent `report_grouped` calls on the 10-campaign x 365d account would together
+    //    exceed 1,000 D1 calls if unshared (~535 each). With a shared invocation budget, one
+    //    succeeds and the second fails cleanly with Error 400 while total RPCs stay <= 850.
+    //    Separate incoming requests keep independent budgets and both succeed.
+    const tokenRes = await apiFetch("/api/tokens", {
+      cookieOverride: ddCookie,
+      init: { method: "POST", body: JSON.stringify({ name: "mcp-budget-test" }) },
+    });
+    expect(tokenRes.res.status).toBe(201);
+    const mcpToken = (tokenRes.body as { token: string }).token;
+    const mcpBatchPayload = [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "report_grouped", arguments: { by: "campaign" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "report_grouped", arguments: { by: "country" } },
+      },
+    ];
+    const mcpBatch = await apiFetch("/mcp", {
+      cacheTtl: "0",
+      cookieOverride: "",
+      init: {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${mcpToken}`,
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-03-26",
+        },
+        body: JSON.stringify(mcpBatchPayload),
+      },
+    });
+    expect(mcpBatch.res.status).toBe(200);
+    const mcpReplies = mcpBatch.body as Array<{
+      id: number;
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    }>;
+    expect(mcpReplies).toHaveLength(2);
+    const okReplies = mcpReplies.filter((r) => r.result?.isError === false);
+    const errReplies = mcpReplies.filter((r) => r.result?.isError === true);
+    expect(okReplies).toHaveLength(1);
+    expect(errReplies).toHaveLength(1);
+    expect(errReplies[0]?.result?.content?.[0]?.text).toMatch(/Error 400:.*Narrow the date range/i);
+    expect(mcpBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // Separate incoming requests on the same 10-campaign x 365d account get independent budgets.
+    const sep1 = await apiFetch("/api/reports/grouped?by=campaign", { cacheTtl: "0", cookieOverride: ddCookie });
+    const sep2 = await apiFetch("/api/reports/grouped?by=country", { cacheTtl: "0", cookieOverride: ddCookie });
+    expect(sep1.res.status).toBe(200);
+    expect(sep2.res.status).toBe(200);
+
+    // 8. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats

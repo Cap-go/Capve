@@ -458,6 +458,25 @@ export function createReportQueryBudget(rawLimit?: string): D1QueryBudget {
   return new D1QueryBudget(Math.min(Math.trunc(parsed), MAX_REPORT_D1_QUERIES));
 }
 
+const invocationBudgets = new WeakMap<object, D1QueryBudget>();
+
+/**
+ * Attach one shared `D1QueryBudget` to a shallow clone of `env` for an invocation boundary
+ * (incoming Worker request or MCP batch). Every report route dispatched with the returned `env`
+ * shares that budget, while separate incoming requests receive independent budgets.
+ */
+export function withReportQueryBudget<T extends { REPORT_MAX_D1_QUERIES?: string }>(env: T): T {
+  if (invocationBudgets.has(env)) return env;
+  const scoped = { ...env };
+  invocationBudgets.set(scoped, createReportQueryBudget(env.REPORT_MAX_D1_QUERIES));
+  return scoped;
+}
+
+/** Return the invocation-scoped budget attached to `env`, or a fresh budget for standalone calls. */
+export function getReportQueryBudget(env: { REPORT_MAX_D1_QUERIES?: string }): D1QueryBudget {
+  return invocationBudgets.get(env) ?? createReportQueryBudget(env.REPORT_MAX_D1_QUERIES);
+}
+
 /**
  * Max lightweight metadata/conversion statements per D1 batch() call.
  * Heavy 7-day `clicks` range scans must NOT be batched together — see `runClickScanQueries`.

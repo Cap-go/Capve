@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { getDrilldownReport, MAX_DRILLDOWN_LEVELS } from "../db/drilldown";
 import {
-  createReportQueryBudget,
+  getReportQueryBudget,
   GROUP_DIMENSIONS,
   isGroupDimension,
   type GroupDimension,
@@ -47,7 +47,7 @@ drilldown.get("/", async (c) => {
     {
       ...filters,
       campaign_id: c.req.query("campaign_id")?.trim() || undefined,
-      query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
+      query_budget: getReportQueryBudget(c.env),
     },
     limit,
   );

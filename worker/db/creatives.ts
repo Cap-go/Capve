@@ -2,7 +2,13 @@ import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/de
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
 import { id } from "../lib/utils";
-import { chunkWindows, mapPool, programTimeBounds, REPORT_QUERY_CONCURRENCY } from "./reports";
+import {
+  chunkWindows,
+  D1QueryBudget,
+  mapPool,
+  programTimeBounds,
+  REPORT_QUERY_CONCURRENCY,
+} from "./reports";
 
 export type CreativeRow = {
   id: string;
@@ -394,9 +400,13 @@ export async function creativeClickStats(
   db: D1Database,
   programId: string,
   slot: string | null,
-  range: { from?: number; to?: number; tz_offset_minutes?: number },
+  range: { from?: number; to?: number; tz_offset_minutes?: number; query_budget?: D1QueryBudget },
 ): Promise<{ rows: CreativeClickStat[]; currency: string }> {
   const chosen = safeSlot(slot);
+  const budget = range.query_budget ?? new D1QueryBudget();
+  const boundedRange = range.from != null && range.to != null;
+  // Reserve metadata + time-bounds calls (currency, clickBounds, convBounds, convExtent).
+  budget.reserve(1 + (boundedRange ? 0 : 2) + 1);
   const [currencyRow, clickBounds, convBounds, convExtent] = await Promise.all([
     db
       .prepare(
@@ -416,6 +426,17 @@ export async function creativeClickStats(
 
   const groups = new Map<string, CreativeClickStat>();
   const clickWindows = clickBounds ? chunkWindows(clickBounds.from, clickBounds.to) : [];
+  const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
+  const cpaFrom = convExtent
+    ? range.from != null
+      ? Math.min(range.from, convExtent.from)
+      : convExtent.from
+    : null;
+  const cpaWindows = clickBounds && cpaFrom != null && convExtent
+    ? chunkWindows(cpaFrom, convExtent.to)
+    : [];
+  // Reserve all click, event, and CPA scan calls up front before launching any scans.
+  budget.reserve(clickWindows.length * (chosen ? 3 : 2) + convWindows.length + cpaWindows.length);
   // Chunks run REPORT_QUERY_CONCURRENCY at a time. Each chunk's statements are
   // sequential so a window never stacks extra scans on top of that limit.
   const clickParts = await mapPool(clickWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
@@ -447,7 +468,6 @@ export async function creativeClickStats(
     }
   }
 
-  const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
   const eventParts = await mapPool(convWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
     const query = creativeEventQuery(programId, chosen, window.from, window.to, range.tz_offset_minutes);
     const result = await db.prepare(query.sql).bind(...query.binds).all<{
@@ -473,14 +493,6 @@ export async function creativeClickStats(
     }
   }
 
-  const cpaFrom = convExtent
-    ? range.from != null
-      ? Math.min(range.from, convExtent.from)
-      : convExtent.from
-    : null;
-  const cpaWindows = clickBounds && cpaFrom != null && convExtent
-    ? chunkWindows(cpaFrom, convExtent.to)
-    : [];
   const cpaParts = await mapPool(cpaWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
     const query = creativeCpaQuery(
       programId,
