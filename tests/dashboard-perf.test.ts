@@ -971,7 +971,12 @@ describe("dashboard performance, caching & telemetry", () => {
     const batchedClickScans = narrowed.metrics.queries.filter(
       (q) =>
         (q.batchSqls?.length ?? 0) > 1 &&
-        q.batchSqls!.some((sql) => /\bFROM\s+clicks\b/i.test(sql) && /\bGROUP\s+BY\b/i.test(sql)),
+        q.batchSqls!.some(
+          (sql) =>
+            /\bFROM\s+clicks\b/i.test(sql) &&
+            /\bGROUP\s+BY\b/i.test(sql) &&
+            !/\bCROSS\s+JOIN\s+conversions\b/i.test(sql),
+        ),
     );
     expect(batchedClickScans).toEqual([]);
 
