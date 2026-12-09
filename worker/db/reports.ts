@@ -1325,24 +1325,42 @@ export async function listCampaignReports(
     programs.map((p) => [p.id, (p.cost_currency || "USD").toUpperCase()]),
   );
 
-  // Reserve `loadDailyStats` calls before starting the parallel phase so total invocation calls stay bounded.
-  budget.reserve(Math.ceil(programIds.length / D1_BIND_CHUNK));
-  // Run grouped stats and lightweight daily-spend lookup in parallel; run replaced click-cost
-  // scans after grouped stats so two heavy click-scan pools do not pile onto D1 simultaneously.
-  const [grouped, dailyStatsMap] = await Promise.all([
-    getGroupedReport(db, userId, "campaign", {
-      ...filters,
-      preloaded_program_ids: programIds,
-      preloaded_cost_currencies: costCurrencies,
-      query_budget: budget,
-    }),
+  // Load lightweight click bounds and daily-spend metadata first so the complete campaign plan
+  // (grouped scans + imported-day scans + FX) is validated before launching either heavy scan pool.
+  const dailyStatsCalls = Math.ceil(programIds.length / D1_BIND_CHUNK);
+  const boundsCalls =
+    filters.from != null && filters.to != null
+      ? 0
+      : Math.ceil(programIds.length / D1_META_BATCH_SIZE);
+  budget.assertAvailable(dailyStatsCalls + boundsCalls);
+  budget.reserve(dailyStatsCalls);
+  const [bounds, dailyStatsMap] = await Promise.all([
+    programsClickBounds(db, programIds, filters, budget),
     loadDailyStats(db, programIds, filters),
   ]);
+
+  const groupedClickWindowCount = bounds.reduce(
+    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+    0,
+  );
+  const groupedCalls =
+    groupedClickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
   const importedPlan = planImportedClickCost(dailyStatsMap, filters);
   const rateDates = new Set<string>();
   for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.add(date);
   const fxCalls = maxFxRateD1Calls(rateDates.size);
-  // Reserve both imported-day scans and FX calls up front before launching either branch.
+  // Check the complete campaign plan before starting grouped scans so oversized requests fail fast.
+  budget.assertAvailable(groupedCalls + importedPlan.d1Calls + fxCalls);
+
+  // Run grouped stats first, then replaced click-cost scans + FX lookups so two heavy
+  // click-scan pools do not pile onto D1 simultaneously.
+  const grouped = await getGroupedReport(db, userId, "campaign", {
+    ...filters,
+    preloaded_program_ids: programIds,
+    preloaded_cost_currencies: costCurrencies,
+    preloaded_click_bounds: bounds,
+    query_budget: budget,
+  });
   budget.reserve(importedPlan.d1Calls + fxCalls);
   const [replacedClickCost, fxRates] = await Promise.all([
     runImportedClickCost(db, importedPlan),

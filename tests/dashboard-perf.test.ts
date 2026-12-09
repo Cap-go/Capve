@@ -1045,7 +1045,44 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(ddRows[0]?.children).toHaveLength(1);
     expect(ddNarrowed.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
 
-    // 5. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 5. Complete campaign-plan precheck: 10 campaigns with 365d click histories AND 365 daily
+    //    imports fit grouped scans alone (~530 <= 850), but combined grouped + imported-day + FX
+    //    exceeds 850. `listCampaignReports` must validate the complete plan and fail fast with 400
+    //    BEFORE firing any grouped or imported-day click scans.
+    await env.DB.prepare(
+      "INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES ('src_dd_eur', ?, 'Adcash', 'cpc', 2, 'EUR', ?)",
+    )
+      .bind(ddUserId, NOW - 400 * DAY)
+      .run();
+    const ddDailyStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 10; i++) {
+      const pid = `prg_dd_${String(i).padStart(2, "0")}`;
+      for (let d = 0; d < 365; d++) {
+        const iso = new Date(NOW - d * DAY).toISOString().slice(0, 10);
+        ddDailyStmts.push(
+          env.DB.prepare(
+            `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+             VALUES (?, ?, 'src_dd_eur', ?, ?, 100, 50, 'EUR', ?, ?)`,
+          ).bind(`dds_${i}_${d}`, ddUserId, pid, iso, NOW, NOW),
+        );
+      }
+    }
+    for (let i = 0; i < ddDailyStmts.length; i += 100) {
+      await env.DB.batch(ddDailyStmts.slice(i, i + 100));
+    }
+    const ddCampaignsOversized = await apiFetch("/api/reports/campaigns", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddCampaignsOversized.res.status).toBe(400);
+    expect((ddCampaignsOversized.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(ddCampaignsOversized.metrics.rpcCalls).toBeLessThan(20);
+    const ddClickScansLaunched = ddCampaignsOversized.metrics.queries.filter(
+      (q) => /\bFROM\s+clicks\b/i.test(q.sql) && /\bGROUP\s+BY\b/i.test(q.sql),
+    );
+    expect(ddClickScansLaunched).toEqual([]);
+
+    // 6. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats
