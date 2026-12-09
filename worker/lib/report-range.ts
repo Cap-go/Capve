@@ -1,3 +1,4 @@
+import { HTTPException } from "hono/http-exception";
 import { getAccountTimezone } from "../db/settings";
 import { parseReportFilters, type ReportFilters } from "./metrics";
 import { isValidCalendarDate, parseRangeBoundary, timeZoneOffsetMinutes } from "./timezone";
@@ -35,6 +36,14 @@ export async function zonedReportFilters(
   const rawTo = query("to")?.trim();
   const from = parseRangeBoundary(rawFrom, timezone, "from");
   const to = parseRangeBoundary(rawTo, timezone, "to");
+  if (
+    (rawFrom && (from === undefined || !Number.isFinite(from))) ||
+    (rawTo && (to === undefined || !Number.isFinite(to)))
+  ) {
+    throw new HTTPException(400, {
+      res: Response.json({ error: "Invalid from/to date boundary" }, { status: 400 }),
+    });
+  }
   const anchor = from != null && Number.isFinite(from) ? from : Date.now();
   return {
     ...base,

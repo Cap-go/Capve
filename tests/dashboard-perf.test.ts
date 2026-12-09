@@ -615,6 +615,31 @@ describe("dashboard performance, caching & telemetry", () => {
         })) as typeof fetch;
       await api.updateOnboarding({ dismissed: false });
       expect(isOnboardingDoneCached("acc_401")).toBe(false);
+
+      // Late 401 from a superseded session must not evict or expire a newly signed-in session
+      let releaseSecond!: () => void;
+      const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+      let call = 0;
+      globalThis.fetch = (async () => {
+        call += 1;
+        if (call === 2) await secondGate;
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch;
+      setRequestAccount("acc_old");
+      const firstReq = request("/api/programs/p1/stats");
+      const secondReq = request("/api/programs/p1/tracking");
+      await expect(firstReq).rejects.toThrow("Unauthorized");
+      expect(authExpiredCount).toBe(2);
+      // User signs into a fresh session before the second stale 401 returns
+      setRequestAccount("acc_new");
+      writeCachedUser({ id: "acc_new", email: "new@example.com", email_verified: true });
+      releaseSecond();
+      await expect(secondReq).rejects.toThrow("Unauthorized");
+      expect(authExpiredCount).toBe(2);
+      expect(readCachedUser()?.id).toBe("acc_new");
     } finally {
       unsub();
       setRequestAccount(null);
@@ -781,8 +806,12 @@ describe("dashboard performance, caching & telemetry", () => {
     );
     expect(camp0Num?.spend_eur_cents).toBe(450);
 
-    // 5. DST nonexistent local midnight (America/Santiago 2026-09-06 starts at 04:00Z, not 03:00Z)
+    // 5. DST nonexistent local midnight (America/Santiago 2026-09-06 starts at 04:00Z, not 03:00Z),
+    //    3-digit year padding (0100-01-01), and invalid report date boundaries returning 400.
     expect(zonedMidnightMs("2026-09-06", "America/Santiago")).toBe(Date.parse("2026-09-06T04:00:00Z"));
+    expect(zonedMidnightMs("0100-01-01", "UTC")).toBe(Date.UTC(100, 0, 1));
+    const invalidReportRange = await apiFetch("/api/reports/campaigns?from=2026-02-30", { cacheTtl: "0" });
+    expect(invalidReportRange.res.status).toBe(400);
     await env.DB.prepare("UPDATE account_settings SET timezone = 'America/Santiago' WHERE user_id = ?").bind(userId).run();
     await env.DB.batch([
       env.DB.prepare(

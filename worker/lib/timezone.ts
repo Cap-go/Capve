@@ -63,16 +63,19 @@ export function isValidCalendarDate(date: string): boolean {
   );
 }
 
-/** Local YYYY-MM-DD calendar date of `atMs` in `timeZone`. */
+/** Local YYYY-MM-DD calendar date of `atMs` in `timeZone` (zero-padded 4-digit year; BC < any AD date). */
 function localYmd(atMs: number, timeZone: string): string {
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone,
+    era: "short",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   }).formatToParts(new Date(atMs));
   const get = (type: string) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")}`;
+  const era = get("era").toUpperCase();
+  if (era.includes("BC")) return "0000-00-00";
+  return `${get("year").padStart(4, "0")}-${get("month")}-${get("day")}`;
 }
 
 /**
@@ -98,10 +101,10 @@ export function zonedMidnightMs(date: string, timeZone: string): number | undefi
   let hi = candidate;
   if (localYmd(candidate, timeZone) < date) {
     hi = candidate + 3 * 3_600_000;
-    while (localYmd(hi, timeZone) < date) hi += 3 * 3_600_000;
+    for (let steps = 0; steps < 8 && localYmd(hi, timeZone) < date; steps += 1) hi += 3 * 3_600_000;
   } else {
     lo = candidate - 3 * 3_600_000;
-    while (localYmd(lo, timeZone) >= date) lo -= 3 * 3_600_000;
+    for (let steps = 0; steps < 8 && localYmd(lo, timeZone) >= date; steps += 1) lo -= 3 * 3_600_000;
   }
   while (hi - lo > 60_000) {
     const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DateRangePicker } from "./DateRangePicker";
 import {
   api,
@@ -164,6 +164,8 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   const [groupedRows, setGroupedRows] = useState<GroupedReportRow[]>([]);
   const [trendsVersion, setTrendsVersion] = useState(0);
   const [groupedVersion, setGroupedVersion] = useState(0);
+  const lastTrendsVersion = useRef(0);
+  const lastGroupedVersion = useRef(0);
   const campaignEvents = useMemo(() => eventColumns(campaigns), [campaigns]);
 
   const filters = useMemo(() => {
@@ -219,6 +221,8 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   }, [filters]);
 
   useEffect(() => {
+    const forceFresh = trendsVersion !== lastTrendsVersion.current;
+    lastTrendsVersion.current = trendsVersion;
     if (!selectedId) {
       setTrends([]);
       return;
@@ -226,7 +230,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     let cancelled = false;
     const accountId = getRequestAccount();
     const cacheKey = `/api/reports/campaigns/${selectedId}/trends${queryString({ from: filters.from, to: filters.to })}`;
-    const cached = readCached<{ trends: TrendPoint[]; cost_currency: string }>(accountId, cacheKey);
+    const cached = !forceFresh ? readCached<{ trends: TrendPoint[]; cost_currency: string }>(accountId, cacheKey) : null;
     if (cached) {
       setTrends(cached.data.trends);
       if (cached.fresh) return;
@@ -238,7 +242,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       }
     });
     api
-      .campaignTrends(selectedId, { from: filters.from, to: filters.to, fresh: trendsVersion > 0 })
+      .campaignTrends(selectedId, { from: filters.from, to: filters.to, fresh: forceFresh })
       .then((payload) => {
         if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
@@ -264,6 +268,8 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   }, [selectedId, filters.from, filters.to, trendsVersion]);
 
   useEffect(() => {
+    const forceFresh = groupedVersion !== lastGroupedVersion.current;
+    lastGroupedVersion.current = groupedVersion;
     if (!selectedId) {
       setGroupedRows([]);
       return;
@@ -271,7 +277,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     let cancelled = false;
     const accountId = getRequestAccount();
     const cacheKey = `/api/reports/grouped${queryString({ by: groupBy, campaign_id: selectedId, from: filters.from, to: filters.to })}`;
-    const cached = groupedVersion === 0 ? readCached<{ by: string; rows: GroupedReportRow[] }>(accountId, cacheKey) : null;
+    const cached = !forceFresh ? readCached<{ by: string; rows: GroupedReportRow[] }>(accountId, cacheKey) : null;
     if (cached) {
       setGroupedRows(cached.data.rows);
       if (cached.fresh) return;
@@ -283,7 +289,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       }
     });
     api
-      .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: groupedVersion > 0 })
+      .groupedReport(groupBy, { campaign_id: selectedId, from: filters.from, to: filters.to, fresh: forceFresh })
       .then((payload) => {
         if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);

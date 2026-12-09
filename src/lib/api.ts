@@ -546,8 +546,12 @@ export type ProgramStats = {
 };
 
 let requestAccount: string | null = null;
+let sessionGeneration = 0;
 export function setRequestAccount(accountId: string | null) {
-  requestAccount = accountId;
+  if (requestAccount !== accountId) {
+    requestAccount = accountId;
+    sessionGeneration += 1;
+  }
 }
 export function getRequestAccount(): string | null {
   return requestAccount;
@@ -557,6 +561,7 @@ export type AccessibleAccount = { account_id: string; email: string; name: strin
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
+  const reqSessionGen = sessionGeneration;
   const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
   const res = await fetch(path, {
     credentials: "include",
@@ -580,7 +585,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401) {
+    if (res.status === 401 && sessionGeneration === reqSessionGen) {
+      sessionGeneration += 1;
       writeCachedUser(null);
       invalidateAccountCache(undefined, "auth");
       if (typeof window !== "undefined" && path !== "/api/auth/me") {
