@@ -966,7 +966,86 @@ describe("dashboard performance, caching & telemetry", () => {
     );
     expect(batchedClickScans).toEqual([]);
 
-    // 4. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 4. Multi-level drilldown shares one D1QueryBudget across all levels:
+    //    Create a 10-campaign x 365d account where a single level (~530 click scans) fits the
+    //    850-call budget, but a 2-level drilldown (~1,060 combined scans) exceeds it and must
+    //    fail fast with 400 before firing level 0's click scans.
+    const ddCtx = createExecutionContext();
+    const ddRegRes = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "drilldown-budget@example.com",
+          password: "password1234",
+          name: "Drilldown Budget",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ddCtx,
+    );
+    await waitOnExecutionContext(ddCtx);
+    expect(ddRegRes.status).toBe(201);
+    const ddUserId = ((await ddRegRes.json()) as { user: { id: string } }).user.id;
+    const ddCookie = (ddRegRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(ddUserId),
+      env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(ddUserId),
+    ]);
+    const ddSeed: D1PreparedStatement[] = [];
+    for (let i = 0; i < 10; i++) {
+      const pid = `prg_dd_${String(i).padStart(2, "0")}`;
+      const aid = `aff_dd_${String(i).padStart(2, "0")}`;
+      ddSeed.push(
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'https://example.com/dest', ?, ?, 'active', ?)`,
+        ).bind(pid, ddUserId, `DD ${i + 1}`, `dd-${i}`, `dkey_${i}`, `dsec_${i}`, `dck_${i}`, NOW - 370 * DAY + i * 1000),
+        env.DB.prepare(
+          `INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES (?, ?, 'Direct', ?, ?)`,
+        ).bind(aid, pid, `dcode_${i}`, NOW - 370 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`dclk_${i}_old`, pid, aid, NOW - 365 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`dclk_${i}_new`, pid, aid, NOW),
+      );
+    }
+    for (let i = 0; i < ddSeed.length; i += 40) await env.DB.batch(ddSeed.slice(i, i + 40));
+
+    // Single-level all-time fits (~530 scans <= 850) -> 200
+    const ddSingle = await apiFetch("/api/reports/grouped?by=campaign", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddSingle.res.status).toBe(200);
+    expect((ddSingle.body as { rows: unknown[] }).rows).toHaveLength(10);
+    expect(ddSingle.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 2-level all-time exceeds combined budget (~1,060 scans > 850) -> fails fast with 400 before any click scan
+    const ddOversized = await apiFetch("/api/reports/drilldown?by=campaign,country", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddOversized.res.status).toBe(400);
+    expect((ddOversized.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(ddOversized.metrics.rpcCalls).toBeLessThan(20);
+
+    // 2-level narrowed 30d fits (~100 scans <= 850) -> 200 with nested children
+    const ddNarrowed = await apiFetch(`/api/reports/drilldown?by=campaign,country&from=${FROM_30D}&to=${TO_TODAY}`, {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddNarrowed.res.status).toBe(200);
+    const ddRows = (ddNarrowed.body as { rows: Array<{ children: unknown[] }> }).rows;
+    expect(ddRows).toHaveLength(10);
+    expect(ddRows[0]?.children).toHaveLength(1);
+    expect(ddNarrowed.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 5. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats

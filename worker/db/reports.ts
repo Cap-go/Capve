@@ -378,6 +378,11 @@ export type GroupedReportRow = {
   cost_source?: "daily_stats" | "clicks";
 };
 
+export type ProgramClickBound = {
+  programId: string;
+  bounds: { from: number; to: number } | null;
+};
+
 export type GroupedReportOptions = ReportFilters & {
   campaign_id?: string;
   /** Account timezone offset (minutes east of UTC) for `date` buckets. */
@@ -391,6 +396,8 @@ export type GroupedReportOptions = ReportFilters & {
   preloaded_program_ids?: string[];
   /** Optional preloaded traffic-source currencies by program ID. */
   preloaded_cost_currencies?: Map<string, string>;
+  /** Optional preloaded click time bounds per program ID (shared across drilldown levels). */
+  preloaded_click_bounds?: ProgramClickBound[];
   /** Shared per-invocation D1 query budget (keeps total calls strictly below D1's 1,000-query limit). */
   query_budget?: D1QueryBudget;
 };
@@ -412,7 +419,8 @@ export class D1QueryBudget {
     return this.used;
   }
 
-  reserve(calls: number): void {
+  /** Verify `calls` fits in the remaining budget without consuming it (for multi-level prechecks). */
+  assertAvailable(calls: number): void {
     if (calls <= 0) return;
     if (this.used + calls > this.limit) {
       throw new HTTPException(400, {
@@ -425,6 +433,11 @@ export class D1QueryBudget {
         ),
       });
     }
+  }
+
+  reserve(calls: number): void {
+    if (calls <= 0) return;
+    this.assertAvailable(calls);
     this.used += calls;
   }
 }
@@ -726,6 +739,48 @@ async function programCostCurrencies(db: D1Database, programIds: string[]): Prom
   }
   return map;
 }
+/**
+ * Preload shared campaign IDs, click bounds, and cost currencies once for multi-level callers
+ * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
+ * per-level D1 call count so multi-level requests can fail fast before firing any click scans.
+ */
+export async function prepareGroupedReportContext(
+  db: D1Database,
+  userId: string,
+  options: GroupedReportOptions,
+  budget: D1QueryBudget,
+): Promise<{
+  programIds: string[];
+  bounds: ProgramClickBound[];
+  costCurrencies: Map<string, string>;
+  perLevelCalls: number;
+}> {
+  if (!options.preloaded_program_ids) budget.reserve(1);
+  const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
+  if (programIds.length === 0) {
+    return { programIds: [], bounds: [], costCurrencies: new Map(), perLevelCalls: 0 };
+  }
+  const costCurrencyCalls = options.preloaded_cost_currencies
+    ? 0
+    : Math.ceil(programIds.length / D1_BIND_CHUNK);
+  budget.reserve(costCurrencyCalls);
+  const [bounds, costCurrencies] = await Promise.all([
+    options.preloaded_click_bounds
+      ? Promise.resolve(options.preloaded_click_bounds)
+      : programsClickBounds(db, programIds, options, budget),
+    options.preloaded_cost_currencies
+      ? Promise.resolve(options.preloaded_cost_currencies)
+      : programCostCurrencies(db, programIds),
+  ]);
+  const clickWindowCount = bounds.reduce(
+    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+    0,
+  );
+  const perLevelCalls =
+    clickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
+  return { programIds, bounds, costCurrencies, perLevelCalls };
+}
+
 export async function getGroupedReport(
   db: D1Database,
   userId: string,
@@ -746,7 +801,8 @@ export async function getGroupedReport(
   if (!options.preloaded_program_ids) budget.reserve(1);
   const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
   if (programIds.length === 0) return [];
-  const bounds = await programsClickBounds(db, programIds, options, budget);
+  const bounds =
+    options.preloaded_click_bounds ?? (await programsClickBounds(db, programIds, options, budget));
   const windows = bounds.flatMap((item) =>
     item.bounds
       ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
