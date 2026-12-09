@@ -2,6 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
 import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
+import { boundedChunkMs, chunkWindows, CLICK_CHUNK_MS, MAX_CLICK_SCAN_QUERIES } from "../worker/db/reports";
 import { ensureEurUsdRates } from "../worker/lib/fx";
 import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
@@ -382,6 +383,17 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(allTime.writes).toBe(0);
     // Lightweight metadata & conversion queries remain batched (15 programs -> 1 batch each)
     expect(allTime.queries.some((q) => (q.batchSqls?.length ?? 0) === 15)).toBe(true);
+
+    // Adaptive chunk sizing keeps normal reports at 7-day chunks and caps all-time multi-campaign
+    // window counts <= MAX_CLICK_SCAN_QUERIES (strictly under D1's 1,000 queries/invocation limit).
+    const normalRanges = Array.from({ length: 15 }, () => ({ from: NOW - 30 * DAY, to: NOW }));
+    expect(boundedChunkMs(normalRanges)).toBe(CLICK_CHUNK_MS);
+    for (const numCampaigns of [19, 200]) {
+      const yearRanges = Array.from({ length: numCampaigns }, () => ({ from: NOW - 365 * DAY, to: NOW }));
+      const chunkMs = boundedChunkMs(yearRanges);
+      const totalWindows = yearRanges.reduce((sum, r) => sum + chunkWindows(r.from, r.to, chunkMs).length, 0);
+      expect(totalWindows).toBeLessThanOrEqual(MAX_CLICK_SCAN_QUERIES);
+    }
 
     // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
     expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);

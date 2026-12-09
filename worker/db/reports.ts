@@ -417,7 +417,15 @@ async function batchAll<T>(
 }
 
 /**
- * Execute bounded 7-day `clicks` range scans as individual D1 calls (never packed into one
+ * Max click-scan D1 calls per report phase (`getGroupedReport` and `clickCostOnImportedDays`).
+ * Keeps total D1 queries per Worker invocation strictly below Cloudflare D1's 1,000-query cap
+ * (<=400 grouped + <=400 imported-day + <=50 metadata/auth < 1,000) while normal reports keep
+ * 7-day single-statement click scans that never overflow D1's per-call timeout/memory budget.
+ */
+export const MAX_CLICK_SCAN_QUERIES = 400;
+
+/**
+ * Execute bounded `clicks` range scans as individual D1 calls (never packed into a large
  * `db.batch()`). In Cloudflare D1, every statement in a `db.batch()` shares one Durable Object
  * invocation timeout/memory budget; batching dozens of heavy click scans overflows that budget,
  * resets the D1 instance, and cascades 500s across concurrent requests.
@@ -425,12 +433,27 @@ async function batchAll<T>(
 async function runClickScanQueries<T>(
   db: D1Database,
   queries: Array<{ sql: string; binds: Array<string | number> }>,
+  maxCalls = MAX_CLICK_SCAN_QUERIES,
 ): Promise<T[][]> {
   if (queries.length === 0) return [];
-  return mapPool(queries, REPORT_QUERY_CONCURRENCY, async (q) => {
-    const res = await db.prepare(q.sql).bind(...q.binds).all<T>();
-    return res.results ?? [];
+  if (queries.length <= maxCalls) {
+    return mapPool(queries, REPORT_QUERY_CONCURRENCY, async (q) => {
+      const res = await db.prepare(q.sql).bind(...q.binds).all<T>();
+      return res.results ?? [];
+    });
+  }
+  const batchSize = Math.ceil(queries.length / maxCalls);
+  const chunks: Array<Array<{ sql: string; binds: Array<string | number> }>> = [];
+  for (let offset = 0; offset < queries.length; offset += batchSize) {
+    chunks.push(queries.slice(offset, offset + batchSize));
+  }
+  const chunkResults = await mapPool(chunks, REPORT_QUERY_CONCURRENCY, async (chunk) => {
+    const responses = await db.batch<T>(
+      chunk.map((q) => db.prepare(q.sql).bind(...q.binds)),
+    );
+    return responses.map((res) => res.results ?? []);
   });
+  return chunkResults.flat();
 }
 
 /** One composite dimension over several (JSON array keys/labels). */
@@ -444,16 +467,33 @@ function combinedDimensionSql(dims: DimensionSql[]): DimensionSql {
   };
 }
 
-/** Seven days. One D1 statement never scans more click-time than this. */
+/** Seven days. Default per-statement click-time window; widens only when total windows would exceed `MAX_CLICK_SCAN_QUERIES`. */
 export const CLICK_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 export const REPORT_QUERY_CONCURRENCY = 4;
 
-export function chunkWindows(from: number, to: number): Array<{ from: number; to: number }> {
+export function boundedChunkMs(
+  ranges: Array<{ from: number; to: number }>,
+  maxWindows = MAX_CLICK_SCAN_QUERIES,
+): number {
+  const active = ranges.filter((r) => r.to >= r.from);
+  if (active.length === 0) return CLICK_CHUNK_MS;
+  if (active.length >= maxWindows) return Number.POSITIVE_INFINITY;
+  const totalSpan = active.reduce((sum, r) => sum + (r.to - r.from + 1), 0);
+  const budget = Math.max(1, maxWindows - active.length);
+  return Math.max(CLICK_CHUNK_MS, Math.ceil(totalSpan / budget));
+}
+
+export function chunkWindows(
+  from: number,
+  to: number,
+  chunkMs = CLICK_CHUNK_MS,
+): Array<{ from: number; to: number }> {
   if (to < from) return [];
+  if (!Number.isFinite(chunkMs) || chunkMs <= 0) return [{ from, to }];
   const windows: Array<{ from: number; to: number }> = [];
   let cursor = from;
   while (cursor <= to) {
-    const end = Math.min(cursor + CLICK_CHUNK_MS - 1, to);
+    const end = Math.min(cursor + chunkMs - 1, to);
     windows.push({ from: cursor, to: end });
     if (end === to) break;
     cursor = end + 1;
@@ -701,9 +741,11 @@ export async function getGroupedReport(
   const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
   if (programIds.length === 0) return [];
   const bounds = await programsClickBounds(db, programIds, options);
+  const activeBounds = bounds.flatMap((item) => (item.bounds ? [item.bounds] : []));
+  const clickChunkMs = boundedChunkMs(activeBounds);
   const windows = bounds.flatMap((item) =>
     item.bounds
-      ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
+      ? chunkWindows(item.bounds.from, item.bounds.to, clickChunkMs).map((window) => ({
           programId: item.programId,
           from: window.from,
           to: window.to,
@@ -1084,7 +1126,7 @@ function importedClickWindows(
   filters: ReportFilters & { tz_offset_minutes?: number },
 ): Array<{ programId: string; from: number; to: number; dates: Set<string> }> {
   const offsetMs = Math.trunc(Number(filters.tz_offset_minutes) || 0) * 60_000;
-  const windows: Array<{ programId: string; from: number; to: number; dates: Set<string> }> = [];
+  const rawRanges: Array<{ programId: string; from: number; to: number; dates: Set<string> }> = [];
   for (const [programId, daily] of stats) {
     for (const range of consecutiveDateRanges(daily.dates)) {
       let from = Date.parse(`${range.from}T00:00:00.000Z`) - offsetMs;
@@ -1092,9 +1134,14 @@ function importedClickWindows(
       if (filters.from != null) from = Math.max(from, filters.from);
       if (filters.to != null) to = Math.min(to, filters.to);
       if (to < from) continue;
-      for (const chunk of chunkWindows(from, to)) {
-        windows.push({ programId, from: chunk.from, to: chunk.to, dates: daily.dates });
-      }
+      rawRanges.push({ programId, from, to, dates: daily.dates });
+    }
+  }
+  const clickChunkMs = boundedChunkMs(rawRanges);
+  const windows: Array<{ programId: string; from: number; to: number; dates: Set<string> }> = [];
+  for (const range of rawRanges) {
+    for (const chunk of chunkWindows(range.from, range.to, clickChunkMs)) {
+      windows.push({ programId: range.programId, from: chunk.from, to: chunk.to, dates: range.dates });
     }
   }
   return windows;
