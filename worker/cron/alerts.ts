@@ -94,7 +94,11 @@ export async function evaluateAutomationRule(
 ): Promise<RuleEvaluation> {
   budget.assertAvailable(estimateRuleD1Calls(rule, now));
   const from = now - rule.window_hours * HOUR_MS;
-  budget.reserve(1);
+  // Reserve timezone, optional blacklist write, and mandatory markRuleRun cooldown update
+  // synchronously before the first await so concurrent MCP calls can never send notifications
+  // without holding budget for `markRuleRun`.
+  const blacklistCalls = rule.kind === "zone_blacklist" && rule.dimension ? 1 : 0;
+  budget.reserve(1 + blacklistCalls + 1);
   const window = {
     campaign_id: rule.program_id,
     from,
@@ -119,7 +123,6 @@ export async function evaluateAutomationRule(
       return conversions === 0;
     });
     const goal = rule.event ?? "conversions";
-    if (losers.length > 0) budget.reserve(1);
     result.blacklisted = await addZonesToBlacklist(
       env.DB,
       { user_id: rule.user_id, program_id: rule.program_id, dimension: rule.dimension, rule_id: rule.id },
@@ -157,7 +160,6 @@ export async function evaluateAutomationRule(
     }
   }
 
-  budget.reserve(1);
   await markRuleRun(env.DB, rule.id, now, result.fired);
   return result;
 }
