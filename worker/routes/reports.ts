@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import {
+  createReportQueryBudget,
   EXPORT_MAX_ROWS,
   exportClickLogCsv,
   exportConversionsCsv,
@@ -105,7 +106,10 @@ reports.get("/campaigns", async (c) => {
 
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
 
-  const campaigns = await listCampaignReports(c.env.DB, session.account_id, filters);
+  const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
+    ...filters,
+    query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
+  });
   return c.json({ campaigns });
 });
 
@@ -115,7 +119,10 @@ reports.get("/campaigns.csv", async (c) => {
 
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
 
-  const campaigns = await listCampaignReports(c.env.DB, session.account_id, filters);
+  const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
+    ...filters,
+    query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
+  });
   const extra = extraColumns(campaigns);
   const rows = campaigns.map((row) => [
     row.name,
@@ -200,6 +207,7 @@ async function groupedReport(c: Context<{ Bindings: Env }>) {
   const rows = await getGroupedReport(c.env.DB, session.account_id, by, {
     ...filters,
     campaign_id: campaignId,
+    query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
   });
   return { by, rows };
 }
@@ -333,7 +341,10 @@ reports.get("/campaigns/:id/trends", async (c) => {
     onlyRange: true,
   });
 
-  const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, filters);
+  const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, {
+    ...filters,
+    query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
+  });
   return c.json(result);
 });
 

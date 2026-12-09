@@ -1,6 +1,11 @@
 import { Hono } from "hono";
 import { getDrilldownReport, MAX_DRILLDOWN_LEVELS } from "../db/drilldown";
-import { GROUP_DIMENSIONS, isGroupDimension, type GroupDimension } from "../db/reports";
+import {
+  createReportQueryBudget,
+  GROUP_DIMENSIONS,
+  isGroupDimension,
+  type GroupDimension,
+} from "../db/reports";
 import { requireUser } from "../lib/access";
 import { zonedReportFilters } from "../lib/report-range";
 import type { Env } from "../types";
@@ -39,7 +44,11 @@ drilldown.get("/", async (c) => {
     c.env.DB,
     session.account_id,
     levels,
-    { ...filters, campaign_id: c.req.query("campaign_id")?.trim() || undefined },
+    {
+      ...filters,
+      campaign_id: c.req.query("campaign_id")?.trim() || undefined,
+      query_budget: createReportQueryBudget(c.env.REPORT_MAX_D1_QUERIES),
+    },
     limit,
   );
   return c.json({ by: levels, timezone: filters.timezone, rows });

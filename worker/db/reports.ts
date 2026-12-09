@@ -443,6 +443,22 @@ export class D1QueryBudget {
 }
 
 /**
+ * Resolve the per-request report D1 call cap from deployment config (`REPORT_MAX_D1_QUERIES`).
+ * Defaults to `MAX_REPORT_D1_QUERIES` (850 for Workers Paid's 1,000-query limit). Workers Free
+ * deployments (50-query limit) can set `REPORT_MAX_D1_QUERIES=35` so oversized reports fail
+ * fast with HTTP 400 before hitting platform errors.
+ */
+export function createReportQueryBudget(rawLimit?: string): D1QueryBudget {
+  const trimmed = rawLimit?.trim();
+  if (!trimmed) return new D1QueryBudget(MAX_REPORT_D1_QUERIES);
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return new D1QueryBudget(MAX_REPORT_D1_QUERIES);
+  }
+  return new D1QueryBudget(Math.min(Math.trunc(parsed), MAX_REPORT_D1_QUERIES));
+}
+
+/**
  * Max lightweight metadata/conversion statements per D1 batch() call.
  * Heavy 7-day `clicks` range scans must NOT be batched together — see `runClickScanQueries`.
  */
@@ -1072,6 +1088,7 @@ type DailyDateFilters = ReportFilters & {
   to_date?: string;
   timezone?: string;
   tz_offset_minutes?: number;
+  query_budget?: D1QueryBudget;
 };
 
 /**
@@ -1297,7 +1314,7 @@ export async function listCampaignReports(
   userId: string,
   filters: DailyDateFilters,
 ): Promise<CampaignReportRow[]> {
-  const budget = new D1QueryBudget();
+  const budget = filters.query_budget ?? new D1QueryBudget();
   budget.reserve(1);
   const where = programWhere(userId, filters);
   const { results } = await db
@@ -1461,7 +1478,7 @@ export async function getCampaignTrendsWithCurrency(
   }
 
   // Fetch source currency and daily stats in one batch, concurrently with the grouped report.
-  const budget = new D1QueryBudget();
+  const budget = filters.query_budget ?? new D1QueryBudget();
   budget.reserve(1);
   const [metaBatch, rows] = await Promise.all([
     db.batch([

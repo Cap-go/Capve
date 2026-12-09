@@ -173,7 +173,13 @@ describe("dashboard performance, caching & telemetry", () => {
 
   async function apiFetch(
     path: string,
-    options: { init?: RequestInit; cacheTtl?: string; cookieOverride?: string; billingEnabled?: string } = {},
+    options: {
+      init?: RequestInit;
+      cacheTtl?: string;
+      cookieOverride?: string;
+      billingEnabled?: string;
+      maxD1Queries?: string;
+    } = {},
   ) {
     const inst = instrumentDb(env.DB);
     const ctx = createExecutionContext();
@@ -194,6 +200,7 @@ describe("dashboard performance, caching & telemetry", () => {
         DB: inst.db,
         BILLING_ENABLED: options.billingEnabled ?? "true",
         ...(options.cacheTtl !== undefined ? { REPORT_CACHE_TTL_SECONDS: options.cacheTtl } : {}),
+        ...(options.maxD1Queries !== undefined ? { REPORT_MAX_D1_QUERIES: options.maxD1Queries } : {}),
       },
       ctx,
     );
@@ -1082,7 +1089,27 @@ describe("dashboard performance, caching & telemetry", () => {
     );
     expect(ddClickScansLaunched).toEqual([]);
 
-    // 6. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 6. Deployment-configurable REPORT_MAX_D1_QUERIES (e.g. Workers Free 50-query limit -> 35):
+    //    Rejects a 15-campaign 30d report (~75 click scans) with 400 before firing scans, while
+    //    a single-campaign 14d trend report stays within budget and returns 200.
+    for (const path of [
+      `/api/reports/campaigns?from=${FROM_30D}&to=${TO_TODAY}`,
+      `/api/reports/grouped?by=country&from=${FROM_30D}&to=${TO_TODAY}`,
+      `/api/reports/drilldown?by=campaign,country&from=${FROM_30D}&to=${TO_TODAY}`,
+    ]) {
+      const freeRejected = await apiFetch(path, { cacheTtl: "0", maxD1Queries: "35" });
+      expect(freeRejected.res.status).toBe(400);
+      expect((freeRejected.body as { error: string }).error).toMatch(/Narrow the date range/i);
+      expect(freeRejected.metrics.rpcCalls).toBeLessThan(20);
+    }
+    const freeSingleTrends = await apiFetch(
+      `/api/reports/campaigns/${firstProgramId}/trends?from=${FROM_14D}&to=${TO_TODAY}`,
+      { cacheTtl: "0", maxD1Queries: "35" },
+    );
+    expect(freeSingleTrends.res.status).toBe(200);
+    expect(freeSingleTrends.metrics.rpcCalls).toBeLessThanOrEqual(35);
+
+    // 7. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats
