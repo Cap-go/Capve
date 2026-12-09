@@ -48,7 +48,11 @@ import {
   writeReportCache,
 } from "./lib/report-cache";
 import { backgroundTasks } from "./lib/background";
-import { withReportQueryBudget } from "./db/reports";
+import {
+  getReportQueryBudget,
+  MCP_REPLAY_OVERHEAD_D1_CALLS,
+  withReportQueryBudget,
+} from "./db/reports";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -166,10 +170,22 @@ app.use("/api/*", async (c, next) => {
   }
 });
 app.route("/api/onboarding", onboarding);
+function reserveMcpReplayOverhead(env: Env): Response | null {
+  try {
+    getReportQueryBudget(env).reserve(MCP_REPLAY_OVERHEAD_D1_CALLS);
+    return null;
+  } catch (err) {
+    if (err instanceof HTTPException) return err.getResponse();
+    throw err;
+  }
+}
+
 // Reuse the MCP catalog with the browser's selected account, without minting a personal token.
 assistant.post("/mcp", (c) => {
   const mcpEnv = withReportQueryBudget(c.env);
   return handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
+    const budgetExceeded = reserveMcpReplayOverhead(mcpEnv);
+    if (budgetExceeded) return Promise.resolve(budgetExceeded);
     const url = new URL(path, c.req.url);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
@@ -257,6 +273,8 @@ app.all("/mcp", async (c) => {
   const origin = new URL(c.req.url).origin;
   const mcpEnv = withReportQueryBudget(c.env);
   return handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
+    const budgetExceeded = reserveMcpReplayOverhead(mcpEnv);
+    if (budgetExceeded) return Promise.resolve(budgetExceeded);
     const url = new URL(path, origin);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== "") url.searchParams.set(key, String(value));

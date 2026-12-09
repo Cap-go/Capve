@@ -408,6 +408,15 @@ export type GroupedReportOptions = ReportFilters & {
  * Cloudflare D1 enforces 1,000 queries per Worker invocation; capping reports at 850 leaves
  * 150 calls of headroom for auth, billing, timezone settings, and cache checks.
  */
+/**
+ * Conservative per-replay D1 overhead for MCP batch dispatches (`worker/index.ts`).
+ * Each replayed `app.fetch` runs auth (`resolveOperator`: up to 3 calls), billing (`requireReports`:
+ * up to 2 calls), timezone lookup (`getAccountTimezone`: 1 call), and optional route lookups (up to 3).
+ * Charging this overhead up front on the shared invocation budget keeps large MCP batches strictly
+ * under Cloudflare D1's per-invocation query limit instead of hitting platform 500s.
+ */
+export const MCP_REPLAY_OVERHEAD_D1_CALLS = 10;
+
 export const MAX_REPORT_D1_QUERIES = 850;
 
 export class D1QueryBudget {
@@ -1496,10 +1505,14 @@ export async function getCampaignTrendsWithCurrency(
     binds.push(filters.to_date ?? new Date(filters.to).toISOString().slice(0, 10));
   }
 
-  // Fetch source currency and daily stats in one batch, concurrently with the grouped report.
+  // Load lightweight planning metadata (source currency, daily stats, and click bounds) first so
+  // the complete trends plan (grouped scans + FX + historical currency) is checked before starting
+  // heavy click scans.
   const budget = filters.query_budget ?? new D1QueryBudget();
+  const boundsCalls = filters.from != null && filters.to != null ? 0 : 1;
+  budget.assertAvailable(1 + boundsCalls);
   budget.reserve(1);
-  const [metaBatch, rows] = await Promise.all([
+  const [metaBatch, bounds] = await Promise.all([
     db.batch([
       db
         .prepare(
@@ -1521,16 +1534,13 @@ export async function getCampaignTrendsWithCurrency(
         )
         .bind(...binds),
     ]),
-    getGroupedReport(db, userId, "date", {
-      from: filters.from,
-      to: filters.to,
-      campaign_id: programId,
-      tz_offset_minutes: filters.tz_offset_minutes,
-      query_budget: budget,
-    }),
+    programsClickBounds(db, [programId], { from: filters.from, to: filters.to }, budget),
   ]);
 
   const source = (metaBatch[0]?.results?.[0] as { currency: string } | undefined) ?? null;
+  if (!source) {
+    return { trends: [], cost_currency: "USD", revenue_currency: "USD" };
+  }
   const statsRows = (metaBatch[1]?.results ?? []) as Array<{
     date: string;
     currency: string | null;
@@ -1544,9 +1554,28 @@ export async function getCampaignTrendsWithCurrency(
     dailyStatsMap.set(row.date, stats);
   }
 
-  const costCurrency = source?.currency || "USD";
+  const costCurrency = source.currency || "USD";
+  const clickWindowCount = bounds[0]?.bounds
+    ? chunkWindows(bounds[0].bounds.from, bounds[0].bounds.to).length
+    : 0;
+  // Exact grouped cost (preloaded programIds, bounds, costCurrencies) + FX + worst-case historical currency lookup.
+  const groupedCalls = clickWindowCount + 1 + 1;
+  const fxCalls = maxFxRateD1Calls(dailyStatsMap.size);
+  budget.assertAvailable(groupedCalls + fxCalls + 1);
+
+  const rows = await getGroupedReport(db, userId, "date", {
+    from: filters.from,
+    to: filters.to,
+    campaign_id: programId,
+    tz_offset_minutes: filters.tz_offset_minutes,
+    preloaded_program_ids: [programId],
+    preloaded_cost_currencies: new Map([[programId, costCurrency]]),
+    preloaded_click_bounds: bounds,
+    query_budget: budget,
+  });
+
   const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
-  budget.reserve(maxFxRateD1Calls(dailyStatsMap.size) + (hasPeriodRevenue ? 0 : 1));
+  budget.reserve(fxCalls + (hasPeriodRevenue ? 0 : 1));
   const [fxRates, histCurrencyRow] = await Promise.all([
     dailyStatsMap.size > 0
       ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])

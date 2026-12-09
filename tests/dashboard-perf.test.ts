@@ -1166,7 +1166,66 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(sep1.res.status).toBe(200);
     expect(sep2.res.status).toBe(200);
 
-    // 8. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    // 8. Trends complete-plan precheck: 150d range + 150 imported dates + no approved revenue under
+    //    a 35-query budget fails fast with 400 before firing any click scans (meta + FX + hist > 35).
+    const trendsPrecheck = await apiFetch(
+      `/api/reports/campaigns/prg_dd_00/trends?from=2026-07-12&to=${TO_TODAY}`,
+      { cacheTtl: "0", cookieOverride: ddCookie, maxD1Queries: "35" },
+    );
+    expect(trendsPrecheck.res.status).toBe(400);
+    expect((trendsPrecheck.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(trendsPrecheck.metrics.rpcCalls).toBeLessThan(10);
+    const trendsClickScans = trendsPrecheck.metrics.queries.filter(
+      (q) => /\bFROM\s+clicks\b/i.test(q.sql) && /\bGROUP\s+BY\b/i.test(q.sql),
+    );
+    expect(trendsClickScans).toEqual([]);
+
+    // 9. Large 40-call legacy MCP batch with billing enabled + date-only ranges charges per-replay
+    //    auth/billing/timezone overhead against the shared budget so total actual D1 RPCs across
+    //    the entire invocation stay strictly below 1,000 with zero 500 errors.
+    const fortyBatchPayload = Array.from({ length: 40 }, (_, i) => ({
+      jsonrpc: "2.0",
+      id: i + 1,
+      method: "tools/call",
+      params: {
+        name: "report_grouped",
+        arguments: {
+          by: "country",
+          campaign_id: "prg_dd_00",
+          from: "2026-07-22",
+          to: TO_TODAY,
+        },
+      },
+    }));
+    const fortyBatch = await apiFetch("/mcp", {
+      cacheTtl: "0",
+      cookieOverride: "",
+      billingEnabled: "true",
+      init: {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${mcpToken}`,
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-03-26",
+        },
+        body: JSON.stringify(fortyBatchPayload),
+      },
+    });
+    expect(fortyBatch.res.status).toBe(200);
+    const fortyReplies = fortyBatch.body as Array<{
+      id: number;
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    }>;
+    expect(fortyReplies).toHaveLength(40);
+    expect(fortyReplies.some((r) => r.result?.isError === false)).toBe(true);
+    const fortyErrors = fortyReplies.filter((r) => r.result?.isError === true);
+    expect(fortyErrors.length).toBeGreaterThan(0);
+    for (const err of fortyErrors) {
+      expect(err.result?.content?.[0]?.text).toMatch(/Error 400:.*Narrow the date range/i);
+    }
+    expect(fortyBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 10. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
     const hugeAccountBudget = new D1QueryBudget();
     hugeAccountBudget.reserve(1); // programs query
     hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats
