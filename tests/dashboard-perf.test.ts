@@ -2,7 +2,10 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeAll, describe, expect, it } from "vitest";
 import worker from "../worker/index";
 import { buildReportCacheKey, clearReportCacheMemory } from "../worker/lib/report-cache";
-import { ensureEurUsdRates } from "../worker/lib/fx";
+import { chunkWindows, CLICK_CHUNK_MS, D1QueryBudget, MAX_REPORT_D1_QUERIES } from "../worker/db/reports";
+import { runAutomationRules } from "../worker/cron/alerts";
+import { ensureEurUsdRates, maxFxRateD1Calls } from "../worker/lib/fx";
+import type { Env } from "../worker/types";
 import { zonedMidnightMs } from "../worker/lib/timezone";
 import {
   cacheGeneration,
@@ -21,6 +24,7 @@ import { initSql } from "./schema";
 
 type QueryRecord = {
   sql: string;
+  batchSqls?: string[];
   isWrite: boolean;
   statements: number;
   startMs: number;
@@ -45,13 +49,19 @@ function instrumentDb(db: D1Database): { db: D1Database; reset: () => void; fini
   let records: QueryRecord[] = [];
   const stmtToSql = new WeakMap<D1PreparedStatement, string>();
 
-  const track = async <T>(sql: string, statements: number, isWrite: boolean, run: () => Promise<T>): Promise<T> => {
+  const track = async <T>(
+    sql: string,
+    statements: number,
+    isWrite: boolean,
+    run: () => Promise<T>,
+    batchSqls?: string[],
+  ): Promise<T> => {
     const startMs = performance.now();
     try {
       return await run();
     } finally {
       const endMs = performance.now();
-      records.push({ sql, isWrite, statements, startMs, endMs });
+      records.push({ sql, batchSqls, isWrite, statements, startMs, endMs });
     }
   };
 
@@ -93,7 +103,7 @@ function instrumentDb(db: D1Database): { db: D1Database; reset: () => void; fini
       const rawStmts = statements.map((s) => (s as unknown as { __raw?: D1PreparedStatement }).__raw ?? s);
       const sqls = statements.map((s) => stmtToSql.get(s) ?? "BATCH");
       const anyWrite = sqls.some((sql) => WRITE_RE.test(sql));
-      return track(`BATCH(${statements.length})`, statements.length, anyWrite, () => db.batch<T>(rawStmts));
+      return track(`BATCH(${statements.length})`, statements.length, anyWrite, () => db.batch<T>(rawStmts), sqls);
     },
     exec(query: string) {
       return track(query, 1, WRITE_RE.test(query), () => db.exec(query));
@@ -165,7 +175,13 @@ describe("dashboard performance, caching & telemetry", () => {
 
   async function apiFetch(
     path: string,
-    options: { init?: RequestInit; cacheTtl?: string; cookieOverride?: string; billingEnabled?: string } = {},
+    options: {
+      init?: RequestInit;
+      cacheTtl?: string;
+      cookieOverride?: string;
+      billingEnabled?: string;
+      maxD1Queries?: string;
+    } = {},
   ) {
     const inst = instrumentDb(env.DB);
     const ctx = createExecutionContext();
@@ -186,6 +202,7 @@ describe("dashboard performance, caching & telemetry", () => {
         DB: inst.db,
         BILLING_ENABLED: options.billingEnabled ?? "true",
         ...(options.cacheTtl !== undefined ? { REPORT_CACHE_TTL_SECONDS: options.cacheTtl } : {}),
+        ...(options.maxD1Queries !== undefined ? { REPORT_MAX_D1_QUERIES: options.maxD1Queries } : {}),
       },
       ctx,
     );
@@ -363,12 +380,29 @@ describe("dashboard performance, caching & telemetry", () => {
       }));
     }
 
-    // Baseline was 180 RPCs / 78 sequential waves / 1 write. Assert on deterministic D1
-    // round-trip & write budgets (estProdMs includes shared CI CPU scan time and is logged above).
+    // Heavy 7-day `clicks` range scans must run one statement per D1 call (never packed into
+    // multi-statement db.batch() calls that can overflow D1's per-call timeout/memory limit).
     const allTime = summary["GET /api/reports/campaigns (all time COLD)"]!;
-    expect(allTime.rpcCalls).toBeLessThanOrEqual(18);
-    expect(allTime.sequentialWaves).toBeLessThanOrEqual(8);
+    const batchedClickScans = allTime.queries.filter(
+      (q) =>
+        (q.batchSqls?.length ?? 0) > 1 &&
+        q.batchSqls!.some((sql) => /\bFROM\s+clicks\b/i.test(sql) && /\bGROUP\s+BY\b/i.test(sql)),
+    );
+    expect(batchedClickScans).toEqual([]);
     expect(allTime.writes).toBe(0);
+    // Lightweight metadata & conversion queries remain batched (15 programs -> 1 batch each)
+    expect(allTime.queries.some((q) => (q.batchSqls?.length ?? 0) === 15)).toBe(true);
+
+    // Every click scan chunk stays strictly <= 7 days (never widened to multi-month scans),
+    // and whole-invocation D1QueryBudget caps all phases strictly under D1's 1,000-query limit.
+    const yearWindows = chunkWindows(NOW - 365 * DAY, NOW);
+    expect(yearWindows.length).toBeGreaterThan(50);
+    for (const w of yearWindows) {
+      expect(w.to - w.from).toBeLessThan(CLICK_CHUNK_MS);
+    }
+    const simBudget = new D1QueryBudget();
+    expect(() => simBudget.reserve(MAX_REPORT_D1_QUERIES + 1)).toThrow();
+    expect(maxFxRateD1Calls(365)).toBe(Math.ceil(365 / 80) + Math.ceil((365 * 2) / 40));
 
     // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
     expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);
@@ -847,5 +881,408 @@ describe("dashboard performance, caching & telemetry", () => {
       env.DB.prepare("DELETE FROM traffic_source_daily_stats WHERE id = 'ds_dec9_tz'"),
       env.DB.prepare("UPDATE account_settings SET timezone = 'UTC' WHERE user_id = ?").bind(userId),
     ]);
+  });
+
+  it("enforces whole-invocation D1QueryBudget on large multi-campaign accounts without widening or batching click scans", async () => {
+    const ctx = createExecutionContext();
+    const regRes = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "large-acct-budget@example.com",
+          password: "password1234",
+          name: "Large Account",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(regRes.status).toBe(201);
+    const largeUserId = ((await regRes.json()) as { user: { id: string } }).user.id;
+    const largeCookie = (regRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(largeUserId),
+      env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(largeUserId),
+      env.DB.prepare(
+        "INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES ('src_large_eur', ?, 'Adcash', 'cpc', 2, 'EUR', ?)",
+      ).bind(largeUserId, NOW - 400 * DAY),
+    ]);
+
+    // 20 campaigns spanning 365 days -> 20 * 53 = 1,060 seven-day click windows (> MAX_REPORT_D1_QUERIES = 850).
+    const NUM_LARGE = 20;
+    const seedStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < NUM_LARGE; i++) {
+      const pid = `prg_large_${String(i).padStart(2, "0")}`;
+      const aid = `aff_large_${String(i).padStart(2, "0")}`;
+      seedStmts.push(
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, traffic_source_id, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'https://example.com/dest', ?, ?, 'src_large_eur', 'active', ?)`,
+        ).bind(pid, largeUserId, `Large ${i + 1}`, `large-${i}`, `lkey_${i}`, `lsec_${i}`, `lck_${i}`, NOW - 370 * DAY + i * 1000),
+        env.DB.prepare(
+          `INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES (?, ?, 'Direct', ?, ?)`,
+        ).bind(aid, pid, `lcode_${i}`, NOW - 370 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`lclk_${i}_old`, pid, aid, NOW - 365 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`lclk_${i}_new`, pid, aid, NOW),
+        env.DB.prepare(
+          `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+           VALUES (?, ?, 'src_large_eur', ?, ?, 1000, 100, 'EUR', ?, ?)`,
+        ).bind(`lds_${i}`, largeUserId, pid, TO_TODAY, NOW, NOW),
+      );
+    }
+    for (let i = 0; i < seedStmts.length; i += 40) await env.DB.batch(seedStmts.slice(i, i + 40));
+
+    // 1. All-time report across 20 x 365d campaigns fails fast with 400 BEFORE launching click scans.
+    const oversizedCampaigns = await apiFetch("/api/reports/campaigns", {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(oversizedCampaigns.res.status).toBe(400);
+    expect((oversizedCampaigns.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(oversizedCampaigns.metrics.rpcCalls).toBeLessThan(50);
+
+    // 2. All-time grouped report on the same large account also fails fast with 400.
+    const oversizedGrouped = await apiFetch("/api/reports/grouped?by=country", {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(oversizedGrouped.res.status).toBe(400);
+    expect((oversizedGrouped.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(oversizedGrouped.metrics.rpcCalls).toBeLessThan(50);
+
+    // 3. Narrowed 30d report on the same 20-campaign account succeeds with 200, stays well within
+    //    the whole-invocation budget (< MAX_REPORT_D1_QUERIES), and runs every 7-day click scan
+    //    as a single statement (never packed into multi-statement db.batch()).
+    const narrowed = await apiFetch(`/api/reports/campaigns?from=${FROM_30D}&to=${TO_TODAY}`, {
+      cacheTtl: "0",
+      cookieOverride: largeCookie,
+    });
+    expect(narrowed.res.status).toBe(200);
+    expect((narrowed.body as { campaigns: unknown[] }).campaigns).toHaveLength(NUM_LARGE);
+    expect(narrowed.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+    const batchedClickScans = narrowed.metrics.queries.filter(
+      (q) =>
+        (q.batchSqls?.length ?? 0) > 1 &&
+        q.batchSqls!.some((sql) => /\bFROM\s+clicks\b/i.test(sql) && /\bGROUP\s+BY\b/i.test(sql)),
+    );
+    expect(batchedClickScans).toEqual([]);
+
+    // 4. Multi-level drilldown shares one D1QueryBudget across all levels:
+    //    Create a 10-campaign x 365d account where a single level (~530 click scans) fits the
+    //    850-call budget, but a 2-level drilldown (~1,060 combined scans) exceeds it and must
+    //    fail fast with 400 before firing level 0's click scans.
+    const ddCtx = createExecutionContext();
+    const ddRegRes = await worker.fetch(
+      new Request("http://localhost/api/auth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "drilldown-budget@example.com",
+          password: "password1234",
+          name: "Drilldown Budget",
+        }),
+      }),
+      { ...env, APP_URL: "http://localhost:5173" },
+      ddCtx,
+    );
+    await waitOnExecutionContext(ddCtx);
+    expect(ddRegRes.status).toBe(201);
+    const ddUserId = ((await ddRegRes.json()) as { user: { id: string } }).user.id;
+    const ddCookie = (ddRegRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").bind(ddUserId),
+      env.DB.prepare("UPDATE account_billing SET unlimited = 1 WHERE account_id = ?").bind(ddUserId),
+    ]);
+    const ddSeed: D1PreparedStatement[] = [];
+    for (let i = 0; i < 10; i++) {
+      const pid = `prg_dd_${String(i).padStart(2, "0")}`;
+      const aid = `aff_dd_${String(i).padStart(2, "0")}`;
+      ddSeed.push(
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'https://example.com/dest', ?, ?, 'active', ?)`,
+        ).bind(pid, ddUserId, `DD ${i + 1}`, `dd-${i}`, `dkey_${i}`, `dsec_${i}`, `dck_${i}`, NOW - 370 * DAY + i * 1000),
+        env.DB.prepare(
+          `INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES (?, ?, 'Direct', ?, ?)`,
+        ).bind(aid, pid, `dcode_${i}`, NOW - 370 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`dclk_${i}_old`, pid, aid, NOW - 365 * DAY),
+        env.DB.prepare(
+          `INSERT INTO clicks (id, program_id, affiliate_id, country, is_unique, is_bot, cost_cents, created_at)
+           VALUES (?, ?, ?, 'US', 1, 0, 2, ?)`,
+        ).bind(`dclk_${i}_new`, pid, aid, NOW),
+      );
+    }
+    for (let i = 0; i < ddSeed.length; i += 40) await env.DB.batch(ddSeed.slice(i, i + 40));
+
+    // Single-level all-time fits (~530 scans <= 850) -> 200
+    const ddSingle = await apiFetch("/api/reports/grouped?by=campaign", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddSingle.res.status).toBe(200);
+    expect((ddSingle.body as { rows: unknown[] }).rows).toHaveLength(10);
+    expect(ddSingle.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 2-level all-time exceeds combined budget (~1,060 scans > 850) -> fails fast with 400 before any click scan
+    const ddOversized = await apiFetch("/api/reports/drilldown?by=campaign,country", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddOversized.res.status).toBe(400);
+    expect((ddOversized.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(ddOversized.metrics.rpcCalls).toBeLessThan(20);
+
+    // 2-level narrowed 30d fits (~100 scans <= 850) -> 200 with nested children
+    const ddNarrowed = await apiFetch(`/api/reports/drilldown?by=campaign,country&from=${FROM_30D}&to=${TO_TODAY}`, {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddNarrowed.res.status).toBe(200);
+    const ddRows = (ddNarrowed.body as { rows: Array<{ children: unknown[] }> }).rows;
+    expect(ddRows).toHaveLength(10);
+    expect(ddRows[0]?.children).toHaveLength(1);
+    expect(ddNarrowed.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 5. Complete campaign-plan precheck: 10 campaigns with 365d click histories AND 365 daily
+    //    imports fit grouped scans alone (~530 <= 850), but combined grouped + imported-day + FX
+    //    exceeds 850. `listCampaignReports` must validate the complete plan and fail fast with 400
+    //    BEFORE firing any grouped or imported-day click scans.
+    await env.DB.prepare(
+      "INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES ('src_dd_eur', ?, 'Adcash', 'cpc', 2, 'EUR', ?)",
+    )
+      .bind(ddUserId, NOW - 400 * DAY)
+      .run();
+    const ddDailyStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 10; i++) {
+      const pid = `prg_dd_${String(i).padStart(2, "0")}`;
+      for (let d = 0; d < 365; d++) {
+        const iso = new Date(NOW - d * DAY).toISOString().slice(0, 10);
+        ddDailyStmts.push(
+          env.DB.prepare(
+            `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+             VALUES (?, ?, 'src_dd_eur', ?, ?, 100, 50, 'EUR', ?, ?)`,
+          ).bind(`dds_${i}_${d}`, ddUserId, pid, iso, NOW, NOW),
+        );
+      }
+    }
+    for (let i = 0; i < ddDailyStmts.length; i += 100) {
+      await env.DB.batch(ddDailyStmts.slice(i, i + 100));
+    }
+    const ddCampaignsOversized = await apiFetch("/api/reports/campaigns", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddCampaignsOversized.res.status).toBe(400);
+    expect((ddCampaignsOversized.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(ddCampaignsOversized.metrics.rpcCalls).toBeLessThan(20);
+    const ddClickScansLaunched = ddCampaignsOversized.metrics.queries.filter(
+      (q) => /\bFROM\s+clicks\b/i.test(q.sql) && /\bGROUP\s+BY\b/i.test(q.sql),
+    );
+    expect(ddClickScansLaunched).toEqual([]);
+
+    // 6. Deployment-configurable REPORT_MAX_D1_QUERIES (e.g. Workers Free 50-query limit -> 35):
+    //    Rejects a 15-campaign 30d report (~75 click scans) with 400 before firing scans, while
+    //    a single-campaign 14d trend report stays within budget and returns 200.
+    for (const path of [
+      `/api/reports/campaigns?from=${FROM_30D}&to=${TO_TODAY}`,
+      `/api/reports/grouped?by=country&from=${FROM_30D}&to=${TO_TODAY}`,
+      `/api/reports/drilldown?by=campaign,country&from=${FROM_30D}&to=${TO_TODAY}`,
+    ]) {
+      const freeRejected = await apiFetch(path, { cacheTtl: "0", maxD1Queries: "35" });
+      expect(freeRejected.res.status).toBe(400);
+      expect((freeRejected.body as { error: string }).error).toMatch(/Narrow the date range/i);
+      expect(freeRejected.metrics.rpcCalls).toBeLessThan(20);
+    }
+    const freeSingleTrends = await apiFetch(
+      `/api/reports/campaigns/${firstProgramId}/trends?from=${FROM_14D}&to=${TO_TODAY}`,
+      { cacheTtl: "0", maxD1Queries: "35" },
+    );
+    expect(freeSingleTrends.res.status).toBe(200);
+    expect(freeSingleTrends.metrics.rpcCalls).toBeLessThanOrEqual(35);
+
+    // 7. Legacy MCP batch shares one invocation D1QueryBudget across concurrent report tool calls:
+    //    Two concurrent `report_grouped` calls on the 10-campaign x 365d account would together
+    //    exceed 1,000 D1 calls if unshared (~535 each). With a shared invocation budget, one
+    //    succeeds and the second fails cleanly with Error 400 while total RPCs stay <= 850.
+    //    Separate incoming requests keep independent budgets and both succeed.
+    const tokenRes = await apiFetch("/api/tokens", {
+      cookieOverride: ddCookie,
+      init: { method: "POST", body: JSON.stringify({ name: "mcp-budget-test" }) },
+    });
+    expect(tokenRes.res.status).toBe(201);
+    const mcpToken = (tokenRes.body as { token: string }).token;
+    const mcpBatchPayload = [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "report_grouped", arguments: { by: "campaign" } },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "report_grouped", arguments: { by: "country" } },
+      },
+    ];
+    const mcpBatch = await apiFetch("/mcp", {
+      cacheTtl: "0",
+      cookieOverride: "",
+      init: {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${mcpToken}`,
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-03-26",
+        },
+        body: JSON.stringify(mcpBatchPayload),
+      },
+    });
+    expect(mcpBatch.res.status).toBe(200);
+    const mcpReplies = mcpBatch.body as Array<{
+      id: number;
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    }>;
+    expect(mcpReplies).toHaveLength(2);
+    const okReplies = mcpReplies.filter((r) => r.result?.isError === false);
+    const errReplies = mcpReplies.filter((r) => r.result?.isError === true);
+    expect(okReplies).toHaveLength(1);
+    expect(errReplies).toHaveLength(1);
+    expect(errReplies[0]?.result?.content?.[0]?.text).toMatch(/Error 400:.*Narrow the date range/i);
+    expect(mcpBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // Separate incoming requests on the same 10-campaign x 365d account get independent budgets.
+    const sep1 = await apiFetch("/api/reports/grouped?by=campaign", { cacheTtl: "0", cookieOverride: ddCookie });
+    const sep2 = await apiFetch("/api/reports/grouped?by=country", { cacheTtl: "0", cookieOverride: ddCookie });
+    expect(sep1.res.status).toBe(200);
+    expect(sep2.res.status).toBe(200);
+
+    // 8. Trends complete-plan precheck: 150d range + 150 imported dates + no approved revenue under
+    //    a 35-query budget fails fast with 400 before firing any click scans (meta + FX + hist > 35).
+    const trendsPrecheck = await apiFetch(
+      `/api/reports/campaigns/prg_dd_00/trends?from=2026-07-12&to=${TO_TODAY}`,
+      { cacheTtl: "0", cookieOverride: ddCookie, maxD1Queries: "35" },
+    );
+    expect(trendsPrecheck.res.status).toBe(400);
+    expect((trendsPrecheck.body as { error: string }).error).toMatch(/Narrow the date range/i);
+    expect(trendsPrecheck.metrics.rpcCalls).toBeLessThan(10);
+    const trendsClickScans = trendsPrecheck.metrics.queries.filter(
+      (q) => /\bFROM\s+clicks\b/i.test(q.sql) && /\bGROUP\s+BY\b/i.test(q.sql),
+    );
+    expect(trendsClickScans).toEqual([]);
+
+    // 9. Large 40-call legacy MCP batch with billing enabled + date-only ranges charges per-replay
+    //    auth/billing/timezone overhead against the shared budget so total actual D1 RPCs across
+    //    the entire invocation stay strictly below 1,000 with zero 500 errors.
+    const fortyBatchPayload = Array.from({ length: 40 }, (_, i) => ({
+      jsonrpc: "2.0",
+      id: i + 1,
+      method: "tools/call",
+      params: {
+        name: "report_grouped",
+        arguments: {
+          by: "country",
+          campaign_id: "prg_dd_00",
+          from: "2026-07-22",
+          to: TO_TODAY,
+        },
+      },
+    }));
+    const fortyBatch = await apiFetch("/mcp", {
+      cacheTtl: "0",
+      cookieOverride: "",
+      billingEnabled: "true",
+      init: {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${mcpToken}`,
+          accept: "application/json, text/event-stream",
+          "mcp-protocol-version": "2025-03-26",
+        },
+        body: JSON.stringify(fortyBatchPayload),
+      },
+    });
+    expect(fortyBatch.res.status).toBe(200);
+    const fortyReplies = fortyBatch.body as Array<{
+      id: number;
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    }>;
+    expect(fortyReplies).toHaveLength(40);
+    expect(fortyReplies.some((r) => r.result?.isError === false)).toBe(true);
+    const fortyErrors = fortyReplies.filter((r) => r.result?.isError === true);
+    expect(fortyErrors.length).toBeGreaterThan(0);
+    for (const err of fortyErrors) {
+      expect(err.result?.content?.[0]?.text).toMatch(/Error 400:.*Narrow the date range/i);
+    }
+    expect(fortyBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // 10. Scheduled automation shares one configured D1QueryBudget across due rules in a cron run:
+    //     Five due alert rules with window_hours=720 under REPORT_MAX_D1_QUERIES=35 (Workers Free)
+    //     run only the rules that fit (3 rules = 1 + 3*11 = 34 RPCs <= 35) and cleanly defer the
+    //     remaining 2 rules to the next tick without hitting D1's 50-query Free limit.
+    const ruleStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 5; i++) {
+      ruleStmts.push(
+        env.DB.prepare(
+          `INSERT INTO automation_rules (id, user_id, program_id, name, kind, window_hours, spend_above_cents, enabled, created_at)
+           VALUES (?, ?, ?, ?, 'alert', 720, 999999, 1, ?)`,
+        ).bind(`rule_free_${i}`, ddUserId, `prg_dd_0${i}`, `Free Alert ${i}`, NOW - 10 * DAY),
+      );
+    }
+    await env.DB.batch(ruleStmts);
+    const cronInst1 = instrumentDb(env.DB);
+    const cronEnv1 = {
+      ...env,
+      DB: cronInst1.db,
+      APP_URL: "http://localhost:5173",
+      REPORT_MAX_D1_QUERIES: "35",
+    } as unknown as Env;
+    const cronRun1 = await runAutomationRules(cronEnv1, NOW);
+    const cronMetrics1 = cronInst1.finish(0);
+    expect(cronRun1).toHaveLength(3);
+    expect(cronMetrics1.rpcCalls).toBeLessThanOrEqual(35);
+    const deferredRows = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(deferredRows?.cnt).toBe(2);
+
+    // Next cron tick picks up the 2 deferred rules (least recently run first) within budget.
+    const cronInst2 = instrumentDb(env.DB);
+    const cronEnv2 = {
+      ...env,
+      DB: cronInst2.db,
+      APP_URL: "http://localhost:5173",
+      REPORT_MAX_D1_QUERIES: "35",
+    } as unknown as Env;
+    const cronRun2 = await runAutomationRules(cronEnv2, NOW + 15 * 60 * 1000);
+    const cronMetrics2 = cronInst2.finish(0);
+    expect(cronRun2.length).toBeGreaterThanOrEqual(2);
+    expect(cronMetrics2.rpcCalls).toBeLessThanOrEqual(35);
+    const remainingDeferred = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(remainingDeferred?.cnt).toBe(0);
+
+    // 11. Budget math also rejects extreme campaign counts (e.g. 2,000 campaigns) across all phases.
+    const hugeAccountBudget = new D1QueryBudget();
+    hugeAccountBudget.reserve(1); // programs query
+    hugeAccountBudget.reserve(Math.ceil(2000 / 80)); // loadDailyStats
+    hugeAccountBudget.reserve(Math.ceil(2000 / 40)); // programsClickBounds
+    expect(() =>
+      hugeAccountBudget.reserve(
+        2000 * 53 + Math.ceil(2000 / 40) + 1 + maxFxRateD1Calls(365),
+      ),
+    ).toThrow();
   });
 });

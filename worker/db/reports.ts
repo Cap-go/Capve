@@ -1,8 +1,9 @@
+import { HTTPException } from "hono/http-exception";
 import type { Program } from "../types";
 import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
 import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
-import { ensureEurUsdRates } from "../lib/fx";
+import { ensureEurUsdRates, maxFxRateD1Calls } from "../lib/fx";
 import {
   accountingCostCents,
   approvedStatusSql,
@@ -377,6 +378,11 @@ export type GroupedReportRow = {
   cost_source?: "daily_stats" | "clicks";
 };
 
+export type ProgramClickBound = {
+  programId: string;
+  bounds: { from: number; to: number } | null;
+};
+
 export type GroupedReportOptions = ReportFilters & {
   campaign_id?: string;
   /** Account timezone offset (minutes east of UTC) for `date` buckets. */
@@ -390,20 +396,117 @@ export type GroupedReportOptions = ReportFilters & {
   preloaded_program_ids?: string[];
   /** Optional preloaded traffic-source currencies by program ID. */
   preloaded_cost_currencies?: Map<string, string>;
+  /** Optional preloaded click time bounds per program ID (shared across drilldown levels). */
+  preloaded_click_bounds?: ProgramClickBound[];
+  /** Shared per-invocation D1 query budget (keeps total calls strictly below D1's 1,000-query limit). */
+  query_budget?: D1QueryBudget;
 };
 
-/** Max statements per D1 batch() call so each RPC stays bounded while collapsing sequential RTTs. */
-const D1_BATCH_SIZE = 40;
+/**
+ * Max D1 calls a single report invocation may issue across all phases (programs, bounds,
+ * conversions, daily stats, FX, grouped click scans, and imported-day click scans).
+ * Cloudflare D1 enforces 1,000 queries per Worker invocation; capping reports at 850 leaves
+ * 150 calls of headroom for auth, billing, timezone settings, and cache checks.
+ */
+/**
+ * Conservative per-replay D1 overhead for MCP batch dispatches (`worker/index.ts`).
+ * Each replayed `app.fetch` runs auth (`resolveOperator`: up to 3 calls), billing (`requireReports`:
+ * up to 2 calls), timezone lookup (`getAccountTimezone`: 1 call), and optional route lookups (up to 3).
+ * Charging this overhead up front on the shared invocation budget keeps large MCP batches strictly
+ * under Cloudflare D1's per-invocation query limit instead of hitting platform 500s.
+ */
+export const MCP_REPLAY_OVERHEAD_D1_CALLS = 10;
+
+export const MAX_REPORT_D1_QUERIES = 850;
+
+export class D1QueryBudget {
+  private used = 0;
+
+  constructor(readonly limit = MAX_REPORT_D1_QUERIES) {}
+
+  get consumed(): number {
+    return this.used;
+  }
+
+  /** True when `calls` fits in the remaining budget without throwing. */
+  canReserve(calls: number): boolean {
+    return calls <= 0 || this.used + calls <= this.limit;
+  }
+
+  /** Verify `calls` fits in the remaining budget without consuming it (for multi-level prechecks). */
+  assertAvailable(calls: number): void {
+    if (!this.canReserve(calls)) {
+      throw new HTTPException(400, {
+        res: Response.json(
+          {
+            error:
+              "Report spans too many campaign-days for a single request. Narrow the date range or filter by campaign.",
+          },
+          { status: 400 },
+        ),
+      });
+    }
+  }
+
+  reserve(calls: number): void {
+    if (calls <= 0) return;
+    this.assertAvailable(calls);
+    this.used += calls;
+  }
+}
+
+/**
+ * Resolve the per-request report D1 call cap from deployment config (`REPORT_MAX_D1_QUERIES`).
+ * Defaults to `MAX_REPORT_D1_QUERIES` (850 for Workers Paid's 1,000-query limit). Workers Free
+ * deployments (50-query limit) can set `REPORT_MAX_D1_QUERIES=35` so oversized reports fail
+ * fast with HTTP 400 before hitting platform errors.
+ */
+export function createReportQueryBudget(rawLimit?: string): D1QueryBudget {
+  const trimmed = rawLimit?.trim();
+  if (!trimmed) return new D1QueryBudget(MAX_REPORT_D1_QUERIES);
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return new D1QueryBudget(MAX_REPORT_D1_QUERIES);
+  }
+  return new D1QueryBudget(Math.min(Math.trunc(parsed), MAX_REPORT_D1_QUERIES));
+}
+
+const invocationBudgets = new WeakMap<object, D1QueryBudget>();
+
+/**
+ * Attach one shared `D1QueryBudget` to a shallow clone of `env` for an invocation boundary
+ * (incoming Worker request or MCP batch). Every report route dispatched with the returned `env`
+ * shares that budget, while separate incoming requests receive independent budgets.
+ */
+export function withReportQueryBudget<T extends { REPORT_MAX_D1_QUERIES?: string }>(env: T): T {
+  if (invocationBudgets.has(env)) return env;
+  const scoped = { ...env };
+  invocationBudgets.set(scoped, createReportQueryBudget(env.REPORT_MAX_D1_QUERIES));
+  return scoped;
+}
+
+/** Return the invocation-scoped budget attached to `env`, or a fresh budget for standalone calls. */
+export function getReportQueryBudget(env: { REPORT_MAX_D1_QUERIES?: string }): D1QueryBudget {
+  return invocationBudgets.get(env) ?? createReportQueryBudget(env.REPORT_MAX_D1_QUERIES);
+}
+
+/**
+ * Max lightweight metadata/conversion statements per D1 batch() call.
+ * Heavy 7-day `clicks` range scans must NOT be batched together — see `runClickScanQueries`.
+ */
+const D1_META_BATCH_SIZE = 40;
 
 async function batchAll<T>(
   db: D1Database,
   queries: Array<{ sql: string; binds: Array<string | number> }>,
+  budget?: D1QueryBudget,
 ): Promise<T[][]> {
   if (queries.length === 0) return [];
   const chunks: Array<Array<{ sql: string; binds: Array<string | number> }>> = [];
-  for (let offset = 0; offset < queries.length; offset += D1_BATCH_SIZE) {
-    chunks.push(queries.slice(offset, offset + D1_BATCH_SIZE));
+  for (let offset = 0; offset < queries.length; offset += D1_META_BATCH_SIZE) {
+    chunks.push(queries.slice(offset, offset + D1_META_BATCH_SIZE));
   }
+  budget?.reserve(chunks.length);
   const chunkResults = await mapPool(chunks, REPORT_QUERY_CONCURRENCY, async (chunk) => {
     const responses = await db.batch<T>(
       chunk.map((q) => db.prepare(q.sql).bind(...q.binds)),
@@ -411,6 +514,26 @@ async function batchAll<T>(
     return responses.map((res) => res.results ?? []);
   });
   return chunkResults.flat();
+}
+
+/**
+ * Execute bounded 7-day `clicks` range scans strictly one statement per D1 call (never packed into
+ * multi-statement `db.batch()`). In Cloudflare D1, every statement in a `db.batch()` shares one
+ * Durable Object invocation timeout/memory budget; batching heavy click scans overflows that
+ * budget, resets D1, and cascades 500s across concurrent requests. Total calls across the whole
+ * report invocation are enforced up front via `D1QueryBudget`.
+ */
+async function runClickScanQueries<T>(
+  db: D1Database,
+  queries: Array<{ sql: string; binds: Array<string | number> }>,
+  budget?: D1QueryBudget,
+): Promise<T[][]> {
+  if (queries.length === 0) return [];
+  budget?.reserve(queries.length);
+  return mapPool(queries, REPORT_QUERY_CONCURRENCY, async (q) => {
+    const res = await db.prepare(q.sql).bind(...q.binds).all<T>();
+    return res.results ?? [];
+  });
 }
 
 /** One composite dimension over several (JSON array keys/labels). */
@@ -592,6 +715,7 @@ async function programsClickBounds(
   db: D1Database,
   programIds: string[],
   options: GroupedReportOptions,
+  budget?: D1QueryBudget,
 ): Promise<Array<{ programId: string; bounds: { from: number; to: number } | null }>> {
   if (programIds.length === 0) return [];
   if (options.from != null && options.to != null) {
@@ -604,6 +728,7 @@ async function programsClickBounds(
       sql: "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
       binds: [programId],
     })),
+    budget,
   );
   return programIds.map((programId, index) => {
     const row = rowsByProgram[index]?.[0];
@@ -662,6 +787,48 @@ async function programCostCurrencies(db: D1Database, programIds: string[]): Prom
   }
   return map;
 }
+/**
+ * Preload shared campaign IDs, click bounds, and cost currencies once for multi-level callers
+ * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
+ * per-level D1 call count so multi-level requests can fail fast before firing any click scans.
+ */
+export async function prepareGroupedReportContext(
+  db: D1Database,
+  userId: string,
+  options: GroupedReportOptions,
+  budget: D1QueryBudget,
+): Promise<{
+  programIds: string[];
+  bounds: ProgramClickBound[];
+  costCurrencies: Map<string, string>;
+  perLevelCalls: number;
+}> {
+  if (!options.preloaded_program_ids) budget.reserve(1);
+  const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
+  if (programIds.length === 0) {
+    return { programIds: [], bounds: [], costCurrencies: new Map(), perLevelCalls: 0 };
+  }
+  const costCurrencyCalls = options.preloaded_cost_currencies
+    ? 0
+    : Math.ceil(programIds.length / D1_BIND_CHUNK);
+  budget.reserve(costCurrencyCalls);
+  const [bounds, costCurrencies] = await Promise.all([
+    options.preloaded_click_bounds
+      ? Promise.resolve(options.preloaded_click_bounds)
+      : programsClickBounds(db, programIds, options, budget),
+    options.preloaded_cost_currencies
+      ? Promise.resolve(options.preloaded_cost_currencies)
+      : programCostCurrencies(db, programIds),
+  ]);
+  const clickWindowCount = bounds.reduce(
+    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+    0,
+  );
+  const perLevelCalls =
+    clickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
+  return { programIds, bounds, costCurrencies, perLevelCalls };
+}
+
 export async function getGroupedReport(
   db: D1Database,
   userId: string,
@@ -678,9 +845,12 @@ export async function getGroupedReport(
   // Conversions are filtered by their own timestamp (when the postback was received).
   const convTime = conversionTimeClause(options, "cv");
   const label = dim.label ?? "NULL";
+  const budget = options.query_budget ?? new D1QueryBudget();
+  if (!options.preloaded_program_ids) budget.reserve(1);
   const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
   if (programIds.length === 0) return [];
-  const bounds = await programsClickBounds(db, programIds, options);
+  const bounds =
+    options.preloaded_click_bounds ?? (await programsClickBounds(db, programIds, options, budget));
   const windows = bounds.flatMap((item) =>
     item.bounds
       ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
@@ -698,8 +868,20 @@ export async function getGroupedReport(
     groupedConvertedQuery(userId, by, options, programId),
   );
 
+  // Reserve the entire grouped-report phase up front before launching parallel D1 calls so an
+  // oversized all-time query fails cleanly with 400 before issuing any heavy click scans.
+  const costCurrencyCalls = options.preloaded_cost_currencies
+    ? 0
+    : Math.ceil(programIds.length / D1_BIND_CHUNK);
+  budget.reserve(
+    clickQueries.length +
+      Math.ceil(convertedQueries.length / D1_META_BATCH_SIZE) +
+      1 +
+      costCurrencyCalls,
+  );
+
   const [clickRowSets, convertedRowSets, convRows, costCurrencies] = await Promise.all([
-    batchAll<{
+    runClickScanQueries<{
       k: string | null;
       label: string | null;
       clicks: number;
@@ -938,6 +1120,7 @@ type DailyDateFilters = ReportFilters & {
   to_date?: string;
   timezone?: string;
   tz_offset_minutes?: number;
+  query_budget?: D1QueryBudget;
 };
 
 /**
@@ -1087,14 +1270,27 @@ function importedClickWindows(
  * not scan every historical click. `cpa_cost_cents` is not on the clicks covering
  * index, so it is not read from a clicks scan.
  */
-async function clickCostOnImportedDays(
-  db: D1Database,
+type ImportedClickCostPlan = {
+  windows: Array<{ programId: string; from: number; to: number; dates: Set<string> }>;
+  clickQueries: Array<{ sql: string; binds: Array<string | number> }>;
+  cpaEntries: Array<[string, { from: number; to: number; dates: Set<string> }]>;
+  cpaQueries: Array<{ sql: string; binds: Array<string | number> }>;
+  d1Calls: number;
+};
+
+/**
+ * Plan the queries for the part of campaign click cost that sits on days with an imported row.
+ * Splitting planning from execution lets the caller reserve the full D1 query budget before
+ * launching parallel phases (imported-day click scans + FX rate lookups).
+ */
+function planImportedClickCost(
   stats: Map<string, DailyStats>,
   filters: ReportFilters & { tz_offset_minutes?: number },
-): Promise<Map<string, number>> {
-  const replaced = new Map<string, number>();
+): ImportedClickCostPlan {
   const windows = importedClickWindows(stats, filters);
-  if (windows.length === 0) return replaced;
+  if (windows.length === 0) {
+    return { windows, clickQueries: [], cpaEntries: [], cpaQueries: [], d1Calls: 0 };
+  }
 
   const clickQueries = windows.map((window) =>
     importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes),
@@ -1114,18 +1310,29 @@ async function clickCostOnImportedDays(
   const cpaQueries = cpaEntries.map(([programId, span]) =>
     importedDayCpaQuery(programId, span.from, span.to, filters.tz_offset_minutes),
   );
+  const d1Calls = clickQueries.length + Math.ceil(cpaQueries.length / D1_META_BATCH_SIZE);
+  return { windows, clickQueries, cpaEntries, cpaQueries, d1Calls };
+}
+
+async function runImportedClickCost(
+  db: D1Database,
+  plan: ImportedClickCostPlan,
+): Promise<Map<string, number>> {
+  const replaced = new Map<string, number>();
+  if (plan.windows.length === 0) return replaced;
+
   const [clickRowSets, cpaRowSets] = await Promise.all([
-    batchAll<{ day: string | null; cost: number }>(db, clickQueries),
-    batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
+    runClickScanQueries<{ day: string | null; cost: number }>(db, plan.clickQueries),
+    batchAll<{ day: string | null; cost: number }>(db, plan.cpaQueries),
   ]);
 
-  windows.forEach((window, index) => {
+  plan.windows.forEach((window, index) => {
     for (const row of clickRowSets[index] ?? []) {
       if (!row.day || !window.dates.has(row.day)) continue;
       replaced.set(window.programId, (replaced.get(window.programId) ?? 0) + row.cost);
     }
   });
-  cpaEntries.forEach(([programId, span], index) => {
+  plan.cpaEntries.forEach(([programId, span], index) => {
     for (const row of cpaRowSets[index] ?? []) {
       if (!row.day || !span.dates.has(row.day)) continue;
       replaced.set(programId, (replaced.get(programId) ?? 0) + row.cost);
@@ -1139,6 +1346,8 @@ export async function listCampaignReports(
   userId: string,
   filters: DailyDateFilters,
 ): Promise<CampaignReportRow[]> {
+  const budget = filters.query_budget ?? new D1QueryBudget();
+  budget.reserve(1);
   const where = programWhere(userId, filters);
   const { results } = await db
     .prepare(
@@ -1165,25 +1374,47 @@ export async function listCampaignReports(
     programs.map((p) => [p.id, (p.cost_currency || "USD").toUpperCase()]),
   );
 
-  // Run grouped stats and daily-spend + FX + replaced click cost in parallel.
-  const [grouped, dailyBundle] = await Promise.all([
-    getGroupedReport(db, userId, "campaign", {
-      ...filters,
-      preloaded_program_ids: programIds,
-      preloaded_cost_currencies: costCurrencies,
-    }),
-    loadDailyStats(db, programIds, filters).then(async (dailyStatsMap) => {
-      const rateDates: string[] = [];
-      for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
-      const [replacedClickCost, fxRates] = await Promise.all([
-        clickCostOnImportedDays(db, dailyStatsMap, filters),
-        rateDates.length > 0 ? ensureEurUsdRates(db, rateDates) : Promise.resolve(new Map()),
-      ]);
-      return { dailyStatsMap, replacedClickCost, fxRates };
-    }),
+  // Load lightweight click bounds and daily-spend metadata first so the complete campaign plan
+  // (grouped scans + imported-day scans + FX) is validated before launching either heavy scan pool.
+  const dailyStatsCalls = Math.ceil(programIds.length / D1_BIND_CHUNK);
+  const boundsCalls =
+    filters.from != null && filters.to != null
+      ? 0
+      : Math.ceil(programIds.length / D1_META_BATCH_SIZE);
+  budget.assertAvailable(dailyStatsCalls + boundsCalls);
+  budget.reserve(dailyStatsCalls);
+  const [bounds, dailyStatsMap] = await Promise.all([
+    programsClickBounds(db, programIds, filters, budget),
+    loadDailyStats(db, programIds, filters),
   ]);
 
-  const { dailyStatsMap, replacedClickCost, fxRates } = dailyBundle;
+  const groupedClickWindowCount = bounds.reduce(
+    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+    0,
+  );
+  const groupedCalls =
+    groupedClickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
+  const importedPlan = planImportedClickCost(dailyStatsMap, filters);
+  const rateDates = new Set<string>();
+  for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.add(date);
+  const fxCalls = maxFxRateD1Calls(rateDates.size);
+  // Check the complete campaign plan before starting grouped scans so oversized requests fail fast.
+  budget.assertAvailable(groupedCalls + importedPlan.d1Calls + fxCalls);
+
+  // Run grouped stats first, then replaced click-cost scans + FX lookups so two heavy
+  // click-scan pools do not pile onto D1 simultaneously.
+  const grouped = await getGroupedReport(db, userId, "campaign", {
+    ...filters,
+    preloaded_program_ids: programIds,
+    preloaded_cost_currencies: costCurrencies,
+    preloaded_click_bounds: bounds,
+    query_budget: budget,
+  });
+  budget.reserve(importedPlan.d1Calls + fxCalls);
+  const [replacedClickCost, fxRates] = await Promise.all([
+    runImportedClickCost(db, importedPlan),
+    rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
+  ]);
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";
@@ -1278,8 +1509,14 @@ export async function getCampaignTrendsWithCurrency(
     binds.push(filters.to_date ?? new Date(filters.to).toISOString().slice(0, 10));
   }
 
-  // Fetch source currency and daily stats in one batch, concurrently with the grouped report.
-  const [metaBatch, rows] = await Promise.all([
+  // Load lightweight planning metadata (source currency, daily stats, and click bounds) first so
+  // the complete trends plan (grouped scans + FX + historical currency) is checked before starting
+  // heavy click scans.
+  const budget = filters.query_budget ?? new D1QueryBudget();
+  const boundsCalls = filters.from != null && filters.to != null ? 0 : 1;
+  budget.assertAvailable(1 + boundsCalls);
+  budget.reserve(1);
+  const [metaBatch, bounds] = await Promise.all([
     db.batch([
       db
         .prepare(
@@ -1301,15 +1538,13 @@ export async function getCampaignTrendsWithCurrency(
         )
         .bind(...binds),
     ]),
-    getGroupedReport(db, userId, "date", {
-      from: filters.from,
-      to: filters.to,
-      campaign_id: programId,
-      tz_offset_minutes: filters.tz_offset_minutes,
-    }),
+    programsClickBounds(db, [programId], { from: filters.from, to: filters.to }, budget),
   ]);
 
   const source = (metaBatch[0]?.results?.[0] as { currency: string } | undefined) ?? null;
+  if (!source) {
+    return { trends: [], cost_currency: "USD", revenue_currency: "USD" };
+  }
   const statsRows = (metaBatch[1]?.results ?? []) as Array<{
     date: string;
     currency: string | null;
@@ -1323,8 +1558,28 @@ export async function getCampaignTrendsWithCurrency(
     dailyStatsMap.set(row.date, stats);
   }
 
-  const costCurrency = source?.currency || "USD";
+  const costCurrency = source.currency || "USD";
+  const clickWindowCount = bounds[0]?.bounds
+    ? chunkWindows(bounds[0].bounds.from, bounds[0].bounds.to).length
+    : 0;
+  // Exact grouped cost (preloaded programIds, bounds, costCurrencies) + FX + worst-case historical currency lookup.
+  const groupedCalls = clickWindowCount + 1 + 1;
+  const fxCalls = maxFxRateD1Calls(dailyStatsMap.size);
+  budget.assertAvailable(groupedCalls + fxCalls + 1);
+
+  const rows = await getGroupedReport(db, userId, "date", {
+    from: filters.from,
+    to: filters.to,
+    campaign_id: programId,
+    tz_offset_minutes: filters.tz_offset_minutes,
+    preloaded_program_ids: [programId],
+    preloaded_cost_currencies: new Map([[programId, costCurrency]]),
+    preloaded_click_bounds: bounds,
+    query_budget: budget,
+  });
+
   const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
+  budget.reserve(fxCalls + (hasPeriodRevenue ? 0 : 1));
   const [fxRates, histCurrencyRow] = await Promise.all([
     dailyStatsMap.size > 0
       ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])

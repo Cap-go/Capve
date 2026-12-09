@@ -48,6 +48,11 @@ import {
   writeReportCache,
 } from "./lib/report-cache";
 import { backgroundTasks } from "./lib/background";
+import {
+  getReportQueryBudget,
+  MCP_REPLAY_OVERHEAD_D1_CALLS,
+  withReportQueryBudget,
+} from "./db/reports";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -165,23 +170,38 @@ app.use("/api/*", async (c, next) => {
   }
 });
 app.route("/api/onboarding", onboarding);
-// Reuse the MCP catalog with the browser's selected account, without minting a personal token.
-assistant.post("/mcp", (c) => handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
-  const url = new URL(path, c.req.url);
-  for (const [key, value] of Object.entries(query ?? {})) {
-    if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
+function reserveMcpReplayOverhead(env: Env): Response | null {
+  try {
+    getReportQueryBudget(env).reserve(MCP_REPLAY_OVERHEAD_D1_CALLS);
+    return null;
+  } catch (err) {
+    if (err instanceof HTTPException) return err.getResponse();
+    throw err;
   }
-  return Promise.resolve(app.fetch(new Request(url, {
-    method,
-    headers: {
-      cookie: c.req.header("cookie")!,
-      "X-Capve-Account": c.req.header("X-Capve-Account")!,
-      "content-type": "application/json",
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: c.req.raw.signal,
-  }), c.env, c.executionCtx));
-}));
+}
+
+// Reuse the MCP catalog with the browser's selected account, without minting a personal token.
+assistant.post("/mcp", (c) => {
+  const mcpEnv = withReportQueryBudget(c.env);
+  return handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
+    const budgetExceeded = reserveMcpReplayOverhead(mcpEnv);
+    if (budgetExceeded) return Promise.resolve(budgetExceeded);
+    const url = new URL(path, c.req.url);
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
+    }
+    return Promise.resolve(app.fetch(new Request(url, {
+      method,
+      headers: {
+        cookie: c.req.header("cookie")!,
+        "X-Capve-Account": c.req.header("X-Capve-Account")!,
+        "content-type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: c.req.raw.signal,
+    }), mcpEnv, c.executionCtx));
+  });
+});
 app.route("/api/assistant", assistant);
 
 app.route("/api/billing", billing);
@@ -251,7 +271,10 @@ app.all("/mcp", async (c) => {
     });
   }
   const origin = new URL(c.req.url).origin;
+  const mcpEnv = withReportQueryBudget(c.env);
   return handleMcpRequest(c.req.raw, ({ method, path, query, body }) => {
+    const budgetExceeded = reserveMcpReplayOverhead(mcpEnv);
+    if (budgetExceeded) return Promise.resolve(budgetExceeded);
     const url = new URL(path, origin);
     for (const [key, value] of Object.entries(query ?? {})) {
       if (value !== undefined && value !== "") url.searchParams.set(key, String(value));
@@ -263,7 +286,7 @@ app.all("/mcp", async (c) => {
           headers: { authorization: authorization!, "content-type": "application/json" },
           body: body === undefined ? undefined : JSON.stringify(body),
         }),
-        c.env,
+        mcpEnv,
         c.executionCtx,
       ),
     );
@@ -300,10 +323,10 @@ export default {
     const typedEnv = env as Env;
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/") || !typedEnv?.DB) {
-      return app.fetch(request, typedEnv, ctx);
+      return app.fetch(request, typedEnv ? withReportQueryBudget(typedEnv) : typedEnv, ctx);
     }
     const { env: timedEnv, timing } = withRequestTiming(request, typedEnv);
-    const response = await app.fetch(request, timedEnv, ctx);
+    const response = await app.fetch(request, withReportQueryBudget(timedEnv), ctx);
     return attachServerTiming(response, timing);
   },
   /** Cron triggers (wrangler.toml [triggers]) dispatched by worker/cron/index.ts. */

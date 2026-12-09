@@ -37,6 +37,8 @@ export type Env = {
   RAW_CLICK_RETENTION_DAYS?: string;
   /** Seconds to cache read-only analytics/report responses per account; unset/0 = disabled. */
   REPORT_CACHE_TTL_SECONDS?: string;
+  /** Max D1 calls per report request; defaults to 850 (Workers Paid). Set e.g. 35 on Workers Free (50-query limit). */
+  REPORT_MAX_D1_QUERIES?: string;
   /**
    * Automatic tracking domain setup (Cloudflare for SaaS custom hostnames); all three are needed,
    * otherwise domains are set up by hand. See docs/tracking-domains.md.

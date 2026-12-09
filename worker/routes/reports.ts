@@ -5,6 +5,7 @@ import {
   exportConversionsCsv,
   getCampaignTrendsWithCurrency,
   getGroupedReport,
+  getReportQueryBudget,
   GROUP_DIMENSIONS,
   isGroupDimension,
   listCampaignReports,
@@ -105,7 +106,10 @@ reports.get("/campaigns", async (c) => {
 
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
 
-  const campaigns = await listCampaignReports(c.env.DB, session.account_id, filters);
+  const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
+    ...filters,
+    query_budget: getReportQueryBudget(c.env),
+  });
   return c.json({ campaigns });
 });
 
@@ -115,7 +119,10 @@ reports.get("/campaigns.csv", async (c) => {
 
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
 
-  const campaigns = await listCampaignReports(c.env.DB, session.account_id, filters);
+  const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
+    ...filters,
+    query_budget: getReportQueryBudget(c.env),
+  });
   const extra = extraColumns(campaigns);
   const rows = campaigns.map((row) => [
     row.name,
@@ -200,6 +207,7 @@ async function groupedReport(c: Context<{ Bindings: Env }>) {
   const rows = await getGroupedReport(c.env.DB, session.account_id, by, {
     ...filters,
     campaign_id: campaignId,
+    query_budget: getReportQueryBudget(c.env),
   });
   return { by, rows };
 }
@@ -275,7 +283,10 @@ reports.get("/creatives", async (c) => {
   const slot = token && isGroupDimension(token.slot) ? token.slot : null;
   const filters = await zonedReportFilters(c.env.DB, session.account_id, (k) => c.req.query(k));
   const [loaded, catalog] = await Promise.all([
-    creativeClickStats(c.env.DB, campaignId, slot, filters),
+    creativeClickStats(c.env.DB, campaignId, slot, {
+      ...filters,
+      query_budget: getReportQueryBudget(c.env),
+    }),
     listCreativeCatalog(c.env.DB, campaignId),
   ]);
   const byId = new Map(catalog.map((row) => [row.id, row]));
@@ -333,7 +344,10 @@ reports.get("/campaigns/:id/trends", async (c) => {
     onlyRange: true,
   });
 
-  const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, filters);
+  const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, {
+    ...filters,
+    query_budget: getReportQueryBudget(c.env),
+  });
   return c.json(result);
 });
 

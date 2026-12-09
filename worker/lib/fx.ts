@@ -109,7 +109,17 @@ async function readCached(db: D1Database, dates: string[]): Promise<Map<string, 
   return out;
 }
 
-async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, overwrite: boolean, now: number): Promise<void> {
+const FX_WRITE_BATCH_SIZE = 40;
+
+/** Worst-case D1 RPC calls `ensureEurUsdRates` can issue for `uniqueDateCount` dates (reads + batched writes). */
+export function maxFxRateD1Calls(uniqueDateCount: number): number {
+  if (uniqueDateCount <= 0) return 0;
+  const readCalls = Math.ceil(uniqueDateCount / 80);
+  const writeCalls = Math.ceil((uniqueDateCount * 2) / FX_WRITE_BATCH_SIZE);
+  return readCalls + writeCalls;
+}
+
+function buildStoreRateStmt(db: D1Database, rateDate: string, rate: EurUsdRate, overwrite: boolean, now: number): D1PreparedStatement {
   const sql = overwrite
     ? `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
        VALUES (?, ?, ?, ?, ?)
@@ -118,12 +128,7 @@ async function storeRate(db: D1Database, rateDate: string, rate: EurUsdRate, ove
     : `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(rate_date, pair) DO NOTHING`;
-  await db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, now).run();
-}
-
-async function remember(db: D1Database, rateDate: string, rate: EurUsdRate, now: number): Promise<void> {
-  await storeRate(db, rateDate, rate, true, now);
-  if (rate.sourceDate !== rateDate) await storeRate(db, rate.sourceDate, { rate: rate.rate, sourceDate: rate.sourceDate }, false, now);
+  return db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, now);
 }
 
 async function fetchSingle(fetchFn: FetchLike, date: string): Promise<EurUsdRate | null> {
@@ -190,12 +195,19 @@ export async function ensureEurUsdRates(
   if (missing.length === 0) return out;
 
   const series = missing.length > 1 ? await fetchRange(fetchFn, missing[0]!, missing[missing.length - 1]!) : new Map<string, number>();
+  const writeStmts: D1PreparedStatement[] = [];
   for (const date of missing) {
     let rate = rateOnOrBefore(series, date);
     if (!rate) rate = await fetchSingle(fetchFn, date);
     if (!rate) continue;
-    await remember(db, date, rate, now);
+    writeStmts.push(buildStoreRateStmt(db, date, rate, true, now));
+    if (rate.sourceDate !== date) {
+      writeStmts.push(buildStoreRateStmt(db, rate.sourceDate, { rate: rate.rate, sourceDate: rate.sourceDate }, false, now));
+    }
     out.set(date, rate);
+  }
+  for (let offset = 0; offset < writeStmts.length; offset += FX_WRITE_BATCH_SIZE) {
+    await db.batch(writeStmts.slice(offset, offset + FX_WRITE_BATCH_SIZE));
   }
   return out;
 }

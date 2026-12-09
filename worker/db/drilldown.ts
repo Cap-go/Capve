@@ -1,6 +1,8 @@
 import {
+  D1QueryBudget,
   TIME_DIMENSIONS,
   getGroupedReport,
+  prepareGroupedReportContext,
   type GroupDimension,
   type GroupedReportOptions,
   type GroupedReportRow,
@@ -40,14 +42,31 @@ export async function getDrilldownReport(
   options: GroupedReportOptions,
   limit = 50,
 ): Promise<DrilldownNode[]> {
-  const levels = await Promise.all(
-    dimensions.map((_, depth) =>
-      getGroupedReport(db, userId, dimensions[0], {
+  if (dimensions.length === 0) return [];
+
+  // Share one D1QueryBudget across every drilldown level so combined calls stay strictly under
+  // Cloudflare D1's 1,000-query invocation limit. Preload shared metadata/bounds once and check
+  // the combined multi-level cost up front so oversized drilldowns fail fast with 400 before
+  // launching any heavy click scans.
+  const budget = options.query_budget ?? new D1QueryBudget();
+  const ctx = await prepareGroupedReportContext(db, userId, options, budget);
+  if (ctx.programIds.length === 0) return [];
+  budget.assertAvailable(dimensions.length * ctx.perLevelCalls);
+
+  // Execute levels sequentially so multiple heavy click-scan pools do not pile onto D1 at once.
+  const levels: GroupedReportRow[][] = [];
+  for (let depth = 0; depth < dimensions.length; depth++) {
+    levels.push(
+      await getGroupedReport(db, userId, dimensions[0], {
         ...options,
         then_by: dimensions.slice(1, depth + 1),
+        preloaded_program_ids: ctx.programIds,
+        preloaded_click_bounds: ctx.bounds,
+        preloaded_cost_currencies: ctx.costCurrencies,
+        query_budget: budget,
       }),
-    ),
-  );
+    );
+  }
 
   const roots: DrilldownNode[] = [];
   let parents = new Map<string, DrilldownNode[]>([["[]", roots]]);
