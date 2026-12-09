@@ -392,8 +392,11 @@ export type GroupedReportOptions = ReportFilters & {
   preloaded_cost_currencies?: Map<string, string>;
 };
 
-/** Max statements per D1 batch() call so each RPC stays bounded while collapsing sequential RTTs. */
-const D1_BATCH_SIZE = 40;
+/**
+ * Max lightweight metadata/conversion statements per D1 batch() call.
+ * Heavy 7-day `clicks` range scans must NOT be batched together — see `runClickScanQueries`.
+ */
+const D1_META_BATCH_SIZE = 25;
 
 async function batchAll<T>(
   db: D1Database,
@@ -401,8 +404,8 @@ async function batchAll<T>(
 ): Promise<T[][]> {
   if (queries.length === 0) return [];
   const chunks: Array<Array<{ sql: string; binds: Array<string | number> }>> = [];
-  for (let offset = 0; offset < queries.length; offset += D1_BATCH_SIZE) {
-    chunks.push(queries.slice(offset, offset + D1_BATCH_SIZE));
+  for (let offset = 0; offset < queries.length; offset += D1_META_BATCH_SIZE) {
+    chunks.push(queries.slice(offset, offset + D1_META_BATCH_SIZE));
   }
   const chunkResults = await mapPool(chunks, REPORT_QUERY_CONCURRENCY, async (chunk) => {
     const responses = await db.batch<T>(
@@ -411,6 +414,23 @@ async function batchAll<T>(
     return responses.map((res) => res.results ?? []);
   });
   return chunkResults.flat();
+}
+
+/**
+ * Execute bounded 7-day `clicks` range scans as individual D1 calls (never packed into one
+ * `db.batch()`). In Cloudflare D1, every statement in a `db.batch()` shares one Durable Object
+ * invocation timeout/memory budget; batching dozens of heavy click scans overflows that budget,
+ * resets the D1 instance, and cascades 500s across concurrent requests.
+ */
+async function runClickScanQueries<T>(
+  db: D1Database,
+  queries: Array<{ sql: string; binds: Array<string | number> }>,
+): Promise<T[][]> {
+  if (queries.length === 0) return [];
+  return mapPool(queries, REPORT_QUERY_CONCURRENCY, async (q) => {
+    const res = await db.prepare(q.sql).bind(...q.binds).all<T>();
+    return res.results ?? [];
+  });
 }
 
 /** One composite dimension over several (JSON array keys/labels). */
@@ -699,7 +719,7 @@ export async function getGroupedReport(
   );
 
   const [clickRowSets, convertedRowSets, convRows, costCurrencies] = await Promise.all([
-    batchAll<{
+    runClickScanQueries<{
       k: string | null;
       label: string | null;
       clicks: number;
@@ -1115,7 +1135,7 @@ async function clickCostOnImportedDays(
     importedDayCpaQuery(programId, span.from, span.to, filters.tz_offset_minutes),
   );
   const [clickRowSets, cpaRowSets] = await Promise.all([
-    batchAll<{ day: string | null; cost: number }>(db, clickQueries),
+    runClickScanQueries<{ day: string | null; cost: number }>(db, clickQueries),
     batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
   ]);
 
@@ -1165,25 +1185,22 @@ export async function listCampaignReports(
     programs.map((p) => [p.id, (p.cost_currency || "USD").toUpperCase()]),
   );
 
-  // Run grouped stats and daily-spend + FX + replaced click cost in parallel.
-  const [grouped, dailyBundle] = await Promise.all([
+  // Run grouped stats and lightweight daily-spend lookup in parallel; run replaced click-cost
+  // scans after grouped stats so two heavy click-scan pools do not pile onto D1 simultaneously.
+  const [grouped, dailyStatsMap] = await Promise.all([
     getGroupedReport(db, userId, "campaign", {
       ...filters,
       preloaded_program_ids: programIds,
       preloaded_cost_currencies: costCurrencies,
     }),
-    loadDailyStats(db, programIds, filters).then(async (dailyStatsMap) => {
-      const rateDates: string[] = [];
-      for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
-      const [replacedClickCost, fxRates] = await Promise.all([
-        clickCostOnImportedDays(db, dailyStatsMap, filters),
-        rateDates.length > 0 ? ensureEurUsdRates(db, rateDates) : Promise.resolve(new Map()),
-      ]);
-      return { dailyStatsMap, replacedClickCost, fxRates };
-    }),
+    loadDailyStats(db, programIds, filters),
   ]);
-
-  const { dailyStatsMap, replacedClickCost, fxRates } = dailyBundle;
+  const rateDates: string[] = [];
+  for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.push(date);
+  const [replacedClickCost, fxRates] = await Promise.all([
+    clickCostOnImportedDays(db, dailyStatsMap, filters),
+    rateDates.length > 0 ? ensureEurUsdRates(db, rateDates) : Promise.resolve(new Map()),
+  ]);
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";

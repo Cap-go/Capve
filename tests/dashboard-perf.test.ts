@@ -21,6 +21,7 @@ import { initSql } from "./schema";
 
 type QueryRecord = {
   sql: string;
+  batchSqls?: string[];
   isWrite: boolean;
   statements: number;
   startMs: number;
@@ -45,13 +46,19 @@ function instrumentDb(db: D1Database): { db: D1Database; reset: () => void; fini
   let records: QueryRecord[] = [];
   const stmtToSql = new WeakMap<D1PreparedStatement, string>();
 
-  const track = async <T>(sql: string, statements: number, isWrite: boolean, run: () => Promise<T>): Promise<T> => {
+  const track = async <T>(
+    sql: string,
+    statements: number,
+    isWrite: boolean,
+    run: () => Promise<T>,
+    batchSqls?: string[],
+  ): Promise<T> => {
     const startMs = performance.now();
     try {
       return await run();
     } finally {
       const endMs = performance.now();
-      records.push({ sql, isWrite, statements, startMs, endMs });
+      records.push({ sql, batchSqls, isWrite, statements, startMs, endMs });
     }
   };
 
@@ -93,7 +100,7 @@ function instrumentDb(db: D1Database): { db: D1Database; reset: () => void; fini
       const rawStmts = statements.map((s) => (s as unknown as { __raw?: D1PreparedStatement }).__raw ?? s);
       const sqls = statements.map((s) => stmtToSql.get(s) ?? "BATCH");
       const anyWrite = sqls.some((sql) => WRITE_RE.test(sql));
-      return track(`BATCH(${statements.length})`, statements.length, anyWrite, () => db.batch<T>(rawStmts));
+      return track(`BATCH(${statements.length})`, statements.length, anyWrite, () => db.batch<T>(rawStmts), sqls);
     },
     exec(query: string) {
       return track(query, 1, WRITE_RE.test(query), () => db.exec(query));
@@ -363,12 +370,18 @@ describe("dashboard performance, caching & telemetry", () => {
       }));
     }
 
-    // Baseline was 180 RPCs / 78 sequential waves / 1 write. Assert on deterministic D1
-    // round-trip & write budgets (estProdMs includes shared CI CPU scan time and is logged above).
+    // Heavy 7-day `clicks` range scans must run one statement per D1 call (never packed into
+    // multi-statement db.batch() calls that can overflow D1's per-call timeout/memory limit).
     const allTime = summary["GET /api/reports/campaigns (all time COLD)"]!;
-    expect(allTime.rpcCalls).toBeLessThanOrEqual(18);
-    expect(allTime.sequentialWaves).toBeLessThanOrEqual(8);
+    const batchedClickScans = allTime.queries.filter(
+      (q) =>
+        (q.batchSqls?.length ?? 0) > 1 &&
+        q.batchSqls!.some((sql) => /\bFROM\s+clicks\b/i.test(sql) && /\bGROUP\s+BY\b/i.test(sql)),
+    );
+    expect(batchedClickScans).toEqual([]);
     expect(allTime.writes).toBe(0);
+    // Lightweight metadata & conversion queries remain batched (15 programs -> 1 batch each)
+    expect(allTime.queries.some((q) => (q.batchSqls?.length ?? 0) === 15)).toBe(true);
 
     // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
     expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);
