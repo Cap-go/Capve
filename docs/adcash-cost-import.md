@@ -181,6 +181,40 @@ Set `cost_api` on a source template only to pre-select a provider. Any source ca
 - **Adcash grouping**: one request can group by two fields, so imported rows are per campaign per day and not per zone
 - **Campaign splitting**: if you split one external campaign across multiple Capve campaigns (via routing rules), daily stats won't work at the per-campaign level
 
+## Daily campaign status
+
+The hourly cost sync does not read whether a campaign is running. A separate daily cron (`41 5 * * *` UTC) does, for campaigns linked in `traffic_source_campaign_mapping` only.
+
+The network is the source of truth for those campaigns. A status you set in Capve stays until the next successful read, then Capve matches the network. Archived Capve campaigns are never reopened, archived or deleted by this job. If the status cannot be read, or the value is not one Capve knows, that campaign is left as it is. One failed campaign or source does not stop the others.
+
+Nothing is written to Adcash or PropellerAds. The only Adcash POST is the Client API token exchange.
+
+### Adcash
+
+The Advertiser Reporting API returns impressions, clicks, conversions, spending and revenue. It has no campaign status. Status comes from the Client API:
+
+1. Save the long-lived token from Adcash → API Tokens → Client API (not the Reporting API token, and not the 15-minute access token). In **Traffic sources → Spending API**, with Adcash selected, use **Client API token**. Or `PUT /api/sources/{id}/settings` with `status_api_key`. Omit the field to keep a stored token; `null` removes it. The value is encrypted and never returned (`has_status_api_key`).
+2. Capve POSTs that token as `{ "api_token" }` to `https://adcash.myadcash.com/client-api/v1/auth/token` and reads `data.access_token` (15 minutes).
+3. It GETs `https://adcash.myadcash.com/client-api/v1/campaigns/{id}`.
+
+| Adcash `status` | Capve |
+| --- | --- |
+| `RUNNING` | active |
+| `PAUSED`, `ENDED` (archived on Adcash), `STOPPED`, `REJECTED`, `FINISHED`, `DRAFT`, `PENDING` | paused |
+| anything else | unchanged |
+
+Without `status_api_key`, linked Adcash campaigns keep the status set in Capve.
+
+### PropellerAds
+
+The Spending API token is already the advertiser API token. No second credential. Capve GETs `https://ssp-api.propellerads.com/v5/adv/campaigns/{id}`.
+
+| PropellerAds | Capve |
+| --- | --- |
+| `status` 6 (working), `is_archived` 0 | active |
+| 1 draft, 2 moderation, 3 rejected, 7 paused, 8 stopped, or `is_archived` 1 | paused |
+| any other status | unchanged |
+
 ## Configuration
 
 The Adcash API key must be set per traffic source (via the dashboard or API). It is stored encrypted in `traffic_source_settings.api_key_sealed`.

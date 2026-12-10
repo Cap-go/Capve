@@ -113,13 +113,14 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     name: "update_traffic_source_settings",
     title: "Update traffic source settings",
     description:
-      "Update this traffic source’s integration settings. Supplied tokens replace the whole mapping; omitted fields stay unchanged. Configure api_provider and an encrypted API key for cost synchronization, or clear either with null. Returns settings with a key-presence flag, never the key.",
+      "Update this traffic source’s integration settings. Supplied tokens replace the whole mapping; omitted fields stay unchanged. Configure api_provider and an encrypted API key for cost synchronization, or clear either with null. status_api_key is the optional long-lived Adcash Client API token used by the daily status sync (the Reporting API token cannot read status). Returns settings with key-presence flags, never the keys.",
     inputSchema: schema(
       {
         traffic_source_id: str("Source whose integration settings or cost data to use; take its id from list_traffic_sources."),
         tokens: tokenSchema,
         api_provider: nullableStr("Cost API provider id from list_source_templates cost_providers, or null. Any traffic source can use any registered provider."),
         api_key: nullableStr("Cost API key; stored encrypted, never returned. null clears it."),
+        status_api_key: nullableStr("Long-lived Adcash Client API token for daily status sync. Stored encrypted, never returned. null clears it. Omit to keep the stored token. PropellerAds does not use this field."),
       },
       ["traffic_source_id"],
     ),
@@ -127,7 +128,7 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     call: (a) => ({
       method: "PUT",
       path: `/api/sources/${id(a, "traffic_source_id")}/settings`,
-      body: pick(a, ["tokens", "api_provider", "api_key"]),
+      body: pick(a, ["tokens", "api_provider", "api_key", "status_api_key"]),
     }),
   },
   {

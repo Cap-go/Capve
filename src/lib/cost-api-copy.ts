@@ -28,6 +28,8 @@ export type SpendingApiForm = {
   /** Token field. Empty means keep the stored token. */
   apiKey: string;
   hasStoredKey: boolean;
+  /** Adcash Client API token typed in the form. Empty means keep the stored token. */
+  statusApiKey?: string;
   linkedCampaigns: number;
 };
 
@@ -39,6 +41,7 @@ export function spendingApiCanSave(form: SpendingApiForm): boolean {
   if (form.busy) return false;
   if (form.provider !== (form.savedProvider ?? "")) return true;
   if (form.apiKey.trim()) return true;
+  if (form.statusApiKey?.trim()) return true;
   return form.hasStoredKey;
 }
 

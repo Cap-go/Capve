@@ -10,6 +10,7 @@ import type { Env } from "../types";
 import { runRetention } from "../lib/retention";
 import { automationJob } from "./alerts";
 import { syncAllSourceCosts } from "./cost-sync";
+import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
 
 /** One unit of scheduled work. */
@@ -61,6 +62,9 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "retention", run: (env) => runRetention(env) },
     { name: "oauth-retention", run: (env) => purgeOAuth(env.DB) },
   ],
+  // Daily, separate invocation: copy linked Adcash and PropellerAds campaign status
+  // onto Capve. Not hourly. Does not share retention's D1 query budget.
+  [STATUS_SYNC_CRON]: [{ name: "status-sync", run: (env) => syncCampaignStatuses(env) }],
 };
 
 export async function runScheduled(

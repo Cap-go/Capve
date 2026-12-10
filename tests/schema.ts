@@ -425,12 +425,19 @@ CREATE TABLE IF NOT EXISTS traffic_source_settings (
   tokens TEXT NOT NULL DEFAULT '[]',
   api_provider TEXT,
   api_key_sealed TEXT,
+  status_api_key_sealed TEXT,
   last_sync_at INTEGER,
   last_sync_error TEXT,
   updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_traffic_source_settings_provider ON traffic_source_settings(api_provider);
+
+CREATE TABLE IF NOT EXISTS status_sync_progress (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  cursor TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO status_sync_progress (id) VALUES (1);
 
 CREATE TABLE IF NOT EXISTS cost_updates (
   id TEXT PRIMARY KEY,

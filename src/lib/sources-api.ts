@@ -51,6 +51,7 @@ export type SourceSettings = {
   tokens: SourceToken[];
   api_provider: string | null;
   has_api_key: boolean;
+  has_status_api_key: boolean;
   last_sync_at: number | null;
   last_sync_error: string | null;
 };
@@ -122,7 +123,12 @@ export const sourcesApi = {
     request<{ settings: SourceSettings }>(`/api/sources/${sourceId}/settings`),
   updateSettings: (
     sourceId: string,
-    patch: { tokens?: SourceToken[]; api_provider?: string | null; api_key?: string | null },
+    patch: {
+      tokens?: SourceToken[];
+      api_provider?: string | null;
+      api_key?: string | null;
+      status_api_key?: string | null;
+    },
   ) => request<{ settings: SourceSettings }>(`/api/sources/${sourceId}/settings`, json("PUT", patch)),
   syncCost: (sourceId: string, range?: { date?: string; from?: string; to?: string }) =>
     request<{ result: CostSyncResult; settings?: SourceSettings }>(

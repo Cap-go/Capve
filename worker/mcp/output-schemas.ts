@@ -218,6 +218,7 @@ const sourceSettings = describe(object({
   tokens: array(token, "Named query-parameter mappings used in tracking URLs and reports."),
   api_provider: describe(nullableText, "Configured cost API provider id, or null when disabled."),
   has_api_key: describe(boolean, "Whether an encrypted cost API key is stored; the key itself is not returned."),
+  has_status_api_key: describe(boolean, "Whether a long-lived Adcash Client API token is stored for daily status sync. The token is not returned. PropellerAds status sync uses the cost API key instead."),
   last_sync_at: describe(nullableNumber, "Last recorded cost-sync attempt in Unix milliseconds, or null if none."),
   last_sync_error: describe(nullableText, "Latest recorded sync error; null when no error is stored."),
 }), "Traffic-source token mappings and cost integration status, without credentials.");
