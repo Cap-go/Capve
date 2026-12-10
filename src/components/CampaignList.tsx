@@ -15,6 +15,11 @@ import {
   type CampaignColumnKey,
 } from "../lib/campaign-columns";
 import {
+  CAMPAIGN_STATUS_FILTER_KEY,
+  campaignStatusFromStorage,
+  type CampaignStatusFilter,
+} from "../lib/campaign-status-filter";
+import {
   compareCampaignRows,
   defaultSortDirection,
   sortableCostAndProfit,
@@ -48,6 +53,22 @@ function saveColumnVisibility(visible: Set<CampaignColumnKey>) {
     localStorage.setItem(STORAGE_KEY, columnPrefsPayload(visible));
   } catch {
     // ignore
+  }
+}
+
+function loadStatusFilter(): CampaignStatusFilter {
+  try {
+    return campaignStatusFromStorage(localStorage.getItem(CAMPAIGN_STATUS_FILTER_KEY));
+  } catch {
+    return "";
+  }
+}
+
+function saveStatusFilter(status: CampaignStatusFilter) {
+  try {
+    localStorage.setItem(CAMPAIGN_STATUS_FILTER_KEY, status);
+  } catch {
+    // private mode
   }
 }
 
@@ -124,7 +145,7 @@ export function CampaignList({
   reportsError: string;
 }) {
   const [query, setQuery] = useState("");
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState(loadStatusFilter);
   const [pageSize, setPageSize] = useState(25);
   const [page, setPage] = useState(0);
   const [preset, setPreset] = useState<Preset>(storedCampaignPreset);
@@ -238,7 +259,9 @@ export function CampaignList({
             aria-label="Status"
             value={status}
             onChange={(event) => {
-              setStatus(event.target.value);
+              const next = campaignStatusFromStorage(event.target.value);
+              setStatus(next);
+              saveStatusFilter(next);
               setPage(0);
             }}
           >
@@ -383,7 +406,7 @@ export function CampaignList({
               return (
                 <tr key={program.id}>
                   {visibleColumns.has("status") && (
-                    <td>
+                    <td className="col-status">
                       <span className={`list-status is-${program.status}`}>{program.status}</span>
                     </td>
                   )}

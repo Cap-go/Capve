@@ -29,7 +29,7 @@ export type CampaignColumn = {
 };
 
 export const CAMPAIGN_COLUMNS: CampaignColumn[] = [
-  { key: "status", label: "Status", defaultVisible: true },
+  { key: "status", label: "Status", className: "col-status", defaultVisible: true },
   { key: "campaign", label: "Campaign", defaultVisible: true },
   { key: "id", label: "ID", defaultVisible: false },
   { key: "source", label: "Source", defaultVisible: true },
