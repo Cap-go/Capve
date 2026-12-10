@@ -366,8 +366,8 @@ export type CampaignMetrics = {
   /** Click-based cost. Not replaced by imported API spend. */
   cost_cents: number;
   /**
-   * Revenue minus cost when both are the same currency.
-   * Null when they differ, or when the row mixes several currencies (see profit_by_currency).
+   * Profit in euro cents. USD revenue and USD cost are converted at the ECB rate
+   * first. Null when a non-EUR amount has no rate (see profit_by_currency).
    */
   profit_cents: number | null;
   lp_ctr: number;
@@ -397,8 +397,8 @@ type CurrencyFields = {
   /** Click cost in cents by traffic-source currency. Never add these together. */
   cost_by_currency: Record<string, number>;
   /**
-   * Profit in cents by currency. Null when the row's revenue currency and cost currency
-   * differ and there is no per-currency pair to subtract.
+   * Profit in euro cents under EUR. USD revenue and USD cost are converted per day.
+   * Null when a non-EUR amount has no ECB rate; the cell is an em dash, not n/a.
    */
   profit_by_currency: Record<string, number> | null;
 };
@@ -447,6 +447,8 @@ export type TrendPoint = {
   spend_rates: { date: string; source_date: string; rate: number }[];
   impressions?: number | null;
   cost_source?: "daily_stats" | "clicks";
+  /** This day's profit in euro cents. */
+  profit_by_currency?: Record<string, number> | null;
 };
 
 export type CreativeReport = {
@@ -1211,10 +1213,12 @@ export function formatMoneyTotals(byCurrency: Record<string, number> | null | un
   return entries.map(([code, cents]) => formatMoney(cents, code)).join(" + ");
 }
 
-/** Profit for a row. `n/a` when revenue and cost currencies were not combined. */
-export function formatProfit(profitBy: Record<string, number> | null | undefined, fallback = "USD"): string {
-  if (profitBy == null) return "n/a";
-  return formatMoneyTotals(profitBy, fallback);
+/** Profit for a row, always EUR. An em dash when conversion was impossible. A zero euro profit stays €0.00. */
+export function formatProfit(profitBy: Record<string, number> | null | undefined, _fallback = "EUR"): string {
+  if (profitBy == null) return "—";
+  if ("EUR" in profitBy && moneyEntries(profitBy).length === 0) return formatMoney(0, "EUR");
+  if (Object.keys(profitBy).length === 0) return "—";
+  return formatMoneyTotals(profitBy, "EUR");
 }
 
 export function formatPercent(value: number | null): string {

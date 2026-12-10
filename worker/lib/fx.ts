@@ -211,3 +211,29 @@ export async function ensureEurUsdRates(
   }
   return out;
 }
+
+/**
+ * Cached EUR/USD rows for these days. Read only: a report must not write rates
+ * while it is building profit. A day that is absent stays absent.
+ */
+export async function readEurUsdRates(db: D1Database, dates: string[]): Promise<Map<string, EurUsdRate>> {
+  const cached = await readCached(db, dates.filter(isIsoDay));
+  const out = new Map<string, EurUsdRate>();
+  for (const [date, row] of cached) out.set(date, { rate: row.rate, sourceDate: row.sourceDate });
+  return out;
+}
+
+/** Newest EUR/USD row already stored. Used when a report day has no loaded rate. */
+export async function latestStoredEurUsdRate(db: D1Database): Promise<EurUsdRate | null> {
+  const row = await db
+    .prepare(
+      `SELECT rate, source_date FROM fx_rates
+       WHERE pair = ? AND rate > 0
+       ORDER BY rate_date DESC
+       LIMIT 1`,
+    )
+    .bind(PAIR)
+    .first<{ rate: number; source_date: string }>();
+  if (!row || !(row.rate > 0)) return null;
+  return { rate: row.rate, sourceDate: row.source_date };
+}

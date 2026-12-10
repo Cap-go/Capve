@@ -129,7 +129,7 @@ describe("phase 4 reporting", () => {
           leads: number;
           revenue_cents: number;
           cost_cents: number;
-          profit_cents: number;
+          profit_cents: number | null;
           cr: number;
           roi: number;
         };
@@ -143,9 +143,10 @@ describe("phase 4 reporting", () => {
     expect(row!.metrics.leads).toBe(1);
     expect(row!.metrics.revenue_cents).toBe(10000);
     expect(row!.metrics.cost_cents).toBe(100);
-    expect(row!.metrics.profit_cents).toBe(9900);
+    // Revenue and cost are USD, and this fixture stores no ECB rate.
+    expect(row!.metrics.profit_cents).toBeNull();
     expect(row!.metrics.cr).toBe(50);
-    expect(row!.metrics.roi).toBe(9900);
+    expect(row!.metrics.roi).toBeNull();
   });
 
   it("exports campaigns CSV", async () => {

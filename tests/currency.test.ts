@@ -4,11 +4,12 @@ import {
   finalizeCost,
   formatMoneyTotalsPlain,
   combinedRoi,
+  euroProfit,
   likeCurrencyProfit,
   normalizeCurrency,
   singleCurrencyCode,
 } from "../shared/currency";
-import { formatMoney, formatMoneyTotals } from "../src/lib/api";
+import { formatMoney, formatMoneyTotals, formatProfit } from "../src/lib/api";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import migration from "../migrations/0038_traffic_source_currency.sql?raw";
 import spendCurrencyMigration from "../migrations/0040_daily_stats_currency.sql?raw";
@@ -61,6 +62,90 @@ describe("currency labels", () => {
     expect(combinedRoi({ USD: 6500 }, { USD: 8000 })).toBe(433.33);
     expect(combinedRoi({ EUR: 3000, USD: 600 }, { EUR: 5000, USD: 1000 })).toBeNull();
     expect(combinedRoi(null, { USD: 8000 })).toBeNull();
+    // Converted EUR profit has no EUR revenue, so the total cannot rebuild one ROI.
+    expect(combinedRoi({ EUR: 3045 }, { USD: 5000 })).toBeNull();
+  });
+
+  it("converts USD revenue and USD cost into EUR at each day's rate and does not invent one", () => {
+    const rates = new Map([
+      ["2026-12-01", { rate: 1.1, sourceDate: "2026-12-01" }],
+      ["2026-12-03", { rate: 1.25, sourceDate: "2026-12-03" }],
+    ]);
+    expect(
+      euroProfit({
+        revenueBy: { USD: 1100 + 1250 },
+        revenueByDay: [
+          { date: "2026-12-01", currency: "USD", cents: 1100 },
+          { date: "2026-12-03", currency: "USD", cents: 1250 },
+        ],
+        costBy: { EUR: 500 },
+        costByDay: [],
+        rates,
+      }),
+    ).toEqual({ profitBy: { EUR: 1000 + 1000 - 500 }, roi: 300 });
+
+    // Dec 2 has no row. The latest earlier rate (Dec 1, 1.10) converts that day.
+    const gap = euroProfit({
+      revenueBy: { USD: 1100 },
+      revenueByDay: [{ date: "2026-12-02", currency: "USD", cents: 1100 }],
+      costBy: { EUR: 0 },
+      costByDay: [],
+      rates,
+    });
+    expect(gap).toEqual({ profitBy: { EUR: 1000 }, roi: null });
+
+    // No rate anywhere: no euro profit, and the dollars are not left beside it.
+    const none = euroProfit({
+      revenueBy: { USD: 10000 },
+      revenueByDay: [{ date: "2026-12-02", currency: "USD", cents: 10000 }],
+      costBy: { EUR: 2500 },
+      costByDay: [],
+      rates: new Map(),
+    });
+    expect(none.profitBy).toBeNull();
+    expect(none.roi).toBeNull();
+    expect(formatProfit(none.profitBy)).toBe("—");
+    expect(formatProfit({ EUR: 0 }, "USD")).toBe(formatMoney(0, "EUR"));
+
+    // EUR revenue stays. Undated USD uses the newest loaded rate (Dec 3, 1.25).
+    expect(
+      euroProfit({
+        revenueBy: { EUR: 1000, USD: 300 },
+        revenueByDay: [],
+        costBy: { EUR: 100 },
+        costByDay: [],
+        rates,
+      }),
+    ).toEqual({ profitBy: { EUR: 1000 + Math.round(300 / 1.25) - 100 }, roi: 1140 });
+
+    // Same-currency USD is converted too. Both sides use Dec 1's rate.
+    const usd = euroProfit({
+      revenueBy: { USD: 4000 },
+      revenueByDay: [{ date: "2026-12-01", currency: "USD", cents: 4000 }],
+      costBy: { USD: 150 },
+      costByDay: [{ date: "2026-12-01", currency: "USD", cents: 150 }],
+      rates,
+    });
+    const usdCost = Math.round(150 / 1.1);
+    const usdProfit = Math.round(4000 / 1.1) - usdCost;
+    expect(usd).toEqual({
+      profitBy: { EUR: usdProfit },
+      roi: Math.round((usdProfit / usdCost) * 100 * 100) / 100,
+    });
+
+    // Cost days are converted separately. One rate on the $23.50 total would not be −€20.00.
+    expect(
+      euroProfit({
+        revenueBy: {},
+        revenueByDay: [],
+        costBy: { USD: 1100 + 1250 },
+        costByDay: [
+          { date: "2026-12-01", currency: "USD", cents: 1100 },
+          { date: "2026-12-03", currency: "USD", cents: 1250 },
+        ],
+        rates,
+      }),
+    ).toEqual({ profitBy: { EUR: -2000 }, roi: -100 });
   });
 
   it("migration defaults an existing traffic source to USD", async () => {
@@ -208,13 +293,37 @@ describe("traffic source currency on reports", () => {
     expect(eurRow.spend_usd_cents).toBe(1650);
     expect(usdRow.spend_eur_cents).toBeNull();
     expect(usdRow.spend_usd_cents).toBeNull();
-    expect(eurRow.profit_by_currency).toBeNull();
-    expect(eurRow.metrics.profit_cents).toBeNull();
-    expect(eurRow.metrics.roi).toBeNull();
+    // $50 at 1.10 is €45.45. Imported €15 replaces the click cost on that day.
+    expect(eurRow.profit_by_currency).toEqual({ EUR: Math.round(5000 / 1.1) - 1500 });
+    expect(eurRow.metrics.profit_cents).toBe(Math.round(5000 / 1.1) - 1500);
+    expect(eurRow.metrics.roi).toBe(203);
+    const groupedFx = await SELF.fetch(
+      `http://localhost/api/reports/grouped?by=campaign&campaign_id=${eurCampaign.program.id}`,
+      { headers },
+    );
+    expect(groupedFx.status).toBe(200);
+    const groupedBody = await groupedFx.json<{
+      rows: Array<{ profit_by_currency: Record<string, number> | null }>;
+    }>();
+    // Grouped rows subtract click cost, not imported spend.
+    expect(groupedBody.rows[0]?.profit_by_currency).toEqual({ EUR: Math.round(5000 / 1.1) - 2275 });
+    const trendsRes = await SELF.fetch(
+      `http://localhost/api/reports/campaigns/${eurCampaign.program.id}/trends`,
+      { headers },
+    );
+    const trendsBody = await trendsRes.json<{
+      trends: Array<{ date: string; profit_by_currency: Record<string, number> | null }>;
+    }>();
+    expect(trendsBody.trends.find((point) => point.date === today)?.profit_by_currency).toEqual({
+      EUR: Math.round(5000 / 1.1) - 1500,
+    });
     expect(usdRow.cost_currency).toBe("USD");
     expect(usdRow.cost_by_currency).toEqual({ USD: 7771 });
-    expect(usdRow.metrics.profit_cents).toBe(8000 - 7771);
-    expect(usdRow.metrics.roi).not.toBeNull();
+    const usdEurCost = Math.round(7771 / 1.1);
+    const usdEurProfit = Math.round(8000 / 1.1) - usdEurCost;
+    expect(usdRow.profit_by_currency).toEqual({ EUR: usdEurProfit });
+    expect(usdRow.metrics.profit_cents).toBe(usdEurProfit);
+    expect(usdRow.metrics.roi).toBe(Math.round((usdEurProfit / usdEurCost) * 100 * 100) / 100);
 
     const grouped = await SELF.fetch("http://localhost/api/reports/grouped?by=bot", { headers });
     const { rows } = await grouped.json<{
@@ -297,7 +406,7 @@ describe("traffic source currency on reports", () => {
     expect(row.spend_native).toBe("USD");
     expect(row.spend_usd_cents).toBe(150);
     expect(row.spend_eur_cents).toBe(120);
-    expect(row.profit_by_currency).toEqual({ USD: 4000 - 150 });
+    expect(row.profit_by_currency).toEqual({ EUR: Math.round(4000 / 1.25) - Math.round(150 / 1.25) });
 
     const relabel = await SELF.fetch(`http://localhost/api/entities/traffic-sources/${traffic_source.id}`, {
       method: "PATCH",
@@ -318,7 +427,8 @@ describe("traffic source currency on reports", () => {
     }>();
     const relabeled = next.find((item) => item.id === made.program.id)!;
     expect(relabeled.cost_currency).toBe("EUR");
-    expect(relabeled.profit_by_currency).toBeNull();
+    // $40 at 1.25 is €32. The imported 150 cents are now labeled EUR.
+    expect(relabeled.profit_by_currency).toEqual({ EUR: Math.round(4000 / 1.25) - 150 });
     expect(relabeled.spend_native).toBe("EUR");
     expect(relabeled.spend_eur_cents).toBe(150);
     expect(relabeled.spend_usd_cents).toBe(188);
@@ -397,6 +507,42 @@ describe("traffic source currency on reports", () => {
     expect(mixed.imported_spend_cents).toBeNull();
     expect(mixed.cost_by_currency).toEqual({ USD: 0 });
     expect((mixed.spend_eur_cents ?? 0) + (mixed.spend_usd_cents ?? 0)).not.toBe(mixed.cost_by_currency.USD);
+  });
+
+  it("converts each revenue day at its own rate", async () => {
+    const eur = await source("Adcash two days", "EUR", 0);
+    const made = await campaign("Two day profit", eur.id);
+    const affiliate = await env.DB.prepare("SELECT id FROM affiliates WHERE program_id = ?")
+      .bind(made.program.id)
+      .first<{ id: string }>();
+    const insert = async (id: string, day: string, cents: number) => {
+      await env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, status, currency, created_at)
+         VALUES (?, ?, ?, ?, ?, 'approved', 'USD', ?)`,
+      )
+        .bind(id, made.program.id, affiliate!.id, id, cents, Date.parse(`${day}T12:00:00Z`))
+        .run();
+      await env.DB.prepare(
+        `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', ?, ?, ?)
+         ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
+      )
+        .bind(day, day === "2026-12-01" ? 1.1 : 1.25, day, Date.now())
+        .run();
+    };
+    await insert("fx_day_1", "2026-12-01", 1100);
+    await insert("fx_day_3", "2026-12-03", 1250);
+
+    const report = await SELF.fetch(
+      "http://localhost/api/reports/campaigns?from=2026-12-01&to=2026-12-03",
+      { headers },
+    );
+    const { campaigns } = await report.json<{
+      campaigns: Array<{ id: string; profit_by_currency: Record<string, number> | null }>;
+    }>();
+    const row = campaigns.find((item) => item.id === made.program.id)!;
+    // 1100/1.10 + 1250/1.25 = 2000. One rate on the $23.50 total would not be €20.00.
+    expect(row.profit_by_currency).toEqual({ EUR: 2000 });
+    expect(row.profit_by_currency).not.toEqual({ EUR: Math.round((1100 + 1250) / 1.1) });
   });
 
   it("backfills the wallet currency and leaves the stored cents unchanged", async () => {

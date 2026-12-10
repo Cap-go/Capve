@@ -1234,9 +1234,9 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(fortyBatch.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
 
     // 10. Scheduled automation shares one configured D1QueryBudget across due rules in a cron run:
-    //     Five due alert rules with window_hours=720 under REPORT_MAX_D1_QUERIES=35 (Workers Free)
-    //     run only the rules that fit (3 rules = 1 + 3*11 = 34 RPCs <= 35) and cleanly defer the
-    //     remaining 2 rules to the next tick without hitting D1's 50-query Free limit.
+    //     Five due alert rules with window_hours=720 under REPORT_MAX_D1_QUERIES=35 (Workers Free).
+    //     Euro profit adds two reads to each alert (revenue by day, newest ECB rate), so a rule
+    //     estimates 13 calls. Two rules fit (1 + 2*13 = 27 <= 35) and the other three wait.
     const ruleStmts: D1PreparedStatement[] = [];
     for (let i = 0; i < 5; i++) {
       ruleStmts.push(
@@ -1256,14 +1256,14 @@ describe("dashboard performance, caching & telemetry", () => {
     } as unknown as Env;
     const cronRun1 = await runAutomationRules(cronEnv1, NOW);
     const cronMetrics1 = cronInst1.finish(0);
-    expect(cronRun1).toHaveLength(3);
+    expect(cronRun1).toHaveLength(2);
     expect(cronMetrics1.rpcCalls).toBeLessThanOrEqual(35);
     const deferredRows = await env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
     ).first<{ cnt: number }>();
-    expect(deferredRows?.cnt).toBe(2);
+    expect(deferredRows?.cnt).toBe(3);
 
-    // Next cron tick picks up the 2 deferred rules (least recently run first) within budget.
+    // Next cron tick picks up the deferred rules (least recently run first) within budget.
     const cronInst2 = instrumentDb(env.DB);
     const cronEnv2 = {
       ...env,
@@ -1275,6 +1275,17 @@ describe("dashboard performance, caching & telemetry", () => {
     const cronMetrics2 = cronInst2.finish(0);
     expect(cronRun2.length).toBeGreaterThanOrEqual(2);
     expect(cronMetrics2.rpcCalls).toBeLessThanOrEqual(35);
+    const cronInst3 = instrumentDb(env.DB);
+    const cronEnv3 = {
+      ...env,
+      DB: cronInst3.db,
+      APP_URL: "http://localhost:5173",
+      REPORT_MAX_D1_QUERIES: "35",
+    } as unknown as Env;
+    const cronRun3 = await runAutomationRules(cronEnv3, NOW + 30 * 60 * 1000);
+    const cronMetrics3 = cronInst3.finish(0);
+    expect(cronRun3.length).toBeGreaterThanOrEqual(1);
+    expect(cronMetrics3.rpcCalls).toBeLessThanOrEqual(35);
     const remainingDeferred = await env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM automation_rules WHERE id LIKE 'rule_free_%' AND last_run_at IS NULL",
     ).first<{ cnt: number }>();

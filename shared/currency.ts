@@ -1,3 +1,10 @@
+import {
+  convertEurUsdCents,
+  latestEurUsdRate,
+  sumConvertedCents,
+  type EurUsdRate,
+} from "./spend-fx";
+
 /** ISO 4217 codes offered in the traffic-source form. The API accepts any code Intl recognizes. */
 export const CURRENCY_CODES = [
   "USD",
@@ -119,7 +126,8 @@ function round2(value: number): number {
 /**
  * Profit and ROI only subtract amounts that share a currency.
  * One revenue currency and a different cost currency → both null (do not subtract).
- * Several currencies → profit per code, and no single ROI.
+ * Report profit does not use this: `euroProfit` converts USD into EUR first.
+ * Several currencies → profit per code, and no single ROI. Those currencies are not added together.
  */
 export function likeCurrencyProfit(
   revenueBy: Record<string, number>,
@@ -146,11 +154,112 @@ export function likeCurrencyProfit(
   return { profitBy, roi: null };
 }
 
+export type DayRevenue = { date: string; currency: string; cents: number };
+
+/** True when profit needs an ECB rate: some non-zero amount is not already EUR. */
+export function needsEuroFx(
+  revenueBy: Record<string, number>,
+  costBy: Record<string, number>,
+): boolean {
+  for (const [code, cents] of Object.entries(revenueBy)) {
+    if (cents && code !== "EUR") return true;
+  }
+  for (const [code, cents] of Object.entries(costBy)) {
+    if (cents && code !== "EUR") return true;
+  }
+  return false;
+}
+
+/**
+ * One amount in EUR. EUR cents are kept. USD cents are converted per day at the
+ * ECB rate (USD per 1 EUR). A day with no rate uses the nearest loaded rate,
+ * then `stored`. Cents with no day use the newest loaded rate. Any other
+ * currency, or USD with no rate anywhere, is unresolved: the caller must not
+ * invent a rate or return a partial euro figure.
+ */
+function amountInEur(
+  by: Record<string, number>,
+  days: DayRevenue[],
+  rates: ReadonlyMap<string, EurUsdRate>,
+  stored?: EurUsdRate | null,
+): { cents: number; unresolved: boolean } {
+  const codes = new Set<string>([...Object.keys(by), ...days.map((day) => day.currency || "USD")]);
+  let cents = 0;
+  let unresolved = false;
+  for (const code of codes) {
+    const total = by[code] ?? 0;
+    const slices = days.filter((day) => (day.currency || "USD") === code && day.date);
+    const dated = slices.reduce((sum, day) => sum + day.cents, 0);
+    const amount = code in by ? total : dated;
+    if (amount === 0 && dated === 0) continue;
+    if (code === "EUR") {
+      cents += amount;
+      continue;
+    }
+    if (code !== "USD") {
+      unresolved = true;
+      continue;
+    }
+    const converted = sumConvertedCents(
+      slices.map((day) => ({ date: day.date, cents: day.cents })),
+      "USD",
+      "EUR",
+      rates,
+      stored,
+    );
+    if (converted.unresolved !== 0) {
+      unresolved = true;
+      continue;
+    }
+    cents += converted.cents;
+    const remainder = amount - dated;
+    if (remainder !== 0) {
+      const pick = latestEurUsdRate(rates, stored);
+      const value = pick ? convertEurUsdCents(remainder, "USD", "EUR", pick.rate) : null;
+      if (value == null) unresolved = true;
+      else cents += value;
+    }
+  }
+  return { cents, unresolved };
+}
+
+/**
+ * Profit in EUR for every row. EUR revenue and EUR cost are not converted.
+ * USD revenue and USD cost are converted per day at the same ECB rate as
+ * Spend € and Spend $, then subtracted: profit = EUR revenue − EUR cost.
+ *
+ * A day with no stored rate uses the nearest rate loaded for the report
+ * (latest on or before that day, otherwise the earliest after it). When the
+ * report loaded no rates, `storedRate` is the newest EUR/USD row in the
+ * database. When a USD amount has no rate anywhere, or a currency is neither
+ * EUR nor USD, `profitBy` is null. The UI shows an em dash: not n/a, not a
+ * dollar amount, and not a partial euro total that drops the unconverted cents.
+ */
+export function euroProfit(input: {
+  revenueBy: Record<string, number>;
+  revenueByDay: DayRevenue[];
+  costBy: Record<string, number>;
+  costByDay: DayRevenue[];
+  rates: ReadonlyMap<string, EurUsdRate>;
+  storedRate?: EurUsdRate | null;
+}): { profitBy: { EUR: number } | null; roi: number | null } {
+  const revenue = amountInEur(input.revenueBy, input.revenueByDay, input.rates, input.storedRate);
+  const cost = amountInEur(input.costBy, input.costByDay, input.rates, input.storedRate);
+  if (revenue.unresolved || cost.unresolved) return { profitBy: null, roi: null };
+  const profit = revenue.cents - cost.cents;
+  return {
+    profitBy: { EUR: profit },
+    roi: cost.cents > 0 ? round2((profit / cost.cents) * 100) : null,
+  };
+}
+
 /**
  * One ROI from per-currency profit and revenue.
  * Accounting cost is revenue minus profit in that currency, so imported spend
  * is included and click cost is not used as the denominator.
  * Several profit currencies, or a null profit, have no single ROI.
+ * Profit that was converted into the cost currency has no revenue left in that
+ * code, so it has no single ROI here either (the row's own ROI uses the cost).
  */
 export function combinedRoi(
   profitBy: Record<string, number> | null,
@@ -162,7 +271,10 @@ export function combinedRoi(
   const code = codes[0] ?? Object.keys(profitBy)[0];
   if (!code) return null;
   const profit = profitBy[code] ?? 0;
-  const accounting = (revenueBy[code] ?? 0) - profit;
+  const revenueInCode = revenueBy[code] ?? 0;
+  const otherRevenue = moneyEntries(revenueBy).some(([other]) => other !== code);
+  if (otherRevenue && revenueInCode === 0) return null;
+  const accounting = revenueInCode - profit;
   if (!(accounting > 0)) return null;
   return round2((profit / accounting) * 100);
 }

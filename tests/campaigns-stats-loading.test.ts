@@ -248,7 +248,9 @@ describe("campaign stats loading", () => {
     // The unconverted click's CPA snapshot is not part of the report total, so it is not replaced.
     expect(row.metrics.cost_cents).toBe(110);
     expect(row.imported_spend_cents).toBe(100);
-    expect(row.metrics.profit_cents).toBe(row.metrics.revenue_cents - 150);
+    expect(row.metrics.revenue_cents).toBe(0);
+    // $1.00 imported on Nov 2 and the leftover $0.50 October click cost both convert at 1.10.
+    expect(row.metrics.profit_cents).toBe(-(Math.round(100 / 1.1) + Math.round(50 / 1.1)));
   });
 
   it("aggregates a month of clicks from the stats index without a full scan", async () => {
