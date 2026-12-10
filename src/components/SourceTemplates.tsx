@@ -704,8 +704,9 @@ export function SourceSettingsPanel({
                 <p className="text-sm text-[var(--velo-muted)]">
                   Long-lived token from Adcash → API Tokens → Client API. Once a day Capve exchanges it
                   and sets each linked campaign to Active or Paused to match Adcash. The Reporting API
-                  token cannot read status. Leave this empty to keep a stored token and to skip status
-                  sync. Capve does not pause, resume or edit campaigns on Adcash.
+                  token cannot read status. Leave this empty to keep a stored token. With no token
+                  stored, status sync is skipped for this source. Capve does not pause, resume or edit
+                  campaigns on Adcash.
                 </p>
                 {canWrite && settings.has_status_api_key && (
                   <button

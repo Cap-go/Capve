@@ -66,7 +66,7 @@ export function mapPropellerCampaignStatus(status: unknown, isArchived?: unknown
   }
   if (typeof status === "string") {
     const trimmed = status.trim().toLowerCase();
-    if (/^\d+$/.test(trimmed)) return mapPropellerCampaignStatus(Number(trimmed), 0);
+    if (/^\d+$/.test(trimmed)) return mapPropellerCampaignStatus(Number(trimmed), isArchived);
     return PROPELLER_NAMES[trimmed] ?? null;
   }
   return null;

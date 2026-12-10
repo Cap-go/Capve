@@ -129,6 +129,7 @@ describe("daily campaign status sync", () => {
     expect(mapPropellerCampaignStatus("working")).toBe("active");
     for (const code of [1, 2, 3, 7, 8]) expect(mapPropellerCampaignStatus(code, 0)).toBe("paused");
     expect(mapPropellerCampaignStatus(6, 1)).toBe("paused");
+    expect(mapPropellerCampaignStatus("6", 1)).toBe("paused");
     expect(mapPropellerCampaignStatus(4, 0)).toBeNull();
     expect(mapPropellerCampaignStatus(5, 0)).toBeNull();
     expect(mapPropellerCampaignStatus(9, 0)).toBeNull();
