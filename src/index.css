@@ -2047,6 +2047,7 @@ a.campaign-item {
 .campaign-index-table td.num,
 .campaign-index-table th.num {
   text-align: right;
+  white-space: nowrap;
 }
 .revenue-hint {
   color: var(--velo-negative);

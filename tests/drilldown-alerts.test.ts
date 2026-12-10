@@ -426,6 +426,11 @@ describe("drilldown, timezone, automation, tracking domains", () => {
       }),
     });
     expect(created.status).toBe(201);
+    // Click cost is USD. Profit is EUR, so the alert needs a stored ECB rate. ROI stays −100% at any rate when revenue is 0.
+    await env.DB.prepare(
+      `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES ('2026-12-01', 'EURUSD', 1.1, '2026-12-01', ?)
+       ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate`,
+    ).bind(Date.now()).run();
 
     const fetchMock = vi
       .spyOn(globalThis, "fetch")

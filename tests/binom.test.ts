@@ -230,7 +230,7 @@ describe("binom parity", () => {
       rows: Array<{
         key: string;
         unique_clicks: number;
-        metrics: { clicks: number; leads: number; revenue_cents: number; cost_cents: number; profit_cents: number };
+        metrics: { clicks: number; leads: number; revenue_cents: number; cost_cents: number; profit_cents: number | null };
       }>;
     }>(res);
     const iosRow = rows.find((r) => r.key === "iOS")!;
@@ -241,7 +241,8 @@ describe("binom parity", () => {
     expect(iosRow.metrics.revenue_cents).toBe(2000);
     // 30¢ explicit click cost + 10¢ fixed CPC for the other click.
     expect(iosRow.metrics.cost_cents).toBe(40);
-    expect(iosRow.metrics.profit_cents).toBe(1960);
+    // Revenue and cost are USD, and this fixture stores no ECB rate, so profit is not a dollar remainder.
+    expect(iosRow.metrics.profit_cents).toBeNull();
     expect(winRow.metrics.clicks).toBe(1);
     expect(winRow.metrics.leads).toBe(0);
     expect(winRow.metrics.revenue_cents).toBe(0);

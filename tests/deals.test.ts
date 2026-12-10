@@ -257,15 +257,18 @@ describe("offer deals", () => {
     const euroRow = await grouped(euro.program.id, "&from=2026-01-01&to=2026-01-31");
     expect(euroRow.revenue_by_currency).toEqual({ EUR: 1000, USD: 300 });
     expect(euroRow.metrics.revenue_cents).not.toBe(1300);
+    // No ECB rate is stored, so the USD slice cannot become EUR. The cell is empty, not a mixed total.
     expect(euroRow.metrics.profit_cents).toBeNull();
     expect(euroRow.metrics.roi).toBeNull();
-    expect(euroRow.profit_by_currency).toEqual({ EUR: 1000, USD: 200 });
+    expect(euroRow.profit_by_currency).toBeNull();
 
     const yesRow = await grouped(yes.program.id, "&from=2026-01-01&to=2026-02-28");
     expect(yesRow.revenue_by_currency).toEqual({ USD: 5700 });
     expect(yesRow.metrics.cost_cents).toBe(200);
-    expect(yesRow.metrics.profit_cents).toBe(5500);
-    expect(yesRow.metrics.roi).toBe(2750);
+    // USD revenue and USD cost need a rate before profit can be euros. This fixture stores none.
+    expect(yesRow.metrics.profit_cents).toBeNull();
+    expect(yesRow.metrics.roi).toBeNull();
+    expect(yesRow.profit_by_currency).toBeNull();
 
     const campaignsRes = await api("GET", "/api/reports/campaigns?from=2026-01-01&to=2026-02-28");
     const { campaigns } = await json<{

@@ -735,7 +735,7 @@ function summed(rows: Array<{ revenue_by_currency?: Record<string, number>; cost
   for (const row of rows) {
     for (const [code, cents] of Object.entries(row.revenue_by_currency ?? {})) revenue[code] = (revenue[code] ?? 0) + cents;
     for (const [code, cents] of Object.entries(row.cost_by_currency ?? {})) cost[code] = (cost[code] ?? 0) + cents;
-    // Keep each currency. A missing row must not turn the whole total into n/a.
+    // Every profit is already EUR. A row that could not be converted is left out of the total.
     for (const [code, cents] of Object.entries(row.profit_by_currency ?? {})) {
       profit[code] = (profit[code] ?? 0) + cents;
     }

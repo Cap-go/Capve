@@ -81,8 +81,10 @@ function estimateRuleD1Calls(rule: AutomationRule, now: number): number {
   // reportProgramIds (1) + 7d click scans + convertedQueries (1) + convRows (1) + costCurrencies (1)
   const reportCalls = runsReport ? 1 + clickChunks + 3 : 0;
   const blacklistCalls = rule.kind === "zone_blacklist" && rule.dimension ? 1 : 0;
+  // Euro profit may read revenue by day and the newest stored ECB rate.
+  const euroCalls = runsReport ? 2 : 0;
   // getAccountTimezone (1) + report + optional addZonesToBlacklist + markRuleRun (1)
-  return 1 + reportCalls + blacklistCalls + 1;
+  return 1 + reportCalls + blacklistCalls + 1 + euroCalls;
 }
 
 /** Evaluates one rule over its last `window_hours`, blacklists zones and sends alerts. */

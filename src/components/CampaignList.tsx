@@ -212,7 +212,7 @@ export function CampaignList({
       for (const [code, cents] of Object.entries(report.revenue_by_currency)) revenue[code] = (revenue[code] ?? 0) + cents;
       if (report.spend_eur_cents != null) spendEur = (spendEur ?? 0) + report.spend_eur_cents;
       if (report.spend_usd_cents != null) spendUsd = (spendUsd ?? 0) + report.spend_usd_cents;
-      // Each campaign's profit stays in its own currency. EUR and USD are not added.
+      // Every profit is already EUR, so the total is one euro amount.
       for (const [code, cents] of Object.entries(report.profit_by_currency ?? {})) {
         profit[code] = (profit[code] ?? 0) + cents;
       }
