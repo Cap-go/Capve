@@ -78,7 +78,7 @@ const metricFields = {
   leads: describe(integer, "Distinct converted clicks plus conversions without a click; multiple events on one click count once."),
   revenue_cents: describe(cents, "Approved revenue in cents in the accompanying report currency."),
   cost_cents: describe(cents, "Click-based traffic cost in cents in cost_currency. Zero when cost_by_currency has more than one currency; do not add this across rows. On campaign reports this is not replaced by imported API spend."),
-  profit_cents: describe(nullableNumber, "Revenue minus the accounting cost, in cents, when both share one currency. Null when they differ or the row mixes currencies; use profit_by_currency. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
+  profit_cents: describe(nullableNumber, "Profit in cents in the traffic-source currency. USD revenue on an EUR source (and the reverse) is converted at the ECB rate for each day before the accounting cost is subtracted. Null when the row mixes several profit currencies; use profit_by_currency. On campaign reports the accounting cost uses imported spend on days that have a daily-stats row and click cost on the other days."),
   lp_ctr: describe(number, "Landing-page clicks divided by non-bot clicks, as a percentage."),
   cr: describe(number, "Conversions divided by non-bot clicks, as a percentage capped at 100."),
   epc_cents: describe(cents, "Revenue per non-bot click in cents."),
@@ -98,7 +98,7 @@ const eventFields = {
 const costCurrencyFields = {
   cost_currency: describe(nullableText, "ISO code of click cost and imported spend. Null when the row mixes traffic sources that use different currencies."),
   cost_by_currency: dictionary(cents, "Click cost in cents by traffic-source currency. Never sum different currencies into one total."),
-  profit_by_currency: describe(nullable(dictionary(cents, "Profit in cents for one currency.")), "Profit by currency, subtracting only matching revenue and cost codes. Null when the row’s revenue currency and cost currency differ."),
+  profit_by_currency: describe(nullable(dictionary(cents, "Profit in cents for one currency.")), "Profit by currency. One cost currency: revenue in the other of EUR or USD is converted at that day's ECB rate and the cost is subtracted, so the result is in the cost currency. Several currencies stay separate and are never added. Null only when profit could not be built."),
 };
 const groupedFields = {
   key: nullableText, label: text, unique_clicks: integer, bot_clicks: integer,
@@ -508,6 +508,7 @@ const contracts: Record<string, Schema> = {
     }), "The rate used when this day's other spend column was converted. Empty when nothing was converted."),
     impressions: describe(nullableNumber, "Imported impressions for this day, or null when the day has no daily-stats row."),
     cost_source: describe(text, "daily_stats when this day has an imported row; clicks otherwise."),
+    profit_by_currency: describe(nullable(dictionary(cents, "Profit in cents for one currency.")), "This day's profit in the traffic-source currency. Revenue in the other of EUR or USD is converted at this day's ECB rate before the day's accounting cost is subtracted."),
     events: eventFields.events,
   }), "Daily campaign aggregates for the requested window."),
   cost_currency: describe(text, "ISO code of this campaign’s click cost and imported spend, from its traffic source. USD when the campaign has no source."),

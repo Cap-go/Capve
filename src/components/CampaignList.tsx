@@ -202,7 +202,7 @@ export function CampaignList({
     let spendEur: number | null = null;
     let spendUsd: number | null = null;
     const revenue: Record<string, number> = {};
-    let profit: Record<string, number> | null = {};
+    const profit: Record<string, number> = {};
     const included: CampaignReportRow[] = [];
     for (const program of rows) {
       const report = reportById.get(program.id);
@@ -212,12 +212,9 @@ export function CampaignList({
       for (const [code, cents] of Object.entries(report.revenue_by_currency)) revenue[code] = (revenue[code] ?? 0) + cents;
       if (report.spend_eur_cents != null) spendEur = (spendEur ?? 0) + report.spend_eur_cents;
       if (report.spend_usd_cents != null) spendUsd = (spendUsd ?? 0) + report.spend_usd_cents;
-      if (profit && report.profit_by_currency) {
-        for (const [code, cents] of Object.entries(report.profit_by_currency)) {
-          profit[code] = (profit[code] ?? 0) + cents;
-        }
-      } else {
-        profit = null;
+      // Each campaign's profit stays in its own currency. EUR and USD are not added.
+      for (const [code, cents] of Object.entries(report.profit_by_currency ?? {})) {
+        profit[code] = (profit[code] ?? 0) + cents;
       }
     }
     const regCost = totalEventCostCents(included.map((report) => ({

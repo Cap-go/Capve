@@ -731,13 +731,14 @@ function GroupedTable({
 function summed(rows: Array<{ revenue_by_currency?: Record<string, number>; cost_by_currency?: Record<string, number>; profit_by_currency?: Record<string, number> | null }>) {
   const revenue: Record<string, number> = {};
   const cost: Record<string, number> = {};
-  let profit: Record<string, number> | null = {};
+  const profit: Record<string, number> = {};
   for (const row of rows) {
     for (const [code, cents] of Object.entries(row.revenue_by_currency ?? {})) revenue[code] = (revenue[code] ?? 0) + cents;
     for (const [code, cents] of Object.entries(row.cost_by_currency ?? {})) cost[code] = (cost[code] ?? 0) + cents;
-    if (profit && row.profit_by_currency) {
-      for (const [code, cents] of Object.entries(row.profit_by_currency)) profit[code] = (profit[code] ?? 0) + cents;
-    } else profit = null;
+    // Keep each currency. A missing row must not turn the whole total into n/a.
+    for (const [code, cents] of Object.entries(row.profit_by_currency ?? {})) {
+      profit[code] = (profit[code] ?? 0) + cents;
+    }
   }
   return { revenue, cost, profit, roi: combinedRoi(profit, revenue) };
 }

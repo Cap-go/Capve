@@ -366,8 +366,9 @@ export type CampaignMetrics = {
   /** Click-based cost. Not replaced by imported API spend. */
   cost_cents: number;
   /**
-   * Revenue minus cost when both are the same currency.
-   * Null when they differ, or when the row mixes several currencies (see profit_by_currency).
+   * Profit in cents in the traffic-source currency. USD revenue on an EUR source
+   * (and the reverse) is converted at the ECB rate first. Null when the row mixes
+   * several profit currencies (see profit_by_currency).
    */
   profit_cents: number | null;
   lp_ctr: number;
@@ -397,8 +398,9 @@ type CurrencyFields = {
   /** Click cost in cents by traffic-source currency. Never add these together. */
   cost_by_currency: Record<string, number>;
   /**
-   * Profit in cents by currency. Null when the row's revenue currency and cost currency
-   * differ and there is no per-currency pair to subtract.
+   * Profit in cents by currency, in the traffic-source currency when the row has one.
+   * A USD/EUR mismatch is converted per day. Several currencies are listed separately
+   * and are never added. Null only when profit could not be built.
    */
   profit_by_currency: Record<string, number> | null;
 };
@@ -447,6 +449,8 @@ export type TrendPoint = {
   spend_rates: { date: string; source_date: string; rate: number }[];
   impressions?: number | null;
   cost_source?: "daily_stats" | "clicks";
+  /** Profit in the traffic-source currency for this day. */
+  profit_by_currency?: Record<string, number> | null;
 };
 
 export type CreativeReport = {

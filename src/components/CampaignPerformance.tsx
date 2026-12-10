@@ -527,10 +527,21 @@ export function CampaignPerformance({
     const usdNotes: SpendRateNote[] = imported.filter((point) => point.spend_native && point.spend_native !== "USD").flatMap((point) => point.spend_rates ?? []);
     // Each point's cost_cents is already that day's accounting cost.
     const accounting = list.reduce((sum, point) => sum + point.cost_cents, 0);
+    const profitBy: Record<string, number> = {};
+    const sawProfit = list.some((point) => point.profit_by_currency != null);
+    if (sawProfit) {
+      for (const point of list) {
+        for (const [code, cents] of Object.entries(point.profit_by_currency ?? {})) {
+          profitBy[code] = (profitBy[code] ?? 0) + cents;
+        }
+      }
+    }
+    const profitCodes = moneyEntries(profitBy);
     const singleRevenue = revenueCodes.length === 1 ? revenueCodes[0] : revenueCodes.length === 0 ? effectiveCurrency : null;
     const sameCurrency = singleRevenue != null && singleRevenue === costCurrency;
-    const profitRevenue = sameCurrency ? (revenueCodes.length === 1 ? revenueBy[revenueCodes[0]] ?? 0 : revenue) : null;
-    const profit = profitRevenue == null ? null : profitRevenue - accounting;
+    const legacyProfit = sameCurrency ? (revenueCodes.length === 1 ? revenueBy[revenueCodes[0]!] ?? 0 : revenue) - accounting : null;
+    const oneProfit = profitCodes.length === 1 ? profitCodes[0]![1] : profitCodes.length === 0 ? 0 : null;
+    const profit = sawProfit ? oneProfit : legacyProfit;
     return {
       clicks,
       leads,
@@ -544,9 +555,12 @@ export function CampaignPerformance({
       hasImport: imported.length > 0,
       accounting,
       profit,
+      profitBy: sawProfit ? profitBy : null,
       cr: clicks > 0 ? (leads / clicks) * 100 : 0,
       epc: clicks > 0 ? revenue / clicks : 0,
-      roi: sameCurrency && accounting > 0 && profit != null ? (profit / accounting) * 100 : null,
+      roi: profit != null && accounting > 0 && (sawProfit ? profitCodes.length <= 1 : sameCurrency)
+        ? Math.round((profit / accounting) * 10000) / 100
+        : null,
     };
   }, [points, costCurrency, effectiveCurrency]);
 
@@ -568,12 +582,12 @@ export function CampaignPerformance({
       )}
       {points != null && moneyEntries(totals.revenueBy).length > 1 && (
         <p className="perf-note" role="status">
-          Revenue is in more than one currency. Those amounts are not added together, so profit and ROI are n/a.
+          Revenue is in more than one currency. Those amounts are not added together.
         </p>
       )}
       {points != null && costCurrency !== effectiveCurrency && moneyEntries(totals.revenueBy).length <= 1 && (
         <p className="perf-note" role="status">
-          Profit and ROI are n/a because revenue is {effectiveCurrency} and cost is {costCurrency}. Click cost is not converted.
+          Profit is in {costCurrency}. Revenue in {effectiveCurrency} is converted at each day's ECB euro/dollar rate, then the cost is subtracted.
         </p>
       )}
       {error && <p className="perf-note">{error}</p>}
@@ -660,7 +674,7 @@ export function CampaignPerformance({
             <Kpi label="Cost" value={points ? formatMoney(totals.clickCost, costCurrency) : "…"} />
             <Kpi label="Spend € (EUR)" value={points ? (totals.spendEur == null ? "–" : formatMoney(totals.spendEur, "EUR")) : "…"} title={totals.eurTitle} />
             <Kpi label="Spend $ (USD)" value={points ? (totals.spendUsd == null ? "–" : formatMoney(totals.spendUsd, "USD")) : "…"} title={totals.usdTitle} />
-            <Kpi label="Profit" value={points ? (totals.profit == null ? "n/a" : formatMoney(totals.profit, effectiveCurrency)) : "…"} />
+            <Kpi label="Profit" value={points ? (totals.profitBy ? formatMoneyTotals(totals.profitBy, costCurrency) : totals.profit == null ? "n/a" : formatMoney(totals.profit, costCurrency)) : "…"} />
             <Kpi label="ROI" value={points ? (totals.roi == null ? "n/a" : formatPercent(totals.roi)) : "…"} />
           </div>
           {points == null ? (

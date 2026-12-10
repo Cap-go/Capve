@@ -25,12 +25,17 @@ export function DocsTrafficSources() {
         from the source&apos;s <code>{"{cost}"}</code> macro stays in that currency. Set it under{" "}
         <strong>Traffic sources</strong>, in the source row or in{" "}
         <strong>URL parameters → Account currency</strong>. A table that mixes sources shows each
-        cost on its own, for example €22.75 + $77.71. Profit and ROI combine revenue and cost only
-        when the currencies match. Click cost is not converted. Imported API spend is stored in the
+        cost on its own, for example €22.75 + $77.71. Profit is in the traffic source's currency:
+        Adcash in EUR, PropellerAds in USD. When revenue is USD and the cost is EUR, each day's
+        revenue is converted at the same ECB euro/dollar rate as Spend € and Spend $, then the cost
+        is subtracted. A day with no stored rate uses the nearest rate already loaded for the
+        report, then the newest rate already stored. Profit is the two amounts side by side only
+        when no rate exists at all, and it is never n/a. Click cost is not converted. Imported API spend is stored in the
         network wallet currency (Adcash EUR, PropellerAds USD) and shown as Spend € or Spend $.
         The matching column is the amount the network sent. The other column is converted at the
         ECB euro/dollar rate for that stats day, or the previous business day when the market was
-        closed. EUR and USD are never added together.
+        closed. EUR and USD are never added together. A total that includes both shows them
+        separately, for example −€10.00 + −$4.00.
         Reg cost is Spend € divided by registrations, and FTD cost is Spend € divided by
         first-time deposits. Each is blank when that count is 0 or Spend € is missing. The
         total row divides the Spend € total by the count total.

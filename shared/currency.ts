@@ -1,3 +1,10 @@
+import {
+  convertEurUsdCents,
+  latestEurUsdRate,
+  sumConvertedCents,
+  type EurUsdRate,
+} from "./spend-fx";
+
 /** ISO 4217 codes offered in the traffic-source form. The API accepts any code Intl recognizes. */
 export const CURRENCY_CODES = [
   "USD",
@@ -119,7 +126,8 @@ function round2(value: number): number {
 /**
  * Profit and ROI only subtract amounts that share a currency.
  * One revenue currency and a different cost currency → both null (do not subtract).
- * Several currencies → profit per code, and no single ROI.
+ * `crossCurrencyProfit` covers that pair for EUR/USD. Several currencies → profit
+ * per code, and no single ROI. Those currencies are not added together.
  */
 export function likeCurrencyProfit(
   revenueBy: Record<string, number>,
@@ -147,10 +155,101 @@ export function likeCurrencyProfit(
 }
 
 /**
+ * The one revenue currency when it differs from the cost currency.
+ * Zero revenue is ignored, so a campaign with no conversions is not a mismatch.
+ * Several revenue currencies stay split; they are not converted into one total.
+ */
+export function mismatchedRevenueCurrency(
+  revenueBy: Record<string, number>,
+  costCurrency: string | null,
+): string | null {
+  if (!costCurrency) return null;
+  const codes = moneyEntries(revenueBy).map(([code]) => code);
+  if (codes.length !== 1) return null;
+  return codes[0] === costCurrency ? null : codes[0]!;
+}
+
+/** Revenue beside a negative cost, when the two currencies cannot be converted. */
+function sideBySideProfit(
+  revenueCurrency: string,
+  revenueCents: number,
+  costCurrency: string,
+  costCents: number,
+): Record<string, number> {
+  const profit: Record<string, number> = {};
+  if (revenueCents !== 0) profit[revenueCurrency] = revenueCents;
+  profit[costCurrency] = (profit[costCurrency] ?? 0) - costCents;
+  if (Object.keys(profit).length === 0) profit[costCurrency] = 0;
+  return profit;
+}
+
+export type DayRevenue = { date: string; currency: string; cents: number };
+
+/**
+ * Profit in the cost currency when revenue is one other currency.
+ * EUR and USD are converted per day at the ECB rate (USD per 1 EUR), the same
+ * rate the Spend € and Spend $ columns use, and then the cost is subtracted.
+ * Returns null when this is not a single-currency mismatch; the caller keeps
+ * `likeCurrencyProfit` and does not add different currencies together.
+ *
+ * A day with no stored rate uses the nearest rate loaded for the report
+ * (latest on or before that day, otherwise the earliest after it). When the
+ * report loaded no rates, `storedRate` is the newest EUR/USD row in the
+ * database. When no rate exists anywhere, profit stays as the two amounts
+ * side by side so the cell is never n/a and no rate is invented.
+ */
+export function crossCurrencyProfit(input: {
+  costCurrency: string | null;
+  costCents: number;
+  revenueBy: Record<string, number>;
+  revenueByDay: DayRevenue[];
+  rates: ReadonlyMap<string, EurUsdRate>;
+  storedRate?: EurUsdRate | null;
+}): { profitBy: Record<string, number>; roi: number | null } | null {
+  const foreign = mismatchedRevenueCurrency(input.revenueBy, input.costCurrency);
+  const costCurrency = input.costCurrency;
+  if (!foreign || !costCurrency) return null;
+  const revenueCents = input.revenueBy[foreign] ?? 0;
+  const pair =
+    (foreign === "EUR" || foreign === "USD") && (costCurrency === "EUR" || costCurrency === "USD");
+  if (!pair) {
+    return {
+      profitBy: sideBySideProfit(foreign, revenueCents, costCurrency, input.costCents),
+      roi: null,
+    };
+  }
+  const days = input.revenueByDay.filter((day) => day.currency === foreign && day.date);
+  const converted = sumConvertedCents(days, foreign, costCurrency, input.rates, input.storedRate);
+  const dated = days.reduce((sum, day) => sum + day.cents, 0);
+  const remainder = revenueCents - dated;
+  let extra = 0;
+  let extraUnresolved = 0;
+  if (remainder !== 0) {
+    const pick = latestEurUsdRate(input.rates, input.storedRate);
+    const value = pick ? convertEurUsdCents(remainder, foreign, costCurrency, pick.rate) : null;
+    if (value == null) extraUnresolved = remainder;
+    else extra = value;
+  }
+  if (converted.unresolved !== 0 || extraUnresolved !== 0) {
+    return {
+      profitBy: sideBySideProfit(foreign, revenueCents, costCurrency, input.costCents),
+      roi: null,
+    };
+  }
+  const profit = converted.cents + extra - input.costCents;
+  return {
+    profitBy: { [costCurrency]: profit },
+    roi: input.costCents > 0 ? round2((profit / input.costCents) * 100) : null,
+  };
+}
+
+/**
  * One ROI from per-currency profit and revenue.
  * Accounting cost is revenue minus profit in that currency, so imported spend
  * is included and click cost is not used as the denominator.
  * Several profit currencies, or a null profit, have no single ROI.
+ * Profit that was converted into the cost currency has no revenue left in that
+ * code, so it has no single ROI here either (the row's own ROI uses the cost).
  */
 export function combinedRoi(
   profitBy: Record<string, number> | null,
@@ -162,7 +261,10 @@ export function combinedRoi(
   const code = codes[0] ?? Object.keys(profitBy)[0];
   if (!code) return null;
   const profit = profitBy[code] ?? 0;
-  const accounting = (revenueBy[code] ?? 0) - profit;
+  const revenueInCode = revenueBy[code] ?? 0;
+  const otherRevenue = moneyEntries(revenueBy).some(([other]) => other !== code);
+  if (otherRevenue && revenueInCode === 0) return null;
+  const accounting = revenueInCode - profit;
   if (!(accounting > 0)) return null;
   return round2((profit / accounting) * 100);
 }
