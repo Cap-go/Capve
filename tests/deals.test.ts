@@ -71,10 +71,12 @@ async function setup(name: string) {
       program.id,
     )
     .run();
-  const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
+  const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name });
+  const { offer } = await post<{ offer: { id: string; brand_id: string } }>("/api/entities/offers", {
     name,
     url: "https://yesplay.example/offer",
     payout_cents: 0,
+    brand_id: brand.id,
   });
   await post(`/api/programs/${program.id}/paths`, {
     name: "Offer",
@@ -85,7 +87,7 @@ async function setup(name: string) {
     `/api/programs/${program.id}/affiliates`,
     { name: "Partner" },
   );
-  return { program, offer, affiliate };
+  return { program, offer, brand, affiliate };
 }
 
 async function click(code: string, creative = "banner-a"): Promise<string> {
@@ -404,13 +406,15 @@ describe("offer deals", () => {
     expect(days["2026-07-15"]?.USD ?? 0).toBe(0);
   });
 
-  it("deletes deal rows only when an unused offer is deleted", async () => {
+  it("keeps the brand deal when one of its offers is deleted", async () => {
+    const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name: "Unused brand" });
     const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
       name: "Unused",
       url: "https://unused.example/offer",
       payout_cents: 0,
+      brand_id: brand.id,
     });
-    await post(`/api/entities/offers/${offer.id}/deals`, {
+    await post(`/api/entities/brands/${brand.id}/deals`, {
       event_type: "registration",
       amount_cents: 100,
       currency: "EUR",
@@ -418,9 +422,94 @@ describe("offer deals", () => {
     });
     const removed = await api("DELETE", `/api/entities/offers/${offer.id}`);
     expect(removed.status).toBe(200);
-    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE offer_id = ?")
-      .bind(offer.id)
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE brand_id = ?")
+      .bind(brand.id)
       .first<{ n: number }>();
-    expect(left?.n).toBe(0);
+    expect(left?.n).toBe(1);
+    const blocked = await api("DELETE", `/api/entities/brands/${brand.id}`);
+    expect(blocked.status).toBe(200);
+    const gone = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE brand_id = ?")
+      .bind(brand.id)
+      .first<{ n: number }>();
+    expect(gone?.n).toBe(0);
+  });
+
+  it("prices a direct destination campaign from the shared brand deal and hints when nothing is linked", async () => {
+    const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name: "YesPlay Direct" });
+    const and = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay AND",
+      url: "https://track.example/y9fnhxx4e?click_id={click_id}",
+      payout_cents: 1500,
+      brand_id: brand.id,
+    });
+    const dsk = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay DSK",
+      url: "https://track.example/ysrbgh8c2",
+      payout_cents: 1500,
+      brand_id: brand.id,
+    });
+    await post(`/api/entities/brands/${brand.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      effective_from: "2026-12-01",
+      note: "YesPlay $15 per FTD",
+    });
+
+    const matched = await post<{ program: { id: string; offer_id: string | null; offer_locked: number } }>("/api/programs", {
+      name: "yesplay_and_direct",
+      destination_url: "https://track.example/y9fnhxx4e?sub={clickid}",
+    });
+    expect(matched.program.offer_id).toBe(and.offer.id);
+    expect(matched.program.offer_locked).toBe(0);
+    const { affiliate } = await post<{ affiliate: { code: string } }>(`/api/programs/${matched.program.id}/affiliates`, {
+      name: "Direct",
+    });
+    const clickId = await click(affiliate.code, "direct-banner");
+    const incoming = await postback(`cnv_id=${clickId}&event=ftd&payout=0`);
+    expect(incoming.conversion.amount_cents).toBe(0);
+    const row = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(row.revenue_by_currency).toEqual({ USD: 1500 });
+
+    const typo = await post<{ program: { id: string; offer_id: string | null } }>("/api/programs", {
+      name: "yesplay_and_copy",
+      destination_url: "https://track.example/ysrbgh8c2r",
+    });
+    expect(typo.program.offer_id).toBeNull();
+    const typoAffiliate = await post<{ affiliate: { code: string } }>(`/api/programs/${typo.program.id}/affiliates`, {
+      name: "Typo",
+    });
+    const typoClick = await click(typoAffiliate.affiliate.code, "typo-banner");
+    expect((await postback(`cnv_id=${typoClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    const open = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(open.metrics.revenue_cents).toBe(0);
+    const campaigns = await json<{
+      campaigns: Array<{ id: string; revenue_hint: string | null; revenue_by_currency: Record<string, number> }>;
+    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    expect(campaigns.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBe("no_brand");
+
+    const chosen = await api("PATCH", `/api/programs/${typo.program.id}`, {
+      offer_id: dsk.offer.id,
+      offer_locked: 1,
+    });
+    expect(chosen.status).toBe(200);
+    const priced = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(priced.revenue_by_currency).toEqual({ USD: 1500 });
+    const after = await json<{
+      campaigns: Array<{ id: string; revenue_hint: string | null }>;
+    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    expect(after.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBeNull();
+
+    const shared = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay IOS",
+      url: "https://track.example/yavzamcgc",
+      payout_cents: 0,
+      brand_id: brand.id,
+    });
+    const ios = await post<{ program: { id: string; offer_id: string | null } }>("/api/programs", {
+      name: "yesplay_ios_direct",
+      destination_url: "https://track.example/yavzamcgc/",
+    });
+    expect(ios.program.offer_id).toBe(shared.offer.id);
   });
 });

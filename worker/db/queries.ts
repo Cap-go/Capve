@@ -9,7 +9,8 @@ import type {
 } from "../types";
 import { campaignKeyFromName } from "./entities";
 import { affiliateCode, id, isUniqueConstraintError } from "../lib/utils";
-import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedBrandIdSql } from "../lib/deal-revenue";
+import { destinationToken, relinkUnlockedCampaigns } from "./brands";
 import {
   approvedStatusSql,
   computeEventMetrics,
@@ -20,7 +21,7 @@ import { getAccountTimezone } from "./settings";
 import { timeZoneOffsetMinutes } from "../lib/timezone";
 
 const PROGRAM_COLUMNS =
-  "id, user_id, name, slug, api_key, destination_url, campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at";
+  "id, user_id, name, slug, api_key, destination_url, offer_id, offer_locked, campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at";
 
 const USER_COLUMNS =
   "id, email, name, email_verified, is_platform_admin, session_version, created_at";
@@ -138,9 +139,9 @@ export async function createProgram(
   await db
     .prepare(
       `INSERT INTO programs (
-        id, user_id, name, slug, api_key, destination_url, convert_secret,
+        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked, convert_secret,
         campaign_key, group_id, traffic_source_id, tags, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       program.id,
@@ -149,6 +150,9 @@ export async function createProgram(
       program.slug,
       program.api_key,
       program.destination_url,
+      destinationToken(program.destination_url),
+      program.offer_id ?? null,
+      program.offer_locked ?? 0,
       program.convert_secret,
       program.campaign_key ?? null,
       program.group_id ?? null,
@@ -158,6 +162,7 @@ export async function createProgram(
       program.created_at,
     )
     .run();
+  if ((program.offer_locked ?? 0) === 0) await relinkUnlockedCampaigns(db, program.user_id);
 }
 
 export async function updateProgram(
@@ -172,6 +177,8 @@ export async function updateProgram(
     tags?: string | null;
     status?: string;
     lenient_postbacks?: number;
+    offer_id?: string | null;
+    offer_locked?: number;
   },
 ): Promise<Program | null> {
   const existing = await getProgram(db, programId, userId);
@@ -191,17 +198,23 @@ export async function updateProgram(
     tags: updates.tags === undefined ? existing.tags : updates.tags,
     status: updates.status ?? existing.status,
     lenient_postbacks: updates.lenient_postbacks ?? existing.lenient_postbacks,
+    offer_id: updates.offer_id === undefined ? existing.offer_id : updates.offer_id,
+    offer_locked: updates.offer_locked === undefined ? existing.offer_locked : updates.offer_locked,
   };
 
   await db
     .prepare(
-      `UPDATE programs SET name = ?, destination_url = ?,
+      `UPDATE programs SET name = ?, destination_url = ?, destination_token = ?,
+       offer_id = ?, offer_locked = ?,
        group_id = ?, traffic_source_id = ?, tags = ?, status = ?, lenient_postbacks = ?
        WHERE id = ? AND user_id = ?`,
     )
     .bind(
       next.name,
       next.destination_url,
+      destinationToken(next.destination_url),
+      next.offer_locked === 0 ? null : next.offer_id,
+      next.offer_locked,
       next.group_id,
       next.traffic_source_id,
       next.tags,
@@ -212,6 +225,7 @@ export async function updateProgram(
     )
     .run();
 
+  if (next.offer_locked === 0) await relinkUnlockedCampaigns(db, userId);
   return getProgram(db, programId, userId);
 }
 
@@ -676,8 +690,8 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
   const clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
   const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
   const offset = timeZoneOffsetMinutes(tzRow?.timezone || "UTC", Date.now());
-  const revenueCents = effectiveRevenueCentsSql(offset, "cv", "c.offer_id");
-  const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", "c.offer_id");
+  const revenueCents = effectiveRevenueCentsSql(offset, "cv", joinedBrandIdSql("c", "p"));
+  const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", joinedBrandIdSql("c", "p"));
   const conversionRows = await db
     .prepare(
       `SELECT cv.affiliate_id, cv.event, ${revenueCurrency} AS rev_cur,
@@ -686,6 +700,7 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
          COALESCE(SUM(${revenueCents}), 0) AS revenue
        FROM conversions cv
        LEFT JOIN clicks c ON c.id = cv.click_id
+       JOIN programs p ON p.id = cv.program_id
        WHERE cv.program_id = ? AND ${approvedStatusSql("cv")}
        GROUP BY cv.affiliate_id, cv.event, rev_cur`,
     )

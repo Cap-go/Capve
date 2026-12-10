@@ -2048,6 +2048,30 @@ a.campaign-item {
 .campaign-index-table th.num {
   text-align: right;
 }
+.revenue-hint {
+  color: var(--velo-negative);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.brand-deal {
+  border-top: 1px solid var(--velo-border);
+  padding-top: 16px;
+}
+.brand-deal:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+.brand-deal-head h3 {
+  font-weight: 650;
+}
+.brand-deal-head p,
+.brand-deal-rule {
+  margin-top: 4px;
+  color: var(--velo-muted);
+  font-size: 14px;
+}
 .campaign-index-table .col-sort {
   display: inline-flex;
   align-items: center;

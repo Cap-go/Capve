@@ -24,6 +24,15 @@ import { requireUser, requireWrite } from "../lib/access";
 import { parseHttpUrl } from "../lib/urls";
 import { normalizeCurrency } from "../../shared/currency";
 import { changeDeal, DealError, listDeals } from "../db/deals";
+import {
+  BrandError,
+  createBrand,
+  deleteBrand,
+  getBrand,
+  listBrands,
+  offerBrandId,
+  updateBrand,
+} from "../db/brands";
 
 /** Optional money field: absent, or a finite number >= 0. */
 function isNonNegativeNumber(value: unknown): boolean {
@@ -259,6 +268,7 @@ entities.post("/offers", async (c) => {
     name?: string;
     url?: string;
     network_id?: string | null;
+    brand_id?: string | null;
     payout_cents?: number;
   }>();
   const name = body.name?.trim();
@@ -274,10 +284,15 @@ entities.post("/offers", async (c) => {
   ) {
     return c.json({ error: "Invalid network_id" }, 400);
   }
+  const brandId = body.brand_id?.trim() || null;
+  if (brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
+    return c.json({ error: "Invalid brand_id" }, 400);
+  }
   const offer = await createOffer(c.env.DB, session.account_id, {
     name,
     url,
     network_id: body.network_id,
+    brand_id: brandId,
     payout_cents: body.payout_cents,
   });
   return c.json({ offer }, 201);
@@ -303,17 +318,134 @@ entities.patch("/offers/:id", async (c) => {
       return c.json({ error: "Invalid network_id" }, 400);
     }
   }
+  let brandId: string | null | undefined;
+  if (body.brand_id !== undefined) {
+    brandId = typeof body.brand_id === "string" && body.brand_id.trim() ? body.brand_id.trim() : null;
+    if (brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
+      return c.json({ error: "Invalid brand_id" }, 400);
+    }
+  }
   const offer = await updateOffer(c.env.DB, session.account_id, c.req.param("id"), {
     name,
     url,
     payout_cents: payout,
     network_id: networkId,
+    brand_id: brandId,
   });
   if (!offer) return c.json({ error: "Not found" }, 404);
   return c.json({ offer });
 });
 
+async function brandForOffer(c: { env: { DB: D1Database }; req: { param: (name: string) => string } }, accountId: string) {
+  const offer = await offerBrandId(c.env.DB, accountId, c.req.param("id"));
+  if (!offer.found) return { error: "Offer not found", status: 404 as const };
+  if (!offer.brand_id) {
+    return { error: "Link this offer to a brand first. The deal is shared by every offer of that brand.", status: 400 as const };
+  }
+  return { brandId: offer.brand_id };
+}
+
 entities.get("/offers/:id/deals", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const brand = await brandForOffer(c, session.account_id);
+  if ("error" in brand) return c.json({ error: brand.error }, brand.status);
+  try {
+    return c.json(await listDeals(c.env.DB, session.account_id, brand.brandId));
+  } catch (error) {
+    if (error instanceof DealError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
+});
+
+entities.post("/offers/:id/deals", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const brand = await brandForOffer(c, session.account_id);
+  if ("error" in brand) return c.json({ error: brand.error }, brand.status);
+  const body = await c.req.json<{
+    event_type?: string;
+    amount_cents?: number;
+    currency?: string;
+    effective_from?: string;
+    note?: string | null;
+  }>().catch(() => null);
+  if (!body) return c.json({ error: "Expected a JSON body" }, 400);
+  try {
+    const result = await changeDeal(c.env.DB, session.account_id, session.id, brand.brandId, {
+      event_type: body.event_type ?? "",
+      amount_cents: body.amount_cents ?? Number.NaN,
+      currency: body.currency ?? "",
+      effective_from: body.effective_from ?? "",
+      note: body.note,
+    });
+    return c.json(result, 201);
+  } catch (error) {
+    if (error instanceof DealError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
+});
+
+function dealBody(body: {
+  event_type?: string;
+  amount_cents?: number;
+  currency?: string;
+  effective_from?: string;
+  note?: string | null;
+}) {
+  return {
+    event_type: body.event_type ?? "",
+    amount_cents: body.amount_cents ?? Number.NaN,
+    currency: body.currency ?? "",
+    effective_from: body.effective_from ?? "",
+    note: body.note,
+  };
+}
+
+entities.get("/brands", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  return c.json(await listBrands(c.env.DB, session.account_id));
+});
+
+entities.post("/brands", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const body = await c.req.json<{ name?: string }>().catch(() => null);
+  if (!body?.name?.trim()) return c.json({ error: "Brand name required" }, 400);
+  try {
+    const brand = await createBrand(c.env.DB, session.account_id, body.name);
+    return c.json({ brand }, 201);
+  } catch (error) {
+    if (error instanceof BrandError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
+});
+
+entities.patch("/brands/:id", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const body = await c.req.json<{ name?: string }>().catch(() => null);
+  if (!body?.name?.trim()) return c.json({ error: "Brand name required" }, 400);
+  try {
+    const brand = await updateBrand(c.env.DB, session.account_id, c.req.param("id"), body.name);
+    if (!brand) return c.json({ error: "Not found" }, 404);
+    return c.json({ brand });
+  } catch (error) {
+    if (error instanceof BrandError) return c.json({ error: error.message }, error.status);
+    throw error;
+  }
+});
+
+entities.delete("/brands/:id", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const result = await deleteBrand(c.env.DB, session.account_id, c.req.param("id"));
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  return c.json({ ok: true });
+});
+
+entities.get("/brands/:id/deals", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   try {
@@ -324,7 +456,7 @@ entities.get("/offers/:id/deals", async (c) => {
   }
 });
 
-entities.post("/offers/:id/deals", async (c) => {
+entities.post("/brands/:id/deals", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
   const body = await c.req.json<{
@@ -336,13 +468,7 @@ entities.post("/offers/:id/deals", async (c) => {
   }>().catch(() => null);
   if (!body) return c.json({ error: "Expected a JSON body" }, 400);
   try {
-    const result = await changeDeal(c.env.DB, session.account_id, session.id, c.req.param("id"), {
-      event_type: body.event_type ?? "",
-      amount_cents: body.amount_cents ?? Number.NaN,
-      currency: body.currency ?? "",
-      effective_from: body.effective_from ?? "",
-      note: body.note,
-    });
+    const result = await changeDeal(c.env.DB, session.account_id, session.id, c.req.param("id"), dealBody(body));
     return c.json(result, 201);
   } catch (error) {
     if (error instanceof DealError) return c.json({ error: error.message }, error.status);

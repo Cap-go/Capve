@@ -412,7 +412,26 @@ export function CampaignList({
                     <td className="num">{metrics && !reportsLoading ? formatCount(metrics.leads) : "…"}</td>
                   )}
                   {visibleColumns.has("revenue") && (
-                    <td className="num">{metrics && !reportsLoading ? formatMoneyTotals(report?.revenue_by_currency, currency) : "…"}</td>
+                    <td className="num">
+                      {metrics && !reportsLoading ? (
+                        report?.revenue_hint ? (
+                          <span
+                            className="revenue-hint"
+                            title={
+                              report.revenue_hint === "no_brand"
+                                ? "This campaign has conversions but no offer or brand, so revenue stays at zero. Open the campaign and choose the offer."
+                                : `Conversions are linked to ${report.revenue_brand_name ?? "a brand"} with no FTD or registration deal. Set the payout on the brand.`
+                            }
+                          >
+                            {report.revenue_hint === "no_brand" ? "No brand" : "No deal"}
+                          </span>
+                        ) : (
+                          formatMoneyTotals(report?.revenue_by_currency, currency)
+                        )
+                      ) : (
+                        "…"
+                      )}
+                    </td>
                   )}
                   {visibleColumns.has("cost") && (
                     <td className="num">

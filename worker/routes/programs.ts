@@ -61,6 +61,8 @@ programs.post("/", async (c) => {
     destination_url?: string;
     traffic_source_id?: string;
     group_id?: string;
+    offer_id?: string | null;
+    offer_locked?: boolean | number;
   }>();
   const name = body.name?.trim();
   const destinationRaw = body.destination_url?.trim();
@@ -83,6 +85,11 @@ programs.post("/", async (c) => {
   if (groupId && !(await entityBelongsTo(c.env.DB, "group", groupId, session.account_id))) {
     return c.json({ error: "Invalid group_id" }, 400);
   }
+  const offerLocked = body.offer_locked === true || body.offer_locked === 1 ? 1 : 0;
+  const offerId = typeof body.offer_id === "string" && body.offer_id.trim() ? body.offer_id.trim() : null;
+  if (offerLocked && offerId && !(await entityBelongsTo(c.env.DB, "offer", offerId, session.account_id))) {
+    return c.json({ error: "Invalid offer_id" }, 400);
+  }
 
   const secret = convertSecret();
   const base = {
@@ -92,6 +99,8 @@ programs.post("/", async (c) => {
     slug: slugify(name),
     api_key: apiKey(),
     destination_url: destination?.toString() ?? null,
+    offer_id: offerLocked ? offerId : null,
+    offer_locked: offerLocked,
     convert_secret: secret,
     group_id: groupId,
     traffic_source_id: trafficSourceId,
@@ -100,13 +109,13 @@ programs.post("/", async (c) => {
     lenient_postbacks: 1,
     created_at: Date.now(),
   };
-  const program = await withUniqueCampaignKey(name, async (campaign_key) => {
+  const created = await withUniqueCampaignKey(name, async (campaign_key) => {
     const candidate = { ...base, campaign_key };
     await createProgram(c.env.DB, candidate);
     return candidate;
   });
-  const { convert_secret: _secret, ...publicProgram } = program;
-  return c.json({ program: publicProgram, convert_secret: secret }, 201);
+  const program = await getProgram(c.env.DB, created.id, session.account_id);
+  return c.json({ program, convert_secret: secret }, 201);
 });
 
 programs.patch("/:id", async (c) => {
@@ -120,6 +129,8 @@ programs.patch("/:id", async (c) => {
     group_id?: string | null;
     status?: string;
     lenient_postbacks?: number;
+    offer_id?: string | null;
+    offer_locked?: boolean | number;
   }>();
   const updates: {
     name?: string;
@@ -128,6 +139,8 @@ programs.patch("/:id", async (c) => {
     group_id?: string | null;
     status?: string;
     lenient_postbacks?: number;
+    offer_id?: string | null;
+    offer_locked?: number;
   } = {};
 
   if (body.name !== undefined) {
@@ -176,6 +189,23 @@ programs.patch("/:id", async (c) => {
       return c.json({ error: "lenient_postbacks must be 0 or 1" }, 400);
     }
     updates.lenient_postbacks = body.lenient_postbacks;
+  }
+
+  if (body.offer_locked !== undefined || body.offer_id !== undefined) {
+    // An offer id without a lock flag is an explicit choice. Only an explicit
+    // false unlocks and lets the destination URL match again.
+    const locked =
+      body.offer_locked === undefined
+        ? 1
+        : body.offer_locked === true || body.offer_locked === 1
+          ? 1
+          : 0;
+    updates.offer_locked = locked;
+    const offerId = typeof body.offer_id === "string" && body.offer_id.trim() ? body.offer_id.trim() : null;
+    if (locked && offerId && !(await entityBelongsTo(c.env.DB, "offer", offerId, session.account_id))) {
+      return c.json({ error: "Invalid offer_id" }, 400);
+    }
+    updates.offer_id = locked ? offerId : null;
   }
 
   const program = await updateProgram(c.env.DB, c.req.param("id"), session.account_id, updates);

@@ -1,6 +1,6 @@
 import { FormEvent, Fragment, useEffect, useState } from "react";
 import { ErrorBox, Field, SavedNote, SelectField, confirmDelete, useSaveState } from "../components/ui";
-import { OfferDeals } from "./OfferDeals";
+import { BrandDeals, currentDealLabel } from "./OfferDeals";
 import { PostbackList } from "./PostbackList";
 import { NetworkTemplatePicker, SourceSettingsPanel, SourceTemplatePicker } from "./SourceTemplates";
 import { CURRENCY_CODES } from "../../shared/currency";
@@ -8,6 +8,7 @@ import {
   api,
   formatMoney,
   type AffiliateNetwork,
+  type Brand,
   type Group,
   type Lander,
   type Offer,
@@ -47,6 +48,7 @@ type Draft = {
   currency: string;
   postbackPercent: string;
   networkId: string;
+  brandId: string;
   payout: string;
 };
 
@@ -58,6 +60,7 @@ const EMPTY_DRAFT: Draft = {
   currency: "USD",
   postbackPercent: "100",
   networkId: "",
+  brandId: "",
   payout: "0",
 };
 
@@ -71,11 +74,12 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   const [sources, setSources] = useState<TrafficSource[]>([]);
   const [networks, setNetworks] = useState<AffiliateNetwork[]>([]);
   const [offers, setOffers] = useState<Offer[]>([]);
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const [dealTimezone, setDealTimezone] = useState("UTC");
   const [landers, setLanders] = useState<Lander[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [postbackCounts, setPostbackCounts] = useState<Record<string, number>>({});
   const [openId, setOpenId] = useState<string | null>(null);
-  const [dealsOfferId, setDealsOfferId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; draft: Draft } | null>(null);
   const [selectedSourceId, setSelectedSourceId] = useState("");
   const save = useSaveState();
@@ -98,7 +102,12 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   async function reload() {
     if (kind === "sources") setSources((await api.trafficSources()).traffic_sources);
     if (kind === "networks" || kind === "offers") setNetworks((await api.networks()).networks);
-    if (kind === "offers") setOffers((await api.offers()).offers);
+    if (kind === "offers") {
+      const [offerRes, brandRes] = await Promise.all([api.offers(), api.brands()]);
+      setOffers(offerRes.offers);
+      setBrands(brandRes.brands);
+      setDealTimezone(brandRes.timezone);
+    }
     if (kind === "sources" || kind === "networks") await reloadPostbackCounts();
     if (kind === "landers") setLanders((await api.landers()).landers);
     if (kind === "groups") setGroups((await api.groups()).groups);
@@ -106,7 +115,6 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
 
   useEffect(() => {
     setOpenId(null);
-    setDealsOfferId(null);
     setEditing(null);
     setError("");
     setDraft(EMPTY_DRAFT);
@@ -142,6 +150,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
           name: draft.name,
           url: draft.url,
           network_id: draft.networkId || null,
+          brand_id: draft.brandId || null,
           payout_cents: toCents(draft.payout),
         });
       } else if (kind === "landers") {
@@ -176,6 +185,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
             name: d.name,
             url: d.url,
             network_id: d.networkId || null,
+            brand_id: d.brandId || null,
             payout_cents: toCents(d.payout),
           });
         } else if (kind === "landers") {
@@ -215,12 +225,17 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
     { value: "", label: "None" },
     ...networks.map((network) => ({ value: network.id, label: network.name })),
   ];
+  const brandOptions = [
+    { value: "", label: "No brand" },
+    ...brands.map((brand) => ({ value: brand.id, label: brand.name })),
+  ];
+  const dealsByBrand = new Map(brands.map((brand) => [brand.id, brand.deals]));
 
   const columns =
     1 +
     (kind === "sources" ? 5 : 0) +
     (kind === "networks" ? 1 : 0) +
-    (kind === "offers" ? 4 : 0) +
+    (kind === "offers" ? 5 : 0) +
     (kind === "landers" ? 1 : 0) +
     (canWrite ? 1 : 0);
 
@@ -260,6 +275,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
               draft={editing.draft}
               kind={kind}
               networkOptions={networkOptions}
+              brandOptions={brandOptions}
               onChange={(next) => setEditing({ id, draft: next })}
               withPostbackPercent
             />
@@ -285,7 +301,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
         <div className="card p-5">
           <h2 className="font-semibold">New {TITLES[kind].one}</h2>
           <form className="mt-4 space-y-3" onSubmit={onCreate}>
-            <DraftFields draft={draft} kind={kind} networkOptions={networkOptions} onChange={setDraft} />
+            <DraftFields draft={draft} kind={kind} networkOptions={networkOptions} brandOptions={brandOptions} onChange={setDraft} />
             {(kind === "sources" || kind === "networks") && (
               <p className="text-sm text-[var(--velo-muted)]">
                 Add postbacks (one per event: registration, FTD, ...) from the list below.
@@ -318,6 +334,33 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
         </div>
       )}
 
+      {kind === "offers" && (
+        <div className="card space-y-4 p-5">
+          <div>
+            <h2 className="font-semibold">Brand deals</h2>
+            <p className="mt-1 text-sm text-[var(--velo-muted)]">
+              A deal belongs to the brand. Every offer of that brand shares it, including campaigns
+              that send traffic straight to the offer URL. A postback payout above zero is the revenue.
+              Zero or a missing payout uses the deal for that day.
+            </p>
+          </div>
+          {brands.length === 0 && (
+            <p className="text-sm text-[var(--velo-muted)]">No brands yet. Create one, link the offers, then set the deal.</p>
+          )}
+          {brands.map((brand) => (
+            <BrandDeals
+              key={brand.id}
+              brand={brand}
+              offers={offers}
+              timezone={dealTimezone}
+              canWrite={canWrite}
+              onChanged={reload}
+            />
+          ))}
+          {canWrite && <NewBrand onCreated={() => void reload()} />}
+        </div>
+      )}
+
       <div className="card overflow-hidden p-5">
         <div className="flex items-center gap-3">
           <h2 className="font-semibold">{TITLES[kind].list}</h2>
@@ -340,8 +383,9 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                 {kind === "offers" && (
                   <>
                     <th>Network</th>
+                    <th>Brand</th>
                     <th>Payout</th>
-                    <th>Deals</th>
+                    <th>FTD deal</th>
                   </>
                 )}
                 {(kind === "sources" || kind === "networks") && <th>Postbacks</th>}
@@ -436,29 +480,20 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
                       <td>{row.name}</td>
                       <td className="mono break-all text-xs">{row.url}</td>
                       <td>{networks.find((n) => n.id === row.network_id)?.name ?? "—"}</td>
+                      <td>{row.brand_name ?? "No brand"}</td>
                       <td>{formatMoney(row.payout_cents)}</td>
-                      <td>
-                        <button className="underline" onClick={() => setDealsOfferId(dealsOfferId === row.id ? null : row.id)} type="button">
-                          {dealsOfferId === row.id ? "Close" : "Deals"}
-                        </button>
-                      </td>
+                      <td>{row.brand_id ? currentDealLabel(dealsByBrand.get(row.brand_id), "ftd") : "No brand"}</td>
                       {actions(row.id, row.name, () =>
                         startEdit(row.id, {
                           name: row.name,
                           url: row.url,
                           networkId: row.network_id ?? "",
+                          brandId: row.brand_id ?? "",
                           payout: fromCents(row.payout_cents),
                         }),
                       )}
                     </tr>
                     {editRow(row.id)}
-                    {dealsOfferId === row.id && (
-                      <tr>
-                        <td colSpan={columns}>
-                          <OfferDeals offerId={row.id} offerName={row.name} canWrite={canWrite} />
-                        </td>
-                      </tr>
-                    )}
                   </Fragment>
                 ))}
               {kind === "landers" &&
@@ -498,17 +533,53 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   );
 }
 
+function NewBrand({ onCreated }: { onCreated: () => void }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    api
+      .createBrand(name.trim())
+      .then(() => {
+        setName("");
+        onCreated();
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : "Could not create the brand"))
+      .finally(() => setBusy(false));
+  }
+
+  return (
+    <form className="grid gap-3 sm:grid-cols-[1fr_auto]" onSubmit={onSubmit}>
+      <Field label="New brand" value={name} onChange={(e) => setName(e.target.value)} required />
+      <div className="flex items-end">
+        <button className="btn btn-secondary" disabled={busy} type="submit">
+          {busy ? "Creating…" : "Create brand"}
+        </button>
+      </div>
+      <div className="sm:col-span-2">
+        <ErrorBox message={error} />
+      </div>
+    </form>
+  );
+}
+
 function DraftFields({
   kind,
   draft,
   onChange,
   networkOptions,
+  brandOptions = [],
   withPostbackPercent = false,
 }: {
   kind: EntityKind;
   draft: Draft;
   onChange: (draft: Draft) => void;
   networkOptions: Array<{ value: string; label: string }>;
+  brandOptions?: Array<{ value: string; label: string }>;
   withPostbackPercent?: boolean;
 }) {
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
@@ -561,6 +632,12 @@ function DraftFields({
             value={draft.networkId}
             onChange={(v) => set({ networkId: v })}
             options={networkOptions}
+          />
+          <SelectField
+            label="Brand"
+            value={draft.brandId}
+            onChange={(v) => set({ brandId: v })}
+            options={brandOptions}
           />
           <Field
             label="Default payout (USD)"

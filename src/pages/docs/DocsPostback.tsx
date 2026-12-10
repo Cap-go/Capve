@@ -105,7 +105,7 @@ export function DocsPostback() {
               Revenue amount in major units (e.g. <code>49.99</code>). Also accepts <code>amount</code>{" "}
               as an alias. A value above zero is the conversion revenue, in <code>cnv_currency</code>{" "}
               (USD when omitted). Missing, blank, unreplaced macros (<code>{"{payout}"}</code>,{" "}
-              <code>{"${amount}"}</code>), and <code>0</code> use the offer deal for that event
+              <code>{"${amount}"}</code>), and <code>0</code> use the brand deal for that event
               when one covers the conversion day. A plain postback with no event and no payout
               still falls back to the offer's default payout.
             </td>
@@ -162,14 +162,20 @@ export function DocsPostback() {
 
       <h2>Deals</h2>
       <p>
-        Open an offer and choose Deals to set what the advertiser pays per registration or per
-        FTD. The amount is in USD or EUR. Capve does not add those currencies together.
+        Open Offers. Each brand shows its deal on the page. The deal is what the advertiser pays
+        per registration or per FTD, and every offer of that brand shares it. The amount is in
+        USD or EUR. Capve does not add those currencies together.
+      </p>
+      <p>
+        A campaign that sends traffic straight to a destination URL uses the offer you select on
+        the campaign, or the offer whose URL matches that destination. The click does not need a
+        path for the brand deal to count.
       </p>
       <p>
         <strong>Precedence:</strong> if the postback payout is above zero, that amount is the
-        revenue. If the payout is missing or zero, revenue is the deal for that event whose
+        revenue. If the payout is missing or zero, revenue is the brand deal for that event whose
         dates cover the conversion's day in the account timezone. With no covering deal, revenue
-        stays zero.
+        stays zero. Outgoing postbacks still send the payout the network posted, including zero.
       </p>
       <p>
         Changing a deal does not edit the old amount. The current version closes the day before

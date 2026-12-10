@@ -38,6 +38,8 @@ export type Offer = {
   id: string;
   user_id: string;
   network_id: string | null;
+  brand_id: string | null;
+  brand_name: string | null;
   name: string;
   url: string;
   payout_cents: number;

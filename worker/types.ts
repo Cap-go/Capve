@@ -67,6 +67,10 @@ export type Program = {
   slug: string;
   api_key: string;
   destination_url: string | null;
+  /** Offer whose brand deal prices direct-link conversions. Null when unset. */
+  offer_id: string | null;
+  /** 1 when the offer was chosen on the campaign. 0 follows the destination URL. */
+  offer_locked: number;
   campaign_key: string | null;
   group_id: string | null;
   traffic_source_id: string | null;

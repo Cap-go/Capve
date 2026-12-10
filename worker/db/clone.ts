@@ -1,3 +1,4 @@
+import { destinationToken, relinkUnlockedCampaigns } from "./brands";
 import { getProgram, listPrograms, updateProgram } from "../db/queries";
 import { createPath, createRule, getOrCreateRotation, getRotationConfig } from "../db/routing";
 import type { PathWithEntities } from "../types-routing";
@@ -45,6 +46,8 @@ export async function cloneProgram(
     slug: slugify(cloneName),
     api_key: apiKey(),
     destination_url: source.destination_url,
+    offer_id: source.offer_id,
+    offer_locked: source.offer_locked,
     convert_secret: secret,
     group_id: source.group_id,
     traffic_source_id: source.traffic_source_id,
@@ -106,8 +109,7 @@ export async function cloneProgram(
     await getOrCreateRotation(db, program.id);
   }
 
-  const { convert_secret: _secret, ...publicProgram } = program;
-  return publicProgram;
+  return getProgram(db, program.id, accountUserId);
 }
 
 async function insertClonedProgram(
@@ -117,9 +119,9 @@ async function insertClonedProgram(
   await db
     .prepare(
       `INSERT INTO programs (
-        id, user_id, name, slug, api_key, destination_url, convert_secret,
-        campaign_key, group_id, traffic_source_id, tags, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked, convert_secret,
+        campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       program.id,
@@ -128,15 +130,20 @@ async function insertClonedProgram(
       program.slug,
       program.api_key,
       program.destination_url,
+      destinationToken(program.destination_url),
+      program.offer_locked ? program.offer_id : null,
+      program.offer_locked ?? 0,
       program.convert_secret,
       program.campaign_key,
       program.group_id,
       program.traffic_source_id,
       program.tags,
       program.status,
+      program.lenient_postbacks ?? 1,
       program.created_at,
     )
     .run();
+  if ((program.offer_locked ?? 0) === 0) await relinkUnlockedCampaigns(db, program.user_id);
 }
 
 export async function listOwnedPrograms(db: D1Database, accountUserId: string) {
