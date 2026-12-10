@@ -41,13 +41,15 @@ export function BrandDeals({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [eventType, setEventType] = useState<"ftd" | "registration">("ftd");
-  const yesPlay = brand.name === "YesPlay";
+  const currentFtd = openDeal(brand.deals, "ftd");
+  // Prefill only the first YesPlay deal. A later change must pick a new start date;
+  // resubmitting 2026-12-01 is rejected because it is not after the current start.
+  const yesPlay = brand.name === "YesPlay" && !currentFtd;
   const [amount, setAmount] = useState(yesPlay ? "15.00" : "");
   const [currency, setCurrency] = useState<"USD" | "EUR">("USD");
   const [effectiveFrom, setEffectiveFrom] = useState(yesPlay ? "2026-12-01" : "");
   const [note, setNote] = useState("");
   const linked = offers.filter((offer) => offer.brand_id === brand.id);
-  const currentFtd = openDeal(brand.deals, "ftd");
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();

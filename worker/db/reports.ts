@@ -167,7 +167,12 @@ function conversionTimeClause(filters: ReportFilters, alias = "cv") {
 const PROGRAM_COLUMNS =
   "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
 
-/** Brand that prices a campaign: its offer, a unique destination match, or one click offer. */
+/**
+ * Brand that prices a campaign: its offer, or a unique destination match.
+ * A path campaign with no campaign offer falls back to one click offer, and only
+ * when the campaign has a rotation. Direct campaigns never scan clicks here.
+ * SQLite AND short-circuits, so the click lookup does not run without a rotation.
+ */
 function campaignBrandIdSql(): string {
   return `COALESCE(
     (SELECT o.brand_id FROM offers o WHERE o.id = p.offer_id AND o.brand_id IS NOT NULL),
@@ -175,9 +180,14 @@ function campaignBrandIdSql(): string {
        FROM offers o
       WHERE o.user_id = p.user_id AND o.brand_id IS NOT NULL
         AND p.destination_token IS NOT NULL AND o.url_token = p.destination_token),
-    (SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
-       FROM clicks ck JOIN offers o ON o.id = ck.offer_id
-      WHERE ck.program_id = p.id AND o.brand_id IS NOT NULL)
+    (SELECT o.brand_id FROM offers o
+      WHERE o.brand_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM rotations r WHERE r.program_id = p.id)
+        AND o.id = (
+          SELECT ck.offer_id FROM clicks ck
+          WHERE ck.program_id = p.id AND ck.offer_id IS NOT NULL
+          LIMIT 1
+        ))
   )`;
 }
 
