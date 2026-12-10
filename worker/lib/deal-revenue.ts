@@ -8,8 +8,9 @@
  * covering deal, revenue stays zero in the postback currency.
  *
  * The brand is the click's offer when a path recorded one, otherwise the
- * campaign's selected offer, otherwise the single brand whose offer URL token
- * matches the campaign destination. A token shared by two brands matches neither.
+ * campaign's selected offer. A destination-URL token matches only when the
+ * campaign offer is unlocked (`offer_locked = 0`). A locked empty offer stays
+ * unpriced. A token shared by two brands matches neither.
  *
  * Days use the same fixed UTC offset as report date buckets
  * (worker/lib/timezone.ts): the offset at the start of the report range, or
@@ -30,7 +31,38 @@ export function conversionDaySql(offsetMinutes: number | undefined, alias = "cv"
   return `strftime('%Y-%m-%d', ${alias}.created_at / 1000, 'unixepoch'${tz})`;
 }
 
-/** Brand of a click's offer, a campaign's offer, or a unique destination-URL match. */
+/**
+ * One brand when every offer sharing this campaign's destination token belongs to it.
+ * Skipped when the campaign offer is locked, including an explicit "None".
+ */
+function unlockedDestinationBrandByIdSql(programIdExpr: string): string {
+  return `(SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
+     FROM programs pr
+     JOIN offers o ON o.user_id = pr.user_id
+      AND o.brand_id IS NOT NULL
+      AND o.url_token IS NOT NULL
+      AND o.url_token = pr.destination_token
+    WHERE pr.id = ${programIdExpr}
+      AND pr.offer_locked = 0
+      AND pr.destination_token IS NOT NULL)`;
+}
+
+/** Same match when the campaign row is already in the query. */
+function unlockedDestinationBrandSql(programAlias: string): string {
+  return `(SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
+     FROM offers o
+    WHERE ${programAlias}.offer_locked = 0
+      AND ${programAlias}.destination_token IS NOT NULL
+      AND o.user_id = ${programAlias}.user_id
+      AND o.brand_id IS NOT NULL
+      AND o.url_token IS NOT NULL
+      AND o.url_token = ${programAlias}.destination_token)`;
+}
+
+/**
+ * Brand of a click's offer (primary key on clicks.id), then the campaign offer,
+ * then an unlocked destination-URL match.
+ */
 export function conversionBrandIdSql(alias = "cv"): string {
   return `COALESCE(
     (SELECT o.brand_id FROM clicks cl
@@ -39,19 +71,13 @@ export function conversionBrandIdSql(alias = "cv"): string {
     (SELECT o.brand_id FROM programs pr
        JOIN offers o ON o.id = pr.offer_id
       WHERE pr.id = ${alias}.program_id AND o.brand_id IS NOT NULL),
-    (SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
-       FROM programs pr
-       JOIN offers o ON o.user_id = pr.user_id
-        AND o.brand_id IS NOT NULL
-        AND o.url_token IS NOT NULL
-        AND o.url_token = pr.destination_token
-      WHERE pr.id = ${alias}.program_id AND pr.destination_token IS NOT NULL)
+    ${unlockedDestinationBrandByIdSql(`${alias}.program_id`)}
   )`;
 }
 
 /**
  * Brand for a conversion query that already joins its click, without scanning clicks again.
- * The click offer wins; otherwise the campaign offer or a unique destination token.
+ * The click offer wins; otherwise the campaign offer, then an unlocked destination token.
  */
 export function joinedConversionBrandIdSql(clickAlias: string, conversionAlias: string): string {
   return `COALESCE(
@@ -59,31 +85,30 @@ export function joinedConversionBrandIdSql(clickAlias: string, conversionAlias: 
     (SELECT o.brand_id FROM programs pr
        JOIN offers o ON o.id = pr.offer_id
       WHERE pr.id = ${conversionAlias}.program_id AND o.brand_id IS NOT NULL),
-    (SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
-       FROM programs pr
-       JOIN offers o ON o.user_id = pr.user_id
-        AND o.brand_id IS NOT NULL
-        AND o.url_token IS NOT NULL
-        AND o.url_token = pr.destination_token
-      WHERE pr.id = ${conversionAlias}.program_id AND pr.destination_token IS NOT NULL)
+    ${unlockedDestinationBrandByIdSql(`${conversionAlias}.program_id`)}
   )`;
 }
 
 /**
- * Same resolution when the conversion query already joins clicks `c` and programs `p`.
- * The click offer wins; a direct campaign then uses its selected offer or URL token.
+ * Same resolution when the conversion query already joins clicks and programs.
+ * The click offer wins; a direct campaign then uses its selected offer or, when unlocked, its URL token.
  */
 export function joinedBrandIdSql(clickAlias = "c", programAlias = "p"): string {
   return `COALESCE(
     (SELECT o.brand_id FROM offers o WHERE o.id = ${clickAlias}.offer_id AND o.brand_id IS NOT NULL),
     (SELECT o.brand_id FROM offers o WHERE o.id = ${programAlias}.offer_id AND o.brand_id IS NOT NULL),
-    (SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
-       FROM offers o
-      WHERE o.user_id = ${programAlias}.user_id
-        AND o.brand_id IS NOT NULL
-        AND o.url_token IS NOT NULL
-        AND ${programAlias}.destination_token IS NOT NULL
-        AND o.url_token = ${programAlias}.destination_token)
+    ${unlockedDestinationBrandSql(programAlias)}
+  )`;
+}
+
+/**
+ * Brand hint for one campaigns-list row. Path revenue is priced from the click offer
+ * in the report query, so this does not read clicks or conversions.
+ */
+export function campaignListBrandIdSql(programAlias = "p"): string {
+  return `COALESCE(
+    (SELECT o.brand_id FROM offers o WHERE o.id = ${programAlias}.offer_id AND o.brand_id IS NOT NULL),
+    ${unlockedDestinationBrandSql(programAlias)}
   )`;
 }
 

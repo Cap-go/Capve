@@ -72,6 +72,21 @@ async function brandOwned(db: D1Database, brandId: string, accountId: string): P
   return Boolean(row);
 }
 
+/** Every deal version on this account, newest period first within each brand and event. */
+export async function listDealsForAccount(db: D1Database, accountId: string): Promise<Deal[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT ${DEAL_SELECT}
+       FROM deals d
+       JOIN brands b ON b.id = d.brand_id AND b.user_id = ?
+       LEFT JOIN users u ON u.id = d.created_by
+       ORDER BY d.brand_id, d.event_type, d.effective_from DESC, d.created_at DESC`,
+    )
+    .bind(accountId)
+    .all<Deal>();
+  return results ?? [];
+}
+
 export async function listDeals(
   db: D1Database,
   accountId: string,

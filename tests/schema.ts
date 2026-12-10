@@ -634,6 +634,9 @@ CREATE TABLE IF NOT EXISTS brands (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_brands_user_name ON brands(user_id, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_brands_user ON brands(user_id);
+CREATE INDEX IF NOT EXISTS idx_offers_brand ON offers(brand_id);
+CREATE INDEX IF NOT EXISTS idx_offers_user_token ON offers(user_id, url_token);
+CREATE INDEX IF NOT EXISTS idx_programs_offer ON programs(offer_id);
 
 CREATE TABLE IF NOT EXISTS deals (
   id TEXT PRIMARY KEY,

@@ -776,7 +776,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       ["traffic_source", "traffic-sources", "traffic source", "Source to change or remove; take its id from list_traffic_sources.", "Fails with 409 while campaigns use it. Its postbacks are deleted."],
       ["network", "networks", "affiliate network", "Network to change or remove; take its id from list_networks.", "Fails with 409 while offers use it. Its postbacks are deleted."],
       ["lander", "landers", "lander", "Landing page to remove; take its id from list_landers.", "Fails with 409 while paths use it or it has tracked clicks."],
-      ["offer", "offers", "offer", "Offer to remove; take its id from list_offers.", "Fails with 409 while paths use it or it has tracked clicks."],
+      ["offer", "offers", "offer", "Offer to remove; take its id from list_offers.", "Fails with 409 while a path, a campaign or a tracked click still uses it. The brand and its deal stay."],
     ] as const
   ).map(
     ([name, route, label, idHelp, note]): ToolDefinition => ({
@@ -842,7 +842,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "update_offer",
     title: "Update offer",
-    description: "Change an offer's name, URL, network or default payout.",
+    description: "Change an offer's name, URL, network, brand or default payout.",
     inputSchema: schema(
       {
         offer_id: str("Offer to update; take its id from list_offers."),

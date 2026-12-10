@@ -323,7 +323,7 @@ export function creativeEventQuery(
   offsetMinutes?: number,
 ) {
   const key = creativeKeySql(slot);
-  // Brand deal: the click's offer, else the campaign offer or a unique destination match.
+  // Brand deal: the click's offer, else the campaign offer, else an unlocked destination match.
   const brandId = joinedConversionBrandIdSql("c", "cv");
   const revenue = effectiveRevenueCentsSql(offsetMinutes, "cv", brandId);
   const currency = effectiveRevenueCurrencySql(offsetMinutes, "cv", brandId);

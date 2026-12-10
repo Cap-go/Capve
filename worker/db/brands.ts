@@ -1,7 +1,7 @@
 import { id } from "../lib/utils";
 import { urlToken } from "../lib/url-token";
 import { getAccountTimezone } from "./settings";
-import { listDeals, type Deal } from "./deals";
+import { listDealsForAccount, type Deal } from "./deals";
 
 export type Brand = {
   id: string;
@@ -32,18 +32,22 @@ export async function listBrands(
   db: D1Database,
   accountId: string,
 ): Promise<{ timezone: string; brands: BrandWithDeals[] }> {
-  const timezone = await getAccountTimezone(db, accountId);
-  const { results } = await db
-    .prepare("SELECT id, user_id, name, created_at FROM brands WHERE user_id = ? ORDER BY name")
-    .bind(accountId)
-    .all<Brand>();
-  const brands = results ?? [];
-  const withDeals: BrandWithDeals[] = [];
-  for (const brand of brands) {
-    const { deals } = await listDeals(db, accountId, brand.id);
-    withDeals.push({ ...brand, deals });
+  const [timezone, listed, deals] = await Promise.all([
+    getAccountTimezone(db, accountId),
+    db
+      .prepare("SELECT id, user_id, name, created_at FROM brands WHERE user_id = ? ORDER BY name")
+      .bind(accountId)
+      .all<Brand>(),
+    listDealsForAccount(db, accountId),
+  ]);
+  const byBrand = new Map<string, Deal[]>();
+  for (const deal of deals) {
+    const rows = byBrand.get(deal.brand_id);
+    if (rows) rows.push(deal);
+    else byBrand.set(deal.brand_id, [deal]);
   }
-  return { timezone, brands: withDeals };
+  const brands = (listed.results ?? []).map((brand) => ({ ...brand, deals: byBrand.get(brand.id) ?? [] }));
+  return { timezone, brands };
 }
 
 export async function getBrand(db: D1Database, accountId: string, brandId: string): Promise<Brand | null> {

@@ -182,7 +182,7 @@ export async function createConversion(
     isPostbackApprovedStatus(stored.status) &&
     (recorded.status === "created" || !isPostbackApprovedStatus(recorded.previous_status));
   const sideEffects = async () => {
-    // Offer deals fill Capve's own reports. Outgoing S2S postbacks and trigger
+    // Brand deals fill Capve's own reports. Outgoing S2S postbacks and trigger
     // webhooks keep the stored postback payout and currency, including zero.
     const payout = stored.amount_cents / 100;
     await fireConversionPostbacks(db, program, becameApproved, {

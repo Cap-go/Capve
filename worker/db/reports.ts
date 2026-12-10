@@ -2,7 +2,12 @@ import { HTTPException } from "hono/http-exception";
 import type { Program } from "../types";
 import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
 import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
-import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedBrandIdSql } from "../lib/deal-revenue";
+import {
+  campaignListBrandIdSql,
+  effectiveRevenueCentsSql,
+  effectiveRevenueCurrencySql,
+  joinedBrandIdSql,
+} from "../lib/deal-revenue";
 import { ensureEurUsdRates, maxFxRateD1Calls } from "../lib/fx";
 import {
   accountingCostCents,
@@ -166,30 +171,6 @@ function conversionTimeClause(filters: ReportFilters, alias = "cv") {
 
 const PROGRAM_COLUMNS =
   "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
-
-/**
- * Brand that prices a campaign: its offer, or a unique destination match.
- * A path campaign with no campaign offer falls back to one click offer, and only
- * when the campaign has a rotation. Direct campaigns never scan clicks here.
- * SQLite AND short-circuits, so the click lookup does not run without a rotation.
- */
-function campaignBrandIdSql(): string {
-  return `COALESCE(
-    (SELECT o.brand_id FROM offers o WHERE o.id = p.offer_id AND o.brand_id IS NOT NULL),
-    (SELECT CASE WHEN COUNT(DISTINCT o.brand_id) = 1 THEN MIN(o.brand_id) END
-       FROM offers o
-      WHERE o.user_id = p.user_id AND o.brand_id IS NOT NULL
-        AND p.destination_token IS NOT NULL AND o.url_token = p.destination_token),
-    (SELECT o.brand_id FROM offers o
-      WHERE o.brand_id IS NOT NULL
-        AND EXISTS (SELECT 1 FROM rotations r WHERE r.program_id = p.id)
-        AND o.id = (
-          SELECT ck.offer_id FROM clicks ck
-          WHERE ck.program_id = p.id AND ck.offer_id IS NOT NULL
-          LIMIT 1
-        ))
-  )`;
-}
 
 export const GROUP_DIMENSIONS = [
   "campaign",
@@ -1460,7 +1441,7 @@ export async function listCampaignReports(
            ts.cost_type,
            ts.default_cost_cents,
            UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency,
-           ${campaignBrandIdSql()} AS revenue_brand_id
+           ${campaignListBrandIdSql()} AS revenue_brand_id
          FROM programs p
          LEFT JOIN groups g ON g.id = p.group_id
          LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
