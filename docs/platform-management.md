@@ -8,7 +8,7 @@ Every connection starts disabled. In **Traffic sources → URL parameters**, sel
 
 | Provider | Reads | Explicit changes | Credential / limitation |
 | --- | --- | --- | --- |
-| Adcash | Campaigns, payouts/bids, active budget | Country/zone payout bid, active campaign budget | **Temporary Client API access token**, valid for 15 minutes. The long-lived Client API token and Reporting API key cannot be used here. Automatic token exchange and pause/resume are not implemented pending the signed-in API reference. |
+| Adcash | Campaigns, payouts/bids, active budget | Country/zone payout bid, active campaign budget | **Temporary Client API access token**, valid for 15 minutes. The long-lived Client API token and Reporting API key cannot be used here. Automatic token exchange and pause/resume are not implemented pending the signed-in API reference. Daily status sync is separate: it stores the long-lived Client API token on the traffic source and only reads campaign status. |
 | PropellerAds | Campaigns, campaign rates, zone rates, zone exclusions | Zone bid, daily budget, pause/resume, append zone exclusions | Advertiser API token from the profile. |
 | RichAds | Campaigns | Campaign bid, existing limited daily budget, pause/resume | Advertiser API key from Settings. Unlimited budgets cannot be changed with the daily-budget action. |
 | TrafficStars | Campaigns, custom spot prices | Direct-traffic campaign bid, spot bid, daily budget, pause/resume | Profile API key / offline refresh token; exchanged server-side for temporary access. Direct price changes do not change RTB prices. |

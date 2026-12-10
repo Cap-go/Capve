@@ -9,6 +9,8 @@ export type SourceSettingsRow = {
   tokens: string;
   api_provider: string | null;
   api_key_sealed: string | null;
+  /** Long-lived Adcash Client API token. Null for other networks and until it is saved. */
+  status_api_key_sealed: string | null;
   last_sync_at: number | null;
   last_sync_error: string | null;
   updated_at: number;
@@ -21,6 +23,8 @@ export type SourceSettings = {
   tokens: SourceToken[];
   api_provider: string | null;
   has_api_key: boolean;
+  /** True when a long-lived Adcash Client API token is stored. The token is never returned. */
+  has_status_api_key: boolean;
   last_sync_at: number | null;
   last_sync_error: string | null;
 };
@@ -44,6 +48,7 @@ export function publicSettings(row: SourceSettingsRow | null, sourceId: string):
     tokens: parseTokenJson(row?.tokens, row?.template),
     api_provider: row?.api_provider ?? null,
     has_api_key: Boolean(row?.api_key_sealed),
+    has_status_api_key: Boolean(row?.status_api_key_sealed),
     last_sync_at: row?.last_sync_at ?? null,
     last_sync_error: row?.last_sync_error ?? null,
   };
@@ -74,6 +79,7 @@ export async function upsertSourceSettings(
     tokens?: SourceToken[];
     api_provider?: string | null;
     api_key_sealed?: string | null;
+    status_api_key_sealed?: string | null;
   },
 ): Promise<SourceSettings> {
   const current = await getSourceSettingsRow(db, sourceId);
@@ -93,6 +99,10 @@ export async function upsertSourceSettings(
       patch.api_provider !== undefined ? patch.api_provider : (current?.api_provider ?? null),
     api_key_sealed:
       patch.api_key_sealed !== undefined ? patch.api_key_sealed : (current?.api_key_sealed ?? null),
+    status_api_key_sealed:
+      patch.status_api_key_sealed !== undefined
+        ? patch.status_api_key_sealed
+        : (current?.status_api_key_sealed ?? null),
     last_sync_at: current?.last_sync_at ?? null,
     last_sync_error: current?.last_sync_error ?? null,
     updated_at: Date.now(),
@@ -100,11 +110,12 @@ export async function upsertSourceSettings(
   await db
     .prepare(
       `INSERT INTO traffic_source_settings
-       (traffic_source_id, user_id, template, tokens, api_provider, api_key_sealed, last_sync_at, last_sync_error, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (traffic_source_id, user_id, template, tokens, api_provider, api_key_sealed, status_api_key_sealed, last_sync_at, last_sync_error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(traffic_source_id) DO UPDATE SET
          template = excluded.template, tokens = excluded.tokens, api_provider = excluded.api_provider,
-         api_key_sealed = excluded.api_key_sealed, updated_at = excluded.updated_at`,
+         api_key_sealed = excluded.api_key_sealed, status_api_key_sealed = excluded.status_api_key_sealed,
+         updated_at = excluded.updated_at`,
     )
     .bind(
       next.traffic_source_id,
@@ -113,6 +124,7 @@ export async function upsertSourceSettings(
       next.tokens,
       next.api_provider,
       next.api_key_sealed,
+      next.status_api_key_sealed,
       next.last_sync_at,
       next.last_sync_error,
       next.updated_at,

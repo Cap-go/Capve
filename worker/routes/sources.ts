@@ -141,7 +141,12 @@ sources.put("/:id/settings", async (c) => {
     return c.json({ error: "Not found" }, 404);
   }
   const body = await c.req
-    .json<{ tokens?: unknown; api_provider?: string | null; api_key?: string | null }>()
+    .json<{
+      tokens?: unknown;
+      api_provider?: string | null;
+      api_key?: string | null;
+      status_api_key?: string | null;
+    }>()
     .catch(() => null);
   if (!body) return c.json({ error: "Invalid JSON" }, 400);
 
@@ -166,6 +171,14 @@ sources.put("/:id/settings", async (c) => {
     const key = typeof body.api_key === "string" ? body.api_key.trim() : "";
     if (key.length > 500) return c.json({ error: "api_key too long" }, 400);
     patch.api_key_sealed = key ? await sealSecret(key, c.env.AUTH_SECRET) : null;
+  }
+  if (body.status_api_key !== undefined) {
+    if (body.status_api_key !== null && typeof body.status_api_key !== "string") {
+      return c.json({ error: "Invalid status_api_key" }, 400);
+    }
+    const key = typeof body.status_api_key === "string" ? body.status_api_key.trim() : "";
+    if (key.length > 500) return c.json({ error: "status_api_key too long" }, 400);
+    patch.status_api_key_sealed = key ? await sealSecret(key, c.env.AUTH_SECRET) : null;
   }
   const settings = await upsertSourceSettings(c.env.DB, session.account_id, sourceId, patch);
   return c.json({ settings });

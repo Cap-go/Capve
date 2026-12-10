@@ -51,8 +51,10 @@ simple = { limit = 5, period = 60 }
 # Cloudflare custom hostnames left without a tracking domain.
 # Daily ("17 3 * * *"): data retention — prunes the postback delivery log (30 days) and,
 # only when RAW_CLICK_RETENTION_DAYS is set, raw clicks without conversions.
+# Daily ("41 5 * * *"): read linked Adcash and PropellerAds campaign status and set the
+# Capve campaign to active or paused. Own invocation so it does not share retention's D1 budget.
 [triggers]
-crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *"]
+crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
 
 [vars]
 APP_URL = "http://localhost:5173"
@@ -84,7 +86,7 @@ namespace_id = "1002"
 simple = { limit = 5, period = 60 }
 
 [env.production.triggers]
-crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *"]
+crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
 
 # Custom domains for production.
 # [env.production] are copied into dist/velo/wrangler.json only when the build

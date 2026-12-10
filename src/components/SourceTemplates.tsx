@@ -318,6 +318,7 @@ export function SourceSettingsPanel({
   const [tokens, setTokens] = useState<SourceToken[]>([]);
   const [apiProvider, setApiProvider] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [statusApiKey, setStatusApiKey] = useState("");
   const [linkedCampaigns, setLinkedCampaigns] = useState(0);
   const [linksLoaded, setLinksLoaded] = useState(false);
   const [providers, setProviders] = useState<CostProviderInfo[]>([]);
@@ -354,6 +355,7 @@ export function SourceSettingsPanel({
     setSettings(null);
     setNotice("");
     setApiKey("");
+    setStatusApiKey("");
     setLinkedCampaigns(0);
     setLinksLoaded(false);
     if (!sourceId) return;
@@ -410,14 +412,17 @@ export function SourceSettingsPanel({
   const onSaveApi = (e: FormEvent) => {
     e.preventDefault();
     return run("api", async () => {
+      const typedStatus = statusApiKey.trim();
       const { settings: s } = await sourcesApi.updateSettings(sourceId, {
         api_provider: apiProvider || null,
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+        ...(typedStatus ? { status_api_key: typedStatus } : {}),
       });
       const keptStoredToken = !apiKey.trim() && Boolean(settings?.has_api_key);
       setSettings(s);
       setApiProvider(s.api_provider ?? "");
       setApiKey("");
+      setStatusApiKey("");
       setNotice(keptStoredToken ? "Spending API saved. The stored token was kept." : "Spending API saved.");
     });
   };
@@ -430,15 +435,18 @@ export function SourceSettingsPanel({
       let current = settings;
       if (!current) throw new Error("Choose a traffic source.");
       const typed = apiKey.trim();
-      if (apiProvider !== (current.api_provider ?? "") || typed) {
+      const typedStatus = statusApiKey.trim();
+      if (apiProvider !== (current.api_provider ?? "") || typed || typedStatus) {
         const saved = await sourcesApi.updateSettings(sourceId, {
           api_provider: apiProvider || null,
           ...(typed ? { api_key: typed } : {}),
+          ...(typedStatus ? { status_api_key: typedStatus } : {}),
         });
         current = saved.settings;
         setSettings(current);
         setApiProvider(current.api_provider ?? "");
         setApiKey("");
+        setStatusApiKey("");
       }
       if (!current.has_api_key || !current.api_provider) {
         throw new Error("Choose a cost API and save a token before syncing.");
@@ -477,6 +485,7 @@ export function SourceSettingsPanel({
         savedProvider: settings.api_provider,
         apiKey,
         hasStoredKey: Boolean(settings.has_api_key),
+        statusApiKey,
         linkedCampaigns,
       }
     : null;
@@ -678,6 +687,53 @@ export function SourceSettingsPanel({
               onProvider={setApiProvider}
               onKey={setApiKey}
             />
+            {apiProvider === "adcash" && (
+              <div className="space-y-2">
+                <Field
+                  label={
+                    settings.has_status_api_key
+                      ? "Client API token (stored — leave empty to keep)"
+                      : "Client API token (daily status)"
+                  }
+                  type="password"
+                  autoComplete="off"
+                  value={statusApiKey}
+                  disabled={!canWrite}
+                  onChange={(e) => setStatusApiKey(e.target.value)}
+                />
+                <p className="text-sm text-[var(--velo-muted)]">
+                  Long-lived token from Adcash → API Tokens → Client API. Once a day Capve exchanges it
+                  and sets each linked campaign to Active or Paused to match Adcash. The Reporting API
+                  token cannot read status. Leave this empty to keep a stored token. With no token
+                  stored, status sync is skipped for this source. Capve does not pause, resume or edit
+                  campaigns on Adcash.
+                </p>
+                {canWrite && settings.has_status_api_key && (
+                  <button
+                    className="btn btn-secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      run("api", async () => {
+                        const { settings: s } = await sourcesApi.updateSettings(sourceId, { status_api_key: null });
+                        setSettings(s);
+                        setStatusApiKey("");
+                        setNotice("Client API token removed. Linked campaigns keep their Capve status.");
+                      })
+                    }
+                  >
+                    Remove Client API token
+                  </button>
+                )}
+              </div>
+            )}
+            {apiProvider === "propellerads" && (
+              <p className="text-sm text-[var(--velo-muted)]">
+                Once a day Capve reads each linked campaign with this API token and sets Active or
+                Paused to match PropellerAds. No separate token. Capve does not pause, resume or edit
+                campaigns on PropellerAds.
+              </p>
+            )}
             <p className={settings.last_sync_error ? "text-sm text-red-700" : "text-sm text-[var(--velo-muted)]"} role="status">
               {settings.last_sync_at
                 ? `Last sync ${new Date(settings.last_sync_at).toLocaleString()}${settings.last_sync_error ? ` — ${settings.last_sync_error}` : " — ok"}`
