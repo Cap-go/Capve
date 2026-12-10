@@ -17,9 +17,9 @@ export type PageMeta = {
   jsonLd?: object[];
 };
 
-export const DEFAULT_TITLE = "Capve — Tracking and optimization for casino affiliates";
+export const DEFAULT_TITLE = "Capve — Fair-priced affiliate tracking with built-in AI & ad control";
 export const DEFAULT_DESCRIPTION =
-  "One tracking dashboard for casino affiliates. Compare offers, tracked conversions, reported commissions and traffic costs across the affiliate programs you promote.";
+  "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, unlimited seats, from $29/month.";
 
 const BRAND_SUFFIX = " | Capve";
 
@@ -88,17 +88,17 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/",
     section: "Home",
-    title: "Capve — One tracking dashboard for casino affiliates",
+    title: "Capve — Fair-priced affiliate tracking with built-in AI & ad control",
     description:
-      "One tracking dashboard for casino affiliates. Compare offers, tracked conversions, reported commissions and traffic costs across the affiliate programs you promote.",
+      "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct ad-network controls, unlimited team seats, from $29/month.",
     jsonLd: [ORGANIZATION_LD, SOFTWARE_LD, faqLd(HOME_FAQS)],
   }),
   page({
     path: "/pricing",
     section: "Home",
-    title: "Pricing: $74.50/month for 1M clicks",
+    title: "Fair pricing: $29/month for 2M real clicks, unlimited seats",
     description:
-      "Capve costs half of Binom: Starter $74.50/month for 1M clicks, Pro $149.50/month for 60M clicks. Every feature on every plan, no overage fees, 14-day trial without a card.",
+      "Fair, predictable tracker pricing: Starter $29/month for 2M real clicks, Pro $79/month for 60M real clicks. Bots excluded, unlimited seats, every feature included, 14-day free trial.",
     jsonLd: [SOFTWARE_LD, faqLd(PRICING_FAQS), breadcrumbLd([["Home", "/"], ["Pricing", "/pricing"]])],
   }),
   page({

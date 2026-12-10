@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import Stripe from "stripe";
-import { isPlanId } from "../../shared/billing";
+import { isBillingInterval, isPlanId, type BillingInterval, type PlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser, resolveIdentity } from "../lib/access";
 import { billingRow, billingStatus } from "../lib/billing";
@@ -32,14 +32,50 @@ async function ownerOnly(c: import("hono").Context<{ Bindings: Env }>, next: imp
   await next();
 }
 
+function readCookie(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      const val = decodeURIComponent(part.slice(idx + 1).trim());
+      if (/^[a-zA-Z0-9._-]{1,128}$/.test(val)) return val;
+    }
+  }
+  return undefined;
+}
+
+function resolvePriceId(env: Env, plan: PlanId, interval: BillingInterval): string | undefined {
+  if (interval === "year") {
+    return plan === "starter" ? env.STRIPE_PRICE_STARTER_ANNUAL : env.STRIPE_PRICE_PRO_ANNUAL;
+  }
+  return plan === "starter" ? env.STRIPE_PRICE_STARTER : env.STRIPE_PRICE_PRO;
+}
+
+function planForStripePrice(env: Env, priceId: string | undefined): PlanId | null {
+  if (!priceId) return null;
+  if ([env.STRIPE_PRICE_STARTER, env.STRIPE_PRICE_STARTER_ANNUAL, env.STRIPE_PRICE_STARTER_LEGACY].includes(priceId)) {
+    return "starter";
+  }
+  if ([env.STRIPE_PRICE_PRO, env.STRIPE_PRICE_PRO_ANNUAL, env.STRIPE_PRICE_PRO_LEGACY].includes(priceId)) {
+    return "pro";
+  }
+  return null;
+}
+
 billing.post("/checkout", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   const body: unknown = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object" || !("plan" in body) || !isPlanId(body.plan))
     return c.json({ error: "Choose a valid plan" }, 400);
-  const priceId = body.plan === "starter" ? c.env.STRIPE_PRICE_STARTER : c.env.STRIPE_PRICE_PRO;
+  const rawInterval = "interval" in body ? (body as { interval?: unknown }).interval : undefined;
+  if (rawInterval !== undefined && !isBillingInterval(rawInterval))
+    return c.json({ error: "Choose a valid billing interval" }, 400);
+  const interval: BillingInterval = rawInterval ?? "month";
+  const priceId = resolvePriceId(c.env, body.plan, interval);
   if (!priceId) return c.json({ error: "This plan is not configured yet" }, 503);
+  const planKey = interval === "year" ? `${body.plan}:year` : body.plan;
   const row = await billingRow(c.env, session.account_id);
   if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.subscription_status ?? ""))
     return c.json({ error: "Use Manage subscription to change your existing plan" }, 409);
@@ -59,7 +95,7 @@ billing.post("/checkout", async (c) => {
       ["canceled", "incomplete_expired"].includes(row.subscription_status ?? "");
     if (previous.status === "complete" && !ended)
       return c.json({ error: "Payment received. Waiting for Stripe confirmation." }, 409);
-    if (previous.status === "open" && attempt.plan === body.plan) return c.json({ url: previous.url });
+    if (previous.status === "open" && attempt.plan === planKey) return c.json({ url: previous.url });
     if (previous.status === "open") await stripe.checkout.sessions.expire(previous.id);
     await c.env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ? AND request_id = ?")
       .bind(session.account_id, attempt.request_id).run();
@@ -72,31 +108,42 @@ billing.post("/checkout", async (c) => {
   const now = Date.now();
   await c.env.DB.prepare(`INSERT OR IGNORE INTO billing_checkouts
     (account_id, request_id, plan, trial_end, expires_at) VALUES (?, ?, ?, ?, ?)`)
-    .bind(session.account_id, crypto.randomUUID(), body.plan,
+    .bind(session.account_id, crypto.randomUUID(), planKey,
       row.trial_ends_at > now ? Math.max(Math.ceil(row.trial_ends_at / 1000), Math.ceil(now / 1000) + 48 * 3600 + 60) : null,
       now + 24 * 3600_000).run();
   attempt = await c.env.DB.prepare("SELECT * FROM billing_checkouts WHERE account_id = ?")
     .bind(session.account_id).first<CheckoutRow>();
-  if (!attempt || attempt.plan !== body.plan) return c.json({ error: "Another checkout is opening. Try again shortly." }, 409);
+  if (!attempt || attempt.plan !== planKey) return c.json({ error: "Another checkout is opening. Try again shortly." }, 409);
   // Stripe limits subscription trials to 730 days. Longer courtesy trials stay in D1.
   if (attempt.trial_end && attempt.trial_end > Math.ceil(now / 1000) + 730 * 86400)
     return c.json({ error: "Your extended trial is already active. Subscribe closer to its end." }, 400);
+  const automaticTax = c.env.STRIPE_AUTOMATIC_TAX === "true";
+  const cookieHeader = c.req.header("cookie");
+  const datafastVisitorId = readCookie(cookieHeader, "datafast_visitor_id");
+  const datafastSessionId = readCookie(cookieHeader, "datafast_session_id");
+  const checkoutMetadata: Record<string, string> = {
+    capve_account_id: session.account_id,
+    ...(datafastVisitorId ? { datafast_visitor_id: datafastVisitorId } : {}),
+    ...(datafastSessionId ? { datafast_session_id: datafastSessionId } : {}),
+  };
   let checkout: Stripe.Checkout.Session;
   try {
     checkout = await stripe.checkout.sessions.create({
       customer, mode: "subscription", client_reference_id: session.account_id,
       line_items: [{ price: priceId, quantity: 1 }],
-      billing_address_collection: "required",
-      tax_id_collection: { enabled: true },
+      allow_promotion_codes: true,
+      billing_address_collection: automaticTax ? "required" : "auto",
+      ...(automaticTax ? { tax_id_collection: { enabled: true } } : {}),
       customer_update: { address: "auto", name: "auto" },
-      automatic_tax: { enabled: c.env.STRIPE_AUTOMATIC_TAX === "true" },
+      automatic_tax: { enabled: automaticTax },
+      metadata: checkoutMetadata,
       integration_identifier: `capve_checkout_${Array.from(attempt.request_id.replaceAll("-", "").slice(0, 8),
         (digit) => String.fromCharCode(97 + parseInt(digit, 16))).join("")}`,
       success_url: `${c.env.APP_URL}/app/billing?checkout=success`,
       cancel_url: `${c.env.APP_URL}/app/billing`,
       subscription_data: {
         billing_mode: { type: "flexible" },
-        metadata: { capve_account_id: session.account_id },
+        metadata: checkoutMetadata,
         ...(attempt.trial_end ? { trial_end: attempt.trial_end } : {}),
       },
     }, { idempotencyKey: `capve-checkout-${attempt.request_id}` });
@@ -183,8 +230,7 @@ billing.post("/webhook", async (c) => {
   const sub = await stripe.subscriptions.retrieve(subscriptionId);
   if (idOf(sub.customer) !== eventCustomerId) return c.json({ error: "Subscription customer mismatch" }, 400);
   const item = sub.items.data[0];
-  const plan = item?.price.id === c.env.STRIPE_PRICE_STARTER ? "starter" :
-    item?.price.id === c.env.STRIPE_PRICE_PRO ? "pro" : null;
+  const plan = planForStripePrice(c.env, item?.price.id);
   // Never let events for an old subscription replace its successor.
   if (known.stripe_subscription_id && known.stripe_subscription_id !== sub.id &&
       !["canceled", "incomplete_expired"].includes(known.subscription_status ?? ""))

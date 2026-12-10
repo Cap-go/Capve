@@ -14,6 +14,21 @@ describe("marketing site", () => {
     expect(new URL(res.headers.get("location")!, "https://capve.app").pathname).toBe("/");
   });
 
+  it("redirects www.capve.app to canonical capve.app with 301", async () => {
+    const res = await SELF.fetch("https://www.capve.app/pricing?ref=test", { redirect: "manual" });
+    expect(res.status).toBe(301);
+    expect(res.headers.get("location")).toBe("https://capve.app/pricing?ref=test");
+  });
+
+  it("keeps Cloudflare mentions out of marketing copy (legal privacy policy only)", async () => {
+    const { FEATURES } = await import("../src/marketing/content/features");
+    const { COMPETITORS } = await import("../src/marketing/content/competitors");
+    const { HOME_FAQS, PRICING_FAQS, PLAN_FEATURES } = await import("../src/marketing/content/pages");
+    const { PAGES } = await import("../src/marketing/registry");
+    const blob = JSON.stringify({ FEATURES, COMPETITORS, HOME_FAQS, PRICING_FAQS, PLAN_FEATURES, PAGES });
+    expect(blob.toLowerCase()).not.toContain("cloudflare");
+  });
+
   it("keeps marketing, docs and dashboard pages off custom tracking domains", async () => {
     for (const path of ["/", "/pricing", "/compare/binom", "/docs", "/app/campaigns"]) {
       const res = await SELF.fetch(`https://track.unknown-domain.test${path}`);

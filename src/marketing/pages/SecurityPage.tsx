@@ -39,7 +39,7 @@ const PRACTICES: Array<{ title: string; items: string[] }> = [
   {
     title: "Data handling",
     items: [
-      "Capve runs on Cloudflare Workers and D1, served over HTTPS.",
+      "All tracking, API, and dashboard requests are served over HTTPS.",
       "We process tracking data only to provide the service. We don't sell it or use it for advertising.",
       "The outgoing postback delivery log is deleted after 30 days.",
       "Payment cards are handled by Stripe. Capve never sees card numbers.",
@@ -55,7 +55,6 @@ const HIGHLIGHTS: Card[] = [
 ];
 
 const PROCESSORS = [
-  { name: "Cloudflare, Inc.", purpose: "Hosting, database, edge network and email delivery" },
   { name: "Stripe, Inc.", purpose: "Subscriptions and payments (no click logs)" },
   { name: "Bento (Bentonow)", purpose: "Transactional email to account holders, when enabled (no click logs)" },
   { name: "DataFast", purpose: "Website analytics on capve.app (no click logs)" },
@@ -104,7 +103,7 @@ export function SecurityPage() {
         <Container className="grid gap-10 lg:grid-cols-[0.8fr_1.2fr]">
           <SectionHeading
             kicker="Processors"
-            lead="The service providers that process data for the hosted service. The Privacy Policy lists what each receives."
+            lead="Key application service providers for the hosted service. The full infrastructure and subprocessor list is maintained in the Privacy Policy."
             title="Who else handles data."
           />
           <div className="overflow-x-auto rounded-2xl border border-[var(--velo-border)] bg-white">

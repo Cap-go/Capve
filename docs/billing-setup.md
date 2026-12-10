@@ -29,12 +29,21 @@ The same admin authorization applies to `GET /api/admin/stripe` and MCP `get_str
 
 ## Plans
 
-| Plan | USD/month | Click allowance per UTC calendar month |
-| --- | --- | --- |
-| Starter | $74.50 | 1,000,000 |
-| Pro | $149.50 | 60,000,000 |
+| Plan | USD/month | USD/year (-20%) | Real click allowance per UTC calendar month |
+| --- | --- | --- | --- |
+| Starter | $29 | $276 ($23/mo) | 2,000,000 |
+| Pro | $79 | $756 ($63/mo) | 60,000,000 |
 
-Prices are half Binom v2's $149 and Binom Cloud's $299 monthly prices, checked at https://binom.org/price on October 24, 2026. These are price comparisons, not equal traffic allowances. Capve allowances are product choices and should be reviewed before launch. Every recorded click counts, including bots, across all campaigns owned by the account. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
+Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance (`migrations/0046_billing_exclude_bots.sql`), while still visible in reports and click logs for zone blocking. LP clicks, postbacks, and conversions are free. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
+
+### Founding 25 offer & Stripe price update (action required by Martin before production deploy)
+
+1. In Stripe (`acct_1UUFFLPth1byRSsb`), create new recurring USD Prices on existing Products `capve_starter` (`$29/mo` and optional `$276/yr`) and `capve_pro` (`$79/mo` and optional `$756/yr`), both with `statement_descriptor = CAPVE`.
+2. Update `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO` (and optionally `STRIPE_PRICE_STARTER_ANNUAL`, `STRIPE_PRICE_PRO_ANNUAL`, plus `STRIPE_PRICE_STARTER_LEGACY` / `STRIPE_PRICE_PRO_LEGACY` if keeping legacy Price IDs recognized by webhooks) in `wrangler.toml` `[env.production].vars`.
+3. Update Customer Portal configuration `bpc_1UUFeHPth1byRSsb0svtijZb` (`features.subscription_update.products`) to include the new Price IDs.
+4. Create a Stripe Coupon (`50% off`, `duration = forever`, `max_redemptions = 25`) and attach Promotion Code **`FOUNDING50`** — Checkout already enables `allow_promotion_codes: true`.
+5. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified.
+6. Verify `/app/admin` shows green checks for both new plan Prices, portal configuration, statement descriptor (`CAPVE`), and support URL (`https://capve.app/imprint`).
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Pro at signup starts the trial on Pro's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 

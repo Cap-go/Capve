@@ -1502,6 +1502,12 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: schema({ campaign_id: str("Campaign whose bidding recommendations to configure or inspect; take its id from list_campaigns.") }, ["campaign_id"]), annotations: read,
     call: (a) => ({ method: "GET", path: `/api/bidding/${id(a, "campaign_id")}/recommendations` }),
   },
+  {
+    name: "send_test_conversion", title: "Send test click and conversion",
+    description: "Record one non-bot test click and one $0 approved test conversion (without firing outgoing postbacks) to verify a campaign funnel end to end.",
+    inputSchema: schema({ campaign_id: str("Campaign id to test; take it from list_campaigns.") }, ["campaign_id"]), annotations: write,
+    call: (a) => ({ method: "POST", path: `/api/programs/${id(a, "campaign_id")}/test-funnel` }),
+  },
 ];
 
 // Annotations describe effects, including network calls and replacement of existing data.

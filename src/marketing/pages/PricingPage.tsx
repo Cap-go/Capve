@@ -53,8 +53,8 @@ export function PricingPage() {
                     <th className="font-semibold" scope="row">
                       Capve
                     </th>
-                    <td>$74.50/month, 1M clicks</td>
-                    <td>Managed on Cloudflare</td>
+                    <td>$29/month, 2M real clicks</td>
+                    <td>Managed cloud (zero VPS)</td>
                     <td>14 days, no card</td>
                   </tr>
                   {COMPETITORS.map((competitor) => (

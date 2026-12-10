@@ -2,7 +2,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Cap-go/Capve)
 
-One tracking dashboard for casino affiliates. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $74.50/month (1M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source: self-host it from this repo on your own Cloudflare account for free (you pay Cloudflare for usage).
+Fair-priced campaign and affiliate tracking with built-in AI & ad-network control. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $29/month (2M real clicks, bots excluded) or Pro at $79/month (60M real clicks) with unlimited team seats; see [pricing](https://capve.app/pricing). Capve is also open source (AGPL-3.0) so you can inspect the code or self-host anytime.
 
 **Repo:** https://github.com/Cap-go/Capve · **Requirements:** [REQUIREMENTS.md](./REQUIREMENTS.md) · **Agents:** [AGENTS.md](./AGENTS.md)
 
@@ -71,7 +71,7 @@ Cursor / VS Code / Windsurf (`mcp.json`):
 { "mcpServers": { "capve": { "url": "https://capve.app/mcp", "headers": { "Authorization": "Bearer capve_YOUR_TOKEN" } } } }
 ```
 
-121 tools cover campaigns (including creatives), affiliates, paths and rotation, routing rules, anti-fraud blocklists, postbacks, traffic sources (templates, tokens, cost sync, opt-in platform management), networks, brands, offers (including brand deals), landers, groups, cost updates, reports (incl. drilldown), triggers, zone blacklist rules and alerts, settings, tracking domains, notes, team, notifications, getting-started progress, and activity. Each tool replays the matching `/api` route with the token, so validation and team roles are identical to the dashboard. Full docs: `/docs/mcp`. Code: `worker/mcp/`.
+122 tools cover campaigns (including creatives and 1-click funnel testing), affiliates, paths and rotation, routing rules, anti-fraud blocklists, postbacks, traffic sources (templates, tokens, cost sync, opt-in platform management), networks, brands, offers (including brand deals), landers, groups, cost updates, reports (incl. drilldown), triggers, zone blacklist rules and alerts, settings, tracking domains, notes, team, notifications, getting-started progress, and activity. Each tool replays the matching `/api` route with the token, so validation and team roles are identical to the dashboard. Full docs: `/docs/mcp`. Code: `worker/mcp/`.
 
 Tokens act as the user who created them, can be revoked from the dashboard, and cannot create more tokens. Only a SHA-256 hash is stored.
 

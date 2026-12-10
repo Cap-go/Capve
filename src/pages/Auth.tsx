@@ -1,8 +1,9 @@
 import { oauthReturnTo } from "../lib/oauth";
-import { isPlanId } from "../../shared/billing";
+import { FOUNDING_OFFER, isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
+import { trackGoal } from "../lib/analytics";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 
@@ -88,6 +89,7 @@ export function RegisterPage() {
     setError("");
     try {
       const { user: next } = await api.register({ email, password, name: name || undefined, plan, emailTips });
+      trackGoal("signup_completed", { plan });
       setUser(next);
       if (!returnTo) navigate("/app/getting-started");
     } catch (err) {
@@ -107,7 +109,12 @@ export function RegisterPage() {
     >
       <div className="mx-auto max-w-md px-6 py-16">
         <h1 className="text-3xl font-semibold">Create account</h1>
-        <p className="mt-2 text-[var(--velo-muted)]">Try {plan === "pro" ? "Pro" : "Starter"} free for 14 days. No card required.</p>
+        <p className="mt-2 text-[var(--velo-muted)]">
+          Try {plan === "pro" ? "Pro ($79/mo · 60M real clicks)" : "Starter ($29/mo · 2M real clicks)"} free for 14 days. No card required.
+        </p>
+        <p className="mt-2 rounded-lg border border-[#c9e87c] bg-[#f6fce6] px-3 py-2 text-xs text-[var(--velo-ink)]">
+          <strong>Founding {FOUNDING_OFFER.spots}:</strong> Use code <span className="mono font-semibold">{FOUNDING_OFFER.code}</span> when subscribing for {FOUNDING_OFFER.discountPercent}% off for life.
+        </p>
         <form className="card mt-8 space-y-4 p-6" onSubmit={onSubmit}>
           <Field label="Name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
           <Field label="Email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -227,6 +234,7 @@ export function ResetPasswordPage() {
 
 export function VerifyEmailPage() {
   const { user, loading, refresh } = useAuth();
+  const navigate = useNavigate();
   const token = new URLSearchParams(window.location.search).get("token") ?? "";
   const [state, setState] = useState<"working" | "done" | "error">(token ? "working" : "error");
   const [error, setError] = useState("");
@@ -240,6 +248,7 @@ export function VerifyEmailPage() {
     api
       .verifyEmail(token)
       .then(async () => {
+        trackGoal("email_verified");
         await refresh();
         setState("done");
       })
@@ -248,6 +257,12 @@ export function VerifyEmailPage() {
         setState("error");
       });
   }, [token]);
+
+  useEffect(() => {
+    if (state !== "done") return;
+    const timer = window.setTimeout(() => navigate("/app/getting-started", { replace: true }), 1200);
+    return () => window.clearTimeout(timer);
+  }, [state, navigate]);
 
   async function resendVerification() {
     setBusy(true);

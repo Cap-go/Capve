@@ -18,6 +18,7 @@ import { StaticRouter } from "react-router-dom";
 import { AppRoutes } from "../src/App";
 import { AuthProvider } from "../src/lib/auth";
 import { COMPETITORS } from "../src/marketing/content/competitors";
+import { MCP_TOOL_COUNT } from "../src/marketing/content/features";
 import { absoluteUrl, PAGES, type PageMeta } from "../src/marketing/registry";
 
 const OUT_DIR = fileURLToPath(new URL("../dist/client/", import.meta.url));
@@ -77,7 +78,7 @@ function llmsTxt(pages: PageMeta[]): string {
   const lines = [
     "# Capve",
     "",
-    "> Capve is an open-source tracker for casino affiliates (a Binom alternative) that runs on Cloudflare Workers and D1. It is built for affiliates promoting casino offers across different programs and networks. Affiliates organize their offer links and centralize the conversions and commissions those programs report through postbacks alongside traffic costs. It records registration, first-time deposit (FTD) and deposit events when programs send them. Compare traffic costs, reported payouts and cost per FTD by source, zone, geo, lander or offer. Routing rules, weighted offer tests, S2S postbacks and an MCP server support the casino affiliate workflow. Revenue reflects the payout amounts programs report; player deposits are not automatically affiliate earnings. Hosted at https://capve.app from $74.50/month for 1M clicks (Pro: $149.50/month for 60M clicks), with a 14-day free trial and no card; the source is public at https://github.com/Cap-go/Capve.",
+    `> Capve is a fair-priced, open-source campaign and affiliate tracker (Binom alternative) with built-in AI assistance and direct ad-network control. Organize the casino and performance offers you promote across affiliate programs, centralize registrations, first-time deposits (FTDs) and reported payouts alongside real multi-currency traffic spend, and run weighted routing, creative split tests (95% significance), zone blacklists, an in-console ChatGPT copilot (Ask Capve), direct PropellerAds/Adcash/RichAds/TrafficStars campaign controls, and a ${MCP_TOOL_COUNT}-tool MCP server. Revenue reflects the payout amounts programs report or effective-dated brand deals. Hosted at https://capve.app from $29/month for 2M real clicks (Pro: $79/month for 60M real clicks), unlimited team seats, zero overage fees, and a 14-day no-card free trial (Founding 25 offer: 50% off for life with code FOUNDING50). Source is public at https://github.com/Cap-go/Capve.`,
     "",
   ];
   for (const section of sections) {

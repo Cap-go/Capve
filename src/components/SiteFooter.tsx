@@ -2,9 +2,7 @@ import { Link } from "react-router-dom";
 import { COMPETITORS } from "../marketing/content/competitors";
 import { FEATURES } from "../marketing/content/features";
 import { SOLUTIONS } from "../marketing/content/solutions";
-import { BRAND_NAME, GITHUB_REPO_URL } from "../lib/constants";
-
-const SUPPORT_EMAIL = "support@capgo.app";
+import { BRAND_NAME, GITHUB_REPO_URL, SUPPORT_EMAIL } from "../lib/constants";
 
 export function SiteFooter() {
   const columns: Array<{ title: string; links: Array<{ label: string; href: string }> }> = [
@@ -54,7 +52,7 @@ export function SiteFooter() {
             {BRAND_NAME}
           </Link>
           <p className="mt-3 text-[var(--velo-muted)]">
-            Tracking and optimization for casino affiliates. Bring the offers you promote, traffic costs and reported commissions into one dashboard.
+            Fair-priced campaign tracking with a built-in AI copilot and direct ad-network control for casino and performance affiliates.
           </p>
           <p className="mt-4 text-[var(--velo-muted)]">
             <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>

@@ -12,6 +12,7 @@ import type { BillingStatus } from "../shared/billing";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
 import migration from "../migrations/0024_billing.sql?raw";
+import botExclusionMigration from "../migrations/0046_billing_exclude_bots.sql?raw";
 import medialabMigration from "../migrations/0025_medialab_trial.sql?raw";
 import unlimitedMigration from "../migrations/0034_unlimited_accounts.sql?raw";
 import resetRolloutTrials from "../scripts/reset-rollout-trials.sql?raw";
@@ -31,9 +32,15 @@ async function call(path: string, init: RequestInit = {}, bindings = billingEnv)
 
 beforeAll(async () => {
   for (const statement of initSql.split(";").map((s) => s.trim()).filter(Boolean)) await env.DB.prepare(statement).run();
-  // Exercise the production trigger, not a mock of usage accounting.
+  // Exercise the production trigger (with bot exclusion), not a mock of usage accounting.
   const trigger = migration.slice(migration.indexOf("CREATE TRIGGER"), migration.indexOf("END;") + 4);
   await env.DB.prepare(trigger).run();
+  await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
+  const botFreeTrigger = botExclusionMigration.slice(
+    botExclusionMigration.indexOf("CREATE TRIGGER"),
+    botExclusionMigration.indexOf("END;") + 4,
+  );
+  await env.DB.prepare(botFreeTrigger).run();
   ({ authHeaders: headers } = await registerTestUser());
   const me = await call("/api/auth/me");
   const identity = await me.json<{ user: { id: string } }>();
@@ -67,18 +74,26 @@ describe("hosted billing", () => {
     expect((await call(`/api/programs/${programId}/stats`, {}, { ...billingEnv, BILLING_ENABLED: "false" })).status).toBe(200);
   });
 
-  it("counts clicks durably, locks only above the allowance, and unlocks on upgrade and next month", async () => {
-    await call(`/r/${affiliateCode}`, { redirect: "manual" });
+  it("counts real clicks durably, excludes bots, locks only above the allowance, and unlocks on upgrade and next month", async () => {
+    const humanHeaders = { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36" };
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const month = new Date().toISOString().slice(0, 7);
     const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, month).first<{ clicks: number }>();
     expect(usage?.clicks).toBe(1);
     await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'starter' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 1000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 2000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await call(`/r/${affiliateCode}`, { redirect: "manual" });
-    expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
+    // Flagged bot clicks must not consume monthly click allowance.
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: { "User-Agent": "Googlebot/2.1" } });
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_000);
+    expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    // Real human click pushes usage over 2,000,000.
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    const locked = await billingStatus(billingEnv, accountId);
+    expect(locked.reason).toBe("traffic_limit");
+    expect(locked.lockedSummary?.clicks).toBeGreaterThan(0);
     await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_001);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_001);
     await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     const nextMonth = new Date(); nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1, 1);
@@ -285,17 +300,24 @@ describe("hosted billing", () => {
       if (init?.method === "POST") checkoutBodies.push(String(init.body));
       return Response.json({ id: "cs_test", url: "https://checkout.stripe.com/test", status: "open" });
     });
-    const first = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    const first = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=df_vis_123; datafast_session_id=df_sess_456` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
     expect(first.status).toBe(200);
     expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured)).status).toBe(200);
     expect(checkoutBodies).toHaveLength(1);
     expect(checkoutBodies[0]).toContain("trial_end");
     expect(checkoutBodies[0]).toContain("price_starter");
     const params = new URLSearchParams(checkoutBodies[0]);
-    expect(params.get("billing_address_collection")).toBe("required");
+    expect(params.get("allow_promotion_codes")).toBe("true");
+    expect(params.get("billing_address_collection")).toBe(automaticTax === "true" ? "required" : "auto");
     expect(params.get("customer_update[address]")).toBe("auto");
-    expect(params.get("tax_id_collection[enabled]")).toBe("true");
+    expect(params.get("tax_id_collection[enabled]")).toBe(automaticTax === "true" ? "true" : null);
     expect(params.get("automatic_tax[enabled]")).toBe(automaticTax);
+    expect(params.get("metadata[datafast_visitor_id]")).toBe("df_vis_123");
+    expect(params.get("metadata[datafast_session_id]")).toBe("df_sess_456");
     expect(params.get("subscription_data[billing_mode][type]")).toBe("flexible");
     expect(params.get("integration_identifier")).toMatch(/^capve_checkout_[a-z]{8}$/);
     expect(params.has("payment_method_types")).toBe(false);
@@ -430,7 +452,7 @@ describe("hosted billing", () => {
     // Every account emits both a trial event and an overage event: the largest event set.
     await env.DB.batch(Array.from({ length: BILLING_EMAIL_BATCH_SIZE + 1 }, (_, i) =>
       env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, ?)")
-        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 1_000_001)));
+        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 2_000_001)));
     const mailEnv = { ...billingEnv, BENTO_SITE_UUID: "test-site", BENTO_PUBLISHABLE_KEY: "test-public", BENTO_SECRET_KEY: "test-secret" };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ results: 1 }));
     const prepare = vi.spyOn(env.DB, "prepare");

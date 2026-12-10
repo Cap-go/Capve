@@ -49,57 +49,64 @@ The copy below deliberately uses fixed links, so it can be pasted without custom
 
 Event: `capve_trial_started`
 
-Subject: Your Capve trial is ready
+Subject: Your Capve trial is ready (plus a 15-min migration offer)
 
 ```text
-Your Capve trial has started. You can create campaigns, route traffic, and view reports.
+Hey — Martin here, founder of Capve.
 
-Start by adding a campaign and copying its tracking link:
-https://capve.app/app
+Your 14-day free trial is live with every feature unlocked (unlimited seats, Ask Capve AI copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, and 122 MCP tools).
 
-Your exact trial end date and monthly click allowance are shown in Billing:
-https://capve.app/app/billing
+Fastest way to see Capve in action (takes 2 minutes):
+1. Create one campaign at https://capve.app/app
+2. Click "Send test click & conversion" on the Tracking tab to verify the funnel immediately
 
-No card is required for the trial. When it ends, reports will lock unless you subscribe. Tracking links, clicks, and conversions keep working.
+Moving from Binom, Keitaro, BeMob, RedTrack or Voluum? Just reply to this email with what you're using today and I'll help you mirror your first campaign in parallel in 15 minutes.
 
-The Capve team
+Founding 25 offer: if you'd like to lock in 50% off for life ($14.50/mo Starter or $39.50/mo Pro, backed by a 30-day money-back guarantee), use code FOUNDING50 at https://capve.app/app/billing.
+
+— Martin
+Founder, Capve (support@capve.app)
 ```
 
 ## Trial halfway
 
 Event: `capve_trial_midway`
 
-Subject: You're halfway through your Capve trial
+Subject: Halfway through your Capve trial — need help migrating a campaign?
 
 ```text
-You're halfway through your Capve trial.
+Hey — Martin here.
 
-Check your campaign reports and confirm that your network's postbacks are recording conversions:
+You're halfway through your 14-day Capve trial. Have you connected a live offer postback or tried Ask Capve on your campaign stats yet?
 https://capve.app/app
 
-To keep reports available after your trial, choose a plan in Billing. You'll find your exact trial end date there too:
+If you're moving from Binom, Keitaro, BeMob or Voluum and want help mapping postbacks or traffic source macros, reply directly to this email and I'll set up your first campaign with you.
+
+When you're ready to keep full reporting access, Starter is $29/mo (2M real clicks, bots excluded) and Pro is $79/mo (60M real clicks) — and code FOUNDING50 locks 50% off for life for our first 25 teams:
 https://capve.app/app/billing
 
-Your traffic will keep running even if you decide later.
-
-The Capve team
+— Martin
+Founder, Capve
 ```
 
 ## Trial ending
 
 Event: `capve_trial_ending`
 
-Subject: Your Capve trial ends within three days
+Subject: 3 days left on your Capve trial (lock 50% off for life)
 
 ```text
-Your Capve trial ends within three days. Choose a plan to keep viewing campaign reports.
+Hey — quick heads up from Martin.
 
-Review your trial end date and choose a plan:
+Your Capve trial ends within three days. After that, redirects and conversion recording keep running uninterrupted, while reports pause until you subscribe.
+
+Lock in the Founding 25 rate (50% off for life with code FOUNDING50 — $14.50/mo Starter or $39.50/mo Pro, 30-day money-back guarantee):
 https://capve.app/app/billing
 
-If you don't subscribe, reports will lock at the end of your trial. Traffic will keep redirecting, and clicks and conversions will keep recording.
+Questions or need a few extra days to finish a parallel test? Just reply to this email.
 
-The Capve team
+— Martin
+Founder, Capve
 ```
 
 ## Trial ended

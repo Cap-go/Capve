@@ -1,7 +1,7 @@
 import { MCP_TOOL_COUNT } from "./features";
 import type { Faq } from "./types";
 
-export const SUPPORT_EMAIL = "support@capgo.app";
+export const SUPPORT_EMAIL = "support@capve.app";
 
 export const HOME_FAQS: Faq[] = [
   {
@@ -18,7 +18,7 @@ export const HOME_FAQS: Faq[] = [
   },
   {
     q: "How is Capve different from Binom?",
-    a: "Same postback model, half the monthly price, and no server to run. Binom's self-hosted license runs on a server you rent and maintain. Capve runs on Cloudflare's network, managed by us. Capve also ships an MCP server so AI assistants can work with your campaigns. See [Capve vs Binom](/compare/binom).",
+    a: `Same postback model, a fraction of the monthly price, and no VPS to rent or maintain. Capve starts at $29/month for 2M real clicks (Pro is $79/month for 60M), includes unlimited team seats, and ships with an in-console AI copilot (Ask Capve), direct ad-network controls, and a ${MCP_TOOL_COUNT}-tool MCP server. See [Capve vs Binom](/compare/binom).`,
   },
   {
     q: "Is there a free trial?",
@@ -38,7 +38,7 @@ export const HOME_FAQS: Faq[] = [
   },
   {
     q: "Can I self-host Capve?",
-    a: "Yes. The source is on GitHub and deploys to your own Cloudflare account. The hosted service is for teams who'd rather not run secrets, email, upgrades and support themselves.",
+    a: "Yes. The full source code is public on GitHub under AGPL-3.0 so you can inspect it or run your own instance anytime. The hosted service at capve.app is for teams who'd rather skip upgrades, email setup, monitoring and maintenance.",
   },
   {
     q: "Do you use my tracking data?",
@@ -47,21 +47,21 @@ export const HOME_FAQS: Faq[] = [
 ];
 
 export const PLAN_FEATURES = [
-  "Unlimited campaigns, traffic sources, offers and landers",
+  "Unlimited campaigns, traffic sources, offers, landers and team seats",
   "Routing rules, weighted landers and offers, LP clicks",
   "Registration, FTD and deposit postbacks, outgoing postbacks, convert API",
-  "Reports by any dimension, 4-level drilldown, CSV export",
-  "Bot filtering, blocklists and safe pages",
-  "Zone blacklist rules, ROI and spend alerts",
-  "Team accounts with owner, admin and viewer roles",
-  `HTTP API and MCP server (${MCP_TOOL_COUNT} tools)`,
-  "Custom tracking domains",
+  "Effective-dated brand CPA deals (USD/EUR) & daily FX profit tracking",
+  "Creative split testing with automated 95% statistical significance",
+  "Ask Capve in-console AI copilot (uses your own ChatGPT plan)",
+  "Direct ad-network controls (PropellerAds, Adcash, RichAds, TrafficStars)",
+  `HTTP API and MCP server (${MCP_TOOL_COUNT} tools, OAuth + API tokens)`,
+  "Custom HTTPS tracking domains, bot filtering, blocklists and safe pages",
 ];
 
 export const PRICING_FAQS: Faq[] = [
   {
     q: "What counts as a click?",
-    a: "Each visit to a campaign or affiliate link that Capve records, bots included, across every campaign in the account. LP clicks, postbacks and conversions are free.",
+    a: "Each real (non-bot) visit to a campaign or affiliate link across your account. Flagged bot clicks, LP clicks, postbacks and conversions do not count against your monthly allowance.",
   },
   {
     q: "What happens when I reach my plan's clicks?",
@@ -92,7 +92,11 @@ export const PRICING_FAQS: Faq[] = [
     a: `Email [${SUPPORT_EMAIL}](mailto:${SUPPORT_EMAIL}) with your volume and we'll work it out.`,
   },
   {
+    q: "How does the Founding 25 offer work?",
+    a: "Our first 25 paying teams get 50% off for life ($14.50/month on Starter or $39.50/month on Pro) using code FOUNDING50 at checkout, plus free 1-on-1 campaign migration and a 30-day money-back guarantee.",
+  },
+  {
     q: "Is self-hosting free?",
-    a: "The source code is public on GitHub. A self-hosted install runs on your own Cloudflare account, so you pay Cloudflare for usage and run upgrades, email and support yourself.",
+    a: "The source code is public on GitHub under AGPL-3.0. If you self-host, you run upgrades, email delivery, hosting and support yourself; hosted plans start at $29/month so you don't have to manage infrastructure.",
   },
 ];

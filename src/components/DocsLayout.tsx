@@ -121,7 +121,7 @@ export function DocsLayout() {
               </div>
             ))}
             <div className="docs-sidebar-note">
-              Self-hosted on Cloudflare.
+              Managed campaign tracking.
               <br />
               Your traffic. Your data.
             </div>

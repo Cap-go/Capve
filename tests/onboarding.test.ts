@@ -230,3 +230,26 @@ it("uses renewed consent when it changes while an earlier Bento request is pendi
     { type: "capve_onboarding_welcome", fields: { capve_account_id: laterId } },
   ]);
 });
+
+it("completes click and conversion onboarding steps via 1-click test-funnel without inflating revenue", async () => {
+  const fresh = await registerTestUser();
+  const created = await call("/api/programs", "POST", { name: "One-Click Test" }, fresh.authHeaders);
+  expect(created.status).toBe(201);
+  const { program } = await created.json<{ program: { id: string } }>();
+  const testRes = await call(`/api/programs/${program.id}/test-funnel`, "POST", {}, fresh.authHeaders);
+  expect(testRes.status).toBe(201);
+  const body = await testRes.json<{ ok: boolean; click_id: string; conversion_id: string }>();
+  expect(body.ok).toBe(true);
+  expect(body.click_id).toMatch(/^clk_/);
+  expect(body.conversion_id).toMatch(/^cnv_/);
+  const after = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
+    complete: boolean;
+    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
+  }>();
+  expect(after.complete).toBe(true);
+  expect(after.steps).toEqual({ verify: true, campaign: true, click: true, conversion: true });
+  const conv = await env.DB.prepare("SELECT amount_cents, event FROM conversions WHERE id = ?")
+    .bind(body.conversion_id)
+    .first<{ amount_cents: number; event: string }>();
+  expect(conv).toEqual({ amount_cents: 0, event: "test" });
+});
