@@ -167,6 +167,9 @@ CREATE TABLE IF NOT EXISTS programs (
   status TEXT NOT NULL DEFAULT 'active',
   tracking_domain_id TEXT,
   lenient_postbacks INTEGER NOT NULL DEFAULT 1,
+  offer_id TEXT,
+  offer_locked INTEGER NOT NULL DEFAULT 0,
+  destination_token TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -212,8 +215,10 @@ CREATE TABLE IF NOT EXISTS offers (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id),
   network_id TEXT,
+  brand_id TEXT,
   name TEXT NOT NULL,
   url TEXT NOT NULL,
+  url_token TEXT,
   payout_cents INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
@@ -621,9 +626,21 @@ CREATE TABLE IF NOT EXISTS fx_rates (
   PRIMARY KEY (rate_date, pair)
 );
 
+CREATE TABLE IF NOT EXISTS brands (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_brands_user_name ON brands(user_id, name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_brands_user ON brands(user_id);
+CREATE INDEX IF NOT EXISTS idx_offers_brand ON offers(brand_id);
+CREATE INDEX IF NOT EXISTS idx_offers_user_token ON offers(user_id, url_token);
+CREATE INDEX IF NOT EXISTS idx_programs_offer ON programs(offer_id);
+
 CREATE TABLE IF NOT EXISTS deals (
   id TEXT PRIMARY KEY,
-  offer_id TEXT NOT NULL REFERENCES offers(id),
+  brand_id TEXT NOT NULL REFERENCES brands(id),
   event_type TEXT NOT NULL CHECK (event_type IN ('ftd', 'registration', 'revshare')),
   amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
   currency TEXT NOT NULL CHECK (currency IN ('USD', 'EUR')),
@@ -632,9 +649,10 @@ CREATE TABLE IF NOT EXISTS deals (
   note TEXT,
   created_at INTEGER NOT NULL,
   created_by TEXT NOT NULL,
+  revshare_bps INTEGER CHECK (revshare_bps IS NULL OR (revshare_bps >= 0 AND revshare_bps <= 10000)),
   CHECK (effective_to IS NULL OR effective_to >= effective_from)
 );
-CREATE INDEX IF NOT EXISTS idx_deals_offer_event ON deals(offer_id, event_type, effective_from);
+CREATE INDEX IF NOT EXISTS idx_deals_brand_event ON deals(brand_id, event_type, effective_from);
 
 CREATE TABLE IF NOT EXISTS campaign_creatives (
   id TEXT PRIMARY KEY,

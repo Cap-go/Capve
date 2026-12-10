@@ -246,8 +246,9 @@ describe("dashboard performance, caching & telemetry", () => {
       env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES (?, ?, 'Adcash', 'cpc', 2, 'EUR', ?)").bind(srcEur, userId, NOW - 90 * DAY),
       env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at) VALUES (?, ?, 'PropellerAds', 'cpc', 3, 'USD', ?)").bind(srcUsd, userId, NOW - 90 * DAY),
       env.DB.prepare("INSERT INTO groups (id, user_id, name, created_at) VALUES ('grp_1', ?, 'Main', ?)").bind(userId, NOW - 90 * DAY),
-      env.DB.prepare("INSERT INTO offers (id, user_id, name, url, payout_cents, created_at) VALUES ('off_1', ?, 'YesPlay', 'https://example.com/offer', 0, ?)").bind(userId, NOW - 90 * DAY),
-      env.DB.prepare("INSERT INTO deals (id, offer_id, event_type, amount_cents, currency, effective_from, created_at, created_by) VALUES ('dl_1', 'off_1', 'ftd', 2500, 'EUR', '2026-01-01', ?, ?)").bind(NOW - 90 * DAY, userId),
+      env.DB.prepare("INSERT INTO brands (id, user_id, name, created_at) VALUES ('brd_1', ?, 'YesPlay', ?)").bind(userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO offers (id, user_id, brand_id, name, url, url_token, payout_cents, created_at) VALUES ('off_1', ?, 'brd_1', 'YesPlay', 'https://example.com/offer', 'offer', 0, ?)").bind(userId, NOW - 90 * DAY),
+      env.DB.prepare("INSERT INTO deals (id, brand_id, event_type, amount_cents, currency, effective_from, created_at, created_by) VALUES ('dl_1', 'brd_1', 'ftd', 2500, 'EUR', '2026-01-01', ?, ?)").bind(NOW - 90 * DAY, userId),
     ]);
 
     const NUM_CAMPAIGNS = 15;

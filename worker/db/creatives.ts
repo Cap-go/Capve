@@ -1,4 +1,4 @@
-import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
+import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedConversionBrandIdSql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
 import { id } from "../lib/utils";
@@ -323,9 +323,10 @@ export function creativeEventQuery(
   offsetMinutes?: number,
 ) {
   const key = creativeKeySql(slot);
-  // The click is already joined, so the deal lookup uses c.offer_id instead of scanning clicks.
-  const revenue = effectiveRevenueCentsSql(offsetMinutes, "cv", "c.offer_id");
-  const currency = effectiveRevenueCurrencySql(offsetMinutes, "cv", "c.offer_id");
+  // Brand deal: the click's offer, else the campaign offer, else an unlocked destination match.
+  const brandId = joinedConversionBrandIdSql("c", "cv");
+  const revenue = effectiveRevenueCentsSql(offsetMinutes, "cv", brandId);
+  const currency = effectiveRevenueCurrencySql(offsetMinutes, "cv", brandId);
   return {
     sql: `SELECT ${key} AS k, cv.event AS ev, ${currency} AS cur,
            cv.click_id AS click_id,

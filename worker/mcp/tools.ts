@@ -232,9 +232,11 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: schema(
       {
         name: str("Display name used to identify the campaign in the dashboard and reports."),
-        destination_url: str("Optional default destination (http/https). Omit to route only through paths."),
+        destination_url: str("Optional default destination (http/https). Omit to route only through paths. When it matches one offer URL, that offer is selected."),
         traffic_source_id: str("Source supplying this campaign’s traffic; take its id from list_traffic_sources. Omit to leave the campaign unassigned."),
         group_id: str("Group used to organize this campaign; take its id from list_groups. Omit to leave it ungrouped."),
+        offer_id: str("Offer for a direct link. Omit to match the destination URL. The offer's brand deal prices a missing or zero postback payout."),
+        offer_locked: bool("True to keep offer_id. False or omitted matches the destination URL and may replace offer_id."),
       },
       ["name"],
     ),
@@ -242,7 +244,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: "/api/programs",
-      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id"]),
+      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "offer_id", "offer_locked"]),
     }),
   },
   {
@@ -258,6 +260,8 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         traffic_source_id: nullableStr("Source supplying traffic; take its id from list_traffic_sources, or use null to remove the assignment."),
         group_id: nullableStr("Group used to organize campaigns; take its id from list_groups, or use null to remove the assignment."),
         status: enumOf(["active", "paused"], "active = links redirect; paused = links return 404."),
+        offer_id: nullableStr("Offer for a direct link. Null clears it when offer_locked is true. The offer's brand deal prices a missing or zero postback payout."),
+        offer_locked: bool("True, or omitted when offer_id is sent, keeps that offer. False matches the destination URL instead."),
       },
       ["campaign_id"],
     ),
@@ -265,7 +269,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "PATCH",
       path: `/api/programs/${id(a, "campaign_id")}`,
-      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "status"]),
+      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "status", "offer_id", "offer_locked"]),
     }),
   },
   {
@@ -754,6 +758,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         name: str("Display label identifying this conversion offer in paths and reports."),
         url: str("HTTP(S) offer destination; tracking macros such as {clickid} are expanded when routing visitors."),
         network_id: nullableStr("Network grouping the offers or postbacks; take its id from list_networks."),
+        brand_id: nullableStr("Brand whose deal prices this offer. Take its id from list_brands. Omit to leave the offer unbranded."),
         payout_cents: { ...int("Base conversion payout in cents used when the incoming postback omits its amount; event-specific postbacks have separate payout handling."), minimum: 0 },
       },
       ["name", "url"],
@@ -762,7 +767,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: "/api/entities/offers",
-      body: pick(a, ["name", "url", "network_id", "payout_cents"]),
+      body: pick(a, ["name", "url", "network_id", "brand_id", "payout_cents"]),
     }),
   },
 
@@ -771,7 +776,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
       ["traffic_source", "traffic-sources", "traffic source", "Source to change or remove; take its id from list_traffic_sources.", "Fails with 409 while campaigns use it. Its postbacks are deleted."],
       ["network", "networks", "affiliate network", "Network to change or remove; take its id from list_networks.", "Fails with 409 while offers use it. Its postbacks are deleted."],
       ["lander", "landers", "lander", "Landing page to remove; take its id from list_landers.", "Fails with 409 while paths use it or it has tracked clicks."],
-      ["offer", "offers", "offer", "Offer to remove; take its id from list_offers.", "Fails with 409 while paths use it or it has tracked clicks."],
+      ["offer", "offers", "offer", "Offer to remove; take its id from list_offers.", "Fails with 409 while a path, a campaign or a tracked click still uses it. The brand and its deal stay."],
     ] as const
   ).map(
     ([name, route, label, idHelp, note]): ToolDefinition => ({
@@ -837,13 +842,14 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "update_offer",
     title: "Update offer",
-    description: "Change an offer's name, URL, network or default payout.",
+    description: "Change an offer's name, URL, network, brand or default payout.",
     inputSchema: schema(
       {
         offer_id: str("Offer to update; take its id from list_offers."),
         name: str("Replacement display name shown in the dashboard and reports."),
         url: str("Replacement HTTP(S) offer destination; tracking macros are expanded when routing visitors."),
         network_id: nullableStr("Affiliate network id; null to clear."),
+        brand_id: nullableStr("Brand whose deal prices this offer. Null clears the link. Take the id from list_brands."),
         payout_cents: { ...int("Base conversion payout in cents used when the incoming postback omits its amount; event-specific postbacks have separate payout handling."), minimum: 0 },
       },
       ["offer_id"],
@@ -852,26 +858,61 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "PATCH",
       path: `/api/entities/offers/${id(a, "offer_id")}`,
-      body: pick(a, ["name", "url", "network_id", "payout_cents"]),
+      body: pick(a, ["name", "url", "network_id", "brand_id", "payout_cents"]),
+    }),
+  },
+  {
+    name: "list_brands",
+    title: "List brands",
+    description:
+      "Read brands and every version of their deals. A deal belongs to the brand, so every offer linked to it shares the same FTD and registration payout. Revenue share is reserved and not accepted yet.",
+    inputSchema: schema({}),
+    annotations: read,
+    call: () => ({ method: "GET", path: "/api/entities/brands" }),
+  },
+  {
+    name: "create_brand",
+    title: "Create brand",
+    description: "Create a brand. Link offers to it, then set the deal on the brand. Names are unique per account.",
+    inputSchema: schema({ name: str("Brand name shown on the offer, for example YesPlay.") }, ["name"]),
+    annotations: write,
+    call: (a) => ({ method: "POST", path: "/api/entities/brands", body: pick(a, ["name"]) }),
+  },
+  {
+    name: "update_brand",
+    title: "Update brand",
+    description: "Rename a brand. The deal history stays on the brand.",
+    inputSchema: schema(
+      {
+        brand_id: str("Brand to rename; take its id from list_brands."),
+        name: str("Replacement brand name. Must be unique in this account."),
+      },
+      ["brand_id", "name"],
+    ),
+    annotations: write,
+    call: (a) => ({
+      method: "PATCH",
+      path: `/api/entities/brands/${id(a, "brand_id")}`,
+      body: pick(a, ["name"]),
     }),
   },
   {
     name: "list_deals",
-    title: "List offer deals",
+    title: "List brand deals",
     description:
-      "Read every version of an offer's deals (FTD and registration payouts). The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed.",
-    inputSchema: schema({ offer_id: str("Offer whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
+      "Read every version of a brand's deals (FTD and registration payouts) via one of its offers. The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed. The offer must already be linked to a brand.",
+    inputSchema: schema({ offer_id: str("An offer of the brand whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
     annotations: read,
     call: (a) => ({ method: "GET", path: `/api/entities/offers/${id(a, "offer_id")}/deals` }),
   },
   {
     name: "change_deal",
-    title: "Change offer deal",
+    title: "Change brand deal",
     description:
-      "Set the payout for one offer event from a start date. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
+      "Set the payout for one brand event from a start date, using an offer of that brand. Every offer of the brand shares the deal. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
     inputSchema: schema(
       {
-        offer_id: str("Offer this deal pays for; take its id from list_offers."),
+        offer_id: str("An offer of the brand this deal pays for; take its id from list_offers. The offer must already be linked to a brand."),
         event_type: enumOf(["ftd", "registration"], "Event this amount pays for. ftd is a first-time deposit. registration is a signup. revshare is not available yet."),
         amount_cents: { ...int("Payout in cents for one approved event, such as 1500 for $15."), minimum: 0 },
         currency: enumOf(["USD", "EUR"], "Currency of amount_cents. Capve does not convert it or add it to another currency."),

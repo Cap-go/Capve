@@ -47,6 +47,7 @@ import {
   type ConversionLogRow,
   type Group,
   type LogPage,
+  type Offer,
   type Program,
   type ProgramStats,
   type PostbackKey,
@@ -836,13 +837,33 @@ function OverviewPanel({
   const save = useSaveState();
   const trafficSourceName = sources.find((s) => s.id === selectedProgram.traffic_source_id)?.name;
   const statusSave = useSaveState();
+  const [offers, setOffers] = useState<Offer[]>([]);
   const [draft, setDraft] = useState({
     name: selectedProgram.name,
     destination: selectedProgram.destination_url ?? "",
     sourceId: selectedProgram.traffic_source_id ?? "",
     groupId: selectedProgram.group_id ?? "",
     lenientPostbacks: selectedProgram.lenient_postbacks === 1,
+    offerChoice: selectedProgram.offer_locked ? (selectedProgram.offer_id ?? "none") : "auto",
   });
+  useEffect(() => {
+    if (section !== "general") return;
+    let cancelled = false;
+    api.offers()
+      .then(({ offers: items }) => { if (!cancelled) setOffers(items); })
+      .catch(() => { if (!cancelled) setOffers([]); });
+    return () => { cancelled = true; };
+  }, [section, selectedId]);
+  useEffect(() => {
+    setDraft({
+      name: selectedProgram.name,
+      destination: selectedProgram.destination_url ?? "",
+      sourceId: selectedProgram.traffic_source_id ?? "",
+      groupId: selectedProgram.group_id ?? "",
+      lenientPostbacks: selectedProgram.lenient_postbacks === 1,
+      offerChoice: selectedProgram.offer_locked ? (selectedProgram.offer_id ?? "none") : "auto",
+    });
+  }, [selectedProgram]);
   const paused = selectedProgram.status === "paused";
 
   async function saveSettings(e: FormEvent) {
@@ -856,6 +877,8 @@ function OverviewPanel({
           traffic_source_id: draft.sourceId || null,
           group_id: draft.groupId || null,
           lenient_postbacks: draft.lenientPostbacks ? 1 : 0,
+          offer_locked: draft.offerChoice === "auto" ? 0 : 1,
+          offer_id: draft.offerChoice === "auto" || draft.offerChoice === "none" ? null : draft.offerChoice,
         }),
       );
       onProgramSaved(program);
@@ -1208,6 +1231,30 @@ function OverviewPanel({
               <span className="mono">cid={"{external_id}"}</span>.
             </p>
             <SelectField
+              label="Offer"
+              value={draft.offerChoice}
+              onChange={(value) => setDraft({ ...draft, offerChoice: value })}
+              options={[
+                { value: "auto", label: "Match destination URL" },
+                { value: "none", label: "None" },
+                ...offers.map((offer) => ({
+                  value: offer.id,
+                  label: offer.brand_name ? `${offer.name} · ${offer.brand_name}` : `${offer.name} · no brand`,
+                })),
+              ]}
+            />
+            <p className="text-sm text-[var(--velo-muted)]">
+              {draft.offerChoice === "auto"
+                ? `Capve links the offer whose URL ends with the same path as this destination${
+                    selectedProgram.offer_id
+                      ? ` (currently ${offers.find((offer) => offer.id === selectedProgram.offer_id)?.name ?? "an offer"})`
+                      : ""
+                  }. Revenue then uses that brand deal when the postback payout is missing or zero.`
+                : draft.offerChoice === "none"
+                  ? "No offer is linked. A zero payout stays at zero until you choose an offer or match the URL."
+                  : "This campaign uses the selected offer brand deal when the postback payout is missing or zero, even if the destination URL does not match."}
+            </p>
+            <SelectField
               label="Traffic source"
               value={draft.sourceId}
               onChange={(v) => setDraft({ ...draft, sourceId: v })}
@@ -1249,6 +1296,16 @@ function OverviewPanel({
             <div>
               <dt className="text-[var(--velo-muted)]">Destination URL</dt>
               <dd className="mono break-all">{selectedProgram.destination_url || "Routes through paths"}</dd>
+            </div>
+            <div>
+              <dt className="text-[var(--velo-muted)]">Offer</dt>
+              <dd>
+                {selectedProgram.offer_locked
+                  ? (offers.find((offer) => offer.id === selectedProgram.offer_id)?.name ?? "None")
+                  : selectedProgram.offer_id
+                    ? `Matched from the destination URL (${offers.find((offer) => offer.id === selectedProgram.offer_id)?.name ?? "offer"})`
+                    : "No matching offer"}
+              </dd>
             </div>
           </dl>
         </div>

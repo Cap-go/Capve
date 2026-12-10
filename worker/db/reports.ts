@@ -2,7 +2,12 @@ import { HTTPException } from "hono/http-exception";
 import type { Program } from "../types";
 import { finalizeCost, likeCurrencyProfit, profitCents } from "../../shared/currency";
 import { aggregateSpend, EMPTY_SPEND, type SpendPair, type SpendRateNote } from "../../shared/spend-fx";
-import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql } from "../lib/deal-revenue";
+import {
+  campaignListBrandIdSql,
+  effectiveRevenueCentsSql,
+  effectiveRevenueCurrencySql,
+  joinedBrandIdSql,
+} from "../lib/deal-revenue";
 import { ensureEurUsdRates, maxFxRateD1Calls } from "../lib/fx";
 import {
   accountingCostCents,
@@ -25,6 +30,13 @@ export type CampaignReportRow = Program & {
   event_metrics: Record<string, EventMetrics>;
   currency: string;
   revenue_by_currency: Record<string, number>;
+  /**
+   * Set when the campaign has conversions and every currency's revenue is zero
+   * because no brand or no deal can price them. Null when revenue is counted.
+   */
+  revenue_hint: "no_brand" | "no_deal" | null;
+  /** Brand that would price this campaign, when one resolves. */
+  revenue_brand_name: string | null;
   /** Traffic-source currency of click cost and imported spend. */
   cost_currency: string | null;
   /** Click cost in cents by traffic-source currency. */
@@ -90,6 +102,9 @@ type ProgramRow = Program & {
   cost_type: "cpc" | "cpm" | "cpa" | null;
   default_cost_cents: number | null;
   cost_currency: string | null;
+  revenue_brand_id: string | null;
+  revenue_brand_name: string | null;
+  revenue_brand_has_deal: number | null;
 };
 
 /**
@@ -155,7 +170,7 @@ function conversionTimeClause(filters: ReportFilters, alias = "cv") {
 }
 
 const PROGRAM_COLUMNS =
-  "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
+  "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
 
 export const GROUP_DIMENSIONS = [
   "campaign",
@@ -915,11 +930,11 @@ export async function getGroupedReport(
     }>(db, clickQueries),
     db
       .prepare(
-        `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes, "cv", "c.offer_id")} AS cur,
+        `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes, "cv", joinedBrandIdSql())} AS cur,
           UPPER(COALESCE(ts.currency, 'USD')) AS cost_cur, MAX(${label}) AS label,
           COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units,
           SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
-          COALESCE(SUM(${effectiveRevenueCentsSql(options.tz_offset_minutes, "cv", "c.offer_id")}), 0) AS revenue,
+          COALESCE(SUM(${effectiveRevenueCentsSql(options.tz_offset_minutes, "cv", joinedBrandIdSql())}), 0) AS revenue,
           COALESCE(SUM(CASE
             WHEN cv.click_id IS NULL AND ts.cost_type = 'cpa' THEN ts.default_cost_cents
             ELSE 0 END), 0) AS cpa_cost
@@ -1416,17 +1431,24 @@ export async function listCampaignReports(
   const where = programWhere(userId, filters);
   const { results } = await db
     .prepare(
-      `SELECT ${PROGRAM_COLUMNS},
-        g.name AS group_name,
-        ts.name AS traffic_source_name,
-        ts.cost_type,
-        ts.default_cost_cents,
-        UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency
-       FROM programs p
-       LEFT JOIN groups g ON g.id = p.group_id
-       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
-       WHERE ${where.sql}
-       ORDER BY p.created_at DESC`,
+      `SELECT base.*, b.name AS revenue_brand_name,
+        (SELECT 1 FROM deals d WHERE d.brand_id = base.revenue_brand_id
+           AND d.event_type IN ('ftd', 'registration') LIMIT 1) AS revenue_brand_has_deal
+       FROM (
+         SELECT ${PROGRAM_COLUMNS},
+           g.name AS group_name,
+           ts.name AS traffic_source_name,
+           ts.cost_type,
+           ts.default_cost_cents,
+           UPPER(COALESCE(ts.currency, 'USD')) AS cost_currency,
+           ${campaignListBrandIdSql()} AS revenue_brand_id
+         FROM programs p
+         LEFT JOIN groups g ON g.id = p.group_id
+         LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+         WHERE ${where.sql}
+       ) base
+       LEFT JOIN brands b ON b.id = base.revenue_brand_id
+       ORDER BY base.created_at DESC`,
     )
     .bind(...where.binds)
     .all<ProgramRow>();
@@ -1534,6 +1556,15 @@ export async function listCampaignReports(
     const spend = view.spend;
     const revenueBy = groupedRow?.revenue_by_currency ?? {};
     const profit = withProfit(metrics, revenueBy, { [costCurrency]: accounting }, costCurrency);
+    const revenueTotal = Object.values(revenueBy).reduce((sum, cents) => sum + cents, 0);
+    const revenue_hint: CampaignReportRow["revenue_hint"] =
+      clickMetrics.leads > 0 && revenueTotal === 0
+        ? program.revenue_brand_id
+          ? program.revenue_brand_has_deal
+            ? null
+            : "no_deal"
+          : "no_brand"
+        : null;
 
     const result: CampaignReportRow = {
       ...program,
@@ -1546,6 +1577,8 @@ export async function listCampaignReports(
       event_metrics,
       currency,
       revenue_by_currency: revenueBy,
+      revenue_hint,
+      revenue_brand_name: program.revenue_brand_name,
       cost_currency: costCurrency,
       cost_by_currency: { [costCurrency]: clickMetrics.cost_cents },
       profit_by_currency: profit.profit_by_currency,
@@ -1657,7 +1690,7 @@ export async function getCampaignTrendsWithCurrency(
       ? Promise.resolve(null)
       : db
           .prepare(
-            `SELECT ${effectiveRevenueCurrencySql(filters.tz_offset_minutes, "cv", "c.offer_id")} AS cur,
+            `SELECT ${effectiveRevenueCurrencySql(filters.tz_offset_minutes, "cv", joinedBrandIdSql())} AS cur,
                COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units
              FROM conversions cv
              JOIN programs p ON p.id = cv.program_id

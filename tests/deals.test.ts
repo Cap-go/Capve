@@ -1,5 +1,6 @@
 import { env, fetchMock, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { campaignListBrandIdSql, conversionBrandIdSql } from "../worker/lib/deal-revenue";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -71,10 +72,12 @@ async function setup(name: string) {
       program.id,
     )
     .run();
-  const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
+  const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name });
+  const { offer } = await post<{ offer: { id: string; brand_id: string } }>("/api/entities/offers", {
     name,
     url: "https://yesplay.example/offer",
     payout_cents: 0,
+    brand_id: brand.id,
   });
   await post(`/api/programs/${program.id}/paths`, {
     name: "Offer",
@@ -85,7 +88,7 @@ async function setup(name: string) {
     `/api/programs/${program.id}/affiliates`,
     { name: "Partner" },
   );
-  return { program, offer, affiliate };
+  return { program, offer, brand, affiliate };
 }
 
 async function click(code: string, creative = "banner-a"): Promise<string> {
@@ -404,13 +407,15 @@ describe("offer deals", () => {
     expect(days["2026-07-15"]?.USD ?? 0).toBe(0);
   });
 
-  it("deletes deal rows only when an unused offer is deleted", async () => {
+  it("keeps the brand deal when one of its offers is deleted", async () => {
+    const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name: "Unused brand" });
     const { offer } = await post<{ offer: { id: string } }>("/api/entities/offers", {
       name: "Unused",
       url: "https://unused.example/offer",
       payout_cents: 0,
+      brand_id: brand.id,
     });
-    await post(`/api/entities/offers/${offer.id}/deals`, {
+    await post(`/api/entities/brands/${brand.id}/deals`, {
       event_type: "registration",
       amount_cents: 100,
       currency: "EUR",
@@ -418,9 +423,181 @@ describe("offer deals", () => {
     });
     const removed = await api("DELETE", `/api/entities/offers/${offer.id}`);
     expect(removed.status).toBe(200);
-    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE offer_id = ?")
-      .bind(offer.id)
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE brand_id = ?")
+      .bind(brand.id)
       .first<{ n: number }>();
-    expect(left?.n).toBe(0);
+    expect(left?.n).toBe(1);
+    const blocked = await api("DELETE", `/api/entities/brands/${brand.id}`);
+    expect(blocked.status).toBe(200);
+    const gone = await env.DB.prepare("SELECT COUNT(*) AS n FROM deals WHERE brand_id = ?")
+      .bind(brand.id)
+      .first<{ n: number }>();
+    expect(gone?.n).toBe(0);
+  });
+
+  it("prices a direct destination campaign from the shared brand deal and hints when nothing is linked", async () => {
+    const { brand } = await post<{ brand: { id: string } }>("/api/entities/brands", { name: "YesPlay Direct" });
+    const and = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay AND",
+      url: "https://track.example/y9fnhxx4e?click_id={click_id}",
+      payout_cents: 1500,
+      brand_id: brand.id,
+    });
+    const dsk = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay DSK",
+      url: "https://track.example/ysrbgh8c2",
+      payout_cents: 1500,
+      brand_id: brand.id,
+    });
+    await post(`/api/entities/brands/${brand.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      effective_from: "2026-12-01",
+      note: "YesPlay $15 per FTD",
+    });
+
+    const matched = await post<{ program: { id: string; offer_id: string | null; offer_locked: number } }>("/api/programs", {
+      name: "yesplay_and_direct",
+      destination_url: "https://track.example/y9fnhxx4e?sub={clickid}",
+    });
+    expect(matched.program.offer_id).toBe(and.offer.id);
+    expect(matched.program.offer_locked).toBe(0);
+    const { affiliate } = await post<{ affiliate: { code: string } }>(`/api/programs/${matched.program.id}/affiliates`, {
+      name: "Direct",
+    });
+    const clickId = await click(affiliate.code, "direct-banner");
+    const incoming = await postback(`cnv_id=${clickId}&event=ftd&payout=0`);
+    expect(incoming.conversion.amount_cents).toBe(0);
+    const row = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(row.revenue_by_currency).toEqual({ USD: 1500 });
+
+    const typo = await post<{ program: { id: string; offer_id: string | null } }>("/api/programs", {
+      name: "yesplay_and_copy",
+      destination_url: "https://track.example/ysrbgh8c2r",
+    });
+    expect(typo.program.offer_id).toBeNull();
+    const typoAffiliate = await post<{ affiliate: { code: string } }>(`/api/programs/${typo.program.id}/affiliates`, {
+      name: "Typo",
+    });
+    const typoClick = await click(typoAffiliate.affiliate.code, "typo-banner");
+    expect((await postback(`cnv_id=${typoClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    const open = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(open.metrics.revenue_cents).toBe(0);
+    const campaigns = await json<{
+      campaigns: Array<{ id: string; revenue_hint: string | null; revenue_by_currency: Record<string, number> }>;
+    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    expect(campaigns.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBe("no_brand");
+
+    const chosen = await api("PATCH", `/api/programs/${typo.program.id}`, {
+      offer_id: dsk.offer.id,
+      offer_locked: 1,
+    });
+    expect(chosen.status).toBe(200);
+    const priced = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(priced.revenue_by_currency).toEqual({ USD: 1500 });
+    const after = await json<{
+      campaigns: Array<{ id: string; revenue_hint: string | null }>;
+    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    expect(after.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBeNull();
+
+    const shared = await post<{ offer: { id: string } }>("/api/entities/offers", {
+      name: "YesPlay IOS",
+      url: "https://track.example/yavzamcgc",
+      payout_cents: 0,
+      brand_id: brand.id,
+    });
+    const ios = await post<{ program: { id: string; offer_id: string | null } }>("/api/programs", {
+      name: "yesplay_ios_direct",
+      destination_url: "https://track.example/yavzamcgc/",
+    });
+    expect(ios.program.offer_id).toBe(shared.offer.id);
+
+    const cleared = await post<{ program: { id: string; offer_id: string | null; offer_locked: number } }>("/api/programs", {
+      name: "yesplay_and_none",
+      destination_url: "https://track.example/y9fnhxx4e?sub={clickid}",
+      offer_locked: 1,
+      offer_id: null,
+    });
+    expect(cleared.program.offer_id).toBeNull();
+    expect(cleared.program.offer_locked).toBe(1);
+    const noneAffiliate = await post<{ affiliate: { code: string } }>(`/api/programs/${cleared.program.id}/affiliates`, {
+      name: "None",
+    });
+    const noneClick = await click(noneAffiliate.affiliate.code, "none-banner");
+    expect((await postback(`cnv_id=${noneClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    const unpriced = await grouped(cleared.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(unpriced.metrics.revenue_cents).toBe(0);
+    expect(unpriced.revenue_by_currency.USD ?? 0).toBe(0);
+    const noneLog = await json<{
+      conversions: Array<{ revenue_cents: number; revenue_currency: string; amount_cents: number }>;
+    }>(await api("GET", `/api/programs/${cleared.program.id}/conversions?from=2026-12-01&to=2026-12-31`));
+    expect(noneLog.conversions[0]?.amount_cents).toBe(0);
+    expect(noneLog.conversions[0]?.revenue_cents).toBe(0);
+    const noneCsv = await (
+      await api("GET", `/api/reports/conversions.csv?program_id=${cleared.program.id}&from=2026-12-01&to=2026-12-31`)
+    ).text();
+    expect(noneCsv).toContain("0.00,USD,0.00");
+    const noneCreatives = await json<{ rows: Array<{ creative: string | null; revenue_cents: number }> }>(
+      await api("GET", `/api/reports/creatives?campaign_id=${cleared.program.id}&from=2026-12-01&to=2026-12-31`),
+    );
+    expect(noneCreatives.rows.find((row) => row.creative === "none-banner")?.revenue_cents ?? 0).toBe(0);
+    const noneCampaigns = await json<{
+      campaigns: Array<{ id: string; revenue_hint: string | null; revenue_by_currency: Record<string, number> }>;
+    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    const noneRow = noneCampaigns.campaigns.find((campaign) => campaign.id === cleared.program.id);
+    expect(noneRow?.revenue_hint).toBe("no_brand");
+    expect(noneRow?.revenue_by_currency.USD ?? 0).toBe(0);
+
+    const stillMatched = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(stillMatched.revenue_by_currency).toEqual({ USD: 1500 });
+  });
+
+  it("looks up a conversion brand by click primary key and does not scan campaign clicks for the list hint", async () => {
+    const hint = campaignListBrandIdSql();
+    expect(hint).toContain("offer_locked = 0");
+    expect(hint).not.toMatch(/\b(clicks|conversions)\b/i);
+    const hintPlan = JSON.stringify(
+      await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT ${hint} AS revenue_brand_id FROM programs p WHERE p.id = ?`)
+        .bind("prg_plan")
+        .raw(),
+    );
+    expect(hintPlan).not.toContain("idx_clicks_program");
+    expect(hintPlan).not.toMatch(/SCAN (ck|clicks|c)\b/);
+
+    const revenue = conversionBrandIdSql("cv");
+    expect(revenue).toContain("cl.id = cv.click_id");
+    expect(revenue).toContain("pr.offer_locked = 0");
+    const revenuePlan = JSON.stringify(
+      await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT ${revenue} AS brand_id FROM conversions cv WHERE cv.id = ?`)
+        .bind("cv_plan")
+        .raw(),
+    );
+    expect(revenuePlan).toContain("sqlite_autoindex_clicks_1");
+    expect(revenuePlan).not.toContain("idx_clicks_program");
+
+    const bidding = conversionBrandIdSql("conv");
+    expect(bidding).toContain("cl.id = conv.click_id");
+    const biddingPlan = JSON.stringify(
+      await env.DB.prepare(`EXPLAIN QUERY PLAN SELECT ${bidding} AS brand_id FROM conversions conv WHERE conv.id = ?`)
+        .bind("cv_bid")
+        .raw(),
+    );
+    expect(biddingPlan).toContain("sqlite_autoindex_clicks_1");
+    expect(biddingPlan).not.toContain("idx_clicks_program");
+
+    const path = await setup("Locked none path");
+    await post(`/api/entities/brands/${path.brand.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      effective_from: "2026-12-01",
+    });
+    const locked = await api("PATCH", `/api/programs/${path.program.id}`, { offer_locked: 1, offer_id: null });
+    expect(locked.status).toBe(200);
+    const pathClick = await click(path.affiliate.code, "path-banner");
+    expect((await postback(`cnv_id=${pathClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    const pathRow = await grouped(path.program.id, "&from=2026-12-01&to=2026-12-31");
+    expect(pathRow.revenue_by_currency).toEqual({ USD: 1500 });
   });
 });

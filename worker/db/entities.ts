@@ -7,6 +7,8 @@ import type {
   TrafficSource,
 } from "../types-entities";
 import { normalizeCurrency } from "../../shared/currency";
+import { relinkUnlockedCampaigns } from "./brands";
+import { urlToken } from "../lib/url-token";
 import { id } from "../lib/utils";
 
 export async function listGroups(db: D1Database, userId: string): Promise<Group[]> {
@@ -152,11 +154,16 @@ export async function createLander(
   return lander;
 }
 
+const OFFER_SELECT = `o.id, o.user_id, o.network_id, o.brand_id, b.name AS brand_name,
+  o.name, o.url, o.payout_cents, o.created_at`;
+
 export async function listOffers(db: D1Database, userId: string): Promise<Offer[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, user_id, network_id, name, url, payout_cents, created_at
-       FROM offers WHERE user_id = ? ORDER BY name`,
+      `SELECT ${OFFER_SELECT}
+       FROM offers o
+       LEFT JOIN brands b ON b.id = o.brand_id
+       WHERE o.user_id = ? ORDER BY o.name`,
     )
     .bind(userId)
     .all<Offer>();
@@ -166,31 +173,31 @@ export async function listOffers(db: D1Database, userId: string): Promise<Offer[
 export async function createOffer(
   db: D1Database,
   userId: string,
-  input: { name: string; url: string; network_id?: string | null; payout_cents?: number },
+  input: { name: string; url: string; network_id?: string | null; brand_id?: string | null; payout_cents?: number },
 ): Promise<Offer> {
-  const offer: Offer = {
-    id: id("off"),
-    user_id: userId,
-    network_id: input.network_id ?? null,
-    name: input.name,
-    url: input.url,
-    payout_cents: input.payout_cents ?? 0,
-    created_at: Date.now(),
-  };
+  const offerId = id("off");
+  const createdAt = Date.now();
   await db
     .prepare(
-      "INSERT INTO offers (id, user_id, network_id, name, url, payout_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      `INSERT INTO offers (
+        id, user_id, network_id, brand_id, name, url, url_token, payout_cents, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
-      offer.id,
-      offer.user_id,
-      offer.network_id,
-      offer.name,
-      offer.url,
-      offer.payout_cents,
-      offer.created_at,
+      offerId,
+      userId,
+      input.network_id ?? null,
+      input.brand_id ?? null,
+      input.name,
+      input.url,
+      urlToken(input.url),
+      input.payout_cents ?? 0,
+      createdAt,
     )
     .run();
+  await relinkUnlockedCampaigns(db, userId);
+  const offer = (await listOffers(db, userId)).find((row) => row.id === offerId);
+  if (!offer) throw new Error("Could not save the offer");
   return offer;
 }
 
@@ -260,7 +267,7 @@ const UPDATABLE_COLUMNS: Record<Exclude<EntityKind, "group">, readonly string[]>
   traffic_source: ["name", "cost_type", "default_cost_cents", "postback_percent", "currency"],
   network: ["name"],
   lander: ["name", "url"],
-  offer: ["name", "url", "network_id", "payout_cents"],
+  offer: ["name", "url", "network_id", "brand_id", "payout_cents"],
 };
 
 /** Applies a partial update (whitelisted columns only) to an owned entity row. False when not found. */
@@ -324,6 +331,10 @@ export async function deleteEntity(
     const clicks = await count(db, `SELECT COUNT(*) AS n FROM clicks WHERE ${column} = ?`, entityId);
     if (clicks) blockers.push(`has ${plural(clicks, "tracked click")}`);
   }
+  if (kind === "offer") {
+    const campaigns = await count(db, "SELECT COUNT(*) AS n FROM programs WHERE offer_id = ?", entityId);
+    if (campaigns) blockers.push(`selected by ${plural(campaigns, "campaign")}`);
+  }
   if (blockers.length > 0) {
     const label = { traffic_source: "Traffic source", network: "Network", lander: "Lander", offer: "Offer" }[kind];
     return {
@@ -334,9 +345,6 @@ export async function deleteEntity(
   }
 
   const statements: D1PreparedStatement[] = [deleteNotesStatement(db, userId, kind, entityId)];
-  if (kind === "offer") {
-    statements.push(db.prepare("DELETE FROM deals WHERE offer_id = ?").bind(entityId));
-  }
   if (kind === "traffic_source" || kind === "network") {
     const column = kind === "traffic_source" ? "traffic_source_id" : "network_id";
     statements.push(
@@ -386,8 +394,17 @@ export async function updateOffer(
   db: D1Database,
   userId: string,
   offerId: string,
-  input: Partial<Pick<Offer, "name" | "url" | "network_id" | "payout_cents">>,
+  input: Partial<Pick<Offer, "name" | "url" | "network_id" | "brand_id" | "payout_cents">>,
 ): Promise<Offer | null> {
   if (!(await updateOwned(db, "offer", offerId, userId, input))) return null;
+  if (input.url !== undefined) {
+    await db
+      .prepare("UPDATE offers SET url_token = ? WHERE id = ? AND user_id = ?")
+      .bind(urlToken(input.url), offerId, userId)
+      .run();
+  }
+  if (input.url !== undefined || input.brand_id !== undefined) {
+    await relinkUnlockedCampaigns(db, userId);
+  }
   return (await listOffers(db, userId)).find((row) => row.id === offerId) ?? null;
 }

@@ -18,7 +18,7 @@ export class DealError extends Error {
 
 export type Deal = {
   id: string;
-  offer_id: string;
+  brand_id: string;
   event_type: string;
   amount_cents: number;
   currency: string;
@@ -30,7 +30,7 @@ export type Deal = {
   created_by_label: string;
 };
 
-const DEAL_SELECT = `d.id, d.offer_id, d.event_type, d.amount_cents, d.currency,
+const DEAL_SELECT = `d.id, d.brand_id, d.event_type, d.amount_cents, d.currency,
   d.effective_from, d.effective_to, d.note, d.created_at, d.created_by,
   COALESCE(NULLIF(TRIM(u.name), ''), u.email, d.created_by) AS created_by_label`;
 
@@ -64,30 +64,45 @@ function rangesOverlap(
   return leftFrom <= rightEnd && rightFrom <= leftEnd;
 }
 
-async function offerOwned(db: D1Database, offerId: string, accountId: string): Promise<boolean> {
+async function brandOwned(db: D1Database, brandId: string, accountId: string): Promise<boolean> {
   const row = await db
-    .prepare("SELECT id FROM offers WHERE id = ? AND user_id = ?")
-    .bind(offerId, accountId)
+    .prepare("SELECT id FROM brands WHERE id = ? AND user_id = ?")
+    .bind(brandId, accountId)
     .first<{ id: string }>();
   return Boolean(row);
+}
+
+/** Every deal version on this account, newest period first within each brand and event. */
+export async function listDealsForAccount(db: D1Database, accountId: string): Promise<Deal[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT ${DEAL_SELECT}
+       FROM deals d
+       JOIN brands b ON b.id = d.brand_id AND b.user_id = ?
+       LEFT JOIN users u ON u.id = d.created_by
+       ORDER BY d.brand_id, d.event_type, d.effective_from DESC, d.created_at DESC`,
+    )
+    .bind(accountId)
+    .all<Deal>();
+  return results ?? [];
 }
 
 export async function listDeals(
   db: D1Database,
   accountId: string,
-  offerId: string,
+  brandId: string,
 ): Promise<{ timezone: string; deals: Deal[] }> {
-  if (!(await offerOwned(db, offerId, accountId))) throw new DealError("Offer not found", 404);
+  if (!(await brandOwned(db, brandId, accountId))) throw new DealError("Brand not found", 404);
   const timezone = await getAccountTimezone(db, accountId);
   const { results } = await db
     .prepare(
       `SELECT ${DEAL_SELECT}
        FROM deals d
        LEFT JOIN users u ON u.id = d.created_by
-       WHERE d.offer_id = ?
+       WHERE d.brand_id = ?
        ORDER BY d.event_type, d.effective_from DESC, d.created_at DESC`,
     )
-    .bind(offerId)
+    .bind(brandId)
     .all<Deal>();
   return { timezone, deals: results ?? [] };
 }
@@ -101,17 +116,18 @@ export type ChangeDealInput = {
 };
 
 /**
- * Closes the open deal for this offer and event the day before `effective_from`,
+ * Closes the open deal for this brand and event the day before `effective_from`,
  * then inserts the new version. Amounts already stored are not edited.
+ * Every offer of the brand shares this history.
  */
 export async function changeDeal(
   db: D1Database,
   accountId: string,
   actorId: string,
-  offerId: string,
+  brandId: string,
   input: ChangeDealInput,
 ): Promise<{ deal: Deal; closed: Deal | null }> {
-  if (!(await offerOwned(db, offerId, accountId))) throw new DealError("Offer not found", 404);
+  if (!(await brandOwned(db, brandId, accountId))) throw new DealError("Brand not found", 404);
   if (input.event_type === "revshare") {
     throw new DealError("revshare deals are not available yet");
   }
@@ -135,9 +151,9 @@ export async function changeDeal(
       `SELECT ${DEAL_SELECT}
        FROM deals d
        LEFT JOIN users u ON u.id = d.created_by
-       WHERE d.offer_id = ? AND d.event_type = ?`,
+       WHERE d.brand_id = ? AND d.event_type = ?`,
     )
-    .bind(offerId, input.event_type)
+    .bind(brandId, input.event_type)
     .all<Deal>();
   const existing = results ?? [];
   const open = existing.find((deal) => deal.effective_to == null) ?? null;
@@ -169,21 +185,21 @@ export async function changeDeal(
       db
         .prepare(
           `UPDATE deals SET effective_to = ?
-           WHERE id = ? AND offer_id = ? AND effective_to IS NULL AND amount_cents = ?`,
+           WHERE id = ? AND brand_id = ? AND effective_to IS NULL AND amount_cents = ?`,
         )
-        .bind(closedTo, open.id, offerId, open.amount_cents),
+        .bind(closedTo, open.id, brandId, open.amount_cents),
     );
   }
   statements.push(
     db
       .prepare(
         `INSERT INTO deals (
-          id, offer_id, event_type, amount_cents, currency, effective_from, effective_to, note, created_at, created_by
+          id, brand_id, event_type, amount_cents, currency, effective_from, effective_to, note, created_at, created_by
         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
       )
       .bind(
         dealId,
-        offerId,
+        brandId,
         input.event_type,
         input.amount_cents,
         currency,

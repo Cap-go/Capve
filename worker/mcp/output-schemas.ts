@@ -27,6 +27,8 @@ const programFields = {
   ...entityFields,
   slug: describe(text, "Campaign slug generated from its name."),
   destination_url: describe(nullableText, "Default redirect destination; null when none is configured."),
+  offer_id: describe(nullableText, "Offer selected for this campaign. Null when unset or when the campaign is locked to no offer. A direct link uses this offer's brand deal when the postback payout is missing or zero."),
+  offer_locked: describe(integer, "1 when the campaign keeps offer_id, including an explicit none. 0 when Capve matches the destination URL and may replace offer_id. A locked none does not take a destination-token deal."),
   campaign_key: describe(nullableText, "Public key used in /c/{key} tracking links; not a conversion secret."),
   group_id: describe(nullableText, "Assigned campaign group id, or null when ungrouped."),
   traffic_source_id: describe(nullableText, "Assigned traffic source id, or null when unassigned."),
@@ -44,7 +46,7 @@ const source = describe(object({
 const lander = describe(object({ ...entityFields, url: describe(text, "Landing-page destination URL used by campaign paths.") }), "Reusable landing-page record.");
 const deal = describe(object({
   id: describe(text, "Deal version id."),
-  offer_id: describe(text, "Offer this payout agreement belongs to."),
+  brand_id: describe(text, "Brand this payout agreement belongs to. Every offer of the brand shares it."),
   event_type: describe(text, "Conversion event this amount pays for: ftd or registration. revshare is reserved and not accepted yet."),
   amount_cents: describe(integer, "Payout in cents for one approved event during this period."),
   currency: describe(text, "USD or EUR. Revenue in this currency is never added to another currency."),
@@ -54,9 +56,11 @@ const deal = describe(object({
   created_at: describe(timestamp, "When this version was saved, in Unix milliseconds."),
   created_by: describe(text, "User id that saved this version."),
   created_by_label: describe(text, "Name or email of the user that saved this version."),
-}), "One version of an offer deal. Changing a deal closes this row and inserts another.");
+}), "One version of a brand deal. Changing a deal closes this row and inserts another. Revenue share is reserved and not accepted yet.");
 const offer = describe(object({
   ...entityFields, network_id: describe(nullableText, "Affiliate network grouping this offer, or null when unassigned."),
+  brand_id: describe(nullableText, "Brand whose deal prices this offer. Null when the offer is not linked to a brand."),
+  brand_name: describe(nullableText, "Display name of brand_id, or null when the offer has no brand."),
   url: describe(text, "Offer destination URL, which may contain tracking macros."),
   payout_cents: describe(cents, "Base conversion payout in cents when the postback omits its amount; event-specific payouts are handled separately."),
 }), "Reusable conversion-offer record.");
@@ -404,9 +408,15 @@ const contracts: Record<string, Schema> = {
   create_lander: object({ lander }),
   update_lander: object({ lander }),
   list_offers: object({ offers: array(offer, "Reusable offers owned by this account.") }),
+  list_brands: object({
+    timezone: describe(text, "Account IANA timezone. Deal dates are calendar days in this timezone."),
+    brands: array(object({ ...entityFields, deals: array(deal, "Every version of this brand's deals, newest period first.") }), "Brands owned by this account. A deal on the brand applies to every offer linked to it."),
+  }),
+  create_brand: object({ brand: describe(entity, "Created brand. Link offers to it, then set the deal.") }),
+  update_brand: object({ brand: describe(entity, "Brand after the rename.") }),
   list_deals: object({
     timezone: describe(text, "Account IANA timezone. Deal dates are calendar days in this timezone."),
-    deals: array(deal, "Every version of this offer's deals, newest period first. Amounts are not edited in place."),
+    deals: array(deal, "Every version of this brand's deals, newest period first. Amounts are not edited in place."),
   }),
   change_deal: object({
     deal: describe(deal, "The new open version."),

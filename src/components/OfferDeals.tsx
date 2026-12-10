@@ -1,6 +1,6 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
 import { ErrorBox, Field, SelectField } from "./ui";
-import { api, formatMoney, type Deal } from "../lib/api";
+import { api, formatMoney, type Brand, type Deal, type Offer } from "../lib/api";
 
 const EVENTS = [
   { value: "ftd", label: "FTD" },
@@ -16,76 +16,80 @@ function period(deal: Deal): string {
   return deal.effective_to ? `${deal.effective_from} – ${deal.effective_to}` : `${deal.effective_from} – current`;
 }
 
-export function OfferDeals({ offerId, offerName, canWrite }: { offerId: string; offerName: string; canWrite: boolean }) {
-  const [timezone, setTimezone] = useState("UTC");
-  const [deals, setDeals] = useState<Deal[]>([]);
+function openDeal(deals: Deal[], event: "ftd" | "registration"): Deal | null {
+  return deals.find((deal) => deal.event_type === event && deal.effective_to == null) ?? null;
+}
+
+/**
+ * The brand's payout, shown on the offer page. Every offer of the brand shares it.
+ * A postback payout above zero is kept. A missing or zero payout uses the version
+ * that covers the conversion's day. EUR and USD are never added together.
+ */
+export function BrandDeals({
+  brand,
+  offers,
+  timezone,
+  canWrite,
+  onChanged,
+}: {
+  brand: Brand;
+  offers: Offer[];
+  timezone: string;
+  canWrite: boolean;
+  onChanged: () => Promise<void>;
+}) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [eventType, setEventType] = useState<"ftd" | "registration">("ftd");
-  const [amount, setAmount] = useState("15.00");
+  const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState<"USD" | "EUR">("USD");
   const [effectiveFrom, setEffectiveFrom] = useState("");
   const [note, setNote] = useState("");
-
-  async function reload() {
-    const next = await api.deals(offerId);
-    setTimezone(next.timezone);
-    setDeals(next.deals);
-  }
-
-  useEffect(() => {
-    reload().catch((err) => setError(err instanceof Error ? err.message : "Could not load deals"));
-  }, [offerId]);
-
-  const current = EVENTS.map((event) => ({
-    ...event,
-    deal: deals.find((deal) => deal.event_type === event.value && deal.effective_to == null) ?? null,
-  }));
+  const linked = offers.filter((offer) => offer.brand_id === brand.id);
+  const currentFtd = openDeal(brand.deals, "ftd");
 
   function onSubmit(e: FormEvent) {
     e.preventDefault();
     const cents = Math.round(Number(amount) * 100);
-    if (!Number.isFinite(cents) || cents < 0) {
+    if (amount.trim() === "" || !Number.isFinite(cents) || cents < 0) {
       setError("Amount must be zero or more");
       return;
     }
     setBusy(true);
     setError("");
     api
-      .changeDeal(offerId, {
+      .changeBrandDeal(brand.id, {
         event_type: eventType,
         amount_cents: cents,
         currency,
         effective_from: effectiveFrom,
         note: note.trim() || undefined,
       })
-      .then(() => reload())
-      .then(() => {
-        setNote("");
-      })
+      .then(() => onChanged())
+      .then(() => setNote(""))
       .catch((err) => setError(err instanceof Error ? err.message : "Could not change the deal"))
       .finally(() => setBusy(false));
   }
 
   return (
-    <div className="rounded-md bg-[var(--velo-bg)] p-4">
-      <h3 className="font-semibold">Deals · {offerName}</h3>
-      <p className="mt-1 text-sm text-[var(--velo-muted)]">
+    <section className="brand-deal">
+      <div className="brand-deal-head">
+        <h3>{brand.name}</h3>
+        <p>
+          {currentFtd
+            ? `FTD ${formatMoney(currentFtd.amount_cents, currentFtd.currency)} from ${currentFtd.effective_from}`
+            : "No FTD deal"}
+          {" · "}
+          {linked.length === 0 ? "No offers linked" : linked.map((offer) => offer.name).join(", ")}
+        </p>
+      </div>
+      <p className="brand-deal-rule">
         Revenue for a registration or FTD is this amount when the postback sends no payout or zero.
-        A payout above zero is kept. Dates are calendar days in {timezone}. Old conversions keep the
-        version that covered that day.
+        A payout above zero is kept, in the postback currency. EUR and USD are never added together.
+        Every offer of {brand.name} uses this deal. Dates are calendar days in {timezone}. Old conversions
+        keep the version that covered that day. Revenue share is not available yet.
       </p>
       <ErrorBox message={error} />
-      <div className="mt-3 flex flex-wrap gap-4 text-sm">
-        {current.map((event) => (
-          <p key={event.value}>
-            <span className="text-[var(--velo-muted)]">Current {event.label}: </span>
-            {event.deal
-              ? `${formatMoney(event.deal.amount_cents, event.deal.currency)} from ${event.deal.effective_from}`
-              : "No deal"}
-          </p>
-        ))}
-      </div>
       <div className="mt-3 overflow-x-auto">
         <table className="table">
           <thead>
@@ -100,14 +104,14 @@ export function OfferDeals({ offerId, offerName, canWrite }: { offerId: string; 
             </tr>
           </thead>
           <tbody>
-            {deals.length === 0 && (
+            {brand.deals.length === 0 && (
               <tr>
                 <td colSpan={7} className="text-[var(--velo-muted)]">
-                  No deals yet. Set the first one below, including a start date at the beginning of the campaign.
+                  No deal yet. Set the first one here.
                 </td>
               </tr>
             )}
-            {deals.map((deal) => (
+            {brand.deals.map((deal) => (
               <tr key={deal.id}>
                 <td className="whitespace-nowrap">{period(deal)}</td>
                 <td>{deal.event_type === "ftd" ? "FTD" : deal.event_type === "registration" ? "Registration" : deal.event_type}</td>
@@ -130,11 +134,16 @@ export function OfferDeals({ offerId, offerName, canWrite }: { offerId: string; 
           <Field label="Note" value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} />
           <div className="flex items-end">
             <button className="btn btn-primary" disabled={busy} type="submit">
-              {busy ? "Saving…" : "Change deal"}
+              {busy ? "Saving…" : currentFtd && eventType === "ftd" ? "Change deal" : "Set deal"}
             </button>
           </div>
         </form>
       )}
-    </div>
+    </section>
   );
+}
+
+export function currentDealLabel(deals: Deal[] | undefined, event: "ftd" | "registration"): string {
+  const deal = deals ? openDeal(deals, event) : null;
+  return deal ? `${formatMoney(deal.amount_cents, deal.currency)} from ${deal.effective_from}` : "No deal";
 }

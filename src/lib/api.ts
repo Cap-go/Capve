@@ -116,6 +116,10 @@ export type Program = {
   slug: string;
   api_key: string;
   destination_url: string | null;
+  /** Offer selected for a direct link. Null when unset. */
+  offer_id: string | null;
+  /** 1 keeps offer_id. 0 matches the destination URL. */
+  offer_locked: number;
   campaign_key: string | null;
   group_id: string | null;
   traffic_source_id: string | null;
@@ -190,15 +194,25 @@ export type Offer = {
   id: string;
   user_id: string;
   network_id: string | null;
+  brand_id: string | null;
+  brand_name: string | null;
   name: string;
   url: string;
   payout_cents: number;
   created_at: number;
 };
 
+export type Brand = {
+  id: string;
+  user_id: string;
+  name: string;
+  created_at: number;
+  deals: Deal[];
+};
+
 export type Deal = {
   id: string;
-  offer_id: string;
+  brand_id: string;
   event_type: "ftd" | "registration" | string;
   amount_cents: number;
   currency: string;
@@ -240,7 +254,7 @@ export type ConversionLogRow = {
   status2: string | null;
   event: string | null;
   currency: string;
-  /** Report revenue. Postback payout when it is above zero, otherwise the offer deal. */
+  /** Report revenue. Postback payout when it is above zero, otherwise the brand deal. */
   revenue_cents: number;
   revenue_currency: string;
   warning_flags: string | null;
@@ -409,6 +423,9 @@ export type CampaignReportRow = Program & {
   /** Imported impressions, or null when nothing was imported. */
   impressions: number | null;
   cost_source: "daily_stats" | "clicks";
+  /** Why revenue is zero: no brand linked, or the brand has no deal. Null when revenue is counted. */
+  revenue_hint?: "no_brand" | "no_deal" | null;
+  revenue_brand_name?: string | null;
 } & CurrencyFields;
 
 export type TrendPoint = {
@@ -746,6 +763,8 @@ export const api = {
     destination_url?: string;
     traffic_source_id?: string;
     group_id?: string;
+    offer_id?: string | null;
+    offer_locked?: number;
   }) =>
     request<{ program: Program; convert_secret: string }>("/api/programs", {
       method: "POST",
@@ -754,6 +773,8 @@ export const api = {
         destination_url: data.destination_url || undefined,
         traffic_source_id: data.traffic_source_id || undefined,
         group_id: data.group_id || undefined,
+        offer_id: data.offer_id,
+        offer_locked: data.offer_locked,
       }),
     }),
   updateProgram: (
@@ -765,6 +786,8 @@ export const api = {
       group_id?: string | null;
       status?: "active" | "paused";
       lenient_postbacks?: number;
+      offer_id?: string | null;
+      offer_locked?: number;
     },
   ) =>
     request<{ program: Program }>(`/api/programs/${programId}`, {
@@ -840,9 +863,38 @@ export const api = {
   deleteLander: (landerId: string) =>
     request<{ ok: boolean }>(`/api/entities/landers/${landerId}`, { method: "DELETE" }),
   offers: () => request<{ offers: Offer[] }>("/api/entities/offers"),
+  brands: () => request<{ timezone: string; brands: Brand[] }>("/api/entities/brands"),
+  createBrand: (name: string) =>
+    request<{ brand: { id: string; name: string } }>("/api/entities/brands", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  updateBrand: (brandId: string, name: string) =>
+    request<{ brand: { id: string; name: string } }>(`/api/entities/brands/${brandId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  deleteBrand: (brandId: string) =>
+    request<{ ok: boolean }>(`/api/entities/brands/${brandId}`, { method: "DELETE" }),
+  brandDeals: (brandId: string) =>
+    request<{ timezone: string; deals: Deal[] }>(`/api/entities/brands/${brandId}/deals`),
+  changeBrandDeal: (
+    brandId: string,
+    data: {
+      event_type: "ftd" | "registration";
+      amount_cents: number;
+      currency: "USD" | "EUR";
+      effective_from: string;
+      note?: string;
+    },
+  ) =>
+    request<{ deal: Deal; closed: Deal | null }>(`/api/entities/brands/${brandId}/deals`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
   updateOffer: (
     offerId: string,
-    data: { name?: string; url?: string; network_id?: string | null; payout_cents?: number },
+    data: { name?: string; url?: string; network_id?: string | null; brand_id?: string | null; payout_cents?: number },
   ) =>
     request<{ offer: Offer }>(`/api/entities/offers/${offerId}`, {
       method: "PATCH",
@@ -870,6 +922,7 @@ export const api = {
     name: string;
     url: string;
     network_id?: string | null;
+    brand_id?: string | null;
     payout_cents?: number;
   }) =>
     request<{ offer: Offer }>("/api/entities/offers", {
