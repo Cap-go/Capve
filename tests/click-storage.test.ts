@@ -13,16 +13,23 @@ import {
   verifySignedClickId,
 } from "../worker/lib/click-token";
 import {
+  applyArchivedR2CostUpdate,
   archiveD1ClicksToR2,
   archiveWaeDaysToR2,
   ensureWaeCutoverAt,
   getGzipJson,
+  loadArchivedR2CostMatches,
   lookupArchivedLegacyClickById,
   pruneArchivedD1Clicks,
+  putGzipJson,
   putGzipNdjson,
+  rawPartKeyFor,
   readGzipNdjson,
+  rollupKeyFor,
   syncWaeBillingUsage,
+  utcDayStartMs,
   utcDayString,
+  type ArchiveDayRow,
   type ArchivedRawClick,
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
@@ -2519,6 +2526,114 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
+  });
+
+  it("preserves both updates in the R2 daily rollup when concurrent cost updates target different raw parts", async () => {
+    const seeded = await seedOwnerAndCampaign("cas-mp");
+    const dayStart = Date.UTC(2026, 2, 10, 0, 0, 0); // 2026-03-10 (>90d ago)
+    const dayStr = "2026-03-10";
+    const part0Key = `raw/v1/${seeded.programId}/${dayStr}/part-0000.ndjson.gz`;
+    const part1Key = `raw/v1/${seeded.programId}/${dayStr}/part-0001.ndjson.gz`;
+    const rollupKey = `rollups/v1/${seeded.programId}/${dayStr}.json.gz`;
+
+    const usClick: ArchivedRawClick = {
+      id: id("clk"),
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      path_id: null,
+      lander_id: null,
+      offer_id: seeded.offerId,
+      creative_id: null,
+      traffic_source_id: null,
+      country: "US",
+      region: null,
+      device_type: "desktop",
+      os: null,
+      browser: null,
+      sub1: "s_us",
+      sub2: null,
+      sub3: null,
+      sub4: null,
+      sub5: null,
+      external_id: "ex_us",
+      cost_cents: 10,
+      cpa_cost_cents: null,
+      is_unique: true,
+      is_bot: false,
+      lp_clicked_at: null,
+      created_at: dayStart + 1_000,
+    };
+    const caClick: ArchivedRawClick = {
+      ...usClick,
+      id: id("clk"),
+      country: "CA",
+      sub1: "s_ca",
+      external_id: "ex_ca",
+      cost_cents: 20,
+      created_at: dayStart + 2_000,
+    };
+
+    await putGzipNdjson(env.CLICKS_ARCHIVE, part0Key, [JSON.stringify(usClick)]);
+    await putGzipNdjson(env.CLICKS_ARCHIVE, part1Key, [JSON.stringify(caClick)]);
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days
+       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+       VALUES (?, ?, 'd1', 2, 2, ?, ?, ?, ?, 0)`,
+    )
+      .bind(
+        seeded.programId,
+        dayStr,
+        rollupKey,
+        JSON.stringify([part0Key, part1Key]),
+        dayStart + 86_400_000,
+        dayStart + 86_400_000,
+      )
+      .run();
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+
+    // Run two concurrent cost updates touching disjoint raw parts of the same archived day.
+    await Promise.all([
+      applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: dayStart,
+          to: dayStart + 86_400_000 - 1,
+          filters: [{ dim: "country", value: "US" }],
+          totalCents: 500,
+        },
+        r2Env,
+      ),
+      applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: dayStart,
+          to: dayStart + 86_400_000 - 1,
+          filters: [{ dim: "country", value: "CA" }],
+          totalCents: 700,
+        },
+        r2Env,
+      ),
+    ]);
+
+    const byCountry = await getGroupedReport(env.DB, seeded.userId, "country", {
+      campaign_id: seeded.programId,
+      from: dayStart,
+      to: dayStart + 86_400_000 - 1,
+      storage_env: r2Env,
+    });
+    const costByCountry = new Map(byCountry.map((r) => [r.key, r.metrics.cost_cents]));
+    expect(costByCountry.get("US")).toBe(500);
+    expect(costByCountry.get("CA")).toBe(700);
   });
 
   it("schedules archive-clicks on a dedicated 10-minute resumable cron and preserves is_unique_dim (double10) on WAE LP and cost_adj datapoints", async () => {

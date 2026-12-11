@@ -174,6 +174,20 @@ export async function putGzipJson(bucket: R2Bucket, key: string, data: unknown):
   });
 }
 
+export async function putGzipJsonIfMatch(
+  bucket: R2Bucket,
+  key: string,
+  data: unknown,
+  etag?: string | null,
+): Promise<boolean> {
+  const bytes = await gzipBytes(new TextEncoder().encode(JSON.stringify(data)));
+  const res = await bucket.put(key, bytes, {
+    httpMetadata: { contentType: "application/json", contentEncoding: "gzip" },
+    onlyIf: etag ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
+  });
+  return res != null;
+}
+
 export async function getGzipJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   const obj = await bucket.get(key);
   if (!obj) return null;
@@ -1854,6 +1868,54 @@ export async function invalidateArchivedWaeDays(
 }
 
 /**
+ * Rebuilds a campaign-day's rollup from the latest committed R2 raw parts and publishes it
+ * using optimistic concurrency control (rollup ETag CAS + post-publish raw part ETag validation).
+ * Prevents concurrent mutations targeting different raw parts of the same campaign-day from
+ * publishing a rollup built from stale copies of untouched parts or clobbering a newer rollup.
+ */
+async function rebuildAndPublishRollupCas(
+  bucket: R2Bucket,
+  row: ArchiveDayRow,
+  partKeys: string[],
+  maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
+): Promise<void> {
+  const MAX_ROLLUP_RETRIES = 6;
+  for (let attempt = 0; attempt < MAX_ROLLUP_RETRIES; attempt++) {
+    const existingRollup = await bucket.head(row.rollup_key);
+    const rollupEtag = existingRollup?.etag ?? null;
+
+    const rollup = createEmptyRollup(row.program_id, row.day, row.source);
+    const observedPartEtags: Array<{ key: string; etag: string }> = [];
+    for (const key of partKeys) {
+      const partObj = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
+      if (!partObj) {
+        throw new Error(`Archived raw part missing during rollup rebuild: ${key}`);
+      }
+      observedPartEtags.push({ key, etag: partObj.etag });
+      for (const click of partObj.items) {
+        addClickToRollup(rollup, click, maxKeysPerDim);
+      }
+    }
+
+    const published = await putGzipJsonIfMatch(bucket, row.rollup_key, rollup, rollupEtag);
+    if (!published) continue;
+
+    let rawChanged = false;
+    for (const { key, etag } of observedPartEtags) {
+      const head = await bucket.head(key);
+      if (!head || head.etag !== etag) {
+        rawChanged = true;
+        break;
+      }
+    }
+    if (!rawChanged) return;
+  }
+  throw new Error(
+    `Failed to publish consistent rollup ${row.rollup_key} after ${MAX_ROLLUP_RETRIES} retries`,
+  );
+}
+
+/**
  * Refreshes an archived partition when a late LP click arrives after the click's UTC day
  * has already been archived (e.g., Monday's click followed on Tuesday after the 03:17 cron):
  * - For still-hot WAE partitions (`source = 'wae' AND day >= minRefreshableDay`), sets
@@ -1861,7 +1923,7 @@ export async function invalidateArchivedWaeDays(
  * - For `source = 'd1'` partitions (which may already be partially or fully pruned!) and
  *   aged-out `source = 'wae'` partitions, patches `lp_clicked_at` in place inside R2 raw NDJSON
  *   using ETag compare-and-swap (preventing concurrent cost updates from being clobbered) and
- *   rebuilds the day's rollup.
+ *   rebuilds the day's rollup via CAS snapshot validation.
  */
 export async function invalidateArchivedDayForLateLp(
   db: D1Database,
@@ -1961,15 +2023,10 @@ export async function invalidateArchivedDayForLateLp(
     }
     if (casConflict) continue;
 
-    // Always rebuild and write the rollup whenever the click matched (even if a previous attempt
-    // already persisted `lp_clicked_at` to raw NDJSON before failing on the rollup write).
-    const rollup = createEmptyRollup(existing.program_id, existing.day, existing.source);
-    for (const part of parts) {
-      for (const click of part.clicks) {
-        addClickToRollup(rollup, click);
-      }
-    }
-    await putGzipJson(env.CLICKS_ARCHIVE, existing.rollup_key, rollup);
+    // Always rebuild and publish the rollup via CAS snapshot validation whenever the click
+    // matched (even if a previous attempt already persisted `lp_clicked_at` to raw NDJSON
+    // before failing on the rollup write).
+    await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
     return;
   }
   throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${MAX_CAS_RETRIES} CAS retries`);
@@ -2151,13 +2208,12 @@ export async function applyArchivedR2CostUpdate(
       }
     }
 
-    const rollup = createEmptyRollup(day.row.program_id, day.row.day, day.row.source);
-    for (const part of day.parts) {
-      for (const click of part.clicks) {
-        addClickToRollup(rollup, click, maxKeysPerDim);
-      }
-    }
-    await putGzipJson(env.CLICKS_ARCHIVE!, day.row.rollup_key, rollup);
+    await rebuildAndPublishRollupCas(
+      env.CLICKS_ARCHIVE!,
+      day.row,
+      day.parts.map((p) => p.key),
+      maxKeysPerDim,
+    );
   });
 
   if (unprunedD1Updates.length > 0) {
