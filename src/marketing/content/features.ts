@@ -515,10 +515,10 @@ export const FEATURES: Feature[] = [
     summary: "Public source on GitHub, full export, no license server",
     title: "Open-source affiliate tracker with zero vendor lock-in",
     description:
-      "Capve's source is public on GitHub under AGPL-3.0. Use the managed service at capve.app from $29/month, or self-host your own copy. No VPS ops, no license server, no lock-in.",
+      "Capve's source is public on GitHub under AGPL-3.0. Use the managed service at capve.app from $19/month, or self-host your own copy. No VPS ops, no license server, no lock-in.",
     eyebrow: "Open source",
     h1: "A tracker you can read, verify and leave anytime.",
-    lead: "Capve's source is public on GitHub. Use capve.app for managed global tracking from $29/month, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",
+    lead: "Capve's source is public on GitHub. Use capve.app for managed global tracking from $19/month, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",
     highlights: [
       {
         icon: "code",
@@ -544,7 +544,7 @@ export const FEATURES: Feature[] = [
     sections: [
       {
         title: "Hosted or self-hosted",
-        body: "**capve.app** is the managed service: we run the global infrastructure, database, upgrades, monitoring and email from $29/month. **Self-hosting** lets technical teams run the same public repository on their own infrastructure if they prefer.",
+        body: "**capve.app** is the managed service: we run the global infrastructure, database, upgrades, monitoring and email from $19/month. **Self-hosting** lets technical teams run the same public repository on their own infrastructure if they prefer.",
       },
       {
         title: "Why managed global redirects beat a single VPS",
@@ -559,7 +559,7 @@ export const FEATURES: Feature[] = [
     faqs: [
       {
         q: "If it's open source, why pay for capve.app?",
-        a: "Because running a tracker in production takes ongoing ops: secrets, email delivery, custom domain certificates, migrations, monitoring and support. Hosted plans start at $29/month so you can focus on profitable campaigns instead of infrastructure.",
+        a: "Because running a tracker in production takes ongoing ops: secrets, email delivery, custom domain certificates, migrations, monitoring and support. Hosted plans start at $19/month so you can focus on profitable campaigns instead of infrastructure.",
       },
       {
         q: "What license is Capve under?",

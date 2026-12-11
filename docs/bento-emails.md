@@ -80,7 +80,7 @@ https://capve.app/app
 
 If you're moving from Binom, Keitaro, BeMob or Voluum and want help mapping postbacks or traffic source macros, reply directly to this email and I'll set up your first campaign with you.
 
-When you're ready to keep full reporting access, Starter is $29/mo (2M real clicks, bots excluded) and Pro is $79/mo (60M real clicks) with unlimited team seats:
+When you're ready to keep full reporting access, Test is $19/mo (1M clicks), Starter is $49/mo (5M clicks) and Pro is $149.50/mo (60M clicks). Bots are excluded, and every plan includes unlimited team seats:
 https://capve.app/app/billing
 
 — Martin
@@ -98,7 +98,7 @@ Hey — quick heads up from Martin.
 
 Your Capve trial ends within three days.
 
-If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan (Starter $29/mo for 2M real clicks, Pro $79/mo for 60M real clicks, unlimited seats) at:
+If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan (Test $19/mo for 1M clicks, Starter $49/mo for 5M clicks, Pro $149.50/mo for 60M clicks, unlimited seats) at:
 https://capve.app/app/billing
 
 Already started or updated a subscription during your trial? Check its current renewal or cancellation status anytime under Manage subscription at https://capve.app/app/billing.

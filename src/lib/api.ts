@@ -1,6 +1,6 @@
 import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboarding";
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
-import type { BillingInterval, BillingStatus, PlanId } from "../../shared/billing";
+import type { BillingStatus, PlanId } from "../../shared/billing";
 import { moneyEntries } from "../../shared/currency";
 import {
   cacheGeneration,
@@ -716,8 +716,8 @@ export const api = {
     return status;
   },
   billing: () => request<BillingStatus>("/api/billing"),
-  billingCheckout: (plan: PlanId, interval: BillingInterval = "month") =>
-    request<{ url: string }>("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan, interval }) }),
+  billingCheckout: (plan: PlanId) =>
+    request<{ url: string }>("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan }) }),
   billingPortal: () => request<{ url: string }>("/api/billing/portal", { method: "POST" }),
   sendTestFunnel: (programId: string) =>
     request<{ ok: boolean; click_id: string; conversion_id: string }>(`/api/programs/${programId}/test-funnel`, { method: "POST" }),

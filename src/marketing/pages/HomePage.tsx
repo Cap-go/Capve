@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
 import { Icon } from "../../components/Icon";
 import { Pricing } from "../../components/Pricing";
 import { claudeCodeCommand } from "../../lib/mcp";
@@ -37,7 +38,7 @@ const FLOW = [
 ];
 
 const PROOF = [
-  { value: "$29/mo", label: "all features, unlimited team seats" },
+  { value: "$19/mo", label: "all features, unlimited team seats" },
   { value: "0", label: "overage fees, bot taxes or VPS ops" },
   { value: "4", label: "ad networks controlled directly" },
   { value: String(MCP_TOOL_COUNT), label: "MCP tools + ChatGPT copilot" },
@@ -236,7 +237,7 @@ export function HomePage() {
                     <th scope="row" className="font-semibold">
                       Capve
                     </th>
-                    <td>$29/month, 2M real clicks</td>
+                    <td>{ENTRY_PRICE_SUMMARY}</td>
                     <td>Managed cloud (zero VPS)</td>
                     <td>Public on GitHub</td>
                     <td>Ask Capve + {MCP_TOOL_COUNT} MCP tools</td>

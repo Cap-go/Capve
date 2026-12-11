@@ -80,22 +80,35 @@ describe("hosted billing", () => {
     const month = new Date().toISOString().slice(0, 7);
     const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, month).first<{ clicks: number }>();
     expect(usage?.clicks).toBe(1);
-    await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'starter' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 2000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'test' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 1000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(1_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     // Flagged bot clicks must not consume monthly click allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: { "User-Agent": "Googlebot/2.1" } });
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_000);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    // Real human click pushes usage over 2,000,000.
+    // Real human click pushes usage over the Test allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const locked = await billingStatus(billingEnv, accountId);
     expect(locked.reason).toBe("traffic_limit");
-    expect(locked.clicks).toBe(2_000_001);
+    expect(locked.clicks).toBe(1_000_001);
     await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_001);
-    await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_001);
+    await env.DB.prepare("UPDATE account_billing SET plan = 'starter' WHERE account_id = ?").bind(accountId).run();
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(5_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 5000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
+    await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(60_000_000);
+    expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 60000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
     const nextMonth = new Date(); nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1, 1);
     expect((await billingStatus(billingEnv, accountId, nextMonth.getTime())).clicks).toBe(0);
   });
@@ -469,7 +482,7 @@ describe("hosted billing", () => {
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
   });
 
-  it("recovers a pending checkout reservation before switching billing interval", async () => {
+  it("recovers a pending checkout reservation before switching plans", async () => {
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
     await env.DB.prepare("UPDATE account_billing SET stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
     await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'pending-month', 'starter', ?, NULL)")
@@ -478,8 +491,12 @@ describe("hosted billing", () => {
       ...billingEnv,
       STRIPE_SECRET_KEY: "sk_test_fake",
       STRIPE_PRICE_STARTER: "price_starter",
-      STRIPE_PRICE_STARTER_ANNUAL: "price_starter_yr",
+      STRIPE_PRICE_PRO: "price_pro",
     };
+    expect((await call("/api/billing/checkout", {
+      method: "POST",
+      body: JSON.stringify({ plan: "starter", interval: "year" }),
+    }, configured)).status).toBe(400);
     const expired: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -507,14 +524,14 @@ describe("hosted billing", () => {
         expired.push("cs_orphan_open");
         return Response.json({ id: "cs_orphan_open", status: "expired" });
       }
-      return Response.json({ id: "cs_annual_new", url: "https://checkout.stripe.com/annual", status: "open" });
+      return Response.json({ id: "cs_pro_new", url: "https://checkout.stripe.com/pro", status: "open" });
     });
     const res = await call("/api/billing/checkout", {
       method: "POST",
-      body: JSON.stringify({ plan: "starter", interval: "year" }),
+      body: JSON.stringify({ plan: "pro" }),
     }, configured);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/annual" });
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/pro" });
     expect(expired).toEqual(["cs_orphan_open"]);
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
   });
@@ -669,7 +686,7 @@ describe("hosted billing", () => {
     // Every account emits both a trial event and an overage event: the largest event set.
     await env.DB.batch(Array.from({ length: BILLING_EMAIL_BATCH_SIZE + 1 }, (_, i) =>
       env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, ?)")
-        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 2_000_001)));
+        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 5_000_001)));
     const mailEnv = { ...billingEnv, BENTO_SITE_UUID: "test-site", BENTO_PUBLISHABLE_KEY: "test-public", BENTO_SECRET_KEY: "test-secret" };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ results: 1 }));
     const prepare = vi.spyOn(env.DB, "prepare");
@@ -1017,5 +1034,86 @@ describe("hosted billing", () => {
       .bind("usr_budget_deadline", "deadline@example.com", "Deadline", now + 99)
       .run();
     expect(await syncMissingStripeCustomers(combinedEnv, 10, 32, 0)).toMatchObject({ synced: 0, failed: 0 });
+  });
+
+  it("checks out Test, Starter and Pro and refuses the retired Starter price", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("UPDATE account_billing SET stripe_customer_id = 'cus_plans', stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_TEST: "price_test", STRIPE_PRICE_STARTER: "price_starter", STRIPE_PRICE_PRO: "price_pro" };
+    expect((await billingStatus(configured, accountId)).checkoutReady).toBe(true);
+    const legacy = { ...configured, STRIPE_PRICE_STARTER: "price_1UUFc0Pth1byRSsbw73wF7yf" };
+    expect((await billingStatus(legacy, accountId)).checkoutReady).toBe(false);
+    const prices: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/expire")) return Response.json({ id: "cs", status: "expired" });
+      if (url.includes("/checkout/sessions/") && (init?.method ?? "GET") === "GET") {
+        return Response.json({ id: "cs", status: "open", url: "https://checkout.stripe.com/open", subscription: null });
+      }
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/checkout/sessions") && init?.method === "POST") {
+        prices.push(new URLSearchParams(String(init.body)).get("line_items[0][price]") ?? "");
+        return Response.json({ id: `cs_${prices.length}`, url: "https://checkout.stripe.com/new", status: "open" });
+      }
+      return Response.json({ data: [] });
+    });
+    for (const plan of ["test", "starter", "pro"] as const) {
+      const response = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan }) }, configured);
+      expect(response.status, plan).toBe(200);
+    }
+    expect(prices).toEqual(["price_test", "price_starter", "price_pro"]);
+    expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, legacy)).status).toBe(503);
+    const previous = {
+      ...configured,
+      STRIPE_PRICE_STARTER: "price_1UlSbgPth1byRSsbuyKd1V3E",
+      STRIPE_PRICE_PRO: "price_1UlSbiPth1byRSsblnLlteth",
+    };
+    expect((await billingStatus(previous, accountId)).checkoutReady).toBe(false);
+    expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, previous)).status).toBe(503);
+    expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "pro" }) }, previous)).status).toBe(503);
+  });
+
+  it("maps Test, Starter, Pro and the retired Starter price on subscription webhooks", async () => {
+    await env.DB.prepare(`UPDATE account_billing SET stripe_customer_id = 'cus_plans3', stripe_subscription_id = NULL,
+      subscription_status = NULL, trial_ends_at = 1, stripe_event_created = 0 WHERE account_id = ?`).bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whsec_test",
+      STRIPE_PRICE_TEST: "price_test", STRIPE_PRICE_STARTER: "price_starter_49", STRIPE_PRICE_PRO: "price_pro" };
+    const cases = [
+      ["price_test", "test", 1_000_000],
+      ["price_starter_49", "starter", 5_000_000],
+      ["price_pro", "pro", 60_000_000],
+      ["price_1UUFc0Pth1byRSsbw73wF7yf", "starter", 5_000_000],
+      ["price_1UlSbgPth1byRSsbuyKd1V3E", "starter", 5_000_000],
+      ["price_1UlSbhPth1byRSsbRTeL48dw", "starter", 5_000_000],
+      ["price_1UlSbiPth1byRSsblnLlteth", "pro", 60_000_000],
+      ["price_1UlSbjPth1byRSsbFkWSVtLg", "pro", 60_000_000],
+      ["price_1UUFcCPth1byRSsbOwrw6lvS", "pro", 60_000_000],
+    ] as const;
+    let created = 1000;
+    for (const [priceId, plan, limit] of cases) {
+      created += 1;
+      const subscription = { id: "sub_plans", object: "subscription", customer: "cus_plans3", status: "active", trial_end: null,
+        items: { data: [{ price: { id: priceId }, current_period_end: Math.floor(Date.now() / 1000) + 86400 }] } };
+      vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(subscription));
+      const payload = JSON.stringify({ id: `evt_plans_${created}`, object: "event", created, type: "customer.subscription.updated", data: { object: subscription } });
+      const signature = await new Stripe("sk_test_fake").webhooks.generateTestHeaderStringAsync({ payload, secret: "whsec_test", cryptoProvider: Stripe.createSubtleCryptoProvider() });
+      expect((await call("/api/billing/webhook", { method: "POST", headers: { "stripe-signature": signature }, body: payload }, configured)).status).toBe(200);
+      const status = await billingStatus(configured, accountId);
+      expect(status.plan).toBe(plan);
+      expect(status.clickLimit).toBe(limit);
+      expect(status.reportsAllowed).toBe(true);
+      vi.restoreAllMocks();
+    }
+    created += 1;
+    const unknown = { id: "sub_plans", object: "subscription", customer: "cus_plans3", status: "active", trial_end: null,
+      items: { data: [{ price: { id: "price_unknown" }, current_period_end: Math.floor(Date.now() / 1000) + 86400 }] } };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(unknown));
+    const payload = JSON.stringify({ id: `evt_plans_${created}`, object: "event", created, type: "customer.subscription.updated", data: { object: unknown } });
+    const signature = await new Stripe("sk_test_fake").webhooks.generateTestHeaderStringAsync({ payload, secret: "whsec_test", cryptoProvider: Stripe.createSubtleCryptoProvider() });
+    expect((await call("/api/billing/webhook", { method: "POST", headers: { "stripe-signature": signature }, body: payload }, configured)).status).toBe(200);
+    const locked = await billingStatus(configured, accountId);
+    expect(locked.reportsAllowed).toBe(false);
+    expect(locked.subscriptionStatus).toBe("unrecognized_price");
+    expect(locked.plan).toBe("pro");
   });
 });

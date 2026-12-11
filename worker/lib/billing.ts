@@ -1,7 +1,63 @@
 import type { MiddlewareHandler } from "hono";
-import { PLANS, isPlanId, type BillingStatus } from "../../shared/billing";
+import { PLANS, type BillingStatus, type PlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser } from "./access";
+
+/**
+ * Live prices that do not match Test $19, Starter $49, or Pro $149.50.
+ * Checkout refuses them. Webhooks still map them so current subscribers keep access.
+ */
+const BLOCKED_CHECKOUT_PRICES: Record<string, string> = {
+  "price_1UUFc0Pth1byRSsbw73wF7yf": "the retired USD 74.50 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UlSbgPth1byRSsbuyKd1V3E": "the USD 29.00 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UlSbhPth1byRSsbRTeL48dw": "the Starter annual price. Checkout is monthly only.",
+  "price_1UlSbiPth1byRSsblnLlteth": "the USD 79.00 Pro price. Set STRIPE_PRICE_PRO to the USD 149.50 monthly price.",
+  "price_1UlSbjPth1byRSsbFkWSVtLg": "the Pro annual price. Checkout is monthly only.",
+};
+
+const STARTER_WEBHOOK_PRICES = new Set([
+  "price_1UUFc0Pth1byRSsbw73wF7yf",
+  "price_1UlSbgPth1byRSsbuyKd1V3E",
+  "price_1UlSbhPth1byRSsbRTeL48dw",
+]);
+
+const PRO_WEBHOOK_PRICES = new Set([
+  "price_1UUFcCPth1byRSsbOwrw6lvS",
+  "price_1UlSbiPth1byRSsblnLlteth",
+  "price_1UlSbjPth1byRSsbFkWSVtLg",
+]);
+
+export function checkoutPriceBlock(priceId: string | undefined): string | null {
+  if (!priceId) return null;
+  return BLOCKED_CHECKOUT_PRICES[priceId] ?? null;
+}
+
+function rawStripePriceId(env: Env, plan: PlanId): string | undefined {
+  if (plan === "test") return env.STRIPE_PRICE_TEST;
+  if (plan === "starter") return env.STRIPE_PRICE_STARTER;
+  return env.STRIPE_PRICE_PRO;
+}
+
+/** Monthly price charged at Checkout. Mismatched and annual prices are not offered. */
+export function stripePriceId(env: Env, plan: PlanId): string | undefined {
+  const id = rawStripePriceId(env, plan);
+  if (!id || checkoutPriceBlock(id)) return undefined;
+  return id;
+}
+
+export function planForStripePrice(env: Env, priceId: string | null | undefined): PlanId | null {
+  if (!priceId) return null;
+  if (STARTER_WEBHOOK_PRICES.has(priceId)) return "starter";
+  if (PRO_WEBHOOK_PRICES.has(priceId)) return "pro";
+  if (priceId === env.STRIPE_PRICE_TEST) return "test";
+  if ([env.STRIPE_PRICE_STARTER, env.STRIPE_PRICE_STARTER_ANNUAL, env.STRIPE_PRICE_STARTER_LEGACY].includes(priceId)) return "starter";
+  if ([env.STRIPE_PRICE_PRO, env.STRIPE_PRICE_PRO_ANNUAL, env.STRIPE_PRICE_PRO_LEGACY].includes(priceId)) return "pro";
+  return null;
+}
+
+export function stripePricesConfigured(env: Env): boolean {
+  return PLANS.every((plan) => Boolean(stripePriceId(env, plan.id)));
+}
 
 export type BillingRow = {
   account_id: string;
@@ -38,7 +94,7 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
   ]);
   const existing = (billingRes.results?.[0] as BillingRow | undefined) ?? null;
   const row = existing ?? await billingRow(env, accountId);
-  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS[0];
+  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS.find((p) => p.id === "starter") ?? PLANS[0];
   const usage = (usageRes.results?.[0] as { clicks: number } | undefined) ?? null;
   const clicks = usage?.clicks ?? 0;
   const enabled = env.BILLING_ENABLED === "true";
@@ -48,11 +104,10 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
   const reason = !enabled || unlimited ? null : clicks > plan.clicks ? "traffic_limit" :
     !subscribed && row.trial_ends_at <= now ? "trial_expired" : null;
   return {
-    enabled, plan: isPlanId(row.plan) ? row.plan : "starter", trialEndsAt: row.trial_ends_at,
+    enabled, plan: plan.id, trialEndsAt: row.trial_ends_at,
     subscriptionStatus: row.subscription_status, unlimited, clicks, clickLimit: plan.clicks, period,
     reportsAllowed: reason === null, reason,
-    checkoutReady: !!(env.STRIPE_SECRET_KEY && env.STRIPE_PRICE_STARTER && env.STRIPE_PRICE_PRO),
-    annualReady: !!(env.STRIPE_PRICE_STARTER_ANNUAL && env.STRIPE_PRICE_PRO_ANNUAL),
+    checkoutReady: !!(env.STRIPE_SECRET_KEY && stripePricesConfigured(env)),
     hasCustomer: !!row.stripe_customer_id,
   };
 }

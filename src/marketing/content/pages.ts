@@ -1,7 +1,8 @@
+import { SUPPORT_EMAIL } from "../../lib/constants";
 import { MCP_TOOL_COUNT } from "./features";
 import type { Faq } from "./types";
 
-export const SUPPORT_EMAIL = "support@capve.app";
+export { SUPPORT_EMAIL };
 
 export const HOME_FAQS: Faq[] = [
   {
@@ -18,11 +19,11 @@ export const HOME_FAQS: Faq[] = [
   },
   {
     q: "How is Capve different from Binom?",
-    a: `Same postback model, a fraction of the monthly price, and no VPS to rent or maintain. Capve starts at $29/month for 2M real clicks (Pro is $79/month for 60M), includes unlimited team seats, and ships with an in-console AI copilot (Ask Capve), direct ad-network controls, and a ${MCP_TOOL_COUNT}-tool MCP server. See [Capve vs Binom](/compare/binom).`,
+    a: `Same postback model, no VPS to rent or maintain. Capve starts at $19/month for 1M clicks (Starter $49/month for 5M, Pro $149.50/month for 60M), includes unlimited team seats, and ships with an in-console AI copilot (Ask Capve), direct ad-network controls, and a ${MCP_TOOL_COUNT}-tool MCP server. See [Capve vs Binom](/compare/binom).`,
   },
   {
     q: "Is there a free trial?",
-    a: "Yes. 14 days with every feature and no card. Pick Starter or Pro at signup, and the trial includes that plan's click allowance.",
+    a: "Yes. 14 days with every feature and no card. Pick Test, Starter or Pro at signup, and the trial includes that plan's click allowance.",
   },
   {
     q: "What happens if I go over my clicks?",
@@ -93,10 +94,10 @@ export const PRICING_FAQS: Faq[] = [
   },
   {
     q: "How does the Founding 25 offer work?",
-    a: "Our first 25 paying teams get 50% off for life ($14.50/month on Starter or $39.50/month on Pro) using code FOUNDING50 at checkout, plus free 1-on-1 campaign migration and a 30-day money-back guarantee.",
+    a: "Our first 25 paying teams get 50% off for life with code FOUNDING50 at checkout (Test $9.50/month, Starter $24.50/month, or Pro $74.75/month), plus free 1-on-1 campaign migration and a 30-day money-back guarantee.",
   },
   {
     q: "Is self-hosting free?",
-    a: "The source code is public on GitHub under AGPL-3.0. If you self-host, you run upgrades, email delivery, hosting and support yourself; hosted plans start at $29/month so you don't have to manage infrastructure.",
+    a: "The source code is public on GitHub under AGPL-3.0. If you self-host, you run upgrades, email delivery, hosting and support yourself; hosted plans start at $19/month so you don't have to manage infrastructure.",
   },
 ];

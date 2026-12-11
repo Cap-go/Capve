@@ -2,7 +2,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Cap-go/Capve)
 
-Affiliate and campaign tracking with built-in AI & direct ad-network control. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $29/month (2M real clicks, bots excluded) or Pro at $79/month (60M real clicks) with unlimited team seats; see [pricing](https://capve.app/pricing). Capve is also open source (AGPL-3.0) so you can inspect the code or self-host anytime.
+Affiliate and campaign tracking with built-in AI and direct ad-network control. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Test at $19/month (1M clicks), Starter at $49/month (5M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source (AGPL-3.0) so you can inspect the code or self-host anytime.
 
 **Repo:** https://github.com/Cap-go/Capve · **Requirements:** [REQUIREMENTS.md](./REQUIREMENTS.md) · **Agents:** [AGENTS.md](./AGENTS.md)
 

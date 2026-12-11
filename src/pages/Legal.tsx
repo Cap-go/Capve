@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { PLANS } from "../../shared/billing";
+import { SUPPORT_EMAIL } from "../lib/constants";
 import { MarketingLayout } from "../marketing/Layout";
 
-const UPDATED = "October 25, 2026";
-const PRIVACY_UPDATED = "November 15, 2026";
-const SUPPORT_EMAIL = "support@capgo.app";
+const UPDATED = "December 11, 2026";
+const PRIVACY_UPDATED = "December 11, 2026";
 
 const COMPANY = {
   name: "CodepushGo, LLC",
@@ -412,9 +412,8 @@ export function TermsPage() {
       <ul>
         {PLANS.map((plan) => (
           <li key={plan.id}>
-            <strong>{plan.name}.</strong> USD {(plan.monthlyCents / 100).toFixed(2)} per month (or USD{" "}
-            {(plan.annualCents / 100).toFixed(2)} per year), up to{" "}
-            {plan.clicks.toLocaleString("en-US")} real (non-bot) clicks in each UTC calendar month.
+            <strong>{plan.name}.</strong> USD {(plan.monthlyCents / 100).toFixed(2)} per month, up to{" "}
+            {plan.clicks.toLocaleString("en-US")} clicks in each UTC calendar month. Flagged bot clicks do not count.
           </li>
         ))}
       </ul>
@@ -428,7 +427,7 @@ export function TermsPage() {
         when an upgrade is confirmed, whichever comes first.
       </p>
       <p>
-        Paid plans are billed monthly or annually in US dollars through Stripe. Prices exclude taxes. Where a tax
+        Paid plans are billed monthly in US dollars through Stripe. Prices exclude taxes. Where a tax
         must be added, it is added at checkout. Only a verified owner of the account can start
         checkout or open the billing portal. Team members use the owner's plan and allowance.
       </p>

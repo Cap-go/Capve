@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { BRAND_NAME } from "../lib/constants";
+import { BRAND_NAME, SUPPORT_EMAIL } from "../lib/constants";
 import { AccountSwitcher, AccountAvatar, ImpersonationBanner } from "./AccountSwitcher";
 import { Icon, type IconName } from "./Icon";
 import { NotificationBell } from "./NotificationBell";
@@ -103,6 +103,10 @@ export function AppShell<K extends string>({
               ))}
             </nav>
             <div className="app-sidebar-footer">
+              <a className="app-nav-link" href={`mailto:${SUPPORT_EMAIL}`} title={navCollapsed ? "Support" : undefined}>
+                <Icon name="mail" />
+                <span className="nav-label">Support</span>
+              </a>
               <Link className="app-nav-link" to="/docs" title={navCollapsed ? "Documentation" : undefined}>
                 <Icon name="docs" />
                 <span className="nav-label">Documentation</span>
