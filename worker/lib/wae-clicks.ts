@@ -1593,7 +1593,9 @@ export async function forEachWaeRawClicksPageForDay(
   programId: string,
   startMs: number,
   endMs: number,
-  onPage: (clicks: Array<WaeClickRecord & { lp_clicked_at: number | null }>) => Promise<void>,
+  onPage: (
+    clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; sample_weight?: number }>,
+  ) => Promise<void>,
   opts: { pageSize?: number; maxPages?: number } = {},
 ): Promise<{ totalExported: number; truncated: boolean }> {
   if (!isWaeReadReady(env) || endMs <= startMs) return { totalExported: 0, truncated: false };
@@ -1637,7 +1639,7 @@ export async function forEachWaeRawClicksPageForDay(
       env,
       `SELECT blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
               blob12, blob13, blob14, blob15, blob16, blob17, blob18, blob19, blob20,
-              double1, double3, double4, double6, double7
+              double1, double3, double4, double6, double7, _sample_interval AS sample_interval
        FROM ${dataset}
        WHERE index1 = ${sqlLiteral(programId)}
          AND blob1 = 'click'
@@ -1647,7 +1649,7 @@ export async function forEachWaeRawClicksPageForDay(
     );
     if (rows.length === 0) break;
 
-    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null }> = [];
+    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null; sample_weight?: number }> = [];
     for (const r of rows) {
       const clickId = String(r.blob17 ?? "");
       if (!clickId) continue;
@@ -1656,6 +1658,8 @@ export async function forEachWaeRawClicksPageForDay(
       const geo = unpackGeoNet(String(r.blob19 ?? ""));
       const meta = unpackRawMeta(String(r.blob20 ?? ""));
       const asnVal = Math.round(Number(r.double7 ?? 0));
+      const rawSample = Number(r.sample_interval ?? 1);
+      const sampleWeight = Number.isFinite(rawSample) && rawSample > 1 ? rawSample : undefined;
 
       batch.push({
         id: clickId,
@@ -1697,6 +1701,7 @@ export async function forEachWaeRawClicksPageForDay(
         is_bot: Number(r.double4 ?? 0) > 0,
         created_at: createdAt,
         lp_clicked_at: lpMap.get(clickId) ?? null,
+        ...(sampleWeight !== undefined ? { sample_weight: sampleWeight } : {}),
       });
 
       cursorMs = createdAt;

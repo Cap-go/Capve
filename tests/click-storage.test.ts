@@ -2272,4 +2272,215 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
   });
+
+  it("preserves WAE _sample_interval as sample_weight in R2 raw archives and enriches tokenless /lp/{signed_click_id} macros from WAE", async () => {
+    const seeded = await seedOwnerAndCampaign("1001");
+    // Update offer URL to include both {sub1} and {external_id} macros.
+    await env.DB.prepare("UPDATE offers SET url = ? WHERE id = ?")
+      .bind("https://offer.example.com/go?cid={click_id}&s1={sub1}&ex={external_id}", seeded.offerId)
+      .run();
+
+    const now = Date.now();
+    const clickTs = now - 20_000;
+    const signedId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: clickTs,
+      is_bot: false,
+    });
+
+    const writtenPoints: Array<{ blobs?: string[]; doubles?: number[] }> = [];
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r10",
+      CF_ANALYTICS_API_TOKEN: "tok-r10",
+      CLICKS_AE: {
+        writeDataPoint(dp) {
+          if (!dp) return;
+          writtenPoints.push({
+            blobs: dp.blobs?.map((b) => (typeof b === "string" ? b : "")),
+            doubles: dp.doubles,
+          });
+        },
+      },
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const agedDay = "2026-04-01";
+    const agedDayStart = Date.UTC(2026, 3, 1, 0, 0, 0);
+    const agedClickTs = agedDayStart + 3 * 3_600_000;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      if (sql.includes(`blob17 = '${signedId}'`)) {
+        // queryWaeClickById enrichment for tokenless /lp/{signed_click_id}
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: seeded.landerId,
+                blob5: seeded.pathId,
+                blob6: seeded.sourceId,
+                blob7: "crt_10",
+                blob8: "FR",
+                blob9: "mobile",
+                blob10: "iOS",
+                blob11: "Safari",
+                blob12: "pub_777",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob17: signedId,
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ex: "ext_999" }),
+                double1: clickTs,
+                double3: 1,
+                double4: 0,
+                double6: 5,
+                double7: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("ORDER BY day ASC, program_id ASC")) {
+        return new Response(
+          JSON.stringify({ data: [{ program_id: seeded.programId, day: agedDay }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("_sample_interval AS sample_interval")) {
+        // Sampled WAE observation representing 10 clicks (_sample_interval = 10)
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "zone_s10",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob17: "clk_w_sampled_10",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ex: "ex_sampled" }),
+                double1: agedClickTs,
+                double3: 1,
+                double4: 0,
+                double6: 5,
+                double7: 0,
+                sample_interval: 10,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("AS click_cost_cents") && !sql.includes("GROUP BY")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ clicks: 10, unique_clicks: 10, bots: 0, lp_clicks: 0, click_cost_cents: 50 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      // 1. Tokenless /lp/{signed_click_id} restores {sub1} and {external_id} from WAE!
+      const lpRes = await fetchWorker(
+        new Request(`https://capve.app/lp/${encodeURIComponent(signedId)}`),
+        waeEnv,
+      );
+      expect(lpRes.status).toBe(302);
+      const loc = lpRes.headers.get("location") ?? "";
+      expect(loc).toContain("s1=pub_777");
+      expect(loc).toContain("ex=ext_999");
+      expect(writtenPoints.length).toBe(1);
+      expect(writtenPoints[0]?.blobs?.[11]).toBe("pub_777");
+      expect(writtenPoints[0]?.blobs?.[7]).toBe("FR");
+
+      // 2. Archive sampled WAE day (_sample_interval=10) to R2, then query aged-out R2 raw fallback!
+      await env.DB.prepare(
+        "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+      )
+        .bind(agedDayStart)
+        .run();
+      const archiveNow = agedDayStart + 2 * 86_400_000;
+      const arch = await archiveWaeDaysToR2(waeEnv, { now: archiveNow });
+      expect(arch.archivedDays).toBe(1);
+
+      // Verify raw NDJSON preserved sample_weight = 10.
+      const wm = await env.DB.prepare(
+        "SELECT raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ?",
+      )
+        .bind(seeded.programId, agedDay)
+        .first<{ raw_keys_json: string }>();
+      const rawKeys = JSON.parse(wm!.raw_keys_json) as string[];
+      const rawClicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKeys[0]!);
+      expect(rawClicks[0]?.sample_weight).toBe(10);
+
+      // Multidimensional raw-fallback report (country + then_by sub1) counts 10 clicks & 50c!
+      const multi = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: agedDayStart,
+        to: agedDayStart + 86_400_000 - 1,
+        then_by: ["sub1"],
+        storage_env: waeEnv,
+      });
+      expect(multi.length).toBe(1);
+      expect(multi[0]?.metrics.clicks).toBe(10);
+      expect(multi[0]?.metrics.cost_cents).toBe(50);
+
+      // Retroactive cost update on the aged-out sampled R2 day updates weighted spend to 250c!
+      const costUpd = await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: agedDayStart,
+          to: agedDayStart + 86_400_000 - 1,
+          totalCents: 250,
+        },
+        waeEnv,
+      );
+      expect(costUpd.clicks_updated).toBe(10);
+
+      const afterMulti = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: agedDayStart,
+        to: agedDayStart + 86_400_000 - 1,
+        then_by: ["sub1"],
+        storage_env: waeEnv,
+      });
+      expect(afterMulti[0]?.metrics.cost_cents).toBe(250);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+  });
 });

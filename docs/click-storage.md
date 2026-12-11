@@ -28,7 +28,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
    - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began.
    - Reports partition every `[from, to]` query into strictly disjoint intervals: R2 archived days (`source = 'd1'` and older `source = 'wae'`), unpruned pre-cutover D1 sub-ranges, and the hot post-cutover WAE window.
    - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0048_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
-   - Every WAE aggregate query weights metrics by `_sample_interval`.
+   - Every WAE aggregate query weights metrics by `_sample_interval`, and WAE raw exports to R2 preserve `_sample_interval` as `sample_weight` so multidimensional, partial-day, creative, and cost-update raw-fallback reads stay statistically consistent with rollups even under burst sampling. For workloads requiring 100% unsampled individual click logs above WAE's burst sampling threshold (>100 writes/sec/campaign), run `CLICK_STORAGE_MODE = "hybrid"` so unsampled D1 rows are archived to R2 before pruning.
 
 ## Storage Modes (`CLICK_STORAGE_MODE`)
 

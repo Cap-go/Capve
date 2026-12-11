@@ -94,7 +94,17 @@ export type DailyClickRollup = {
 
 export type ArchivedRawClick = WaeClickRecord & {
   lp_clicked_at?: number | null;
+  /** Preserved WAE `_sample_interval` weight when a click observation was burst-sampled (>1). Defaults to 1. */
+  sample_weight?: number;
 };
+
+function clickSampleWeight(click: ArchivedRawClick): number {
+  return typeof click.sample_weight === "number" &&
+    Number.isFinite(click.sample_weight) &&
+    click.sample_weight > 0
+    ? click.sample_weight
+    : 1;
+}
 
 export type ArchiveDayRow = {
   program_id: string;
@@ -333,6 +343,7 @@ function addClickToRollup(
   click: ArchivedRawClick,
   maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
 ): void {
+  const w = clickSampleWeight(click);
   const isBot = click.is_bot ? 1 : 0;
   const isUnique = click.is_unique === false ? 0 : 1;
   const isLp = isBot === 0 && click.lp_clicked_at != null ? 1 : 0;
@@ -341,11 +352,11 @@ function addClickToRollup(
     : 0;
 
   const delta: ClickAggregateBucket = {
-    clicks: 1,
-    unique_clicks: isUnique,
-    bots: isBot,
-    lp_clicks: isLp,
-    click_cost_cents: cost,
+    clicks: w,
+    unique_clicks: isUnique * w,
+    bots: isBot * w,
+    lp_clicks: isLp * w,
+    click_cost_cents: cost * w,
   };
 
   addBucket(rollup.total, delta);
@@ -935,6 +946,9 @@ export async function archiveWaeDaysToR2(
             is_bot: c.is_bot,
             lp_clicked_at: c.lp_clicked_at ?? null,
             created_at: c.created_at,
+            ...(c.sample_weight != null && c.sample_weight > 1
+              ? { sample_weight: c.sample_weight }
+              : {}),
           });
         }
       },
@@ -1277,14 +1291,16 @@ export async function queryR2ArchivedGroupedClicks(
         const key = isMultiDim
           ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
           : rawClickDimKey(click, dimension, tzOffsetMinutes);
+        const w = clickSampleWeight(click);
         const isBot = click.is_bot ? 1 : 0;
         const b = out.get(key) ?? emptyBucket();
         addBucket(b, {
-          clicks: 1,
-          unique_clicks: click.is_unique === false ? 0 : 1,
-          bots: isBot,
-          lp_clicks: isBot === 0 && click.lp_clicked_at != null ? 1 : 0,
-          click_cost_cents: isBot === 0 && typeof click.cost_cents === "number" ? click.cost_cents : 0,
+          clicks: w,
+          unique_clicks: (click.is_unique === false ? 0 : 1) * w,
+          bots: isBot * w,
+          lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * w,
+          click_cost_cents:
+            (isBot === 0 && typeof click.cost_cents === "number" ? click.cost_cents : 0) * w,
         });
         out.set(key, b);
       }
@@ -1324,9 +1340,10 @@ export async function queryR2ArchivedAffiliateTotals(
       const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
       for (const c of clicks) {
         if (!c.affiliate_id) continue;
+        const w = clickSampleWeight(c);
         const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
-        prev.clicks += 1;
-        prev.bots += c.is_bot ? 1 : 0;
+        prev.clicks += w;
+        prev.bots += c.is_bot ? w : 0;
         out.set(c.affiliate_id, prev);
       }
     }
@@ -1401,10 +1418,11 @@ export async function queryR2ArchivedCreativeClicks(
             ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
             : "";
           const key = explicit || fallback;
+          const w = clickSampleWeight(c);
           const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
-          prev.clicks += 1;
-          prev.bots += c.is_bot ? 1 : 0;
-          prev.cost_cents += !c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0;
+          prev.clicks += w;
+          prev.bots += c.is_bot ? w : 0;
+          prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
           out.set(key, prev);
         }
       }
@@ -1719,7 +1737,7 @@ export async function invalidateArchivedDayForLateLp(
 export type LoadedR2CostDay = {
   row: ArchiveDayRow;
   parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }>;
-  matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string }>;
+  matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }>;
 };
 
 function matchesArchivedCostFilters(
@@ -1760,7 +1778,7 @@ export async function loadArchivedR2CostMatches(
     if (partKeys.length === 0) return null;
 
     const parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }> = [];
-    const matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string }> = [];
+    const matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }> = [];
 
     for (let partIdx = 0; partIdx < partKeys.length; partIdx++) {
       const key = partKeys[partIdx]!;
@@ -1771,7 +1789,13 @@ export async function loadArchivedR2CostMatches(
         if (c.is_bot) continue;
         if (c.created_at < fromMs || c.created_at > toMs) continue;
         if (!matchesArchivedCostFilters(c, filters)) continue;
-        matches.push({ partIdx, clickIdx, created_at: c.created_at, id: c.id });
+        matches.push({
+          partIdx,
+          clickIdx,
+          created_at: c.created_at,
+          id: c.id,
+          weight: clickSampleWeight(c),
+        });
       }
     }
 
@@ -1780,7 +1804,9 @@ export async function loadArchivedR2CostMatches(
   });
 
   const days = loaded.filter((d): d is LoadedR2CostDay => d !== null);
-  const totalMatched = days.reduce((sum, d) => sum + d.matches.length, 0);
+  const totalMatched = Math.round(
+    days.reduce((sum, d) => sum + d.matches.reduce((s, m) => s + m.weight, 0), 0),
+  );
   return { days, totalMatched };
 }
 
@@ -1803,6 +1829,7 @@ export async function applyArchivedR2CostUpdate(
     clickIdx: number;
     created_at: number;
     id: string;
+    weight: number;
   }> = [];
   for (let dayIdx = 0; dayIdx < days.length; dayIdx++) {
     for (const m of days[dayIdx]!.matches) {
@@ -1813,8 +1840,11 @@ export async function applyArchivedR2CostUpdate(
   if (n === 0) return;
 
   allRefs.sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const totalWeight = allRefs.reduce((sum, ref) => sum + ref.weight, 0);
+  const hasSampledWeight = allRefs.some((ref) => ref.weight !== 1);
   const base = Math.floor(targetCents / n);
   const remainder = targetCents - base * n;
+  const weightedPerClick = totalWeight > 0 ? targetCents / totalWeight : 0;
 
   const unprunedD1Updates: Array<{ id: string; cost_cents: number }> = [];
 
@@ -1823,11 +1853,11 @@ export async function applyArchivedR2CostUpdate(
     const day = days[ref.dayIdx]!;
     const part = day.parts[ref.partIdx]!;
     const click = part.clicks[ref.clickIdx]!;
-    const newCost = base + (rank < remainder ? 1 : 0);
+    const newCost = hasSampledWeight ? weightedPerClick : base + (rank < remainder ? 1 : 0);
     click.cost_cents = newCost;
     part.dirty = true;
     if (day.row.source === "d1" && day.row.pruned_at == null) {
-      unprunedD1Updates.push({ id: click.id, cost_cents: newCost });
+      unprunedD1Updates.push({ id: click.id, cost_cents: Math.round(newCost) });
     }
   }
 

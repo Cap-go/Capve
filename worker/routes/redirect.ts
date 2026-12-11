@@ -45,11 +45,17 @@ import {
   verifySignedClickId,
 } from "../lib/click-token";
 import {
+  queryWaeClickById,
   resolveClickStorageMode,
   writeClickDataPoint,
   writeLpClickDataPoint,
 } from "../lib/wae-clicks";
-import { ensureWaeCutoverAt, invalidateArchivedDayForLateLp, utcDayString } from "../lib/click-archive";
+import {
+  ensureWaeCutoverAt,
+  invalidateArchivedDayForLateLp,
+  lookupR2ArchivedClickById,
+  utcDayString,
+} from "../lib/click-archive";
 
 import type { Context } from "hono";
 
@@ -590,17 +596,34 @@ lp.get("/:clickId", async (c) => {
           return c.text("Offer not found", 404);
         }
 
-        const country = c.req.header("cf-ipcountry") ?? null;
+        // Best-effort restore full click context (sub1..sub10, external_id, lander_id, country,
+        // device, creative) from WAE or R2 so offer macros like {sub1} and {external_id} expand
+        // identically to the D1 LP handler.
+        const enriched =
+          (await queryWaeClickById(c.env, signed.program_id, clickId, signed.created_at).catch(
+            () => null,
+          )) ??
+          (await lookupR2ArchivedClickById(
+            c.env,
+            signed.program_id,
+            clickId,
+            signed.created_at,
+          ).catch(() => null));
+
+        const country = enriched?.country ?? c.req.header("cf-ipcountry") ?? null;
+        const subs = Object.fromEntries(
+          SUB_KEYS.map((key) => [key, enriched?.[key] ?? null]),
+        );
         const ctx: RoutingContext = {
           click_id: clickId,
           velo_ref: target.affiliate_code,
           campaign_key: target.campaign_key,
           campaign_id: signed.program_id,
           offer_id: signed.offer_id,
-          lander_id: null,
+          lander_id: enriched?.lander_id ?? null,
           country,
-          external_id: null,
-          subs: {},
+          external_id: enriched?.external_id ?? null,
+          subs,
         };
         const parsed = parseHttpUrl(substituteMacros(target.offer_url, ctx));
         if (!parsed) {
@@ -615,8 +638,24 @@ lp.get("/:clickId", async (c) => {
             program_id: signed.program_id,
             affiliate_id: signed.affiliate_id,
             offer_id: signed.offer_id,
-            traffic_source_id: target.traffic_source_id ?? null,
+            lander_id: enriched?.lander_id ?? null,
+            path_id: enriched?.path_id ?? null,
+            traffic_source_id: enriched?.traffic_source_id ?? target.traffic_source_id ?? null,
+            creative_id: enriched?.creative_id ?? null,
             country,
+            device_type: enriched?.device_type ?? null,
+            os: enriched?.os ?? null,
+            browser: enriched?.browser ?? null,
+            sub1: enriched?.sub1 ?? null,
+            sub2: enriched?.sub2 ?? null,
+            sub3: enriched?.sub3 ?? null,
+            sub4: enriched?.sub4 ?? null,
+            sub5: enriched?.sub5 ?? null,
+            sub6: enriched?.sub6 ?? null,
+            sub7: enriched?.sub7 ?? null,
+            sub8: enriched?.sub8 ?? null,
+            sub9: enriched?.sub9 ?? null,
+            sub10: enriched?.sub10 ?? null,
             click_id: clickId,
             is_bot: signed.is_bot,
             created_at: signed.created_at,
