@@ -313,11 +313,12 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points).toHaveLength(3); // still 3 — duplicate LP click was deduplicated!
 
     // 3. Fire conversion postback even when WAE returns no rows (simulating sampled-out burst click!).
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ data: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
     );
     try {
       const pbRes = await fetchWorker(
@@ -1814,5 +1815,180 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     expect(byKey.get("toString")?.cost_cents).toBe(20);
     expect(byKey.get("__proto__")?.clicks).toBe(1);
     expect(byKey.get("__proto__")?.cost_cents).toBe(30);
+  });
+
+  it("preserves partially-pruned D1 archive watermarks on late LP clicks and merges D1/R2 click logs chronologically across the 88d/90d boundary", async () => {
+    const seeded = await seedOwnerAndCampaign("7701");
+
+    // 1. Partially pruned D1 day (`pruned_at IS NULL` after partial delete): late LP click must
+    //    preserve the watermark and patch R2 raw + rollup in place without losing deleted clicks.
+    const oldDayStart = Date.UTC(2026, 2, 20, 0, 0, 0); // 2026-03-20 (>90d ago)
+    const oldDay = "2026-03-20";
+    const clkPrunedFirst = id("clk");
+    const clkSurviving = id("clk");
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, lander_id, country, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, ?, 'US', 10, 1, 0, ?)`,
+      ).bind(clkPrunedFirst, seeded.programId, seeded.affId, seeded.offerId, seeded.landerId, oldDayStart + 1_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, lander_id, country, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, ?, 'US', 10, 1, 0, ?)`,
+      ).bind(clkSurviving, seeded.programId, seeded.affId, seeded.offerId, seeded.landerId, oldDayStart + 2_000),
+    ]);
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await archiveD1ClicksToR2(r2Env, { now: fixedNow });
+    // Partial prune: delete only 1 of the 2 clicks, leaving `pruned_at = NULL`.
+    const partial = await pruneArchivedD1Clicks(r2Env, {
+      now: fixedNow,
+      batchSize: 1,
+      maxBatches: 1,
+    });
+    expect(partial.prunedClicks).toBe(1);
+    expect(partial.finalizedDays).toBe(0);
+
+    const survivingRow = await env.DB.prepare(
+      "SELECT id FROM clicks WHERE program_id = ?",
+    )
+      .bind(seeded.programId)
+      .first<{ id: string }>();
+    expect(survivingRow?.id).toBeTruthy();
+
+    // Late LP click on the surviving D1 click.
+    const lpRes = await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(survivingRow!.id)}`),
+      r2Env,
+    );
+    expect(lpRes.status).toBe(302);
+
+    // Watermark must still exist, and R2 rollup must still have BOTH clicks + 1 LP click!
+    const wm = await env.DB.prepare(
+      "SELECT day, source, pruned_at, rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?",
+    )
+      .bind(seeded.programId, oldDay)
+      .first<{ day: string; source: string; pruned_at: number | null; rollup_key: string }>();
+    expect(wm).not.toBeNull();
+    expect(wm?.source).toBe("d1");
+    expect(wm?.pruned_at).toBeNull();
+
+    const updatedRollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, wm!.rollup_key);
+    expect(updatedRollup?.total.clicks).toBe(2);
+    expect(updatedRollup?.total.lp_clicks).toBe(1);
+
+    // 2. Chronological click-log & CSV ordering when an archived WAE day (89d ago, < 88d WAE
+    //    hot boundary) is NEWER than an unpruned pre-cutover D1 click (89.5d ago, < 90d prune cutoff).
+    const seeded2 = await seedOwnerAndCampaign("7702");
+    const now = Date.now();
+    const DAY = 86_400_000;
+    const day89AgoStart = Date.parse(
+      `${utcDayString(now - 89 * DAY)}T00:00:00.000Z`,
+    );
+    const d1OlderTs = day89AgoStart - 12 * 3_600_000; // ~89.5d ago (pre-cutover D1, unpruned)
+    const r2NewerTs = day89AgoStart + 6 * 3_600_000; // ~88.75d ago (archived WAE day, < waeHotStartMs)
+    const r2Day = utcDayString(r2NewerTs);
+    const cutoverAt = day89AgoStart;
+
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    )
+      .bind(cutoverAt)
+      .run();
+
+    const d1OlderId = id("clk");
+    const r2NewerId = `clk_w_newer_r2_7702`;
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, 'US', 5, 1, 0, ?)`,
+    )
+      .bind(d1OlderId, seeded2.programId, seeded2.affId, d1OlderTs)
+      .run();
+
+    const rawKey = `raw/v1/${seeded2.programId}/${r2Day}/part-0000.ndjson.gz`;
+    await putGzipNdjson(env.CLICKS_ARCHIVE, rawKey, [
+      JSON.stringify({
+        id: r2NewerId,
+        program_id: seeded2.programId,
+        affiliate_id: seeded2.affId,
+        country: "US",
+        cost_cents: 5,
+        is_unique: true,
+        is_bot: false,
+        created_at: r2NewerTs,
+      }),
+    ]);
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days
+       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+       VALUES (?, ?, 'wae', 1, 1, ?, ?, ?, ?)`,
+    )
+      .bind(
+        seeded2.programId,
+        r2Day,
+        `rollups/v1/${seeded2.programId}/${r2Day}.json.gz`,
+        JSON.stringify([rawKey]),
+        now - 1000,
+        now - 1000,
+      )
+      .run();
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r7",
+      CF_ANALYTICS_API_TOKEN: "tok-r7",
+      CLICKS_AE: { writeDataPoint() {} },
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    try {
+      const page0 = await listClickLog(
+        env.DB,
+        seeded2.programId,
+        { from: d1OlderTs - 1000, to: now, limit: 1, offset: 0 },
+        waeEnv,
+      );
+      expect(page0.map((r) => r.id)).toEqual([r2NewerId]);
+
+      const page1 = await listClickLog(
+        env.DB,
+        seeded2.programId,
+        { from: d1OlderTs - 1000, to: now, limit: 1, offset: 1 },
+        waeEnv,
+      );
+      expect(page1.map((r) => r.id)).toEqual([d1OlderId]);
+
+      const csvIds: string[] = [];
+      for await (const batch of exportClickLogCsv(
+        env.DB,
+        seeded2.programId,
+        seeded2.userId,
+        { from: d1OlderTs - 1000, to: now, storage_env: waeEnv },
+      )) {
+        for (const row of batch) csvIds.push(String(row[0] ?? ""));
+      }
+      expect(csvIds).toEqual([r2NewerId, d1OlderId]);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
   });
 });

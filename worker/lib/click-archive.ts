@@ -1582,10 +1582,15 @@ export async function invalidateArchivedWaeDays(
 }
 
 /**
- * Invalidates an archived partition when a late LP click arrives after the click's UTC day
- * has already been archived (e.g., Monday's click followed on Tuesday after the 03:17 cron).
- * Safe no-op for same-day LP clicks and for days that can no longer be re-snapshotted
- * (aged-out WAE days or already-pruned D1 days).
+ * Refreshes an archived partition when a late LP click arrives after the click's UTC day
+ * has already been archived (e.g., Monday's click followed on Tuesday after the 03:17 cron):
+ * - For still-hot WAE partitions (`source = 'wae' AND day >= minRefreshableDay`, strictly
+ *   newer than the D1 pruning cutoff), deletes the watermark so the next `archiveWaeDaysToR2`
+ *   run re-snapshots the full day from WAE.
+ * - For `source = 'd1'` partitions (which may already be partially or fully pruned!) and
+ *   aged-out `source = 'wae'` partitions, NEVER deletes the watermark — instead patches
+ *   `lp_clicked_at` in place inside R2 raw NDJSON and rebuilds the day's rollup so no pruned
+ *   D1 rows are ever lost.
  */
 export async function invalidateArchivedDayForLateLp(
   db: D1Database,
@@ -1593,6 +1598,7 @@ export async function invalidateArchivedDayForLateLp(
   clickCreatedAtMs: number,
   env?: Partial<Env>,
   now = Date.now(),
+  clickId?: string,
 ): Promise<void> {
   if (!Number.isFinite(clickCreatedAtMs) || clickCreatedAtMs <= 0) return;
   const clickDay = utcDayString(clickCreatedAtMs);
@@ -1600,21 +1606,70 @@ export async function invalidateArchivedDayForLateLp(
   if (clickDay >= todayDay) return;
 
   const hotDays = hotRetentionDays((env ?? {}) as Env);
+  // Strictly newer than `now - hotDays * DAY_MS`, so D1 pruning cannot have started on this day.
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
 
   try {
-    await db
-      .prepare(
-        `DELETE FROM click_archive_days
-         WHERE program_id = ?
-           AND day = ?
-           AND (
-             (source = 'wae' AND day >= ?)
-             OR (source = 'd1' AND pruned_at IS NULL)
-           )`,
-      )
-      .bind(programId, clickDay, minRefreshableDay)
-      .run();
+    const existing = await db
+      .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(programId, clickDay)
+      .first<ArchiveDayRow>();
+    if (!existing) return;
+
+    if (existing.source === "wae" && existing.day >= minRefreshableDay) {
+      await db
+        .prepare(
+          "DELETE FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae' AND day >= ?",
+        )
+        .bind(programId, clickDay, minRefreshableDay)
+        .run();
+      return;
+    }
+
+    // Preserve watermark for archived D1 partitions (may be partially or fully pruned) and
+    // aged-out WAE partitions; patch the archived click's `lp_clicked_at` in place in R2.
+    if (!clickId || !env?.CLICKS_ARCHIVE) return;
+    let partKeys: string[] = [];
+    try {
+      const parsed = JSON.parse(existing.raw_keys_json);
+      if (Array.isArray(parsed)) {
+        partKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
+      }
+    } catch {
+      return;
+    }
+    if (partKeys.length === 0) return;
+
+    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }> = [];
+    let updated = false;
+    for (const key of partKeys) {
+      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+      let dirty = false;
+      for (const c of clicks) {
+        if (c.id === clickId && c.lp_clicked_at == null) {
+          c.lp_clicked_at = now;
+          dirty = true;
+          updated = true;
+        }
+      }
+      parts.push({ key, clicks, dirty });
+    }
+    if (!updated) return;
+
+    const rollup = createEmptyRollup(existing.program_id, existing.day, existing.source);
+    for (const part of parts) {
+      for (const click of part.clicks) {
+        addClickToRollup(rollup, click);
+      }
+      if (part.dirty) {
+        await putGzipNdjson(
+          env.CLICKS_ARCHIVE,
+          part.key,
+          part.clicks.map((c) => JSON.stringify(c)),
+        );
+      }
+    }
+    await putGzipJson(env.CLICKS_ARCHIVE, existing.rollup_key, rollup);
   } catch {
     // Table may not exist in older unit-test schemas.
   }

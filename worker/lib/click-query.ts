@@ -8,7 +8,6 @@
 import type { ClickLogRow, Env } from "../types";
 import {
   queryR2ArchivedAffiliateTotals,
-  queryR2ArchivedClickLog,
   queryR2ArchivedCreativeClicks,
   queryR2ArchivedDayClickCosts,
   queryR2ArchivedGroupedClicks,
@@ -832,6 +831,69 @@ async function programAffiliateInfo(
  * Queries the click log across WAE + unpruned D1 + R2 raw archives in descending timestamp order,
  * preserving exact pagination (`limit` / `offset`) and `converted` flags.
  */
+type ClickLogSegment =
+  | { kind: "wae"; from: number; to: number }
+  | { kind: "d1"; from: number; to: number }
+  | { kind: "r2"; from: number; to: number; dayRow: ArchiveDayRow; isFullDay: boolean };
+
+function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
+  const segments: ClickLogSegment[] = [];
+  if (part.waeRange) {
+    segments.push({ kind: "wae", from: part.waeRange.from, to: part.waeRange.to });
+  }
+  for (const r of part.d1Ranges) {
+    segments.push({ kind: "d1", from: r.from, to: r.to });
+  }
+  if (part.effectiveRange) {
+    for (const dayRow of part.r2Days) {
+      const ds = utcDayStartMs(dayRow.day);
+      const de = utcDayEndMs(dayRow.day);
+      const from = Math.max(part.effectiveRange.from, ds);
+      const to = Math.min(part.effectiveRange.to, de);
+      if (to >= from) {
+        segments.push({
+          kind: "r2",
+          from,
+          to,
+          dayRow,
+          isFullDay: from === ds && to === de,
+        });
+      }
+    }
+  }
+  // All segments from loadTieredClickPlan are strictly disjoint; sorting by `to DESC`
+  // guarantees exact chronological order across WAE, unpruned D1, and archived R2 days
+  // even around the 88d WAE vs 90d D1 retention boundary.
+  segments.sort((a, b) => b.to - a.to || b.from - a.from);
+  return segments;
+}
+
+async function readR2DayClicksDesc(
+  env: Env,
+  dayRow: ArchiveDayRow,
+  from: number,
+  to: number,
+): Promise<ArchivedRawClick[]> {
+  if (!env.CLICKS_ARCHIVE) return [];
+  let rawKeys: string[];
+  try {
+    rawKeys = JSON.parse(dayRow.raw_keys_json) as string[];
+  } catch {
+    return [];
+  }
+  const dayClicks: ArchivedRawClick[] = [];
+  for (const key of rawKeys) {
+    const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+    for (const c of rows) {
+      if (c.created_at >= from && c.created_at <= to) {
+        dayClicks.push(c);
+      }
+    }
+  }
+  dayClicks.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
+  return dayClicks;
+}
+
 export async function queryTieredClickLog(
   env: Env,
   programId: string,
@@ -862,58 +924,29 @@ export async function queryTieredClickLog(
 
   const affMap = await programAffiliateInfo(env.DB, programId);
   const pageRows: ClickLogRow[] = [];
+  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
-  // Tiers are strictly ordered newest -> oldest: WAE > unpruned D1 > R2 archived days.
-  // Translate global (offset, limit) across tiers so deep pagination (offset >= 2,000) never truncates.
+  // Translate global (offset, limit) across chronologically ordered disjoint segments
+  // (WAE, D1, and R2 sorted newest -> oldest by timestamp) so deep pagination never truncates
+  // and retention-boundary transitions stay strictly chronological.
+  const segments = buildOrderedClickLogSegments(part);
   let remainingOffset = offset;
   let remainingLimit = limit;
 
-  // 1. WAE hot click log (newest first)
-  if (part.waeRange && remainingLimit > 0) {
-    if (remainingOffset + remainingLimit <= 2_000) {
-      const waeRows = await queryWaeClickLog(env, programId, {
-        from: part.waeRange.from,
-        to: part.waeRange.to,
-        limit: remainingOffset + remainingLimit,
-        offset: 0,
-      });
-      if (waeRows.length > remainingOffset) {
-        const taken = waeRows.slice(remainingOffset, remainingOffset + remainingLimit);
-        for (const r of taken) {
-          const aff = affMap.get(r.affiliate_id);
-          pageRows.push({
-            id: r.id,
-            program_id: r.program_id,
-            affiliate_id: r.affiliate_id,
-            ip: r.ip,
-            user_agent: r.user_agent,
-            created_at: r.created_at,
-            affiliate_name: aff?.name ?? r.affiliate_id,
-            affiliate_code: aff?.code ?? "",
-            converted: false,
-          });
-        }
-        remainingLimit -= taken.length;
-        remainingOffset = 0;
-      } else {
-        remainingOffset -= waeRows.length;
-      }
-    } else {
-      const waeTotal = await queryWaeClickCount(env, programId, part.waeRange.from, part.waeRange.to);
-      if (remainingOffset >= waeTotal) {
-        remainingOffset -= waeTotal;
-      } else {
-        let waeCursor = remainingOffset;
-        while (remainingLimit > 0 && waeCursor < waeTotal) {
-          const take = Math.min(2_000, remainingLimit);
-          const batch = await queryWaeClickLog(env, programId, {
-            from: part.waeRange.from,
-            to: part.waeRange.to,
-            limit: take,
-            offset: waeCursor,
-          });
-          if (batch.length === 0) break;
-          for (const r of batch) {
+  for (const seg of segments) {
+    if (remainingLimit <= 0) break;
+
+    if (seg.kind === "wae") {
+      if (remainingOffset + remainingLimit <= 2_000) {
+        const waeRows = await queryWaeClickLog(env, programId, {
+          from: seg.from,
+          to: seg.to,
+          limit: remainingOffset + remainingLimit,
+          offset: 0,
+        });
+        if (waeRows.length > remainingOffset) {
+          const taken = waeRows.slice(remainingOffset, remainingOffset + remainingLimit);
+          for (const r of taken) {
             const aff = affMap.get(r.affiliate_id);
             pageRows.push({
               id: r.id,
@@ -927,97 +960,139 @@ export async function queryTieredClickLog(
               converted: false,
             });
           }
-          waeCursor += batch.length;
-          remainingLimit -= batch.length;
-          if (batch.length < take) break;
+          remainingLimit -= taken.length;
+          remainingOffset = 0;
+        } else {
+          remainingOffset -= waeRows.length;
+        }
+      } else {
+        const waeTotal = await queryWaeClickCount(env, programId, seg.from, seg.to);
+        if (remainingOffset >= waeTotal) {
+          remainingOffset -= waeTotal;
+        } else {
+          let waeCursor = remainingOffset;
+          while (remainingLimit > 0 && waeCursor < waeTotal) {
+            const take = Math.min(2_000, remainingLimit);
+            const batch = await queryWaeClickLog(env, programId, {
+              from: seg.from,
+              to: seg.to,
+              limit: take,
+              offset: waeCursor,
+            });
+            if (batch.length === 0) break;
+            for (const r of batch) {
+              const aff = affMap.get(r.affiliate_id);
+              pageRows.push({
+                id: r.id,
+                program_id: r.program_id,
+                affiliate_id: r.affiliate_id,
+                ip: r.ip,
+                user_agent: r.user_agent,
+                created_at: r.created_at,
+                affiliate_name: aff?.name ?? r.affiliate_id,
+                affiliate_code: aff?.code ?? "",
+                converted: false,
+              });
+            }
+            waeCursor += batch.length;
+            remainingLimit -= batch.length;
+            if (batch.length < take) break;
+          }
+          remainingOffset = 0;
+        }
+      }
+      continue;
+    }
+
+    if (seg.kind === "d1") {
+      let rangeOffset = remainingOffset;
+      if (remainingOffset > 0) {
+        const cntRow = await env.DB.prepare(
+          `SELECT COUNT(*) AS n FROM clicks c
+           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}`,
+        )
+          .bind(programId, seg.from, seg.to)
+          .first<{ n: number }>();
+        const rangeCount = cntRow?.n ?? 0;
+        if (remainingOffset >= rangeCount) {
+          remainingOffset -= rangeCount;
+          continue;
         }
         remainingOffset = 0;
       }
-    }
-  }
-
-  // 2. Unpruned D1 click log ranges (newest first)
-  const d1RangesDesc = [...part.d1Ranges].sort((a, b) => b.to - a.to);
-  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
-  for (const r of d1RangesDesc) {
-    if (remainingLimit <= 0) break;
-    let rangeOffset = remainingOffset;
-    if (remainingOffset > 0) {
-      const cntRow = await env.DB.prepare(
-        `SELECT COUNT(*) AS n FROM clicks c
-         WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}`,
+      const { results } = await env.DB.prepare(
+        `SELECT
+          c.id, c.program_id, c.affiliate_id, c.ip, c.user_agent, c.created_at,
+          a.name AS affiliate_name, a.code AS affiliate_code,
+          EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
+        FROM clicks c
+        JOIN affiliates a ON a.id = c.affiliate_id
+        WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}
+        ORDER BY c.created_at DESC, c.id DESC
+        LIMIT ? OFFSET ?`,
       )
-        .bind(programId, r.from, r.to)
-        .first<{ n: number }>();
-      const rangeCount = cntRow?.n ?? 0;
-      if (remainingOffset >= rangeCount) {
-        remainingOffset -= rangeCount;
-        continue;
+        .bind(programId, seg.from, seg.to, remainingLimit, rangeOffset)
+        .all<{
+          id: string;
+          program_id: string;
+          affiliate_id: string;
+          ip: string | null;
+          user_agent: string | null;
+          created_at: number;
+          affiliate_name: string;
+          affiliate_code: string;
+          converted: number;
+        }>();
+      const rows = results ?? [];
+      for (const row of rows) {
+        pageRows.push({
+          id: row.id,
+          program_id: row.program_id,
+          affiliate_id: row.affiliate_id,
+          ip: row.ip,
+          user_agent: row.user_agent,
+          created_at: row.created_at,
+          affiliate_name: row.affiliate_name,
+          affiliate_code: row.affiliate_code,
+          converted: Boolean(row.converted),
+        });
       }
-      remainingOffset = 0;
+      remainingLimit -= rows.length;
+      continue;
     }
-    const { results } = await env.DB.prepare(
-      `SELECT
-        c.id, c.program_id, c.affiliate_id, c.ip, c.user_agent, c.created_at,
-        a.name AS affiliate_name, a.code AS affiliate_code,
-        EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-      FROM clicks c
-      JOIN affiliates a ON a.id = c.affiliate_id
-      WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}
-      ORDER BY c.created_at DESC, c.id DESC
-      LIMIT ? OFFSET ?`,
-    )
-      .bind(programId, r.from, r.to, remainingLimit, rangeOffset)
-      .all<{
-        id: string;
-        program_id: string;
-        affiliate_id: string;
-        ip: string | null;
-        user_agent: string | null;
-        created_at: number;
-        affiliate_name: string;
-        affiliate_code: string;
-        converted: number;
-      }>();
-    const rows = results ?? [];
-    for (const row of rows) {
-      pageRows.push({
-        id: row.id,
-        program_id: row.program_id,
-        affiliate_id: row.affiliate_id,
-        ip: row.ip,
-        user_agent: row.user_agent,
-        created_at: row.created_at,
-        affiliate_name: row.affiliate_name,
-        affiliate_code: row.affiliate_code,
-        converted: Boolean(row.converted),
-      });
-    }
-    remainingLimit -= rows.length;
-  }
 
-  // 3. R2 raw archived click log (newest days first)
-  if (part.r2Days.length > 0 && part.effectiveRange && remainingLimit > 0) {
-    const r2Rows = await queryR2ArchivedClickLog(env, part.r2Days, {
-      from: part.effectiveRange.from,
-      to: part.effectiveRange.to,
-      limit: remainingLimit,
-      offset: remainingOffset,
-    });
-    for (const r of r2Rows) {
+    // seg.kind === "r2"
+    if (
+      remainingOffset > 0 &&
+      seg.isFullDay &&
+      seg.dayRow.source === "d1" &&
+      remainingOffset >= seg.dayRow.clicks_count
+    ) {
+      remainingOffset -= seg.dayRow.clicks_count;
+      continue;
+    }
+    const dayClicks = await readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to);
+    if (dayClicks.length <= remainingOffset) {
+      remainingOffset -= dayClicks.length;
+      continue;
+    }
+    const taken = dayClicks.slice(remainingOffset, remainingOffset + remainingLimit);
+    for (const r of taken) {
       const aff = affMap.get(r.affiliate_id);
       pageRows.push({
         id: r.id,
         program_id: r.program_id,
         affiliate_id: r.affiliate_id,
-        ip: r.ip,
-        user_agent: r.user_agent,
+        ip: r.ip ?? null,
+        user_agent: r.user_agent ?? null,
         created_at: r.created_at,
         affiliate_name: aff?.name ?? r.affiliate_id,
         affiliate_code: aff?.code ?? "",
         converted: false,
       });
     }
+    remainingLimit -= taken.length;
+    remainingOffset = 0;
   }
 
   // Deduplicate defensively and preserve strict descending order.
@@ -1043,7 +1118,8 @@ export async function queryTieredClickLog(
 }
 
 /**
- * Streams click log CSV rows across WAE + unpruned D1 + R2 raw archives in descending timestamp order.
+ * Streams click log CSV rows across WAE + unpruned D1 + R2 raw archives in strict descending
+ * timestamp order across all disjoint tier segments.
  * Returns `null` when plain D1 export should be used directly.
  */
 export async function exportTieredClickLogCsvPages(
@@ -1074,147 +1150,129 @@ export async function exportTieredClickLogCsvPages(
 
   const pageSize = options.pageSize ?? 500;
   const maxRows = options.maxRows ?? 100_000;
+  const segments = buildOrderedClickLogSegments(part);
+  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   async function* generate(): AsyncGenerator<Array<Array<string | number>>> {
     const affMap = await programAffiliateInfo(env.DB, programId);
     let emitted = 0;
 
-    // 1. WAE hot range (newest first, paged)
-    if (part!.waeRange && emitted < maxRows) {
-      let offset = 0;
-      while (emitted < maxRows) {
-        const take = Math.min(pageSize, maxRows - emitted);
-        const rows = await queryWaeClickLog(env, programId, {
-          from: part!.waeRange.from,
-          to: part!.waeRange.to,
-          limit: take,
-          offset,
-        });
-        if (rows.length === 0) break;
-        const convertedSet = await findConvertedClickIds(
-          env.DB,
-          rows.map((r) => r.id),
-        );
-        yield rows.map((r) => {
-          const aff = affMap.get(r.affiliate_id);
-          return [
-            r.id,
-            new Date(r.created_at).toISOString(),
-            aff?.code ?? "",
-            aff?.name ?? r.affiliate_id,
-            r.ip ?? "",
-            r.lander_id ?? "",
-            r.offer_id ?? "",
-            r.path_id ?? "",
-            convertedSet.has(r.id) ? "yes" : "no",
-          ];
-        });
-        emitted += rows.length;
-        offset += rows.length;
-        if (rows.length < take) break;
-      }
-    }
-
-    // 2. Unpruned D1 ranges (newest first)
-    const d1RangesDesc = [...part!.d1Ranges].sort((a, b) => b.to - a.to);
-    const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
-    for (const r of d1RangesDesc) {
+    for (const seg of segments) {
       if (emitted >= maxRows) break;
-      let after: { created_at: number; row_key: string } | null = null;
-      while (emitted < maxRows) {
-        const take = Math.min(pageSize, maxRows - emitted);
-        const cursorSql: string = after
-          ? " AND (c.created_at < ? OR (c.created_at = ? AND c.id < ?))"
-          : "";
-        const cursorBinds: Array<string | number> = after
-          ? [after.created_at, after.created_at, after.row_key]
-          : [];
-        const res = await env.DB.prepare(
-          `SELECT
-            c.id AS row_key, c.created_at, a.code AS affiliate_code, a.name AS affiliate_name,
-            c.ip, c.lander_id, c.offer_id, c.path_id,
-            EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-           FROM clicks c
-           JOIN affiliates a ON a.id = c.affiliate_id
-           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}${cursorSql}
-           ORDER BY c.created_at DESC, c.id DESC
-           LIMIT ?`,
-        )
-          .bind(programId, r.from, r.to, ...cursorBinds, take)
-          .all<{
-            row_key: string;
-            created_at: number;
-            affiliate_code: string;
-            affiliate_name: string;
-            ip: string | null;
-            lander_id: string | null;
-            offer_id: string | null;
-            path_id: string | null;
-            converted: number;
-          }>();
-        const rows = res.results ?? [];
-        if (rows.length === 0) break;
-        yield rows.map((row) => [
-          row.row_key,
-          new Date(row.created_at).toISOString(),
-          row.affiliate_code,
-          row.affiliate_name,
-          row.ip ?? "",
-          row.lander_id ?? "",
-          row.offer_id ?? "",
-          row.path_id ?? "",
-          row.converted ? "yes" : "no",
-        ]);
-        emitted += rows.length;
-        if (rows.length < take) break;
-        const last = rows[rows.length - 1]!;
-        after = { created_at: last.created_at, row_key: last.row_key };
-      }
-    }
 
-    // 3. R2 raw archived days (newest day first)
-    if (part!.r2Days.length > 0 && part!.effectiveRange && env.CLICKS_ARCHIVE && emitted < maxRows) {
-      const daysDesc = [...part!.r2Days].sort((a, b) => b.day.localeCompare(a.day));
-      for (const dayRow of daysDesc) {
-        if (emitted >= maxRows) break;
-        let rawKeys: string[];
-        try {
-          rawKeys = JSON.parse(dayRow.raw_keys_json) as string[];
-        } catch {
-          continue;
-        }
-        const dayClicks: ArchivedRawClick[] = [];
-        for (const key of rawKeys) {
-          const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
-          for (const c of rows) {
-            if (c.created_at >= part!.effectiveRange.from && c.created_at <= part!.effectiveRange.to) {
-              dayClicks.push(c);
-            }
-          }
-        }
-        dayClicks.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
-        for (let i = 0; i < dayClicks.length && emitted < maxRows; i += pageSize) {
-          const slice = dayClicks.slice(i, Math.min(dayClicks.length, i + Math.min(pageSize, maxRows - emitted)));
+      if (seg.kind === "wae") {
+        let offset = 0;
+        while (emitted < maxRows) {
+          const take = Math.min(pageSize, maxRows - emitted);
+          const rows = await queryWaeClickLog(env, programId, {
+            from: seg.from,
+            to: seg.to,
+            limit: take,
+            offset,
+          });
+          if (rows.length === 0) break;
           const convertedSet = await findConvertedClickIds(
             env.DB,
-            slice.map((c) => c.id),
+            rows.map((r) => r.id),
           );
-          yield slice.map((c) => {
-            const aff = affMap.get(c.affiliate_id);
+          yield rows.map((r) => {
+            const aff = affMap.get(r.affiliate_id);
             return [
-              c.id,
-              new Date(c.created_at).toISOString(),
+              r.id,
+              new Date(r.created_at).toISOString(),
               aff?.code ?? "",
-              aff?.name ?? c.affiliate_id,
-              c.ip ?? "",
-              c.lander_id ?? "",
-              c.offer_id ?? "",
-              c.path_id ?? "",
-              convertedSet.has(c.id) ? "yes" : "no",
+              aff?.name ?? r.affiliate_id,
+              r.ip ?? "",
+              r.lander_id ?? "",
+              r.offer_id ?? "",
+              r.path_id ?? "",
+              convertedSet.has(r.id) ? "yes" : "no",
             ];
           });
-          emitted += slice.length;
+          emitted += rows.length;
+          offset += rows.length;
+          if (rows.length < take) break;
         }
+        continue;
+      }
+
+      if (seg.kind === "d1") {
+        let after: { created_at: number; row_key: string } | null = null;
+        while (emitted < maxRows) {
+          const take = Math.min(pageSize, maxRows - emitted);
+          const cursorSql: string = after
+            ? " AND (c.created_at < ? OR (c.created_at = ? AND c.id < ?))"
+            : "";
+          const cursorBinds: Array<string | number> = after
+            ? [after.created_at, after.created_at, after.row_key]
+            : [];
+          const res = await env.DB.prepare(
+            `SELECT
+              c.id AS row_key, c.created_at, a.code AS affiliate_code, a.name AS affiliate_name,
+              c.ip, c.lander_id, c.offer_id, c.path_id,
+              EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
+             FROM clicks c
+             JOIN affiliates a ON a.id = c.affiliate_id
+             WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}${cursorSql}
+             ORDER BY c.created_at DESC, c.id DESC
+             LIMIT ?`,
+          )
+            .bind(programId, seg.from, seg.to, ...cursorBinds, take)
+            .all<{
+              row_key: string;
+              created_at: number;
+              affiliate_code: string;
+              affiliate_name: string;
+              ip: string | null;
+              lander_id: string | null;
+              offer_id: string | null;
+              path_id: string | null;
+              converted: number;
+            }>();
+          const rows = res.results ?? [];
+          if (rows.length === 0) break;
+          yield rows.map((row) => [
+            row.row_key,
+            new Date(row.created_at).toISOString(),
+            row.affiliate_code,
+            row.affiliate_name,
+            row.ip ?? "",
+            row.lander_id ?? "",
+            row.offer_id ?? "",
+            row.path_id ?? "",
+            row.converted ? "yes" : "no",
+          ]);
+          emitted += rows.length;
+          if (rows.length < take) break;
+          const last = rows[rows.length - 1]!;
+          after = { created_at: last.created_at, row_key: last.row_key };
+        }
+        continue;
+      }
+
+      // seg.kind === "r2"
+      const dayClicks = await readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to);
+      for (let i = 0; i < dayClicks.length && emitted < maxRows; i += pageSize) {
+        const slice = dayClicks.slice(i, Math.min(dayClicks.length, i + Math.min(pageSize, maxRows - emitted)));
+        const convertedSet = await findConvertedClickIds(
+          env.DB,
+          slice.map((c) => c.id),
+        );
+        yield slice.map((c) => {
+          const aff = affMap.get(c.affiliate_id);
+          return [
+            c.id,
+            new Date(c.created_at).toISOString(),
+            aff?.code ?? "",
+            aff?.name ?? c.affiliate_id,
+            c.ip ?? "",
+            c.lander_id ?? "",
+            c.offer_id ?? "",
+            c.path_id ?? "",
+            convertedSet.has(c.id) ? "yes" : "no",
+          ];
+        });
+        emitted += slice.length;
       }
     }
   }

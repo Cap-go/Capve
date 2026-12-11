@@ -525,7 +525,14 @@ lp.get("/:clickId", async (c) => {
       });
       if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
         backgroundTasks(c)(
-          invalidateArchivedDayForLateLp(c.env.DB, payload.program_id, payload.created_at, c.env, now),
+          invalidateArchivedDayForLateLp(
+            c.env.DB,
+            payload.program_id,
+            payload.created_at,
+            c.env,
+            now,
+            payload.id,
+          ),
         );
       }
     }
@@ -537,7 +544,14 @@ lp.get("/:clickId", async (c) => {
         utcDayString(payload.created_at) < utcDayString(now)
       ) {
         backgroundTasks(c)(
-          invalidateArchivedDayForLateLp(c.env.DB, payload.program_id, payload.created_at, c.env, now),
+          invalidateArchivedDayForLateLp(
+            c.env.DB,
+            payload.program_id,
+            payload.created_at,
+            c.env,
+            now,
+            payload.id,
+          ),
         );
       }
     }
@@ -609,7 +623,14 @@ lp.get("/:clickId", async (c) => {
           });
           if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
             backgroundTasks(c)(
-              invalidateArchivedDayForLateLp(c.env.DB, signed.program_id, signed.created_at, c.env, now),
+              invalidateArchivedDayForLateLp(
+                c.env.DB,
+                signed.program_id,
+                signed.created_at,
+                c.env,
+                now,
+                clickId,
+              ),
             );
           }
         }
@@ -684,7 +705,14 @@ lp.get("/:clickId", async (c) => {
     }
     if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
       backgroundTasks(c)(
-        invalidateArchivedDayForLateLp(c.env.DB, click.program_id, click.created_at, c.env, now),
+        invalidateArchivedDayForLateLp(
+          c.env.DB,
+          click.program_id,
+          click.created_at,
+          c.env,
+          now,
+          click.id,
+        ),
       );
     }
   }
