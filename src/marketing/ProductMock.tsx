@@ -88,10 +88,10 @@ export function ProductMock() {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setTab(item.id)}
                 onKeyDown={(event) => onTabKeyDown(event, index)}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ${
+                className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
                   selected
-                    ? "bg-[#b4f042] text-[#111111]"
-                    : "border border-[#26262a] text-[#b4b4b0] hover:text-white"
+                    ? "bg-[#b4f042] text-[#111111] active:opacity-90"
+                    : "border border-[#26262a] text-[#b4b4b0] hover:text-white active:bg-white/10 active:text-white"
                 }`}
               >
                 {item.label}

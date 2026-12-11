@@ -71,10 +71,10 @@ export function Pricing({
             <button
               type="button"
               onClick={() => setInterval("month")}
-              className={`rounded-full px-3.5 py-1.5 font-medium transition-colors duration-150 ${
+              className={`cursor-pointer rounded-full px-3.5 py-1.5 font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
                 effectiveInterval === "month"
-                  ? "bg-[var(--velo-ink)] text-white"
-                  : "text-[var(--velo-muted)] hover:text-[var(--velo-ink)]"
+                  ? "bg-[var(--velo-ink)] text-white active:opacity-90"
+                  : "text-[var(--velo-muted)] hover:text-[var(--velo-ink)] active:bg-black/5 active:text-[var(--velo-ink)]"
               }`}
               aria-pressed={effectiveInterval === "month"}
             >
@@ -83,10 +83,10 @@ export function Pricing({
             <button
               type="button"
               onClick={() => setInterval("year")}
-              className={`rounded-full px-3.5 py-1.5 font-medium transition-colors duration-150 ${
+              className={`cursor-pointer rounded-full px-3.5 py-1.5 font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
                 effectiveInterval === "year"
-                  ? "bg-[var(--velo-ink)] text-white"
-                  : "text-[var(--velo-muted)] hover:text-[var(--velo-ink)]"
+                  ? "bg-[var(--velo-ink)] text-white active:opacity-90"
+                  : "text-[var(--velo-muted)] hover:text-[var(--velo-ink)] active:bg-black/5 active:text-[var(--velo-ink)]"
               }`}
               aria-pressed={effectiveInterval === "year"}
             >
