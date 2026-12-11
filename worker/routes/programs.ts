@@ -28,6 +28,7 @@ import { ensurePostbackKey } from "../db/postback-key";
 import { campaignTrackingBaseUrl, getCampaignTrackingDomain } from "../db/tracking-domains";
 import { inferNetworkId } from "../lib/network-infer";
 import { findNetworkTemplate } from "../lib/source-templates";
+import { resolveClickStorageMode, writeClickDataPoint } from "../lib/wae-clicks";
 
 const programs = new Hono<{ Bindings: Env }>();
 
@@ -246,7 +247,7 @@ programs.get("/:id/stats", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
 
-  const stats = await getProgramStats(c.env.DB, program);
+  const stats = await getProgramStats(c.env.DB, program, c.env);
   return c.json(stats);
 });
 
@@ -352,7 +353,7 @@ programs.get("/:id/clicks", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
 
-  const clicks = await listClickLog(c.env.DB, program.id, logPage(c.req.query()));
+  const clicks = await listClickLog(c.env.DB, program.id, logPage(c.req.query()), c.env);
   return c.json({ clicks });
 });
 
@@ -392,6 +393,20 @@ programs.post("/:id/test-funnel", async (c) => {
     is_bot: false,
     created_at: now,
   });
+  // Mirror the test click into WAE when WAE is enabled so post-cutover tiered click logs
+  // and reports include the sample click immediately.
+  if (resolveClickStorageMode(c.env) !== "d1" && c.env.CLICKS_AE) {
+    writeClickDataPoint(c.env.CLICKS_AE, {
+      id: clickId,
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      user_agent: "Capve Funnel Test",
+      cost_cents: 0,
+      is_unique: true,
+      is_bot: false,
+      created_at: now,
+    });
+  }
 
   const orderId = `test_${clickId}`;
   await createConversion(

@@ -11,6 +11,10 @@ export type AffiliateLinkTarget = {
   campaign_key: string | null;
   status: string;
   traffic_source_id: string | null;
+  /** traffic_sources.cost_type ('cpc' | 'cpm' | 'cpa' | null), for zero-D1-write click cost snapshotting. */
+  source_cost_type: string | null;
+  /** traffic_sources.default_cost_cents (null when no source). */
+  source_default_cost_cents: number | null;
   /** traffic_source_settings.tokens JSON of the campaign's source (null = none). */
   source_tokens: string | null;
   /** traffic_source_settings.template, so only PropellerAds tokens are rewritten. */
@@ -25,10 +29,13 @@ export async function getAffiliateLinkTarget(db: D1Database, code: string) {
     .prepare(
       `SELECT a.id AS affiliate_id, a.code AS affiliate_code,
         p.id, p.user_id, p.destination_url, p.campaign_key, p.status,
-        p.traffic_source_id, tss.tokens AS source_tokens, tss.template AS source_template,
+        p.traffic_source_id,
+        ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
+        tss.tokens AS source_tokens, tss.template AS source_template,
         td.hostname AS tracking_hostname
        FROM affiliates a
        JOIN programs p ON p.id = a.program_id
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
        WHERE a.code = ?`,
@@ -42,10 +49,13 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
   return db
     .prepare(
       `SELECT p.id, p.user_id, p.destination_url, p.campaign_key, p.status,
-        p.traffic_source_id, tss.tokens AS source_tokens, tss.template AS source_template,
+        p.traffic_source_id,
+        ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
+        tss.tokens AS source_tokens, tss.template AS source_template,
         td.hostname AS tracking_hostname,
         a.id AS affiliate_id, a.code AS affiliate_code
        FROM programs p
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
        LEFT JOIN affiliates a ON a.program_id = p.id AND a.code = 'c_' || ?
@@ -59,6 +69,8 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
       campaign_key: string | null;
       status: string;
       traffic_source_id: string | null;
+      source_cost_type: string | null;
+      source_default_cost_cents: number | null;
       source_tokens: string | null;
       source_template: string | null;
       tracking_hostname: string | null;
@@ -68,6 +80,7 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
 }
 
 export type LpClickTarget = TrackedClick & {
+  is_unique: number;
   program_user_id: string;
   program_status: string;
   campaign_key: string | null;
@@ -83,10 +96,10 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
   return db
     .prepare(
       `SELECT c.id, c.program_id, c.affiliate_id, c.path_id, c.lander_id, c.offer_id,
-        c.external_id, c.country,
+        c.external_id, c.country, c.region, c.asn, c.device_type, c.os, c.browser, c.creative_id,
         c.sub1, c.sub2, c.sub3, c.sub4, c.sub5, c.sub6, c.sub7, c.sub8, c.sub9, c.sub10,
-        c.lp_clicked_at, c.created_at,
-        p.user_id AS program_user_id, p.status AS program_status, p.campaign_key,
+        c.is_unique, c.lp_clicked_at, c.created_at,
+        p.user_id AS program_user_id, p.status AS program_status, p.campaign_key, p.traffic_source_id,
         a.code AS affiliate_code,
         o.url AS offer_url
        FROM clicks c
@@ -97,4 +110,37 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
     )
     .bind(clickId)
     .first<LpClickTarget>();
+}
+
+export type SignedLpTarget = {
+  program_id: string;
+  program_status: string;
+  campaign_key: string | null;
+  traffic_source_id: string | null;
+  affiliate_code: string | null;
+  offer_url: string | null;
+};
+
+/**
+ * Resolves campaign, affiliate code, and owner-scoped offer URL for a tokenless `/lp/{click_id}`
+ * request carrying a verified signed `clk_w_...` ID in WAE mode (no `clicks` row in D1).
+ */
+export async function getSignedLpTarget(
+  db: D1Database,
+  programId: string,
+  affiliateId: string,
+  offerId: string,
+) {
+  return db
+    .prepare(
+      `SELECT p.id AS program_id, p.status AS program_status, p.campaign_key, p.traffic_source_id,
+        a.code AS affiliate_code,
+        o.url AS offer_url
+       FROM programs p
+       JOIN affiliates a ON a.id = ? AND a.program_id = p.id
+       JOIN offers o ON o.id = ? AND o.user_id = p.user_id
+       WHERE p.id = ?`,
+    )
+    .bind(affiliateId, offerId, programId)
+    .first<SignedLpTarget>();
 }

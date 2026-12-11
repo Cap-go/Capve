@@ -63,14 +63,22 @@ convert.post("/", async (c) => {
   const clickId = body.click_id?.trim() || body.cnv_id?.trim();
   let affiliate: { id: string; code: string };
   let resolvedClickId: string | null = null;
+  let pendingMaterialize: Awaited<ReturnType<typeof resolveAffiliateFromClick>> extends infer R
+    ? R extends { pendingMaterialize?: infer P }
+      ? P
+      : null
+    : null = null;
 
   if (clickId) {
-    const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, program.id);
+    const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, program.id, c.env, {
+      materialize: false,
+    });
     if (!resolved) {
       return c.json({ error: "Click not found for this campaign" }, 404);
     }
     affiliate = resolved.affiliate;
     resolvedClickId = resolved.click.id;
+    pendingMaterialize = resolved.pendingMaterialize ?? null;
   } else {
     const affiliateCode =
       body.affiliate_code?.trim() || readAffiliateCookie(c.req.header("Cookie") ?? null);
@@ -95,6 +103,7 @@ convert.post("/", async (c) => {
     event,
     currency: body.currency?.trim() || "USD",
     disable_s2s: body.disable_postback === true,
+    materialize_click: pendingMaterialize ?? null,
   }, backgroundTasks(c));
 
   await invalidateAccountReportCache(program.user_id);

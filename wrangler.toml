@@ -29,6 +29,14 @@ database_name = "velo-db"
 database_id = "eb916c67-6e45-4798-a6d9-c0e47f99cb8d"
 migrations_dir = "migrations"
 
+[[analytics_engine_datasets]]
+binding = "CLICKS_AE"
+dataset = "capve_clicks"
+
+[[r2_buckets]]
+binding = "CLICKS_ARCHIVE"
+bucket_name = "capve-clicks-archive"
+
 [[send_email]]
 name = "EMAIL"
 
@@ -49,12 +57,13 @@ simple = { limit = 5, period = 60 }
 # At minutes 2,17,32,47: bounded billing-email scans, with a persisted continuation cursor.
 # Hourly ("17 * * * *"): pull traffic source spend (Adcash, ...) into click costs, and retry deleting
 # Cloudflare custom hostnames left without a tracking domain.
+# Every 10 min ("5,15,25,35,45,55 * * * *"): resumable R2 click archiving (D1 >90d & WAE) and verified D1 pruning.
 # Daily ("17 3 * * *"): data retention — prunes the postback delivery log (30 days) and,
 # only when RAW_CLICK_RETENTION_DAYS is set, raw clicks without conversions.
 # Daily ("41 5 * * *"): read linked Adcash and PropellerAds campaign status and set the
 # Capve campaign to active or paused. Own invocation so it does not share retention's D1 budget.
 [triggers]
-crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
+crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "5,15,25,35,45,55 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
 
 [vars]
 APP_URL = "http://localhost:5173"
@@ -74,7 +83,7 @@ name = "velo"
 # (currently the USD 29 price) is replaced with USD 49, and STRIPE_PRICE_PRO (currently the
 # USD 79 price) is replaced with the USD 149.50 price. Annual and legacy ids stay so existing
 # subscriptions keep mapping. See docs/billing-setup.md.
-vars = { APP_URL = "https://capve.app", EMAIL_FROM = "support@capve.app", PLATFORM_ADMIN_EMAILS = "martindonadieu@gmail.com", BILLING_ENABLED = "true", REPORT_CACHE_TTL_SECONDS = "60", STRIPE_AUTOMATIC_TAX = "false", STRIPE_PRICE_STARTER = "price_1UlSbgPth1byRSsbuyKd1V3E", STRIPE_PRICE_PRO = "price_1UlSbiPth1byRSsblnLlteth", STRIPE_PRICE_STARTER_ANNUAL = "price_1UlSbhPth1byRSsbRTeL48dw", STRIPE_PRICE_PRO_ANNUAL = "price_1UlSbjPth1byRSsbFkWSVtLg", STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf", STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS", STRIPE_PORTAL_CONFIGURATION = "bpc_1UUFeHPth1byRSsb0svtijZb", TRACKING_DOMAIN_ZONE_ID = "05d1d78a5f2325a1058c7c0ad370d0a1", TRACKING_DOMAIN_CNAME_TARGET = "domains.capve.app" }
+vars = { APP_URL = "https://capve.app", EMAIL_FROM = "support@capve.app", PLATFORM_ADMIN_EMAILS = "martindonadieu@gmail.com", BILLING_ENABLED = "true", REPORT_CACHE_TTL_SECONDS = "60", STRIPE_AUTOMATIC_TAX = "false", STRIPE_PRICE_STARTER = "price_1UlSbgPth1byRSsbuyKd1V3E", STRIPE_PRICE_PRO = "price_1UlSbiPth1byRSsblnLlteth", STRIPE_PRICE_STARTER_ANNUAL = "price_1UlSbhPth1byRSsbRTeL48dw", STRIPE_PRICE_PRO_ANNUAL = "price_1UlSbjPth1byRSsbFkWSVtLg", STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf", STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS", STRIPE_PORTAL_CONFIGURATION = "bpc_1UUFeHPth1byRSsb0svtijZb", TRACKING_DOMAIN_ZONE_ID = "05d1d78a5f2325a1058c7c0ad370d0a1", TRACKING_DOMAIN_CNAME_TARGET = "domains.capve.app", CF_ACCOUNT_ID = "9ee3d7479a3c359681e3fab2c8cb22c0", CLICK_STORAGE_MODE = "wae", CLICKS_AE_DATASET = "capve_clicks", CLICK_HOT_DAYS = "90" }
 
 [[env.production.send_email]]
 name = "EMAIL"
@@ -90,7 +99,7 @@ namespace_id = "1002"
 simple = { limit = 5, period = 60 }
 
 [env.production.triggers]
-crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
+crons = ["*/15 * * * *", "2,17,32,47 * * * *", "7,22,37,52 * * * *", "5,15,25,35,45,55 * * * *", "17 * * * *", "17 3 * * *", "41 5 * * *"]
 
 # Custom domains for production.
 # [env.production] are copied into dist/velo/wrangler.json only when the build
@@ -117,6 +126,14 @@ binding = "DB"
 database_name = "velo-db"
 database_id = "eb916c67-6e45-4798-a6d9-c0e47f99cb8d"
 migrations_dir = "migrations"
+
+[[env.production.analytics_engine_datasets]]
+binding = "CLICKS_AE"
+dataset = "capve_clicks"
+
+[[env.production.r2_buckets]]
+binding = "CLICKS_ARCHIVE"
+bucket_name = "capve-clicks-archive"
 
 # Binding alone does not enable the beta. Each campaign must explicitly opt in.
 [env.production.ai]

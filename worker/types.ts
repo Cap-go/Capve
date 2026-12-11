@@ -30,9 +30,27 @@ export type Env = {
   BENTO_PUBLISHABLE_KEY?: string;
   BENTO_SECRET_KEY?: string;
   DB: D1Database;
+  /** Optional Workers Analytics Engine dataset for hot 90-day click analytics. */
+  CLICKS_AE?: AnalyticsEngineDataset;
+  /** Optional R2 bucket for lossless >90-day daily rollups and compressed raw click archives. */
+  CLICKS_ARCHIVE?: R2Bucket;
+  /** Click storage mode: 'd1' (default), 'hybrid' (dual-write D1+WAE), or 'wae' (WAE hot + R2 archive). */
+  CLICK_STORAGE_MODE?: string;
+  /** Cloudflare account ID for querying Workers Analytics Engine SQL API. */
+  CF_ACCOUNT_ID?: string;
+  /** Secret: Cloudflare API token with Account Analytics: Read permission for WAE SQL API. */
+  CF_ANALYTICS_API_TOKEN?: string;
+  /** WAE dataset name used in SQL queries; defaults to 'capve_clicks'. */
+  CLICKS_AE_DATASET?: string;
+  /** Days kept in the hot tier before archiving to R2 & pruning non-converted D1 rows (default 90). */
+  CLICK_HOT_DAYS?: string;
   ASSETS?: Fetcher;
   APP_URL: string;
   AUTH_SECRET: string;
+  /** Optional dedicated HMAC secret for signed click IDs and LP tokens; falls back to AUTH_SECRET. */
+  CLICK_SIGNING_SECRET?: string;
+  /** Optional comma-separated retired click-signing secrets kept for verifying outstanding click IDs during key rotation. */
+  CLICK_SIGNING_PREVIOUS_SECRETS?: string;
   EMAIL?: EmailBinding;
   EMAIL_FROM?: string;
   PLATFORM_ADMIN_EMAILS?: string;

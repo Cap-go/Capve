@@ -1,6 +1,8 @@
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedConversionBrandIdSql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
+import type { Env } from "../types";
+import { hasTieredClickStorage, queryTieredCreativeClicks } from "../lib/click-query";
 import { id } from "../lib/utils";
 import {
   chunkWindows,
@@ -252,7 +254,13 @@ export function creativeClickCountQuery(programId: string, creativeIds: string[]
  * Clicks that stored a Capve creative id, for one time window.
  * Reads only columns in idx_clicks_creative_stats. Exported so tests explain this SQL.
  */
-export function creativeIdClickQuery(programId: string, from: number, to: number) {
+export function creativeIdClickQuery(
+  programId: string,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+) {
+  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT c.creative_id AS k,
            COUNT(*) AS clicks,
@@ -261,7 +269,7 @@ export function creativeIdClickQuery(programId: string, from: number, to: number
          FROM clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
-           AND ${CREATIVE_SET}
+           AND ${CREATIVE_SET}${waeFilter}
          GROUP BY c.creative_id`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -272,9 +280,16 @@ export function creativeIdClickQuery(programId: string, from: number, to: number
  * Does not read creative_id or cpa_cost_cents. With no slot the key is null and
  * the aggregate stays on idx_clicks_program_created_stats.
  */
-export function networkCreativeClickQuery(programId: string, slot: string | null, from: number, to: number) {
+export function networkCreativeClickQuery(
+  programId: string,
+  slot: string | null,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+) {
   const chosen = safeSlot(slot);
   const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
+  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT ${key} AS k,
            COUNT(*) AS clicks,
@@ -282,7 +297,7 @@ export function networkCreativeClickQuery(programId: string, slot: string | null
            COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
          FROM clicks c
          WHERE c.program_id = ?
-           AND c.created_at >= ? AND c.created_at <= ?
+           AND c.created_at >= ? AND c.created_at <= ?${waeFilter}
          GROUP BY k`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -293,9 +308,16 @@ export function networkCreativeClickQuery(programId: string, slot: string | null
  * Subtracting these from networkCreativeClickQuery counts each click once.
  * The slot columns are in idx_clicks_creative_stats, and the predicate matches it.
  */
-export function creativeShadowClickQuery(programId: string, slot: string, from: number, to: number) {
+export function creativeShadowClickQuery(
+  programId: string,
+  slot: string,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+) {
   const chosen = safeSlot(slot);
   if (!chosen) throw new Error("invalid creative slot");
+  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
            COUNT(*) AS clicks,
@@ -304,7 +326,7 @@ export function creativeShadowClickQuery(programId: string, slot: string, from: 
          FROM clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
-           AND ${CREATIVE_SET}
+           AND ${CREATIVE_SET}${waeFilter}
          GROUP BY k`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -401,7 +423,7 @@ export async function creativeClickStats(
   db: D1Database,
   programId: string,
   slot: string | null,
-  range: { from?: number; to?: number; tz_offset_minutes?: number; query_budget?: D1QueryBudget },
+  range: { from?: number; to?: number; tz_offset_minutes?: number; query_budget?: D1QueryBudget; storage_env?: Env },
 ): Promise<{ rows: CreativeClickStat[]; currency: string }> {
   const chosen = safeSlot(slot);
   const budget = range.query_budget ?? new D1QueryBudget();
@@ -425,15 +447,26 @@ export async function creativeClickStats(
     programTimeBounds(db, "conversions", programId, {}),
   ]);
 
+  const tiered =
+    range.storage_env && hasTieredClickStorage(range.storage_env)
+      ? await queryTieredCreativeClicks({ ...range.storage_env, DB: db }, programId, chosen, clickBounds, range)
+      : null;
+
   const groups = new Map<string, CreativeClickStat>();
-  const clickWindows = clickBounds ? chunkWindows(clickBounds.from, clickBounds.to) : [];
+  const effectiveClickBounds = tiered ? tiered.effectiveRange : clickBounds;
+  const clickWindows = tiered
+    ? tiered.d1Ranges.flatMap((r) => chunkWindows(r.from, r.to))
+    : clickBounds
+      ? chunkWindows(clickBounds.from, clickBounds.to)
+      : [];
+  const excludeWae = Boolean(tiered?.excludeMaterializedWae);
   const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
   const cpaFrom = convExtent
     ? range.from != null
       ? Math.min(range.from, convExtent.from)
       : convExtent.from
     : null;
-  const cpaWindows = clickBounds && cpaFrom != null && convExtent
+  const cpaWindows = effectiveClickBounds && cpaFrom != null && convExtent
     ? chunkWindows(cpaFrom, convExtent.to)
     : [];
   // Reserve all click, event, and CPA scan calls up front before launching any scans.
@@ -441,11 +474,11 @@ export async function creativeClickStats(
   // Chunks run REPORT_QUERY_CONCURRENCY at a time. Each chunk's statements are
   // sequential so a window never stacks extra scans on top of that limit.
   const clickParts = await mapPool(clickWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
-    const owned = creativeIdClickQuery(programId, window.from, window.to);
+    const owned = creativeIdClickQuery(programId, window.from, window.to, excludeWae);
     const ownedRows = await db.prepare(owned.sql).bind(...owned.binds).all<ClickAggregate>();
-    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to);
+    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to, excludeWae);
     const networkRows = await db.prepare(network.sql).bind(...network.binds).all<ClickAggregate>();
-    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to) : null;
+    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to, excludeWae) : null;
     const shadow = shadowQuery
       ? await db.prepare(shadowQuery.sql).bind(...shadowQuery.binds).all<ClickAggregate>()
       : null;
@@ -467,6 +500,9 @@ export async function creativeClickStats(
       }
       if (clicks || bot_clicks || cost) applyClicks(groups, [{ k: null, clicks, bot_clicks, cost }], -1);
     }
+  }
+  if (tiered && tiered.extraRows.length > 0) {
+    applyClicks(groups, tiered.extraRows, 1);
   }
 
   const eventParts = await mapPool(convWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
@@ -500,8 +536,8 @@ export async function creativeClickStats(
       chosen,
       window.from,
       window.to,
-      clickBounds!.from,
-      clickBounds!.to,
+      effectiveClickBounds!.from,
+      effectiveClickBounds!.to,
     );
     const result = await db
       .prepare(query.sql)

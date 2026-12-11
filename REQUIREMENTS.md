@@ -94,9 +94,11 @@ Must pass in CI: tracking flow, redirect security, CORS, session auth, security 
 | --- | --- |
 | Worker name | `velo` |
 | D1 database | `velo-db` — `eb916c67-6e45-4798-a6d9-c0e47f99cb8d` |
+| Analytics Engine dataset | `capve_clicks` (`CLICKS_AE`) — hot 90-day clicks (see [docs/click-storage.md](docs/click-storage.md)) |
+| R2 archive bucket | `capve-clicks-archive` (`CLICKS_ARCHIVE`) — lossless >90-day daily rollups & raw click archive |
 | Account | Digital shift — `9ee3d7479a3c359681e3fab2c8cb22c0` |
 | Production URL | `https://capve.app` |
-| Worker secret | `AUTH_SECRET` (set with `wrangler secret put`, never in git) |
+| Worker secrets | `AUTH_SECRET`, `CF_ANALYTICS_API_TOKEN` (set with `wrangler secret put`, never in git) |
 
 GitHub org secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are already set at Cap-go org level.
 

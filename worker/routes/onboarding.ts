@@ -8,7 +8,7 @@ onboarding.get("/", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   c.header("Cache-Control", "no-store");
-  return c.json(await onboardingStatus(c.env.DB, session.account_id));
+  return c.json(await onboardingStatus(c.env.DB, session.account_id, c.env));
 });
 onboarding.put("/", async (c) => {
   const session = await requireUser(c);
@@ -28,5 +28,5 @@ onboarding.put("/", async (c) => {
     .bind(session.account_id, Number(prefs.dismissed ?? false), Number(prefs.emailTips ?? false), prefs.emailTips ? now : null, now,
       prefs.dismissed === undefined ? null : Number(prefs.dismissed), prefs.emailTips === undefined ? null : Number(prefs.emailTips),
       Number(prefs.emailTips === true), now).run();
-  return c.json(await onboardingStatus(c.env.DB, session.account_id));
+  return c.json(await onboardingStatus(c.env.DB, session.account_id, c.env));
 });

@@ -14,7 +14,7 @@ Capve is also an **MCP server**: connect Claude, ChatGPT, Cursor, VS Code, Claud
 
 - **Frontend**: React + Vite + Tailwind (homepage + dashboard)
 - **Backend**: Cloudflare Worker (Hono)
-- **Database**: Cloudflare D1
+- **Database & click storage**: Cloudflare D1 (transactional/conversions) + optional Workers Analytics Engine (hot 90d clicks) + R2 (lossless >90d rollups & raw archive) — see [click storage](docs/click-storage.md)
 - **Auth**: email/password sessions for `/app` and dashboard APIs
 - **Deploy**: One Worker + static assets (`wrangler.toml`)
 
@@ -101,7 +101,7 @@ See [MCP testing](docs/mcp-testing.md) for Inspector, Manufact, Cloudflare, MCPJ
 
 **Campaign status:** A daily cron (`41 5 * * *`, separate from the hourly cost sync) reads each linked Adcash and PropellerAds campaign and sets the Capve campaign to active or paused to match. PropellerAds uses the Spending API token (`GET /v5/adv/campaigns/{id}`). Adcash's Reporting API does not return status; save the long-lived Client API token as `status_api_key` on the traffic source (Traffic sources → Spending API, or `PUT /api/sources/:id/settings`). Capve exchanges it for a 15-minute access token and `GET`s `/client-api/v1/campaigns/{id}`. Campaigns with no network campaign id are left alone. A manual status change stands until the next successful read. The sync never pauses, resumes or edits anything on the networks, and it never archives a Capve campaign. See [Adcash cost import](docs/adcash-cost-import.md).
 
-**Data retention:** A daily cron (`17 3 * * *`, see `[triggers]` in `wrangler.toml`) prunes the outgoing postback delivery log after 30 days. Raw clicks are kept forever unless you set `RAW_CLICK_RETENTION_DAYS` (Worker var, e.g. `90`): then clicks older than that **without a conversion** are deleted in batches. Converted clicks are always kept. Reports for periods older than the retention window then show fewer clicks (conversions and revenue stay), so pick a window longer than your reporting needs. Off by default.
+**Data retention & >90-day archive:** A daily cron (`17 3 * * *`, see `[triggers]` in `wrangler.toml`) prunes the outgoing postback delivery log after 30 days. When the R2 archive bucket (`CLICKS_ARCHIVE`) is bound, clicks older than `CLICK_HOT_DAYS` (default `90`) are archived to R2 (daily rollups + gzipped raw NDJSON) and verified before non-converted rows are pruned from D1 — preserving 100% of historical reports, logs, and CSV exports with zero data loss; see [click storage](docs/click-storage.md). Without `CLICKS_ARCHIVE`, raw clicks are kept in D1 forever unless `RAW_CLICK_RETENTION_DAYS` is set.
 
 **Outgoing postbacks** run after the response (`waitUntil`) with a 5 s timeout; non-2xx or network errors are retried once. Every attempt is logged (`GET /api/postbacks/:id/deliveries`, "Last deliveries" in the dashboard, MCP `list_postback_deliveries`).
 
