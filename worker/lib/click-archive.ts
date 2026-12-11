@@ -1303,13 +1303,32 @@ export async function queryR2ArchivedAffiliateTotals(
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
     const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
-    if (!rollup) return;
-    for (const [affId, bucket] of Object.entries(rollup.byDim.affiliate ?? {})) {
-      if (!affId) continue;
-      const prev = out.get(affId) ?? { clicks: 0, bots: 0 };
-      prev.clicks += bucket.clicks;
-      prev.bots += bucket.bots;
-      out.set(affId, prev);
+    if (rollup && !rollup.overflowDims?.includes("affiliate")) {
+      for (const [affId, bucket] of Object.entries(rollup.byDim.affiliate ?? {})) {
+        if (!affId) continue;
+        const prev = out.get(affId) ?? { clicks: 0, bots: 0 };
+        prev.clicks += bucket.clicks;
+        prev.bots += bucket.bots;
+        out.set(affId, prev);
+      }
+      return;
+    }
+    let rawKeys: string[] = [];
+    try {
+      const parsed = JSON.parse(row.raw_keys_json);
+      if (Array.isArray(parsed)) rawKeys = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      rawKeys = [];
+    }
+    for (const pk of rawKeys) {
+      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
+      for (const c of clicks) {
+        if (!c.affiliate_id) continue;
+        const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
+        prev.clicks += 1;
+        prev.bots += c.is_bot ? 1 : 0;
+        out.set(c.affiliate_id, prev);
+      }
     }
   });
   return out;
@@ -1345,6 +1364,7 @@ export async function queryR2ArchivedCreativeClicks(
     const dayStart = utcDayStartMs(row.day);
     const dayEnd = dayStart + DAY_MS - 1;
     if (dayEnd < fromMs || dayStart > toMs) return;
+    const isPartialDay = fromMs > dayStart || toMs < dayEnd;
     const rawKeys: string[] = (() => {
       try {
         const parsed = JSON.parse(row.raw_keys_json);
@@ -1353,13 +1373,33 @@ export async function queryR2ArchivedCreativeClicks(
         return [];
       }
     })();
-    if (creativeSubSlot && rawKeys.length > 0) {
+
+    const rollup =
+      !creativeSubSlot && !isPartialDay
+        ? await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key)
+        : null;
+    const rollupOverflowed = Boolean(rollup?.overflowDims?.includes("creative_id"));
+
+    if (rollup && !rollupOverflowed) {
+      for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+        const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+        prev.clicks += bucket.clicks;
+        prev.bots += bucket.bots;
+        prev.cost_cents += bucket.click_cost_cents;
+        out.set(cid, prev);
+      }
+      return;
+    }
+
+    if (rawKeys.length > 0) {
       for (const pk of rawKeys) {
         const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
         for (const c of clicks) {
           if (c.created_at < fromMs || c.created_at > toMs) continue;
           const explicit = (c.creative_id ?? "").trim();
-          const fallback = String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim();
+          const fallback = creativeSubSlot
+            ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
+            : "";
           const key = explicit || fallback;
           const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
           prev.clicks += 1;
@@ -1370,9 +1410,10 @@ export async function queryR2ArchivedCreativeClicks(
       }
       return;
     }
-    const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
-    if (!rollup) return;
-    for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+
+    const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
+    if (!fallbackRollup) return;
+    for (const [cid, bucket] of Object.entries(fallbackRollup.byDim.creative_id ?? {})) {
       const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
       prev.clicks += bucket.clicks;
       prev.bots += bucket.bots;

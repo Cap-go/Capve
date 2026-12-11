@@ -1281,7 +1281,7 @@ export async function queryWaeCreativeClicks(
   toMs: number,
 ): Promise<Map<string, { clicks: number; bots: number; cost_cents: number }>> {
   const dataset = waeDatasetName(env);
-  const where = `index1 = ${sqlLiteral(programId)} AND blob1 = 'click' AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
+  const where = `index1 = ${sqlLiteral(programId)} AND blob1 IN ('click', 'cost_adj') AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
   let slotExpr = "''";
   let packedIdx: number | null = null;
   if (creativeSubSlot && DIRECT_BLOB_DIM[creativeSubSlot]) {

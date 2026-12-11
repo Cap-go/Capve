@@ -1991,4 +1991,95 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
   });
+
+  it("includes cost_adj in hot WAE creative stats and trims partial archived days when creativeSubSlot is null", async () => {
+    const seeded = await seedOwnerAndCampaign("8801");
+    const now = Date.now();
+    const cutoverAt = now - 3_600_000;
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    )
+      .bind(cutoverAt)
+      .run();
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r8",
+      CF_ANALYTICS_API_TOKEN: "tok-r8",
+      CLICKS_AE: { writeDataPoint() {} },
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const capturedSqls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      capturedSqls.push(sql);
+      if (sql.includes("blob7 AS creative_id")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ creative_id: "crt_hot_1", slot_val: "", clicks: 2, bots: 0, cost_cents: 450 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const hotCreatives = await creativeClickStats(env.DB, seeded.programId, null, {
+        from: cutoverAt,
+        to: now,
+        storage_env: waeEnv,
+      });
+      const hotRow = hotCreatives.rows.find((r) => r.key === "crt_hot_1");
+      expect(hotRow?.clicks).toBe(2);
+      expect(hotRow?.cost_cents).toBe(450);
+      const creativeSql = capturedSqls.find((s) => s.includes("blob7 AS creative_id")) ?? "";
+      expect(creativeSql).toContain("blob1 IN ('click', 'cost_adj')");
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+
+    // Partial archived day with creativeSubSlot = null: clicks at 01:00 and 20:00 UTC, query 00:00..12:00.
+    const dayStart = Date.UTC(2026, 2, 25, 0, 0, 0); // 2026-03-25
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, creative_id, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, 'crt_am', 111, 1, 0, ?)`,
+      ).bind(id("clk"), seeded.programId, seeded.affId, dayStart + 1 * 3_600_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, creative_id, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, 'crt_pm', 222, 1, 0, ?)`,
+      ).bind(id("clk"), seeded.programId, seeded.affId, dayStart + 20 * 3_600_000),
+    ]);
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await archiveD1ClicksToR2(r2Env, { now: fixedNow });
+    await pruneArchivedD1Clicks(r2Env, { now: fixedNow });
+
+    const morningOnly = await creativeClickStats(env.DB, seeded.programId, null, {
+      from: dayStart,
+      to: dayStart + 12 * 3_600_000 - 1,
+      storage_env: r2Env,
+    });
+    const amRow = morningOnly.rows.find((r) => r.key === "crt_am");
+    const pmRow = morningOnly.rows.find((r) => r.key === "crt_pm");
+    expect(amRow?.clicks).toBe(1);
+    expect(amRow?.cost_cents).toBe(111);
+    expect(pmRow).toBeUndefined();
+  });
 });
