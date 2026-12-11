@@ -410,17 +410,32 @@ describe("hosted billing", () => {
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
   });
 
-  it("excludes synthetic Capve Funnel Test sample clicks from billing_usage", async () => {
+  it("excludes synthetic sample clicks from billing_usage while counting live clicks with the same User-Agent", async () => {
     const month = new Date().toISOString().slice(0, 7);
     const before = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
       .bind(accountId, month).first<{ clicks: number }>();
     const res = await call(`/api/programs/${programId}/test-funnel`, { method: "POST" }, billingEnv);
     expect(res.status).toBe(201);
-    const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+    const body = await res.json<{ click_id: string }>();
+    expect(body.click_id).toMatch(/^clk_test_/);
+    const afterSample = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
       .bind(accountId, month).first<{ clicks: number }>();
-    expect(after?.clicks ?? 0).toBe(before?.clicks ?? 0);
+    expect(afterSample?.clicks ?? 0).toBe(before?.clicks ?? 0);
+
+    // A live non-bot click spoofing User-Agent: Capve Funnel Test MUST still count toward billing_usage.
+    const liveRes = await call(
+      `/r/${affiliateCode}`,
+      { redirect: "manual", headers: { "User-Agent": "Capve Funnel Test" } },
+      billingEnv,
+    );
+    expect(liveRes.status).toBe(302);
+    const afterLive = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+      .bind(accountId, month).first<{ clicks: number }>();
+    expect(afterLive?.clicks ?? 0).toBe((before?.clicks ?? 0) + 1);
+
     const cleared = await call(`/api/programs/${programId}/test-funnel`, { method: "DELETE" }, billingEnv);
     expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, cleared_clicks: 1, cleared_conversions: 1 });
   });
 
   it("ignores malformed analytics cookies and keeps checkout metadata stable across idempotent retries", async () => {

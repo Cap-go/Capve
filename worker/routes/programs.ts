@@ -381,7 +381,7 @@ programs.post("/:id/test-funnel", async (c) => {
   );
 
   const now = Date.now();
-  const clickId = id("clk");
+  const clickId = id("clk_test");
   await recordClick(c.env.DB, {
     id: clickId,
     program_id: program.id,
@@ -428,12 +428,12 @@ programs.delete("/:id/test-funnel", async (c) => {
   const deletedConversions = await c.env.DB.prepare(
     `DELETE FROM conversions
      WHERE program_id = ?
-       AND click_id IN (SELECT id FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test')`,
+       AND click_id IN (SELECT id FROM clicks WHERE program_id = ? AND substr(id, 1, 9) = 'clk_test_')`,
   )
     .bind(program.id, program.id)
     .run();
   const deletedClicks = await c.env.DB.prepare(
-    "DELETE FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test'",
+    "DELETE FROM clicks WHERE program_id = ? AND substr(id, 1, 9) = 'clk_test_'",
   )
     .bind(program.id)
     .run();

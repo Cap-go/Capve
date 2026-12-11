@@ -11,12 +11,12 @@ SET clicks = MAX(0, clicks - COALESCE((
     AND strftime('%Y-%m', c.created_at / 1000, 'unixepoch') = billing_usage.period
 ), 0));
 
--- Flagged bot clicks (is_bot = 1) and synthetic report-preview sample clicks
--- ('Capve Funnel Test') stay visible for inspection without consuming the
--- account's monthly real-click allowance.
+-- Flagged bot clicks (is_bot = 1) and server-generated report-preview sample clicks
+-- (id prefix 'clk_test_', impossible from live id("clk") hex IDs) stay visible for
+-- inspection without consuming the account's monthly real-click allowance.
 DROP TRIGGER IF EXISTS billing_count_click;
 CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
-WHEN NEW.is_bot = 0 AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test' BEGIN
+WHEN NEW.is_bot = 0 AND substr(NEW.id, 1, 9) != 'clk_test_' BEGIN
   INSERT INTO billing_usage (account_id, period, clicks)
   SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
   FROM programs WHERE id = NEW.program_id
