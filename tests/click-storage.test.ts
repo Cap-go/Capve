@@ -13,10 +13,16 @@ import {
 } from "../worker/lib/click-token";
 import {
   archiveD1ClicksToR2,
+  archiveWaeDaysToR2,
   ensureWaeCutoverAt,
+  getGzipJson,
   pruneArchivedD1Clicks,
+  readGzipNdjson,
   syncWaeBillingUsage,
+  type ArchivedRawClick,
+  type DailyClickRollup,
 } from "../worker/lib/click-archive";
+import { applyCostUpdate } from "../worker/db/sources";
 import { runClickArchiveCron } from "../worker/cron/archive-clicks";
 import { runRetention } from "../worker/lib/retention";
 import {
@@ -107,14 +113,19 @@ async function seedOwnerAndCampaign(suffix: string) {
 
 beforeAll(async () => {
   await execSql(initSql);
-  // Install the migration 0047 billing_count_click trigger so we verify clk_w_ exclusion too.
+  // Install the migration 0048 billing_count_click trigger so we verify clk_w_ and archived-day exclusion too.
   await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
   await env.DB.prepare(
     `CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
      WHEN NEW.is_bot = 0
        AND substr(NEW.id, 1, 9) != 'clk_test_'
        AND substr(NEW.id, 1, 6) != 'clk_w_'
-       AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test' BEGIN
+       AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test'
+       AND NOT EXISTS (
+         SELECT 1 FROM click_archive_days a
+         WHERE a.program_id = NEW.program_id
+           AND a.day = strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')
+       ) BEGIN
        INSERT INTO billing_usage (account_id, period, clicks)
        SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
        FROM programs WHERE id = NEW.program_id
@@ -641,5 +652,249 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const rerunPrune = await pruneArchivedD1Clicks(r2Env, { now });
     expect(rerunArchive).toEqual({ archivedDays: 0, archivedClicks: 0 });
     expect(rerunPrune).toEqual({ prunedClicks: 0, finalizedDays: 0 });
+
+    // Delayed conversion (>90d) on a pruned legacy clk_... click restores it from R2 without inflating billing_usage!
+    const prunedLegacyClick = seededClicks[1]!; // unconverted >90d click that was pruned from D1
+    const beforeRestore = await env.DB.prepare("SELECT id FROM clicks WHERE id = ?")
+      .bind(prunedLegacyClick.id)
+      .first();
+    expect(beforeRestore).toBeNull();
+
+    const delayedPb = await fetchWorker(
+      new Request(
+        `https://capve.app/click?cnv_id=${encodeURIComponent(prunedLegacyClick.id)}&payout=19.99&status=approved`,
+      ),
+      { ...r2Env, AUTH_SECRET },
+    );
+    expect(delayedPb.status).toBe(200);
+
+    const restoredRow = await env.DB.prepare(
+      "SELECT id, program_id, country, sub1, offer_id FROM clicks WHERE id = ?",
+    )
+      .bind(prunedLegacyClick.id)
+      .first<{ id: string; program_id: string; country: string | null; sub1: string | null; offer_id: string | null }>();
+    expect(restoredRow).toEqual({
+      id: prunedLegacyClick.id,
+      program_id: seeded.programId,
+      country: "US",
+      sub1: "zone_a",
+      offer_id: seeded.offerId,
+    });
+  });
+
+  it("archives WAE backlog + raw NDJSON + mid-day cutover pre-cutover D1 slice, and applies WAE cost updates despite materialized D1 rows", async () => {
+    const seeded = await seedOwnerAndCampaign("wae3");
+    const cutoverDay = "2026-08-15";
+    const cutoverDayStart = Date.parse(`${cutoverDay}T00:00:00Z`);
+    const cutoverAt = Date.parse(`${cutoverDay}T12:00:00Z`);
+    const dayAfter = "2026-08-16";
+    const now = Date.parse("2026-08-20T04:00:00Z");
+
+    await env.DB.prepare("UPDATE click_storage_state SET cutover_at = ? WHERE id = 1")
+      .bind(cutoverAt)
+      .run();
+
+    // 1. Pre-cutover D1 click on cutover day (06:00 UTC, DE, zone_pre).
+    const preClickId = id("clk");
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, 'DE', 'zone_pre', 10, 1, 0, ?)`,
+    )
+      .bind(preClickId, seeded.programId, seeded.affId, cutoverDayStart + 6 * 3_600_000)
+      .run();
+
+    // 2. Materialized post-cutover WAE converted click in D1 (15:00 UTC) so we verify cost updates still emit WAE delta!
+    const waeClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: cutoverAt + 3 * 3_600_000,
+      is_bot: false,
+    });
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, sub1, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, ?, 'US', 'zone_post', 5, 1, 0, ?)`,
+    )
+      .bind(waeClickId, seeded.programId, seeded.affId, seeded.offerId, cutoverAt + 3 * 3_600_000)
+      .run();
+
+    const adjustments: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICKS_AE: {
+        writeDataPoint(point) {
+          if (!point) return;
+          adjustments.push({
+            indexes: point.indexes?.map(String),
+            blobs: point.blobs?.map((b) => (b == null ? "" : String(b))),
+            doubles: point.doubles,
+          });
+        },
+      },
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acc_test_123",
+      CF_ANALYTICS_API_TOKEN: "tok_test_123",
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      // Active program/day backlog query (returns 2 missed days: cutoverDay and dayAfter).
+      if (sql.includes("GROUP BY program_id, day")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { program_id: seeded.programId, day: cutoverDay },
+              { program_id: seeded.programId, day: dayAfter },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // LP timestamps query
+      if (sql.includes("blob1 = 'lp'")) {
+        return new Response(
+          JSON.stringify({ data: [{ click_id: waeClickId, lp_at: cutoverAt + 3 * 3_600_000 + 5000 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // Raw WAE clicks export query
+      if (sql.includes("SELECT blob2, blob3, blob4")) {
+        const isCutoverSlice = sql.includes(`double1 >= ${cutoverAt}`);
+        return new Response(
+          JSON.stringify({
+            data: isCutoverSlice
+              ? [
+                  {
+                    blob2: seeded.affId,
+                    blob3: seeded.offerId,
+                    blob4: seeded.landerId,
+                    blob5: seeded.pathId,
+                    blob6: seeded.sourceId,
+                    blob7: "",
+                    blob8: "US",
+                    blob9: "desktop",
+                    blob10: "macOS",
+                    blob11: "Chrome",
+                    blob12: "zone_post",
+                    blob13: "",
+                    blob14: "",
+                    blob15: "",
+                    blob16: "",
+                    blob17: waeClickId,
+                    blob18: "",
+                    blob19: "",
+                    blob20: JSON.stringify({ ip: "10.0.0.1", ua: "Chrome" }),
+                    double1: cutoverAt + 3 * 3_600_000,
+                    double3: 1,
+                    double4: 0,
+                    double6: 5,
+                    double7: 0,
+                  },
+                ]
+              : [
+                  {
+                    blob2: seeded.affId,
+                    blob3: seeded.offerId,
+                    blob4: "",
+                    blob5: "",
+                    blob6: seeded.sourceId,
+                    blob7: "",
+                    blob8: "FR",
+                    blob9: "mobile",
+                    blob10: "iOS",
+                    blob11: "Safari",
+                    blob12: "zone_day2",
+                    blob13: "",
+                    blob14: "",
+                    blob15: "",
+                    blob16: "",
+                    blob17: "clk_w_day2_sample",
+                    blob18: "",
+                    blob19: "",
+                    blob20: JSON.stringify({ ip: "10.0.0.2" }),
+                    double1: Date.parse(`${dayAfter}T08:00:00Z`),
+                    double3: 1,
+                    double4: 0,
+                    double6: 5,
+                    double7: 0,
+                  },
+                ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // Grouped WAE aggregate queries (campaign, hour, dims)
+      if (sql.includes("GROUP BY k0")) {
+        const keyVal = sql.includes("blob8 AS k0")
+          ? "US"
+          : sql.includes("blob12 AS k0")
+            ? "zone_post"
+            : sql.includes("%H")
+              ? "15"
+              : "";
+        return new Response(
+          JSON.stringify({
+            data: [{ k0: keyVal, clicks: 4, unique_clicks: 4, bots: 0, lp_clicks: 1, click_cost_cents: 20 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ clicks: 4, unique_clicks: 4, bots: 0, lp_clicks: 1, click_cost_cents: 20 }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      // A. Cost update spanning post-cutover WAE window WITH a materialized clk_w_ row in D1
+      //    must STILL emit a WAE cost_adj datapoint (delta = 100 - 20 = +80 cents).
+      const costRes = await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: cutoverAt,
+          to: cutoverAt + 6 * 3_600_000,
+          totalCents: 100,
+        },
+        waeEnv,
+      );
+      expect(costRes.clicks_updated).toBe(4);
+      expect(adjustments).toHaveLength(1);
+      expect(adjustments[0]!.blobs?.[0]).toBe("cost_adj");
+      expect(adjustments[0]!.doubles?.[5]).toBe(80);
+
+      // B. Archive WAE backlog: archives BOTH missed days (cutoverDay + dayAfter), writes raw NDJSON,
+      //    and merges the pre-cutover D1 click (DE / zone_pre) into cutoverDay's rollup & raw NDJSON!
+      const res = await archiveWaeDaysToR2(waeEnv, { now });
+      expect(res.archivedDays).toBe(2);
+
+      const cutoverMeta = await env.DB.prepare(
+        "SELECT rollup_key, raw_keys_json, clicks_count, pruned_at FROM click_archive_days WHERE program_id = ? AND day = ?",
+      )
+        .bind(seeded.programId, cutoverDay)
+        .first<{ rollup_key: string; raw_keys_json: string; clicks_count: number; pruned_at: number | null }>();
+      expect(cutoverMeta?.clicks_count).toBe(5); // 1 pre-cutover D1 + 4 post-cutover WAE!
+      expect(cutoverMeta?.pruned_at).toBeNull(); // still has pre-cutover D1 click to prune after >90d!
+      const cutoverRawKeys = JSON.parse(cutoverMeta!.raw_keys_json) as string[];
+      expect(cutoverRawKeys.length).toBeGreaterThan(0);
+
+      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, cutoverMeta!.rollup_key);
+      expect(rollup?.total.clicks).toBe(5);
+      expect(rollup?.byDim.country?.DE?.clicks).toBe(1);
+      expect(rollup?.byDim.country?.US?.clicks).toBe(4);
+
+      const rawClicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, cutoverRawKeys[0]!);
+      expect(rawClicks.map((c) => c.id)).toContain(preClickId);
+      expect(rawClicks.map((c) => c.id)).toContain(waeClickId);
+      expect(rawClicks.find((c) => c.id === waeClickId)?.lp_clicked_at).toBe(cutoverAt + 3 * 3_600_000 + 5000);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
   });
 });

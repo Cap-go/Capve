@@ -855,3 +855,152 @@ export async function queryWaeMonthlyBillingClicks(
   }
   return out;
 }
+
+/**
+ * Lists all `(program_id, UTC day)` partitions that have WAE click/LP/cost activity in
+ * `[fromMs, toMs)`, ordered oldest day first so the archive cron drains any backlog cleanly.
+ */
+export async function listActiveWaeProgramDays(
+  env: Env,
+  fromMs: number,
+  toMs: number,
+): Promise<Array<{ program_id: string; day: string }>> {
+  if (!isWaeReadReady(env) || toMs <= fromMs) return [];
+  const dataset = waeDatasetName(env);
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT index1 AS program_id,
+            formatDateTime(toDateTime(intDiv(double1, 1000)), '%Y-%m-%d') AS day
+     FROM ${dataset}
+     WHERE double1 >= ${Math.floor(fromMs)} AND double1 < ${Math.floor(toMs)}
+     GROUP BY program_id, day
+     ORDER BY day ASC, program_id ASC`,
+  );
+  const out: Array<{ program_id: string; day: string }> = [];
+  for (const r of rows) {
+    const pid = String(r.program_id ?? "");
+    const day = String(r.day ?? "");
+    if (pid && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+      out.push({ program_id: pid, day });
+    }
+  }
+  return out;
+}
+
+/**
+ * Exports raw click rows for one `(programId, [startMs, endMs))` slice from WAE using
+ * keyset pagination `(double1, blob17)` so R2 preserves full raw NDJSON click logs,
+ * multi-dim drilldowns, raw dimensions, and delayed conversion enrichment beyond 90 days.
+ */
+export async function queryWaeRawClicksForDay(
+  env: Env,
+  programId: string,
+  startMs: number,
+  endMs: number,
+  opts: { pageSize?: number; maxPages?: number } = {},
+): Promise<Array<WaeClickRecord & { lp_clicked_at: number | null }>> {
+  if (!isWaeReadReady(env) || endMs <= startMs) return [];
+  const dataset = waeDatasetName(env);
+  const pageSize = opts.pageSize ?? 2_000;
+  const maxPages = opts.maxPages ?? 200;
+
+  // Fetch LP click timestamps for this program/day in one query so raw clicks preserve lp_clicked_at.
+  const lpRows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob17 AS click_id, MIN(double1) AS lp_at
+     FROM ${dataset}
+     WHERE index1 = ${sqlLiteral(programId)}
+       AND blob1 = 'lp'
+       AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
+     GROUP BY click_id`,
+  );
+  const lpMap = new Map<string, number>();
+  for (const r of lpRows) {
+    const cid = String(r.click_id ?? "");
+    const lpAt = Math.round(Number(r.lp_at ?? 0));
+    if (cid && lpAt > 0) lpMap.set(cid, lpAt);
+  }
+
+  const out: Array<WaeClickRecord & { lp_clicked_at: number | null }> = [];
+  let cursorMs = -1;
+  let cursorId = "";
+
+  for (let page = 0; page < maxPages; page++) {
+    const cursorClause =
+      cursorMs >= 0
+        ? ` AND (double1 > ${cursorMs} OR (double1 = ${cursorMs} AND blob17 > ${sqlLiteral(cursorId)}))`
+        : "";
+    const rows = await queryWaeSql<Record<string, unknown>>(
+      env,
+      `SELECT blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+              blob12, blob13, blob14, blob15, blob16, blob17, blob18, blob19, blob20,
+              double1, double3, double4, double6, double7
+       FROM ${dataset}
+       WHERE index1 = ${sqlLiteral(programId)}
+         AND blob1 = 'click'
+         AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}${cursorClause}
+       ORDER BY double1 ASC, blob17 ASC
+       LIMIT ${pageSize}`,
+    );
+    if (rows.length === 0) break;
+
+    for (const r of rows) {
+      const clickId = String(r.blob17 ?? "");
+      if (!clickId) continue;
+      const createdAt = Math.round(Number(r.double1 ?? 0));
+      const subs6 = unpackSubs6To10(String(r.blob18 ?? ""));
+      const geo = unpackGeoNet(String(r.blob19 ?? ""));
+      const meta = unpackRawMeta(String(r.blob20 ?? ""));
+      const asnVal = Math.round(Number(r.double7 ?? 0));
+
+      out.push({
+        id: clickId,
+        program_id: programId,
+        affiliate_id: String(r.blob2 ?? ""),
+        offer_id: String(r.blob3 ?? "") || null,
+        lander_id: String(r.blob4 ?? "") || null,
+        path_id: String(r.blob5 ?? "") || null,
+        traffic_source_id: String(r.blob6 ?? "") || null,
+        creative_id: String(r.blob7 ?? "") || null,
+        country: String(r.blob8 ?? "") || null,
+        device_type: String(r.blob9 ?? "") || null,
+        os: String(r.blob10 ?? "") || null,
+        browser: String(r.blob11 ?? "") || null,
+        sub1: String(r.blob12 ?? "") || null,
+        sub2: String(r.blob13 ?? "") || null,
+        sub3: String(r.blob14 ?? "") || null,
+        sub4: String(r.blob15 ?? "") || null,
+        sub5: String(r.blob16 ?? "") || null,
+        sub6: subs6[0] || null,
+        sub7: subs6[1] || null,
+        sub8: subs6[2] || null,
+        sub9: subs6[3] || null,
+        sub10: subs6[4] || null,
+        continent: geo.continent,
+        region: geo.region,
+        city: geo.city,
+        isp: geo.isp,
+        language: geo.language,
+        connection: geo.connection,
+        referrer_domain: geo.referrer_domain,
+        ip: meta.ip,
+        user_agent: meta.user_agent,
+        external_id: meta.external_id,
+        cpa_cost_cents: meta.cpa_cost_cents,
+        asn: asnVal > 0 ? asnVal : null,
+        cost_cents: Number(r.double6 ?? 0),
+        is_unique: Number(r.double3 ?? 0) > 0,
+        is_bot: Number(r.double4 ?? 0) > 0,
+        created_at: createdAt,
+        lp_clicked_at: lpMap.get(clickId) ?? null,
+      });
+
+      cursorMs = createdAt;
+      cursorId = clickId;
+    }
+
+    if (rows.length < pageSize) break;
+  }
+
+  return out;
+}

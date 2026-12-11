@@ -27,16 +27,20 @@ CREATE TABLE IF NOT EXISTS click_storage_state (
 );
 INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
 
--- Exclude server-generated test-funnel clicks ('clk_test_...') and materialized WAE
--- converted clicks ('clk_w_...') from the D1 billing_count_click trigger so WAE mode
--- never double-counts clicks alongside WAE billing_usage sync, and sample clicks cannot
--- be spoofed via User-Agent.
+-- Exclude server-generated test-funnel clicks ('clk_test_...'), materialized WAE
+-- converted clicks ('clk_w_...'), and restored archived legacy clicks from the D1
+-- billing_count_click trigger so WAE billing sync and delayed conversions never double-count.
 DROP TRIGGER IF EXISTS billing_count_click;
 CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
 WHEN NEW.is_bot = 0
   AND substr(NEW.id, 1, 9) != 'clk_test_'
   AND substr(NEW.id, 1, 6) != 'clk_w_'
-  AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test' BEGIN
+  AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test'
+  AND NOT EXISTS (
+    SELECT 1 FROM click_archive_days a
+    WHERE a.program_id = NEW.program_id
+      AND a.day = strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')
+  ) BEGIN
   INSERT INTO billing_usage (account_id, period, clicks)
   SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
   FROM programs WHERE id = NEW.program_id

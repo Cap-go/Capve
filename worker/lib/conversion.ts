@@ -17,7 +17,7 @@ import { id } from "./utils";
 import type { Env } from "../types";
 import { isSignedClickId, verifySignedClickId } from "./click-token";
 import { isWaeReadReady, queryWaeClickById, type WaeClickRecord } from "./wae-clicks";
-import { lookupR2ArchivedClickById } from "./click-archive";
+import { lookupArchivedLegacyClickById, lookupR2ArchivedClickById } from "./click-archive";
 
 export type CreateConversionParams = {
   program_id: string;
@@ -379,6 +379,40 @@ export async function resolveAffiliateFromClick(
       created_at: payload.created_at,
     };
     return { click: materialized, program, affiliate };
+  }
+
+  if (!click && env && !isSignedClickId(clickId) && env.CLICKS_ARCHIVE) {
+    const archived = await lookupArchivedLegacyClickById({ ...env, DB: db }, clickId, programId);
+    if (archived && (!programId || archived.program_id === programId)) {
+      const program = await getProgramById(db, archived.program_id);
+      if (!program) return null;
+      const affiliate = await db
+        .prepare("SELECT id, program_id, name, code, created_at FROM affiliates WHERE id = ?")
+        .bind(archived.affiliate_id)
+        .first<{ id: string; program_id: string; name: string; code: string; created_at: number }>();
+      if (!affiliate || affiliate.program_id !== program.id) return null;
+
+      await materializeConvertedClick(db, {
+        id: archived.id,
+        program_id: archived.program_id,
+        affiliate_id: archived.affiliate_id,
+        offer_id: archived.offer_id ?? null,
+        is_bot: Boolean(archived.is_bot),
+        created_at: archived.created_at,
+        traffic_source_id: archived.traffic_source_id ?? program.traffic_source_id ?? null,
+        enriched: archived,
+      });
+
+      const restored = (await getClickById(db, archived.id)) ?? {
+        id: archived.id,
+        program_id: archived.program_id,
+        affiliate_id: archived.affiliate_id,
+        ip: archived.ip ?? null,
+        user_agent: archived.user_agent ?? null,
+        created_at: archived.created_at,
+      };
+      return { click: restored, program, affiliate };
+    }
   }
 
   if (!click) return null;

@@ -23,8 +23,10 @@ import {
   emptyBucket,
   hotRetentionDays,
   isWaeReadReady,
+  listActiveWaeProgramDays,
   queryWaeGroupedClicks,
   queryWaeMonthlyBillingClicks,
+  queryWaeRawClicksForDay,
   resolveClickStorageMode,
   type ClickAggregateBucket,
   type WaeClickRecord,
@@ -566,7 +568,7 @@ export async function pruneArchivedD1Clicks(
 
   const pending = await env.DB.prepare(
     `SELECT program_id, day, rollup_key FROM click_archive_days
-     WHERE source = 'd1' AND pruned_at IS NULL AND day < ?
+     WHERE pruned_at IS NULL AND day < ?
      ORDER BY day ASC LIMIT 20`,
   )
     .bind(cutoffDay)
@@ -623,80 +625,320 @@ export async function pruneArchivedD1Clicks(
 }
 
 /**
- * Snapshots completed UTC days from Workers Analytics Engine into R2 daily rollups
- * before WAE's 90-day retention expires, so historical reports stay lossless forever.
+ * Maps one D1 `clicks` row into an `ArchivedRawClick`.
+ */
+function d1RowToArchivedClick(r: Record<string, unknown>): ArchivedRawClick {
+  return {
+    id: String(r.id),
+    program_id: String(r.program_id),
+    affiliate_id: String(r.affiliate_id),
+    ip: (r.ip as string | null) ?? null,
+    user_agent: (r.user_agent as string | null) ?? null,
+    path_id: (r.path_id as string | null) ?? null,
+    lander_id: (r.lander_id as string | null) ?? null,
+    offer_id: (r.offer_id as string | null) ?? null,
+    creative_id: (r.creative_id as string | null) ?? null,
+    traffic_source_id: (r.traffic_source_id as string | null) ?? null,
+    country: (r.country as string | null) ?? null,
+    continent: (r.continent as string | null) ?? null,
+    region: (r.region as string | null) ?? null,
+    city: (r.city as string | null) ?? null,
+    device_type: (r.device_type as string | null) ?? null,
+    os: (r.os as string | null) ?? null,
+    browser: (r.browser as string | null) ?? null,
+    isp: (r.isp as string | null) ?? null,
+    asn: r.asn != null ? Number(r.asn) : null,
+    language: (r.language as string | null) ?? null,
+    connection: (r.connection as string | null) ?? null,
+    referrer_domain: (r.referrer_domain as string | null) ?? null,
+    external_id: (r.external_id as string | null) ?? null,
+    sub1: (r.sub1 as string | null) ?? null,
+    sub2: (r.sub2 as string | null) ?? null,
+    sub3: (r.sub3 as string | null) ?? null,
+    sub4: (r.sub4 as string | null) ?? null,
+    sub5: (r.sub5 as string | null) ?? null,
+    sub6: (r.sub6 as string | null) ?? null,
+    sub7: (r.sub7 as string | null) ?? null,
+    sub8: (r.sub8 as string | null) ?? null,
+    sub9: (r.sub9 as string | null) ?? null,
+    sub10: (r.sub10 as string | null) ?? null,
+    cost_cents: r.cost_cents != null ? Number(r.cost_cents) : null,
+    cpa_cost_cents: r.cpa_cost_cents != null ? Number(r.cpa_cost_cents) : null,
+    is_unique: Number(r.is_unique ?? 1) !== 0,
+    is_bot: Number(r.is_bot ?? 0) !== 0,
+    lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
+    created_at: Number(r.created_at),
+  };
+}
+
+/**
+ * Streams pre-cutover D1 clicks for `(programId, [startMs, endExclusiveMs))` into the
+ * provided rollup and NDJSON writer callbacks, used when WAE cutover happens mid-day.
+ */
+async function collectPreCutoverD1ClicksForSlice(
+  db: D1Database,
+  programId: string,
+  startMs: number,
+  endExclusiveMs: number,
+  onClick: (click: ArchivedRawClick) => Promise<void>,
+): Promise<number> {
+  if (endExclusiveMs <= startMs) return 0;
+  let count = 0;
+  let cursorCreatedAt = -1;
+  let cursorId = "";
+  const PAGE = 2_000;
+
+  while (true) {
+    const rows = await db
+      .prepare(
+        `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
+                creative_id, traffic_source_id, country, continent, region, city, device_type,
+                os, browser, isp, asn, language, connection, referrer_domain, external_id,
+                sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
+                cost_cents, cpa_cost_cents, is_unique, is_bot, lp_clicked_at, created_at
+         FROM clicks
+         WHERE program_id = ?
+           AND created_at >= ? AND created_at < ?
+           AND substr(id, 1, 9) != 'clk_test_'
+           AND substr(id, 1, 6) != 'clk_w_'
+           AND COALESCE(user_agent, '') != 'Capve Funnel Test'
+           AND (created_at > ? OR (created_at = ? AND id > ?))
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`,
+      )
+      .bind(programId, startMs, endExclusiveMs, cursorCreatedAt, cursorCreatedAt, cursorId, PAGE)
+      .all<Record<string, unknown>>();
+
+    if (rows.results.length === 0) break;
+    for (const r of rows.results) {
+      const click = d1RowToArchivedClick(r);
+      await onClick(click);
+      count++;
+      cursorCreatedAt = click.created_at;
+      cursorId = click.id;
+    }
+    if (rows.results.length < PAGE) break;
+  }
+  return count;
+}
+
+/**
+ * Snapshots completed UTC days from Workers Analytics Engine into R2 (both daily rollups AND
+ * compressed raw NDJSON click logs) before WAE's 90-day retention expires, draining any backlog
+ * oldest-day-first across the full retained WAE window and merging pre-cutover D1 clicks on the
+ * cutover day so historical reports and raw logs stay 100% lossless forever.
  */
 export async function archiveWaeDaysToR2(
   env: Env,
-  opts: { now?: number; lookbackDays?: number; maxProgramsPerRun?: number } = {},
+  opts: { now?: number; lookbackDays?: number; maxPairsPerRun?: number; maxProgramsPerRun?: number } = {},
 ): Promise<{ archivedDays: number }> {
   if (!env.CLICKS_ARCHIVE || !isWaeReadReady(env)) return { archivedDays: 0 };
   const mode = resolveClickStorageMode(env);
   if (mode !== "wae") return { archivedDays: 0 };
 
   const now = opts.now ?? Date.now();
-  const yesterday = utcDayString(now - DAY_MS);
-  const startMs = utcDayStartMs(yesterday);
-  const endMs = startMs + DAY_MS - 1;
-  const maxPrograms = opts.maxProgramsPerRun ?? 25;
+  const state = await getClickStorageState(env.DB);
+  const hotDays = opts.lookbackDays ?? hotRetentionDays(env);
+  const todayDay = utcDayString(now);
+  const todayStartMs = utcDayStartMs(todayDay);
+  // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
+  const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
+  const windowStartMs =
+    state.cutover_at != null ? Math.max(state.cutover_at, retentionFloorMs) : retentionFloorMs;
+  if (windowStartMs >= todayStartMs) return { archivedDays: 0 };
 
-  // Query active programs that have not yet archived `yesterday` from WAE.
-  const programs = await env.DB.prepare(
-    `SELECT p.id FROM programs p
-     LEFT JOIN click_archive_days a ON a.program_id = p.id AND a.day = ?
-     WHERE p.status != 'archived' AND a.day IS NULL
-     LIMIT ?`,
+  const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
+
+  // 1. Ask WAE directly which (program_id, UTC day) partitions actually have traffic.
+  const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
+  if (activePairs.length === 0) return { archivedDays: 0 };
+
+  // 2. Exclude partitions already durably archived in D1 `click_archive_days`.
+  const windowStartDay = utcDayString(windowStartMs);
+  const existingRes = await env.DB.prepare(
+    `SELECT program_id, day FROM click_archive_days WHERE day >= ? AND day < ?`,
   )
-    .bind(yesterday, maxPrograms)
-    .all<{ id: string }>();
+    .bind(windowStartDay, todayDay)
+    .all<{ program_id: string; day: string }>();
+  const existingSet = new Set(existingRes.results.map((r) => `${r.program_id}|${r.day}`));
+
+  const pending = activePairs
+    .filter((p) => !existingSet.has(`${p.program_id}|${p.day}`))
+    .slice(0, maxPairs);
 
   let archivedDays = 0;
-  for (const { id: programId } of programs.results) {
-    const campaignTotals = await queryWaeGroupedClicks(env, programId, "campaign", startMs, endMs, 0);
-    const total = campaignTotals.get(programId);
-    if (!total || (total.clicks === 0 && total.lp_clicks === 0 && total.click_cost_cents === 0)) {
+  for (const { program_id: programId, day } of pending) {
+    const dayStart = utcDayStartMs(day);
+    const dayEndExclusive = dayStart + DAY_MS;
+    const dayEndInclusive = dayEndExclusive - 1;
+    // On a mid-day cutover, WAE covers [cutover_at, dayEnd] while D1 holds [dayStart, cutover_at).
+    const isCutoverSplitDay =
+      state.cutover_at != null && state.cutover_at > dayStart && state.cutover_at < dayEndExclusive;
+    const waeStartMs = isCutoverSplitDay ? state.cutover_at! : dayStart;
+
+    const rollup = createEmptyRollup(programId, day, "wae");
+    const rawKeys: string[] = [];
+    let partLines: string[] = [];
+    let partIndex = 0;
+
+    const flushPart = async () => {
+      if (partLines.length === 0) return;
+      const key = rawPartKeyFor(programId, day, partIndex++);
+      await putGzipNdjson(env.CLICKS_ARCHIVE!, key, partLines);
+      rawKeys.push(key);
+      partLines = [];
+    };
+
+    const appendRawClick = async (click: ArchivedRawClick) => {
+      partLines.push(JSON.stringify(click));
+      if (partLines.length >= RAW_PART_MAX_ROWS) {
+        await flushPart();
+      }
+    };
+
+    // A. Merge any pre-cutover D1 slice on the cutover day into BOTH rollup and raw NDJSON.
+    let preCutoverD1Count = 0;
+    if (isCutoverSplitDay) {
+      preCutoverD1Count = await collectPreCutoverD1ClicksForSlice(
+        env.DB,
+        programId,
+        dayStart,
+        state.cutover_at!,
+        async (click) => {
+          addClickToRollup(rollup, click);
+          await appendRawClick(click);
+        },
+      );
+    }
+
+    // B. Export post-cutover WAE raw clicks for this day into compressed NDJSON parts.
+    const waeRawClicks = await queryWaeRawClicksForDay(env, programId, waeStartMs, dayEndExclusive);
+    for (const c of waeRawClicks) {
+      await appendRawClick({
+        id: c.id,
+        program_id: c.program_id,
+        affiliate_id: c.affiliate_id,
+        ip: c.ip ?? null,
+        user_agent: c.user_agent ?? null,
+        path_id: c.path_id ?? null,
+        lander_id: c.lander_id ?? null,
+        offer_id: c.offer_id ?? null,
+        creative_id: c.creative_id ?? null,
+        traffic_source_id: c.traffic_source_id ?? null,
+        country: c.country ?? null,
+        continent: c.continent ?? null,
+        region: c.region ?? null,
+        city: c.city ?? null,
+        device_type: c.device_type ?? null,
+        os: c.os ?? null,
+        browser: c.browser ?? null,
+        isp: c.isp ?? null,
+        asn: c.asn ?? null,
+        language: c.language ?? null,
+        connection: c.connection ?? null,
+        referrer_domain: c.referrer_domain ?? null,
+        external_id: c.external_id ?? null,
+        sub1: c.sub1 ?? null,
+        sub2: c.sub2 ?? null,
+        sub3: c.sub3 ?? null,
+        sub4: c.sub4 ?? null,
+        sub5: c.sub5 ?? null,
+        sub6: c.sub6 ?? null,
+        sub7: c.sub7 ?? null,
+        sub8: c.sub8 ?? null,
+        sub9: c.sub9 ?? null,
+        sub10: c.sub10 ?? null,
+        cost_cents: c.cost_cents ?? null,
+        cpa_cost_cents: c.cpa_cost_cents ?? null,
+        is_unique: c.is_unique,
+        is_bot: c.is_bot,
+        lp_clicked_at: c.lp_clicked_at ?? null,
+        created_at: c.created_at,
+      });
+    }
+    await flushPart();
+
+    // C. Merge _sample_interval-weighted WAE aggregates into the rollup (keeps burst-sampled totals exact).
+    const campaignTotals = await queryWaeGroupedClicks(
+      env,
+      programId,
+      "campaign",
+      waeStartMs,
+      dayEndInclusive,
+      0,
+    );
+    const waeTotal = campaignTotals.get(programId);
+    if (!waeTotal && preCutoverD1Count === 0 && waeRawClicks.length === 0) {
       continue;
     }
-
-    const rollup = createEmptyRollup(programId, yesterday, "wae");
-    addBucket(rollup.total, total);
-
-    const hourBuckets = await queryWaeGroupedClicks(env, programId, "hour", startMs, endMs, 0);
-    for (const [hr, bucket] of hourBuckets) {
-      if (hr) rollup.byHour[hr] = bucket;
-    }
-
-    for (const dim of ROLLUP_DIMENSIONS) {
-      const grouped = await queryWaeGroupedClicks(env, programId, dim, startMs, endMs, 0);
-      const dimMap: Record<string, ClickAggregateBucket> = {};
-      for (const [k, bucket] of grouped) {
-        addToDimMap(dimMap, k ?? "", bucket);
+    if (waeTotal) {
+      addBucket(rollup.total, waeTotal);
+      const hourBuckets = await queryWaeGroupedClicks(
+        env,
+        programId,
+        "hour",
+        waeStartMs,
+        dayEndInclusive,
+        0,
+      );
+      for (const [hr, bucket] of hourBuckets) {
+        if (!hr) continue;
+        const dst = rollup.byHour[hr] ?? (rollup.byHour[hr] = emptyBucket());
+        addBucket(dst, bucket);
       }
-      rollup.byDim[dim] = dimMap;
+
+      for (const dim of ROLLUP_DIMENSIONS) {
+        const grouped = await queryWaeGroupedClicks(
+          env,
+          programId,
+          dim,
+          waeStartMs,
+          dayEndInclusive,
+          0,
+        );
+        const dimMap = rollup.byDim[dim] ?? (rollup.byDim[dim] = {});
+        for (const [k, bucket] of grouped) {
+          addToDimMap(dimMap, k ?? "", bucket);
+        }
+      }
     }
 
-    const rKey = rollupKeyFor(programId, yesterday);
+    const rKey = rollupKeyFor(programId, day);
     await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
-    if (!(await env.CLICKS_ARCHIVE.head(rKey))) continue;
 
+    // Verify rollup AND every raw NDJSON part persisted in R2 before recording the watermark.
+    if (!(await env.CLICKS_ARCHIVE.head(rKey))) continue;
+    let allPartsOk = true;
+    for (const pk of rawKeys) {
+      if (!(await env.CLICKS_ARCHIVE.head(pk))) {
+        allPartsOk = false;
+        break;
+      }
+    }
+    if (!allPartsOk) continue;
+
+    // Leave pruned_at NULL if this cutover day still has pre-cutover D1 rows to prune once >hotDays.
+    const prunedAt = preCutoverD1Count > 0 ? null : now;
     await env.DB.prepare(
       `INSERT INTO click_archive_days
          (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
-       VALUES (?, ?, 'wae', ?, ?, ?, '[]', ?, ?)
+       VALUES (?, ?, 'wae', ?, ?, ?, ?, ?, ?)
        ON CONFLICT (program_id, day) DO UPDATE SET
          clicks_count = excluded.clicks_count,
          real_clicks_count = excluded.real_clicks_count,
          rollup_key = excluded.rollup_key,
+         raw_keys_json = excluded.raw_keys_json,
          archived_at = excluded.archived_at`,
     )
       .bind(
         programId,
-        yesterday,
-        total.clicks,
-        Math.max(0, total.clicks - total.bots),
+        day,
+        rollup.total.clicks,
+        Math.max(0, rollup.total.clicks - rollup.total.bots),
         rKey,
+        JSON.stringify(rawKeys),
         now,
-        now,
+        prunedAt,
       )
       .run();
     archivedDays++;
@@ -1130,6 +1372,73 @@ export async function lookupR2ArchivedClickById(
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * Restores a legacy (non-signed `clk_...`) click from pruned R2 raw NDJSON archives when a
+ * delayed conversion postback arrives after its D1 row was pruned. Returns immediately with
+ * zero R2 reads when no pruned archive partitions exist.
+ */
+export async function lookupArchivedLegacyClickById(
+  env: Env,
+  clickId: string,
+  programId?: string,
+): Promise<ArchivedRawClick | null> {
+  if (!env.CLICKS_ARCHIVE) return null;
+  let rows: Array<{ raw_keys_json: string }>;
+  try {
+    const res = programId
+      ? await env.DB.prepare(
+          `SELECT raw_keys_json FROM click_archive_days
+           WHERE program_id = ? AND pruned_at IS NOT NULL AND raw_keys_json != '[]'
+           ORDER BY day DESC LIMIT 365`,
+        )
+          .bind(programId)
+          .all<{ raw_keys_json: string }>()
+      : await env.DB.prepare(
+          `SELECT raw_keys_json FROM click_archive_days
+           WHERE pruned_at IS NOT NULL AND raw_keys_json != '[]'
+           ORDER BY day DESC LIMIT 365`,
+        ).all<{ raw_keys_json: string }>();
+    rows = res.results ?? [];
+  } catch {
+    return null;
+  }
+  if (rows.length === 0) return null;
+
+  const partKeys: string[] = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.raw_keys_json);
+      if (Array.isArray(parsed)) {
+        for (const k of parsed) {
+          if (typeof k === "string" && k) partKeys.push(k);
+        }
+      }
+    } catch {
+      // skip malformed metadata
+    }
+  }
+  if (partKeys.length === 0) return null;
+
+  let match: ArchivedRawClick | null = null;
+  let cursor = 0;
+  const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!match && cursor < partKeys.length) {
+        const key = partKeys[cursor++]!;
+        const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
+        if (match) return;
+        const found = clicks.find((c) => c.id === clickId);
+        if (found) {
+          match = found;
+          return;
+        }
+      }
+    }),
+  );
+  return match;
 }
 
 /** Returns earliest archived day start timestamp (ms) for open-ended "all time" report bounds. */
