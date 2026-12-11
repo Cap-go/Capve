@@ -1,9 +1,10 @@
 import { Link } from "react-router-dom";
-import { PLANS, type PlanId } from "../../shared/billing";
+import { PLANS, formatMonthlyDollars, type PlanId } from "../../shared/billing";
 
-const PLAN_NOTES: Record<PlanId, { audience: string; binom: string }> = {
-  starter: { audience: "For solo buyers and new programs.", binom: "Half of Binom v2's $149 monthly license." },
-  pro: { audience: "For teams and high-volume sources.", binom: "Half of Binom Cloud's $299 monthly price." },
+const PLAN_COPY: Record<PlanId, string> = {
+  test: "Run a real campaign on Capve for $19. Track clicks, registrations and FTDs, and see your cost per result. Every feature is included.",
+  starter: "For affiliates running several campaigns. Bring your programs into one view, send registration and FTD postbacks, import spend from Adcash and PropellerAds every hour, and compare ROI by campaign, zone and creative.",
+  pro: "For high-volume media buying. 60 million clicks a month, with unlimited campaigns and team members, routing rules, zone blacklist rules, ROI and spend alerts, and the API and MCP server for AI assistants.",
 };
 
 const INCLUDED = [
@@ -29,31 +30,32 @@ export function Pricing({
         id="pricing-heading"
         className={heading === "h1" ? "mk-h1" : "text-3xl font-semibold tracking-tight sm:text-4xl"}
       >
-        Tracking at half the price.
+        Track clicks, registrations and FTDs.
       </Heading>
       <p className="mt-3 max-w-2xl text-[var(--velo-muted)]">
-        Start with a 14-day free trial. Every plan includes campaigns, routing, team access, API and MCP.
+        14-day free trial, no card required. Every plan includes campaigns, routing, team access, the API and MCP.
+        Plans differ by how many clicks you can report each month.
       </p>
-      <div className="mt-8 grid gap-6 md:grid-cols-2">
+      <div className="mt-8 grid items-stretch gap-4 sm:gap-5 md:grid-cols-3">
         {PLANS.map((plan) => (
           <article
             key={plan.id}
-            className={`card flex flex-col p-6 sm:p-8 ${plan.id === "pro" ? "border-[var(--velo-ink)] ring-1 ring-[var(--velo-ink)]" : ""}`}
+            className={`card flex min-w-0 flex-col p-5 sm:p-6 ${plan.id === "starter" ? "border-[var(--velo-ink)] ring-1 ring-[var(--velo-ink)]" : ""}`}
           >
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-xl font-semibold">{plan.name}</h3>
-              {plan.id === "pro" && (
+              {plan.id === "starter" && (
                 <span className="rounded-full bg-[var(--velo-ink)] px-2.5 py-0.5 text-xs font-semibold text-[#b4f042]">
-                  60× the clicks
+                  Popular
                 </span>
               )}
             </div>
-            <p className="mt-1 text-sm text-[var(--velo-muted)]">{PLAN_NOTES[plan.id].audience}</p>
             <p className="mt-5">
-              <span className="text-4xl font-semibold tracking-tight">${(plan.monthlyCents / 100).toFixed(2)}</span>
+              <span className="text-3xl font-semibold tracking-tight lg:text-4xl">${formatMonthlyDollars(plan.monthlyCents)}</span>
               <span className="text-[var(--velo-muted)]"> / month</span>
             </p>
             <p className="mt-3 font-medium">{plan.clicks.toLocaleString("en-US")} clicks per calendar month</p>
+            <p className="mt-3 text-sm text-[var(--velo-muted)]">{PLAN_COPY[plan.id]}</p>
             <ul className="mb-6 mt-4 space-y-2 text-sm">
               {INCLUDED.map((item) => (
                 <li className="mk-check" key={item}>
@@ -61,13 +63,12 @@ export function Pricing({
                 </li>
               ))}
             </ul>
-            <p className="mb-6 mt-auto text-sm text-[var(--velo-muted)]">{PLAN_NOTES[plan.id].binom}</p>
             {onChoose ? (
-              <button className="btn btn-primary min-h-12" type="button" disabled={busy} onClick={() => onChoose(plan.id)}>
+              <button className="btn btn-primary mt-auto min-h-12" type="button" disabled={busy} onClick={() => onChoose(plan.id)}>
                 {busy ? "Opening Stripe…" : `Choose ${plan.name}`}
               </button>
             ) : (
-              <Link className="btn btn-primary min-h-12" to={`/register?plan=${plan.id}`}>Start {plan.name} trial</Link>
+              <Link className="btn btn-primary mt-auto min-h-12" to={`/register?plan=${plan.id}`}>Start {plan.name} trial</Link>
             )}
           </article>
         ))}
@@ -78,8 +79,7 @@ export function Pricing({
         Upgrade or wait for the monthly allowance to reset to restore reports with an active subscription.
       </p>
       <p className="mt-3 text-xs text-[var(--velo-muted)]">
-        USD, billed monthly. Comparison with <a className="underline" href="https://binom.org/price" target="_blank" rel="noreferrer">Binom's published monthly prices</a>, checked October 24, 2026.
-        Click allowances differ. Trial includes Starter's allowance, or Pro's if selected at signup.
+        USD, billed monthly. The trial includes the click allowance of the plan you pick at signup.
       </p>
     </section>
   );

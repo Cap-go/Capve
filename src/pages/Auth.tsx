@@ -1,5 +1,5 @@
 import { oauthReturnTo } from "../lib/oauth";
-import { isPlanId } from "../../shared/billing";
+import { PLANS, isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
@@ -73,6 +73,7 @@ export function RegisterPage() {
   }, [user, returnTo]);
   const selectedPlan = new URLSearchParams(window.location.search).get("plan");
   const plan = isPlanId(selectedPlan) ? selectedPlan : "starter";
+  const planName = PLANS.find((item) => item.id === plan)?.name ?? "Starter";
   const [name, setName] = useState("");
   const [emailTips, setEmailTips] = useState(false);
   const [email, setEmail] = useState("");
@@ -107,7 +108,7 @@ export function RegisterPage() {
     >
       <div className="mx-auto max-w-md px-6 py-16">
         <h1 className="text-3xl font-semibold">Create account</h1>
-        <p className="mt-2 text-[var(--velo-muted)]">Try {plan === "pro" ? "Pro" : "Starter"} free for 14 days. No card required.</p>
+        <p className="mt-2 text-[var(--velo-muted)]">Try {planName} free for 14 days. No card required.</p>
         <form className="card mt-8 space-y-4 p-6" onSubmit={onSubmit}>
           <Field label="Name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
           <Field label="Email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />

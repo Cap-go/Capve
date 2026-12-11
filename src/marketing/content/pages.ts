@@ -1,7 +1,8 @@
+import { SUPPORT_EMAIL } from "../../lib/constants";
 import { MCP_TOOL_COUNT } from "./features";
 import type { Faq } from "./types";
 
-export const SUPPORT_EMAIL = "support@capgo.app";
+export { SUPPORT_EMAIL };
 
 export const HOME_FAQS: Faq[] = [
   {
@@ -18,11 +19,11 @@ export const HOME_FAQS: Faq[] = [
   },
   {
     q: "How is Capve different from Binom?",
-    a: "Same postback model, half the monthly price, and no server to run. Binom's self-hosted license runs on a server you rent and maintain. Capve runs on Cloudflare's network, managed by us. Capve also ships an MCP server so AI assistants can work with your campaigns. See [Capve vs Binom](/compare/binom).",
+    a: "Same postback model, hosted from $19/month, and no server to run. Binom's self-hosted license runs on a server you rent and maintain. Capve runs on Cloudflare's network, managed by us. Capve also ships an MCP server so AI assistants can work with your campaigns. See [Capve vs Binom](/compare/binom).",
   },
   {
     q: "Is there a free trial?",
-    a: "Yes. 14 days with every feature and no card. Pick Starter or Pro at signup, and the trial includes that plan's click allowance.",
+    a: "Yes. 14 days with every feature and no card. Pick Test, Starter or Pro at signup, and the trial includes that plan's click allowance.",
   },
   {
     q: "What happens if I go over my clicks?",

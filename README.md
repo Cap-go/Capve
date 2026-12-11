@@ -2,7 +2,7 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Cap-go/Capve)
 
-One tracking dashboard for casino affiliates. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Starter at $74.50/month (1M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source: self-host it from this repo on your own Cloudflare account for free (you pay Cloudflare for usage).
+One tracking dashboard for casino affiliates. Use the hosted version at [capve.app](https://capve.app) with a 14-day free trial, no card needed, then Test at $19/month (1M clicks), Starter at $49/month (5M clicks) or Pro at $149.50/month (60M clicks); see [pricing](https://capve.app/pricing). Capve is also open source: self-host it from this repo on your own Cloudflare account for free (you pay Cloudflare for usage).
 
 **Repo:** https://github.com/Cap-go/Capve · **Requirements:** [REQUIREMENTS.md](./REQUIREMENTS.md) · **Agents:** [AGENTS.md](./AGENTS.md)
 

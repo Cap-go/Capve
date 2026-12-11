@@ -1,7 +1,36 @@
 import type { MiddlewareHandler } from "hono";
-import { PLANS, isPlanId, type BillingStatus } from "../../shared/billing";
+import { PLANS, type BillingStatus, type PlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser } from "./access";
+
+/** Production Starter price at USD 74.50. Still grants Starter after STRIPE_PRICE_STARTER moves to USD 49. */
+export const LEGACY_STARTER_PRICE_ID = "price_1UUFc0Pth1byRSsbw73wF7yf";
+
+function rawStripePriceId(env: Env, plan: PlanId): string | undefined {
+  if (plan === "test") return env.STRIPE_PRICE_TEST;
+  if (plan === "starter") return env.STRIPE_PRICE_STARTER;
+  return env.STRIPE_PRICE_PRO;
+}
+
+/** Price charged at Checkout. The retired $74.50 Starter price is not offered. */
+export function stripePriceId(env: Env, plan: PlanId): string | undefined {
+  const id = rawStripePriceId(env, plan);
+  if (plan === "starter" && id === LEGACY_STARTER_PRICE_ID) return undefined;
+  return id;
+}
+
+export function planForStripePrice(env: Env, priceId: string | null | undefined): PlanId | null {
+  if (!priceId) return null;
+  for (const plan of PLANS) {
+    if (priceId === rawStripePriceId(env, plan.id)) return plan.id;
+  }
+  if (priceId === LEGACY_STARTER_PRICE_ID) return "starter";
+  return null;
+}
+
+export function stripePricesConfigured(env: Env): boolean {
+  return PLANS.every((plan) => Boolean(stripePriceId(env, plan.id)));
+}
 
 export type BillingRow = {
   account_id: string;
@@ -38,7 +67,7 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
   ]);
   const existing = (billingRes.results?.[0] as BillingRow | undefined) ?? null;
   const row = existing ?? await billingRow(env, accountId);
-  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS[0];
+  const plan = PLANS.find((p) => p.id === row.plan) ?? PLANS.find((p) => p.id === "starter") ?? PLANS[0];
   const usage = (usageRes.results?.[0] as { clicks: number } | undefined) ?? null;
   const clicks = usage?.clicks ?? 0;
   const enabled = env.BILLING_ENABLED === "true";
@@ -48,10 +77,10 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
   const reason = !enabled || unlimited ? null : clicks > plan.clicks ? "traffic_limit" :
     !subscribed && row.trial_ends_at <= now ? "trial_expired" : null;
   return {
-    enabled, plan: isPlanId(row.plan) ? row.plan : "starter", trialEndsAt: row.trial_ends_at,
+    enabled, plan: plan.id, trialEndsAt: row.trial_ends_at,
     subscriptionStatus: row.subscription_status, unlimited, clicks, clickLimit: plan.clicks, period,
     reportsAllowed: reason === null, reason,
-    checkoutReady: !!(env.STRIPE_SECRET_KEY && env.STRIPE_PRICE_STARTER && env.STRIPE_PRICE_PRO),
+    checkoutReady: !!(env.STRIPE_SECRET_KEY && stripePricesConfigured(env)),
     hasCustomer: !!row.stripe_customer_id,
   };
 }

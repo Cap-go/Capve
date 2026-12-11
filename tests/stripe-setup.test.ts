@@ -9,8 +9,8 @@ import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
 
 const configured: Env = { ...env, APP_URL: "https://capve.example", BILLING_ENABLED: "false", STRIPE_AUTOMATIC_TAX: "false",
-  STRIPE_SECRET_KEY: "sk_test_private", STRIPE_WEBHOOK_SECRET: "whsec_private", STRIPE_PRICE_STARTER: "price_starter",
-  STRIPE_PRICE_PRO: "price_pro", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
+  STRIPE_SECRET_KEY: "sk_test_private", STRIPE_WEBHOOK_SECRET: "whsec_private", STRIPE_PRICE_TEST: "price_test",
+  STRIPE_PRICE_STARTER: "price_starter", STRIPE_PRICE_PRO: "price_pro", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 let adminHeaders: Record<string, string>;
 let userHeaders: Record<string, string>;
 let adminId: string;
@@ -30,12 +30,13 @@ function mockStripe(options: { webhookEnabled?: boolean; wrongPrice?: boolean; f
     if (url.pathname.startsWith("/v1/prices/")) {
       if (options.failPrices) return Response.json({ error: { type: "invalid_request_error", message: "Do not expose sk_test_private whsec_private", code: "resource_missing" } }, { status: 404 });
       const id = url.pathname.split("/").pop()!;
-      return Response.json({ id, active: true, currency: options.wrongPrice ? "eur" : "usd", unit_amount: id === "price_starter" ? 7450 : 14950,
+      const amounts: Record<string, number> = { price_test: 1900, price_starter: 4900, price_pro: 14950 };
+      return Response.json({ id, active: true, currency: options.wrongPrice ? "eur" : "usd", unit_amount: options.wrongPrice ? 1 : amounts[id],
         recurring: { interval: "month", interval_count: 1, usage_type: "licensed" }, product: { id: `prod_${id}`, active: true } });
     }
     if (url.pathname === "/v1/billing_portal/configurations/bpc_test") return Response.json({ active: true,
       features: { subscription_update: { enabled: true, ...(url.searchParams.getAll("expand[0]").includes("features.subscription_update.products")
-        ? { products: [{ product: "prod_starter", prices: ["price_starter"] }, { product: "prod_pro", prices: ["price_pro"] }] } : {}) },
+        ? { products: [{ product: "prod_test", prices: ["price_test"] }, { product: "prod_starter", prices: ["price_starter"] }, { product: "prod_pro", prices: ["price_pro"] }] } : {}) },
         subscription_cancel: { enabled: true }, invoice_history: { enabled: true }, payment_method_update: { enabled: true } },
       business_profile: { privacy_policy_url: "https://capve.example/privacy", terms_of_service_url: "https://capve.example/terms" } });
     if (url.pathname === "/v1/webhook_endpoints") return Response.json({ data: [{ id: "we_test", url: "https://capve.example/api/billing/webhook",
@@ -84,7 +85,9 @@ describe("admin Stripe setup", () => {
     expect(check(status, "tax").detail).toContain("no active registrations");
     expect(check(status, "descriptor").status).toBe("attention");
     expect(check(status, "requirements").status).toBe("attention");
+    expect(check(status, "price-test").status).toBe("ready");
     expect(check(status, "price-starter").status).toBe("ready");
+    expect(check(status, "price-pro").status).toBe("ready");
     expect(check(status, "portal").status).toBe("ready");
     expect(JSON.stringify(status)).not.toContain("sk_test_private");
     expect(JSON.stringify(status)).not.toContain("whsec_private");
@@ -98,6 +101,14 @@ describe("admin Stripe setup", () => {
     expect(check(status, "portal").status).toBe("ready");
     expect(JSON.stringify(status)).not.toContain("sk_test_private");
     expect(JSON.stringify(status)).not.toContain("whsec_private");
+  });
+
+  it("flags the retired Starter price without treating it as the USD 49 plan", async () => {
+    mockStripe();
+    const status = await stripeSetupStatus({ ...configured, STRIPE_PRICE_STARTER: "price_1UUFc0Pth1byRSsbw73wF7yf" });
+    expect(check(status, "price-starter").status).toBe("attention");
+    expect(check(status, "price-starter").detail).toContain("retired USD 74.50");
+    expect(check(status, "portal").status).toBe("attention");
   });
 
   it("flags mismatched Prices and distinguishes enabled endpoint settings from signed delivery verification", async () => {

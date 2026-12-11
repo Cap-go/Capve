@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { PLANS } from "../../shared/billing";
+import { SUPPORT_EMAIL } from "../lib/constants";
 import { MarketingLayout } from "../marketing/Layout";
 
-const UPDATED = "October 25, 2026";
-const PRIVACY_UPDATED = "November 15, 2026";
-const SUPPORT_EMAIL = "support@capgo.app";
+const UPDATED = "December 11, 2026";
+const PRIVACY_UPDATED = "December 11, 2026";
 
 const COMPANY = {
   name: "CodepushGo, LLC",

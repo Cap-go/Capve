@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
 import { Pricing } from "../../components/Pricing";
 import { Breadcrumbs, Container, CtaBand, FaqSection, SectionHeading } from "../blocks";
 import { COMPETITORS } from "../content/competitors";
@@ -53,7 +54,7 @@ export function PricingPage() {
                     <th className="font-semibold" scope="row">
                       Capve
                     </th>
-                    <td>$74.50/month, 1M clicks</td>
+                    <td>{ENTRY_PRICE_SUMMARY}</td>
                     <td>Managed on Cloudflare</td>
                     <td>14 days, no card</td>
                   </tr>

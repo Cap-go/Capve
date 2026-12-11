@@ -2,9 +2,7 @@ import { Link } from "react-router-dom";
 import { COMPETITORS } from "../marketing/content/competitors";
 import { FEATURES } from "../marketing/content/features";
 import { SOLUTIONS } from "../marketing/content/solutions";
-import { BRAND_NAME, GITHUB_REPO_URL } from "../lib/constants";
-
-const SUPPORT_EMAIL = "support@capgo.app";
+import { BRAND_NAME, GITHUB_REPO_URL, SUPPORT_EMAIL } from "../lib/constants";
 
 export function SiteFooter() {
   const columns: Array<{ title: string; links: Array<{ label: string; href: string }> }> = [

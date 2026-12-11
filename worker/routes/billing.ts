@@ -3,7 +3,7 @@ import Stripe from "stripe";
 import { isPlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser, resolveIdentity } from "../lib/access";
-import { billingRow, billingStatus } from "../lib/billing";
+import { billingRow, billingStatus, planForStripePrice, stripePriceId } from "../lib/billing";
 import { ensureStripeCustomer, stripeClient } from "../lib/stripe-customer";
 
 export { stripeClient };
@@ -38,7 +38,7 @@ billing.post("/checkout", async (c) => {
   const body: unknown = await c.req.json().catch(() => null);
   if (!body || typeof body !== "object" || !("plan" in body) || !isPlanId(body.plan))
     return c.json({ error: "Choose a valid plan" }, 400);
-  const priceId = body.plan === "starter" ? c.env.STRIPE_PRICE_STARTER : c.env.STRIPE_PRICE_PRO;
+  const priceId = stripePriceId(c.env, body.plan);
   if (!priceId) return c.json({ error: "This plan is not configured yet" }, 503);
   const row = await billingRow(c.env, session.account_id);
   if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.subscription_status ?? ""))
@@ -183,8 +183,7 @@ billing.post("/webhook", async (c) => {
   const sub = await stripe.subscriptions.retrieve(subscriptionId);
   if (idOf(sub.customer) !== eventCustomerId) return c.json({ error: "Subscription customer mismatch" }, 400);
   const item = sub.items.data[0];
-  const plan = item?.price.id === c.env.STRIPE_PRICE_STARTER ? "starter" :
-    item?.price.id === c.env.STRIPE_PRICE_PRO ? "pro" : null;
+  const plan = planForStripePrice(c.env, item?.price.id);
   // Never let events for an old subscription replace its successor.
   if (known.stripe_subscription_id && known.stripe_subscription_id !== sub.id &&
       !["canceled", "incomplete_expired"].includes(known.subscription_status ?? ""))

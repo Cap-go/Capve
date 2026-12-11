@@ -96,9 +96,9 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/pricing",
     section: "Home",
-    title: "Pricing: $74.50/month for 1M clicks",
+    title: "Pricing: from $19/month for 1M clicks",
     description:
-      "Capve costs half of Binom: Starter $74.50/month for 1M clicks, Pro $149.50/month for 60M clicks. Every feature on every plan, no overage fees, 14-day trial without a card.",
+      "Test $19/month for 1M clicks, Starter $49/month for 5M clicks, Pro $149.50/month for 60M clicks. Every feature on every plan, no overage fees, 14-day trial without a card.",
     jsonLd: [SOFTWARE_LD, faqLd(PRICING_FAQS), breadcrumbLd([["Home", "/"], ["Pricing", "/pricing"]])],
   }),
   page({

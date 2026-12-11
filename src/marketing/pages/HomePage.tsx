@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
 import { Icon } from "../../components/Icon";
 import { Pricing } from "../../components/Pricing";
 import { claudeCodeCommand } from "../../lib/mcp";
@@ -233,7 +234,7 @@ export function HomePage() {
                     <th scope="row" className="font-semibold">
                       Capve
                     </th>
-                    <td>$74.50/month, 1M clicks</td>
+                    <td>{ENTRY_PRICE_SUMMARY}</td>
                     <td>Cloudflare edge, managed</td>
                     <td>Public on GitHub</td>
                     <td>MCP server, {MCP_TOOL_COUNT} tools</td>

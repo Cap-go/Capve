@@ -1,4 +1,6 @@
 import { Link, useParams } from "react-router-dom";
+import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
+import { SUPPORT_EMAIL } from "../../lib/constants";
 import { Icon } from "../../components/Icon";
 import { NotFoundPage } from "../../pages/NotFound";
 import {
@@ -17,7 +19,7 @@ import { Inline } from "../inline";
 import { MarketingLayout } from "../Layout";
 
 const CAPVE_FACTS: Competitor["facts"] = {
-  price: "$74.50/month, 1M clicks",
+  price: ENTRY_PRICE_SUMMARY,
   hosting: "Managed on Cloudflare's edge, or self-host on your Cloudflare account",
   source: "Public on GitHub",
   ai: `Built-in MCP server, ${MCP_TOOL_COUNT} tools`,
@@ -40,7 +42,7 @@ function Sources({ competitor }: { competitor: Competitor }) {
           <p className="font-semibold">Sources</p>
           <p className="mk-muted mt-1">
             {competitor.name} facts come from {competitor.name}'s own website and documentation, checked{" "}
-            {competitor.checked}. Prices and features change; tell us at support@capgo.app if something here is
+            {competitor.checked}. Prices and features change; tell us at {SUPPORT_EMAIL} if something here is
             out of date. {competitor.name} is a trademark of its owner, and this page isn't affiliated with it.
           </p>
           <ul className="mt-3 flex flex-wrap gap-x-5 gap-y-1">

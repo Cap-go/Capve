@@ -99,7 +99,7 @@ CREATE TABLE billing_rollout_accounts (
 
 CREATE TABLE account_billing (
   account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  plan TEXT NOT NULL DEFAULT 'starter' CHECK (plan IN ('starter', 'pro')),
+  plan TEXT NOT NULL DEFAULT 'starter' CHECK (plan IN ('test', 'starter', 'pro')),
   trial_started_at INTEGER NOT NULL,
   trial_ends_at INTEGER NOT NULL,
   stripe_customer_id TEXT UNIQUE,

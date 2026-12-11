@@ -1,5 +1,6 @@
 import Stripe from "stripe";
 import { PLANS } from "../../shared/billing";
+import { LEGACY_STARTER_PRICE_ID, stripePriceId } from "./billing";
 import type { StripeSetupCheck, StripeSetupStatus } from "../../shared/stripe-setup";
 import type { Env } from "../types";
 
@@ -57,9 +58,13 @@ export async function stripeSetupStatus(env: Env): Promise<StripeSetupStatus> {
       ];
     }),
     ...PLANS.map((plan) => {
-      const priceId = plan.id === "starter" ? env.STRIPE_PRICE_STARTER : env.STRIPE_PRICE_PRO;
+      const priceId = plan.id === "test" ? env.STRIPE_PRICE_TEST : plan.id === "starter" ? env.STRIPE_PRICE_STARTER : env.STRIPE_PRICE_PRO;
       return probe(`price-${plan.id}`, `${plan.name} price`, `${dashboard}products`, async () => {
         if (!priceId) return [{ id: `price-${plan.id}`, label: `${plan.name} price`, status: "attention", detail: "Price ID is missing from the running Worker." }];
+        if (plan.id === "starter" && priceId === LEGACY_STARTER_PRICE_ID) {
+          return [{ id: `price-${plan.id}`, label: `${plan.name} price`, status: "attention", href: `${dashboard}products`,
+            detail: `${priceId} is the retired USD 74.50 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.` }];
+        }
         const price = await stripe.prices.retrieve(priceId, { expand: ["product"] });
         const product = price.product;
         const productActive = typeof product !== "string" && !product.deleted && product.active;
@@ -76,13 +81,14 @@ export async function stripeSetupStatus(env: Env): Promise<StripeSetupStatus> {
       });
       const products = portal.features.subscription_update.products ?? [];
       const allowed = products.flatMap((product) => product.prices);
-      const plansMatch = [env.STRIPE_PRICE_STARTER, env.STRIPE_PRICE_PRO].every((price) => price && allowed.includes(price));
+      const requiredPrices = PLANS.map((plan) => stripePriceId(env, plan.id));
+      const plansMatch = requiredPrices.every((price) => price && allowed.includes(price));
       const valid = portal.active && plansMatch && portal.features.subscription_update.enabled &&
         portal.features.subscription_cancel.enabled && portal.features.invoice_history.enabled && portal.features.payment_method_update.enabled;
       const policies = portal.business_profile.privacy_policy_url === `${env.APP_URL.replace(/\/$/, "")}/privacy` &&
         portal.business_profile.terms_of_service_url === `${env.APP_URL.replace(/\/$/, "")}/terms`;
       return [{ id: "portal", label: "Customer portal", status: valid && policies ? "ready" : "attention", href: `${dashboard}settings/billing/portal`,
-        detail: valid && policies ? "Active with both plans, payment updates, invoices, cancellations, and website policy links." : "Review portal activation, both plan Prices, subscription management, and privacy/terms links." }];
+        detail: valid && policies ? "Active with Test, Starter and Pro, payment updates, invoices, cancellations, and website policy links." : "Review portal activation, all three plan Prices, subscription management, and privacy/terms links." }];
     }),
     probe("webhook", "Webhook endpoint", `${dashboard}workbench/webhooks`, async () => {
       const endpoints = await stripe.webhookEndpoints.list({ limit: 100 });

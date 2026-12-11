@@ -37,7 +37,7 @@ const CAPVE_POSTBACK_HOST = "https://capve.app/click";
 
 /** Rows every comparison shares, so Capve's side reads the same on each page. */
 const CAPVE = {
-  price: "Starter $74.50/month (1M clicks). Pro $149.50/month (60M clicks).",
+  price: "Test $19/month (1M clicks). Starter $49/month (5M clicks). Pro $149.50/month (60M clicks).",
   metering: "Clicks only. LP clicks, postbacks and conversions are free.",
   overage: "None. Tracking keeps running; reports pause until the allowance resets or you upgrade.",
   hosting: "Managed on Cloudflare's edge network. Self-host on your own Cloudflare account if you prefer.",
@@ -70,12 +70,12 @@ export const COMPETITORS: Competitor[] = [
   {
     slug: "binom",
     name: "Binom",
-    menuSummary: "Same postbacks, no server, half the price",
+    menuSummary: "Same postbacks, no server, from $19",
     title: "Capve vs Binom: the Binom alternative with no server to run",
     description:
-      "Compare Capve and Binom: price, hosting, click limits, postbacks, events and AI access. Capve uses Binom's postback parameters, runs on Cloudflare and costs half of Binom's monthly price.",
+      "Compare Capve and Binom: price, hosting, click limits, postbacks, events and AI access. Capve uses Binom's postback parameters, runs on Cloudflare and starts at $19/month.",
     h1: "The Binom alternative without the server.",
-    lead: "Capve speaks Binom's language: the same `cnv_id`, `payout` and `cnv_status` postback, the same `{clickid}` macro, campaigns built from paths and rules. It runs on Cloudflare instead of your VPS, at half Binom's monthly price.",
+    lead: "Capve speaks Binom's language: the same `cnv_id`, `payout` and `cnv_status` postback, the same `{clickid}` macro, campaigns built from paths and rules. It runs on Cloudflare instead of your VPS, from $19 a month.",
     facts: {
       price: "$149/month license + your server; Cloud $299",
       hosting: "Your own server, or Binom Cloud",
@@ -91,7 +91,7 @@ export const COMPETITORS: Competitor[] = [
       },
       {
         label: "Click limits",
-        capve: "1M clicks/month (Starter) or 60M (Pro). No overage fees.",
+        capve: "1M clicks/month (Test), 5M (Starter) or 60M (Pro). No overage fees.",
         them: "Self-hosted: up to 260M clicks/day, no metering. Cloud: up to 2M clicks/day.",
       },
       {
@@ -153,7 +153,7 @@ export const COMPETITORS: Competitor[] = [
       },
       {
         q: "Is Capve really half the price?",
-        a: "Against Binom's monthly prices, yes: Starter is $74.50 against the $149 self-hosted license, and Pro is $149.50 against Binom Cloud's $299. Binom's yearly billing is cheaper, and its self-hosted license has no click limit, but you also pay for and run the server.",
+        a: "Test is $19/month for 1M clicks, against Binom's $149 monthly self-hosted license. Starter is $49/month for 5M clicks. Pro is $149.50/month for 60M clicks, against Binom Cloud's $299. Binom's yearly billing is cheaper, and its self-hosted license has no click limit, but you also pay for and run the server.",
       },
       {
         q: "Can I import a Binom backup?",
@@ -266,7 +266,7 @@ export const COMPETITORS: Competitor[] = [
       trial: "14-day preview on request",
     },
     rows: [
-      { label: "Entry price", capve: "$74.50/month for 1M clicks.", them: "Profit plan: $149/month, or $119/month billed annually, for 1M events." },
+      { label: "Entry price", capve: "$19/month for 1M clicks. Starter is $49/month for 5M clicks.", them: "Profit plan: $149/month, or $119/month billed annually, for 1M events." },
       {
         label: "What counts",
         capve: CAPVE.metering,
@@ -283,8 +283,8 @@ export const COMPETITORS: Competitor[] = [
     switchReasons: [
       {
         icon: "coin",
-        title: "Half the entry price",
-        body: "$74.50 a month against Voluum Profit's $149 on monthly billing, for a similar volume.",
+        title: "Lower entry price",
+        body: "$19 a month for 1M clicks, against Voluum Profit's $149 on monthly billing.",
       },
       {
         icon: "cursor",
@@ -312,7 +312,7 @@ export const COMPETITORS: Competitor[] = [
     faqs: [
       {
         q: "Is Capve cheaper than Voluum?",
-        a: "At the entry level, Capve Starter is $74.50/month for 1M clicks, and Voluum Profit is $149/month (or $119/month billed annually) for 1M events. Because Voluum also counts LP clicks and conversions as events, the same traffic uses up more of a Voluum allowance.",
+        a: "At the entry level, Capve Test is $19/month for 1M clicks, and Starter is $49/month for 5M clicks. Voluum Profit is $149/month (or $119/month billed annually) for 1M events. Because Voluum also counts LP clicks and conversions as events, the same traffic uses up more of a Voluum allowance.",
       },
       {
         q: "Does Capve have Voluum's flows?",
@@ -720,15 +720,14 @@ export const COMPETITORS: Competitor[] = [
       { icon: "mcp", title: "AI access", body: "Connect Claude or Cursor and let it read reports and edit campaigns." },
     ],
     stayReasons: [
-      "You run small tests and want a free plan. Capve has a 14-day trial, not a free tier.",
-      "At low volume, BeMob Professional is cheaper: $49 against $74.50 for about 1M.",
+      "You run small tests and want a free plan. Capve has a 14-day trial, then Test is $19/month for 1M clicks.",
       "You start and stop campaigns on MGID, ExoClick or PropellerAds through BeMob's API integrations.",
       "You use Ghost ID, double meta redirects or cloaking domains.",
     ],
     faqs: [
       {
-        q: "BeMob is cheaper. Why pay more?",
-        a: "At 1M per month, BeMob Professional costs $49 and Capve Starter $74.50. But BeMob counts LP clicks and conversions as events, keeps data for one month and caps landers at 10. If you need history or many tests, Capve fits better.",
+        q: "How does Capve compare with BeMob on price?",
+        a: "At 1M per month, Capve Test is $19 and BeMob Professional is $49. BeMob counts LP clicks and conversions as events, keeps data for one month and caps landers at 10. If you need history or many tests, Capve fits better.",
       },
       {
         q: "How do I map BeMob custom conversions?",
@@ -803,7 +802,7 @@ export const COMPETITORS: Competitor[] = [
     description:
       "Compare Capve and ClickFlare on price, event metering, overage, hosting, ad-platform integrations and AI access, with a migration guide for postbacks and tokens.",
     h1: "A ClickFlare alternative with a lower entry price.",
-    lead: "ClickFlare starts at $89/month for 1M events, counting visits, clicks, conversions and postbacks. Capve starts at $74.50 for 1M clicks, and nothing else counts.",
+    lead: "ClickFlare starts at $89/month for 1M events, counting visits, clicks, conversions and postbacks. Capve starts at $19 for 1M clicks, and nothing else counts.",
     facts: {
       price: "$89/month for 1M events",
       hosting: "SaaS",
@@ -835,7 +834,7 @@ export const COMPETITORS: Competitor[] = [
       { label: "Free trial", capve: CAPVE.trial, them: "14 days, no card." },
     ],
     switchReasons: [
-      { icon: "coin", title: "Lower entry price", body: "$74.50 against $89 per month on monthly billing, for a similar volume." },
+      { icon: "coin", title: "Lower entry price", body: "$19 against $89 per month on monthly billing, for a similar volume." },
       { icon: "cursor", title: "Clicks, not events", body: "A visit, its LP click, conversion and postback are four events in ClickFlare, one click in Capve." },
       { icon: "page", title: "No overage bills", body: "Go over and reports pause until the 1st. Nothing extra is charged." },
       { icon: "code", title: "Public source", body: "Audit the tracking code, or run it yourself on Cloudflare." },
