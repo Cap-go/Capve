@@ -8,9 +8,12 @@ import {
   listClickLog,
   listConversionLog,
   listPrograms,
+  recordClick,
   updateProgram,
   type LogPage,
 } from "../db/queries";
+import { getOrCreateCampaignAffiliate } from "../db/routing";
+import { createConversion } from "../lib/conversion";
 import type { Env } from "../types";
 import { entityBelongsTo, withUniqueCampaignKey } from "../db/entities";
 import { apiKey, convertSecret, id, slugify } from "../lib/utils";
@@ -362,6 +365,84 @@ programs.get("/:id/conversions", async (c) => {
 
   const conversions = await listConversionLog(c.env.DB, program.id, logPage(c.req.query()));
   return c.json({ conversions });
+});
+
+programs.post("/:id/test-funnel", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+
+  const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
+  if (!program || program.status === "archived") return c.json({ error: "Not found" }, 404);
+
+  const affiliate = await getOrCreateCampaignAffiliate(
+    c.env.DB,
+    program.id,
+    program.campaign_key ?? `sample_${program.id}`,
+  );
+
+  const now = Date.now();
+  const clickId = id("clk");
+  await recordClick(c.env.DB, {
+    id: clickId,
+    program_id: program.id,
+    affiliate_id: affiliate.id,
+    user_agent: "Capve Funnel Test",
+    cost_cents: 0,
+    is_unique: true,
+    is_bot: false,
+    created_at: now,
+  });
+
+  const orderId = `test_${clickId}`;
+  await createConversion(
+    c.env.DB,
+    program,
+    affiliate,
+    {
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      click_id: clickId,
+      order_id: orderId,
+      amount: 0,
+      status: "approved",
+      event: "test",
+      disable_s2s: true,
+    },
+  );
+  const stored = await c.env.DB.prepare(
+    "SELECT id FROM conversions WHERE program_id = ? AND order_id = ? LIMIT 1",
+  )
+    .bind(program.id, orderId)
+    .first<{ id: string }>();
+
+  return c.json({ ok: true, click_id: clickId, conversion_id: stored?.id ?? orderId }, 201);
+});
+
+programs.delete("/:id/test-funnel", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+
+  const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
+  if (!program || program.status === "archived") return c.json({ error: "Not found" }, 404);
+
+  const deletedConversions = await c.env.DB.prepare(
+    `DELETE FROM conversions
+     WHERE program_id = ?
+       AND click_id IN (SELECT id FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test')`,
+  )
+    .bind(program.id, program.id)
+    .run();
+  const deletedClicks = await c.env.DB.prepare(
+    "DELETE FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test'",
+  )
+    .bind(program.id)
+    .run();
+
+  return c.json({
+    ok: true,
+    cleared_clicks: deletedClicks.meta?.changes ?? 0,
+    cleared_conversions: deletedConversions.meta?.changes ?? 0,
+  });
 });
 
 export { programs };

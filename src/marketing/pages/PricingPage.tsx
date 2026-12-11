@@ -11,7 +11,7 @@ export function PricingPage() {
       <Container className="pt-8">
         <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: "Pricing" }]} />
       </Container>
-      <Pricing heading="h1" />
+      <Pricing heading="h1" showFoundingOffer />
 
       <section className="border-y border-[var(--velo-border)] bg-white py-16 sm:py-20">
         <Container className="grid gap-10 lg:grid-cols-[0.8fr_1.2fr]">
@@ -53,8 +53,8 @@ export function PricingPage() {
                     <th className="font-semibold" scope="row">
                       Capve
                     </th>
-                    <td>$74.50/month, 1M clicks</td>
-                    <td>Managed on Cloudflare</td>
+                    <td>$29/month, 2M real clicks</td>
+                    <td>Managed cloud (zero VPS)</td>
                     <td>14 days, no card</td>
                   </tr>
                   {COMPETITORS.map((competitor) => (

@@ -7,7 +7,7 @@ export const LEGACY_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26
 export const SUPPORTED_PROTOCOL_VERSIONS = [MODERN_PROTOCOL_VERSION, ...LEGACY_PROTOCOL_VERSIONS];
 const SERVER_INFO = {
   name: "capve", title: "Capve", version: "1.1.0",
-  description: "Campaign and affiliate tracking, routing, and performance reports on Cloudflare.",
+  description: "Campaign and affiliate tracking, routing, ad-network control, and performance reports.",
   websiteUrl: "https://capve.app",
   icons: [{ src: "https://capve.app/logo.svg", mimeType: "image/svg+xml", sizes: ["any"] }],
 };

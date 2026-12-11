@@ -29,12 +29,30 @@ The same admin authorization applies to `GET /api/admin/stripe` and MCP `get_str
 
 ## Plans
 
-| Plan | USD/month | Click allowance per UTC calendar month |
-| --- | --- | --- |
-| Starter | $74.50 | 1,000,000 |
-| Pro | $149.50 | 60,000,000 |
+| Plan | USD/month | USD/year (-20%) | Real click allowance per UTC calendar month |
+| --- | --- | --- | --- |
+| Starter | $29 | $276 ($23/mo) | 2,000,000 |
+| Pro | $79 | $756 ($63/mo) | 60,000,000 |
 
-Prices are half Binom v2's $149 and Binom Cloud's $299 monthly prices, checked at https://binom.org/price on October 24, 2026. These are price comparisons, not equal traffic allowances. Capve allowances are product choices and should be reviewed before launch. Every recorded click counts, including bots, across all campaigns owned by the account. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
+Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance (`migrations/0046_billing_exclude_bots.sql`), while still visible in reports and click logs for zone blocking. LP clicks, postbacks, and conversions are free. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
+
+### Live Stripe price update & Founding 25 offer (configured December 11, 2026)
+
+Configured in live Stripe account `acct_1UUFFLPth1byRSsb` and wired into `wrangler.toml` `[env.production].vars`:
+
+| Resource | ID |
+| --- | --- |
+| Starter monthly ($29/mo) | `price_1UlSbgPth1byRSsbuyKd1V3E` (`STRIPE_PRICE_STARTER`) |
+| Starter annual ($276/yr) | `price_1UlSbhPth1byRSsbRTeL48dw` (`STRIPE_PRICE_STARTER_ANNUAL`) |
+| Pro monthly ($79/mo) | `price_1UlSbiPth1byRSsblnLlteth` (`STRIPE_PRICE_PRO`) |
+| Pro annual ($756/yr) | `price_1UlSbjPth1byRSsbFkWSVtLg` (`STRIPE_PRICE_PRO_ANNUAL`) |
+| Legacy Starter ($74.50/mo) | `price_1UUFc0Pth1byRSsbw73wF7yf` (`STRIPE_PRICE_STARTER_LEGACY`) |
+| Legacy Pro ($149.50/mo) | `price_1UUFcCPth1byRSsbOwrw6lvS` (`STRIPE_PRICE_PRO_LEGACY`) |
+| Founding 25 Coupon (50% off forever, max 25) | `lrLWsHq5` |
+| Founding 25 Promotion Code (`FOUNDING50`, max 25) | `promo_1UlSbmPth1byRSsbep8uctYs` |
+| Customer Portal configuration | `bpc_1UUFeHPth1byRSsb0svtijZb` (updated with all 4 new Price IDs, adjustable quantity disabled) |
+
+Keep `STRIPE_PRICE_STARTER_LEGACY` and `STRIPE_PRICE_PRO_LEGACY` in `wrangler.toml` while any existing subscriber remains on an earlier Price so webhooks never resolve to `unrecognized_price`. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified, and confirm `/app/admin` shows green checks after deploy.
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Pro at signup starts the trial on Pro's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 

@@ -12,6 +12,7 @@ import type { BillingStatus } from "../shared/billing";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
 import migration from "../migrations/0024_billing.sql?raw";
+import botExclusionMigration from "../migrations/0046_billing_exclude_bots.sql?raw";
 import medialabMigration from "../migrations/0025_medialab_trial.sql?raw";
 import unlimitedMigration from "../migrations/0034_unlimited_accounts.sql?raw";
 import resetRolloutTrials from "../scripts/reset-rollout-trials.sql?raw";
@@ -31,9 +32,15 @@ async function call(path: string, init: RequestInit = {}, bindings = billingEnv)
 
 beforeAll(async () => {
   for (const statement of initSql.split(";").map((s) => s.trim()).filter(Boolean)) await env.DB.prepare(statement).run();
-  // Exercise the production trigger, not a mock of usage accounting.
+  // Exercise the production trigger (with bot exclusion), not a mock of usage accounting.
   const trigger = migration.slice(migration.indexOf("CREATE TRIGGER"), migration.indexOf("END;") + 4);
   await env.DB.prepare(trigger).run();
+  await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
+  const botFreeTrigger = botExclusionMigration.slice(
+    botExclusionMigration.indexOf("CREATE TRIGGER"),
+    botExclusionMigration.indexOf("END;") + 4,
+  );
+  await env.DB.prepare(botFreeTrigger).run();
   ({ authHeaders: headers } = await registerTestUser());
   const me = await call("/api/auth/me");
   const identity = await me.json<{ user: { id: string } }>();
@@ -67,18 +74,26 @@ describe("hosted billing", () => {
     expect((await call(`/api/programs/${programId}/stats`, {}, { ...billingEnv, BILLING_ENABLED: "false" })).status).toBe(200);
   });
 
-  it("counts clicks durably, locks only above the allowance, and unlocks on upgrade and next month", async () => {
-    await call(`/r/${affiliateCode}`, { redirect: "manual" });
+  it("counts real clicks durably, excludes bots, locks only above the allowance, and unlocks on upgrade and next month", async () => {
+    const humanHeaders = { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36" };
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const month = new Date().toISOString().slice(0, 7);
     const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, month).first<{ clicks: number }>();
     expect(usage?.clicks).toBe(1);
     await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'starter' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 1000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 2000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await call(`/r/${affiliateCode}`, { redirect: "manual" });
-    expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
+    // Flagged bot clicks must not consume monthly click allowance.
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: { "User-Agent": "Googlebot/2.1" } });
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_000);
+    expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
+    // Real human click pushes usage over 2,000,000.
+    await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    const locked = await billingStatus(billingEnv, accountId);
+    expect(locked.reason).toBe("traffic_limit");
+    expect(locked.clicks).toBe(2_000_001);
     await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_001);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_001);
     await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     const nextMonth = new Date(); nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1, 1);
@@ -283,22 +298,246 @@ describe("hosted billing", () => {
       if (url.includes("/customers")) return Response.json({ id: "cus_checkout" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       if (init?.method === "POST") checkoutBodies.push(String(init.body));
-      return Response.json({ id: "cs_test", url: "https://checkout.stripe.com/test", status: "open" });
+      return Response.json({
+        id: "cs_test",
+        url: "https://checkout.stripe.com/test",
+        status: "open",
+        line_items: { data: [{ price: { id: "price_starter" } }] },
+      });
     });
-    const first = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    const first = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=df_vis_123; datafast_session_id=df_sess_456` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
     expect(first.status).toBe(200);
     expect((await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured)).status).toBe(200);
     expect(checkoutBodies).toHaveLength(1);
     expect(checkoutBodies[0]).toContain("trial_end");
     expect(checkoutBodies[0]).toContain("price_starter");
     const params = new URLSearchParams(checkoutBodies[0]);
-    expect(params.get("billing_address_collection")).toBe("required");
+    expect(params.get("allow_promotion_codes")).toBe("true");
+    expect(params.get("billing_address_collection")).toBe(automaticTax === "true" ? "required" : "auto");
     expect(params.get("customer_update[address]")).toBe("auto");
-    expect(params.get("tax_id_collection[enabled]")).toBe("true");
+    expect(params.get("tax_id_collection[enabled]")).toBe(automaticTax === "true" ? "true" : null);
     expect(params.get("automatic_tax[enabled]")).toBe(automaticTax);
+    expect(params.get("metadata[datafast_visitor_id]")).toBe("df_vis_123");
+    expect(params.get("metadata[datafast_session_id]")).toBe("df_sess_456");
     expect(params.get("subscription_data[billing_mode][type]")).toBe("flexible");
     expect(params.get("integration_identifier")).toMatch(/^capve_checkout_[a-z]{8}$/);
     expect(params.has("payment_method_types")).toBe(false);
+  });
+
+  it("expires and replaces an open Checkout session when the configured plan Price ID changes", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'old_price_req', 'starter', ?, 'cs_old_price')")
+      .bind(accountId, Date.now() + 86400_000).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter_new" };
+    const expired: string[] = [];
+    const createdBodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_price_change" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/cs_old_price/expire")) {
+        expired.push("cs_old_price");
+        return Response.json({ id: "cs_old_price", status: "expired" });
+      }
+      if (url.includes("/cs_old_price")) {
+        return Response.json({
+          id: "cs_old_price",
+          url: "https://checkout.stripe.com/old",
+          status: "open",
+          line_items: { data: [{ price: { id: "price_starter_old" } }] },
+        });
+      }
+      if (init?.method === "POST") createdBodies.push(String(init.body));
+      return Response.json({
+        id: "cs_new_price",
+        url: "https://checkout.stripe.com/new-price",
+        status: "open",
+        line_items: { data: [{ price: { id: "price_starter_new" } }] },
+      });
+    });
+    const res = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/new-price" });
+    expect(expired).toEqual(["cs_old_price"]);
+    expect(createdBodies).toHaveLength(1);
+    expect(createdBodies[0]).toContain("price_starter_new");
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
+  it("recovers a pending Checkout reservation (session_id NULL) when the configured plan Price ID changes", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'pending_old_price', 'starter', ?, NULL)")
+      .bind(accountId, Date.now() + 86400_000).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter_v2" };
+    const expired: string[] = [];
+    const idempotencyKeys: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_pending_price" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/checkout/sessions") && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [{ id: "cs_orphan_old_price", status: "open", subscription: null }] });
+      }
+      if (url.includes("/cs_orphan_old_price/expire")) {
+        expired.push("cs_orphan_old_price");
+        return Response.json({ id: "cs_orphan_old_price", status: "expired" });
+      }
+      const idem = new Headers(init?.headers).get("idempotency-key");
+      if (idem) idempotencyKeys.push(idem);
+      return Response.json({
+        id: "cs_v2",
+        url: "https://checkout.stripe.com/v2",
+        status: "open",
+        line_items: { data: [{ price: { id: "price_starter_v2" } }] },
+      });
+    });
+    const res = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/v2" });
+    expect(expired).toEqual(["cs_orphan_old_price"]);
+    expect(idempotencyKeys).toHaveLength(1);
+    expect(idempotencyKeys[0]).not.toBe("capve-checkout-pending_old_price");
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
+  it("excludes synthetic Capve Funnel Test sample clicks from billing_usage", async () => {
+    const month = new Date().toISOString().slice(0, 7);
+    const before = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+      .bind(accountId, month).first<{ clicks: number }>();
+    const res = await call(`/api/programs/${programId}/test-funnel`, { method: "POST" }, billingEnv);
+    expect(res.status).toBe(201);
+    const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+      .bind(accountId, month).first<{ clicks: number }>();
+    expect(after?.clicks ?? 0).toBe(before?.clicks ?? 0);
+    const cleared = await call(`/api/programs/${programId}/test-funnel`, { method: "DELETE" }, billingEnv);
+    expect(cleared.status).toBe(200);
+  });
+
+  it("ignores malformed analytics cookies and keeps checkout metadata stable across idempotent retries", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("UPDATE account_billing SET stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter" };
+    const checkoutBodies: string[] = [];
+    let failCheckout = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_retry_meta" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (init?.method === "POST") {
+        checkoutBodies.push(String(init.body));
+        // First request simulates a transient 500 where billing_checkouts retains its request_id.
+        if (failCheckout) return Response.json({ error: { type: "api_error", message: "Upstream hiccup" } }, { status: 500 });
+        return Response.json({ id: "cs_retry_ok", url: "https://checkout.stripe.com/retry", status: "open" });
+      }
+      return Response.json({ id: "cs_retry_ok", url: "https://checkout.stripe.com/retry", status: "open" });
+    });
+    // First attempt has malformed visitor cookie (must not 500 on decodeURIComponent) + valid session cookie.
+    const first = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=%E0%A4%A; datafast_session_id=df_sess_orig` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
+    expect(first.status).toBe(500);
+    failCheckout = false;
+    // Retry arrives with a different cookie value; it MUST replay the persisted metadata snapshot for the same idempotency key.
+    const second = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=df_vis_new; datafast_session_id=df_sess_changed` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
+    expect(second.status).toBe(200);
+    expect(checkoutBodies.length).toBeGreaterThanOrEqual(2);
+    const firstParams = new URLSearchParams(checkoutBodies[0]);
+    const lastParams = new URLSearchParams(checkoutBodies[checkoutBodies.length - 1]);
+    expect(firstParams.get("metadata[datafast_visitor_id]")).toBeNull();
+    expect(firstParams.get("metadata[datafast_session_id]")).toBe("df_sess_orig");
+    expect(lastParams.get("metadata[datafast_visitor_id]")).toBeNull();
+    expect(lastParams.get("metadata[datafast_session_id]")).toBe("df_sess_orig");
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
+  it("recovers a pending checkout reservation before switching billing interval", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("UPDATE account_billing SET stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'pending-month', 'starter', ?, NULL)")
+      .bind(accountId, Date.now() + 86400_000).run();
+    const configured = {
+      ...billingEnv,
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      STRIPE_PRICE_STARTER: "price_starter",
+      STRIPE_PRICE_STARTER_ANNUAL: "price_starter_yr",
+    };
+    const expired: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_switch_interval" });
+      if (url.includes("/subscriptions")) {
+        return Response.json({
+          data: [
+            { id: "sub_hist_1", status: "canceled" },
+            { id: "sub_hist_2", status: "canceled" },
+          ],
+        });
+      }
+      if (url.includes("/checkout/sessions") && (init?.method ?? "GET") === "GET") {
+        return Response.json({
+          data: [
+            { id: "cs_hist_1", status: "complete", subscription: "sub_hist_1" },
+            { id: "cs_orphan_open", status: "open", subscription: null },
+          ],
+        });
+      }
+      if (url.includes("/cs_orphan_open/expire")) {
+        expired.push("cs_orphan_open");
+        return Response.json({ id: "cs_orphan_open", status: "expired" });
+      }
+      return Response.json({ id: "cs_annual_new", url: "https://checkout.stripe.com/annual", status: "open" });
+    });
+    const res = await call("/api/billing/checkout", {
+      method: "POST",
+      body: JSON.stringify({ plan: "starter", interval: "year" }),
+    }, configured);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/annual" });
+    expect(expired).toEqual(["cs_orphan_open"]);
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
+  it("reconciles existing bot clicks out of billing_usage in migration 0046", async () => {
+    const month = new Date().toISOString().slice(0, 7);
+    const now = Date.now();
+    const aff = await env.DB.prepare("SELECT id FROM affiliates WHERE code = ?").bind(affiliateCode).first<{ id: string }>();
+    await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
+    // Simulate legacy pre-0046 state: 5 total clicks recorded in billing_usage (2 retained bots + 3 real/pruned).
+    await env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, 5) ON CONFLICT (account_id, period) DO UPDATE SET clicks = 5")
+      .bind(accountId, month).run();
+    await env.DB.prepare("INSERT INTO clicks (id, program_id, affiliate_id, is_unique, is_bot, created_at) VALUES (?, ?, ?, 1, 1, ?), (?, ?, ?, 1, 1, ?)")
+      .bind("clk_bot_reconcile_1", programId, aff!.id, now, "clk_bot_reconcile_2", programId, aff!.id, now).run();
+    const updateSql = botExclusionMigration.slice(
+      botExclusionMigration.indexOf("UPDATE billing_usage"),
+      botExclusionMigration.indexOf("));") + 3,
+    );
+    await env.DB.prepare(updateSql).run();
+    const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+      .bind(accountId, month).first<{ clicks: number }>();
+    expect(after?.clicks).toBe(3);
+    await env.DB.prepare("DELETE FROM clicks WHERE id IN ('clk_bot_reconcile_1', 'clk_bot_reconcile_2')").run();
   });
 
   it("allows subscribing again after a completed Checkout's subscription was canceled", async () => {
@@ -430,7 +669,7 @@ describe("hosted billing", () => {
     // Every account emits both a trial event and an overage event: the largest event set.
     await env.DB.batch(Array.from({ length: BILLING_EMAIL_BATCH_SIZE + 1 }, (_, i) =>
       env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, ?)")
-        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 1_000_001)));
+        .bind(`usr_batch_${String(i).padStart(3, "0")}`, new Date(now).toISOString().slice(0, 7), 2_000_001)));
     const mailEnv = { ...billingEnv, BENTO_SITE_UUID: "test-site", BENTO_PUBLISHABLE_KEY: "test-public", BENTO_SECRET_KEY: "test-secret" };
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ results: 1 }));
     const prepare = vi.spyOn(env.DB, "prepare");

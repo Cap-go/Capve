@@ -1,9 +1,19 @@
-/** Static picture of the campaign report, with sample numbers that add up (rows sum to the tiles). */
+import { useRef, useState, type KeyboardEvent } from "react";
+
+type MockTab = "reports" | "assistant" | "creatives";
+
+/** Illustrative report rows that sum cleanly to the headline KPI tiles. */
 const ROWS = [
-  { name: "Push · Casino offer A", clicks: 82_410, conv: 124, revenue: 14_832, cost: 9_140 },
-  { name: "Native · Casino offer B", clicks: 41_902, conv: 75, revenue: 9_054, cost: 6_912 },
-  { name: "Pop · Casino offer C", clicks: 12_775, conv: 60, revenue: 7_152, cost: 6_061 },
-  { name: "Push · Casino offer D", clicks: 111_304, conv: 44, revenue: 5_453, cost: 6_196 },
+  { name: "Propeller · Casino DE", clicks: 82_410, conv: 124, revenue: 14_832, cost: 9_140 },
+  { name: "Adcash · Sports BR", clicks: 41_902, conv: 75, revenue: 9_054, cost: 6_912 },
+  { name: "RichAds · Casino CA", clicks: 12_775, conv: 60, revenue: 7_152, cost: 6_061 },
+  { name: "TrafficStars · AU", clicks: 111_304, conv: 44, revenue: 5_453, cost: 6_196 },
+];
+
+const CREATIVES = [
+  { label: "Banner A · Bonus Spin", clicks: 38_420, regs: 412, ftds: 68, ftdCr: "0.18%", status: "Winner · 95% z-test" },
+  { label: "Banner B · Instant Cash", clicks: 37_910, regs: 318, ftds: 41, ftdCr: "0.11%", status: "Control" },
+  { label: "Banner C · VIP Match", clicks: 14_205, regs: 96, ftds: 11, ftdCr: "0.08%", status: "Underperforming" },
 ];
 
 const PROFIT_BY_DAY = [640, 910, 820, 1_240, 1_090, 1_530, 1_952];
@@ -12,7 +22,28 @@ const number = (value: number) => value.toLocaleString("en-US");
 const money = (value: number) => `$${value.toLocaleString("en-US")}`;
 const roi = (revenue: number, cost: number) => ((revenue - cost) / cost) * 100;
 
+const TABS: Array<{ id: MockTab; label: string; path: string }> = [
+  { id: "reports", label: "Profit & FTDs", path: "capve.app/app/reports" },
+  { id: "assistant", label: "Ask Capve AI", path: "capve.app/app · Ask Capve" },
+  { id: "creatives", label: "Creative Z-Test", path: "capve.app/app/campaigns/creatives" },
+];
+
 export function ProductMock() {
+  const [tab, setTab] = useState<MockTab>("reports");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setTab(TABS[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  }
+
   const total = ROWS.reduce(
     (sum, row) => ({
       clicks: sum.clicks + row.clicks,
@@ -29,85 +60,212 @@ export function ProductMock() {
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
 
+  const activePath = TABS.find((item) => item.id === tab)?.path ?? TABS[0].path;
+
   return (
-    <figure aria-label="Capve casino campaign report with illustrative FTD data" className="mk-mock">
-      <div className="mk-mock-bar">
-        <i />
-        <i />
-        <i />
-        <span className="ml-2">capve.app/app/reports</span>
-        <span className="ml-auto rounded-md border border-[#26262a] px-2 py-0.5 text-[11px]">Last 7 days</span>
+    <figure aria-label="Interactive Capve product preview with illustrative data" className="mk-mock">
+      <div className="mk-mock-bar flex-wrap gap-y-2">
+        <span className="inline-flex items-center gap-1.5">
+          <i />
+          <i />
+          <i />
+          <span className="ml-1.5 text-[11px]">{activePath}</span>
+        </span>
+        <div className="ml-auto flex items-center gap-1" role="tablist" aria-label="Product preview views">
+          {TABS.map((item, index) => {
+            const selected = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  tabRefs.current[index] = el;
+                }}
+                id={`mk-mock-tab-${item.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`mk-mock-panel-${item.id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setTab(item.id)}
+                onKeyDown={(event) => onTabKeyDown(event, index)}
+                className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
+                  selected
+                    ? "bg-[#b4f042] text-[#111111] active:opacity-90"
+                    : "border border-[#26262a] text-[#b4b4b0] hover:text-white active:bg-white/10 active:text-white"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
-      <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4">
-        <div className="mk-mock-stat">
-          <span>Clicks</span>
-          <b>{number(total.clicks)}</b>
-        </div>
-        <div className="mk-mock-stat">
-          <span>FTDs</span>
-          <b>{number(total.conv)}</b>
-        </div>
-        <div className="mk-mock-stat">
-          <span>Profit</span>
-          <b className="mk-pos">{money(total.revenue - total.cost)}</b>
-        </div>
-        <div className="mk-mock-stat">
-          <span>ROI</span>
-          <b className="mk-pos">+{roi(total.revenue, total.cost).toFixed(1)}%</b>
-        </div>
-      </div>
-      <div className="px-3 pb-2">
-        <svg aria-hidden="true" className="h-20 w-full" preserveAspectRatio="none" viewBox="0 0 300 75">
-          <defs>
-            <linearGradient id="mk-mock-fill" x1="0" x2="0" y1="0" y2="1">
-              <stop offset="0%" stopColor="#b4f042" stopOpacity="0.35" />
-              <stop offset="100%" stopColor="#b4f042" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          <polygon fill="url(#mk-mock-fill)" points={`0,75 ${points.join(" ")} 300,75`} />
-          <polyline
-            fill="none"
-            points={points.join(" ")}
-            stroke="#b4f042"
-            strokeLinejoin="round"
-            strokeWidth="2"
-            vectorEffect="non-scaling-stroke"
-          />
-        </svg>
-      </div>
-      <div className="overflow-x-auto">
-        <table>
-          <thead>
-            <tr>
-              <th>Campaign</th>
-              <th>Clicks</th>
-              <th>FTDs</th>
-              <th className="max-sm:hidden">Revenue</th>
-              <th className="max-sm:hidden">Cost</th>
-              <th>ROI</th>
-            </tr>
-          </thead>
-          <tbody>
-            {ROWS.map((row) => {
-              const value = roi(row.revenue, row.cost);
-              return (
-                <tr key={row.name}>
-                  <td>{row.name}</td>
-                  <td>{number(row.clicks)}</td>
-                  <td>{number(row.conv)}</td>
-                  <td className="max-sm:hidden">{money(row.revenue)}</td>
-                  <td className="max-sm:hidden">{money(row.cost)}</td>
-                  <td className={value >= 0 ? "mk-pos" : "mk-neg"}>
-                    {value >= 0 ? "+" : "−"}
-                    {Math.abs(value).toFixed(1)}%
-                  </td>
+
+      {tab === "reports" && (
+        <div id="mk-mock-panel-reports" role="tabpanel" aria-labelledby="mk-mock-tab-reports" tabIndex={0}>
+          <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4">
+            <div className="mk-mock-stat">
+              <span>Real Clicks</span>
+              <b>{number(total.clicks)}</b>
+            </div>
+            <div className="mk-mock-stat">
+              <span>FTDs</span>
+              <b>{number(total.conv)}</b>
+            </div>
+            <div className="mk-mock-stat">
+              <span>Net Profit</span>
+              <b className="mk-pos">{money(total.revenue - total.cost)}</b>
+            </div>
+            <div className="mk-mock-stat">
+              <span>ROI</span>
+              <b className="mk-pos">+{roi(total.revenue, total.cost).toFixed(1)}%</b>
+            </div>
+          </div>
+          <div className="px-3 pb-2">
+            <svg aria-hidden="true" className="h-20 w-full" preserveAspectRatio="none" viewBox="0 0 300 75">
+              <defs>
+                <linearGradient id="mk-mock-fill" x1="0" x2="0" y1="0" y2="1">
+                  <stop offset="0%" stopColor="#b4f042" stopOpacity="0.35" />
+                  <stop offset="100%" stopColor="#b4f042" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+              <polygon fill="url(#mk-mock-fill)" points={`0,75 ${points.join(" ")} 300,75`} />
+              <polyline
+                fill="none"
+                points={points.join(" ")}
+                stroke="#b4f042"
+                strokeLinejoin="round"
+                strokeWidth="2"
+                vectorEffect="non-scaling-stroke"
+              />
+            </svg>
+          </div>
+          <div className="overflow-x-auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>Campaign</th>
+                  <th>Clicks</th>
+                  <th>FTDs</th>
+                  <th className="max-sm:hidden">Revenue</th>
+                  <th className="max-sm:hidden">Cost</th>
+                  <th>ROI</th>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      <figcaption className="border-t border-[#1f1f23] px-3 py-2 text-[11px] text-[#8d8d8a]">Illustrative campaign data · not customer results</figcaption>
+              </thead>
+              <tbody>
+                {ROWS.map((row) => {
+                  const value = roi(row.revenue, row.cost);
+                  return (
+                    <tr key={row.name}>
+                      <td>{row.name}</td>
+                      <td>{number(row.clicks)}</td>
+                      <td>{number(row.conv)}</td>
+                      <td className="max-sm:hidden">{money(row.revenue)}</td>
+                      <td className="max-sm:hidden">{money(row.cost)}</td>
+                      <td className={value >= 0 ? "mk-pos" : "mk-neg"}>
+                        {value >= 0 ? "+" : "−"}
+                        {Math.abs(value).toFixed(1)}%
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === "assistant" && (
+        <div
+          id="mk-mock-panel-assistant"
+          role="tabpanel"
+          aria-labelledby="mk-mock-tab-assistant"
+          tabIndex={0}
+          className="space-y-3 p-4 text-left text-xs leading-relaxed text-[#d6d6d3]"
+        >
+          <div className="rounded-xl border border-[#242429] bg-[#16161a] p-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#8d8d8a]">You</p>
+            <p className="mt-1 text-white">
+              Find PropellerAds zones on Casino DE that spent over $120 with 0 FTDs in the last 7 days and draft exclusions.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#242429] bg-[#16161a] p-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#b4f042]">Ask Capve · BYO ChatGPT plan</p>
+            <p className="mt-1">
+              Checked <code className="mk-inline-code">report_grouped</code> by <code className="mk-inline-code">sub1</code>. Found 4 zones
+              spending <strong>$614</strong> with 0 FTDs (avg lag: 18h). Ready to exclude directly on PropellerAds:
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#323d1b] bg-[#1b2210] px-3 py-2">
+              <span className="font-mono text-[11px] text-[#d9f799]">
+                exclude_zones · PropellerAds #88412 · [44109, 51023, 60841, 77312]
+              </span>
+              <span className="rounded-md bg-[#b4f042] px-2 py-0.5 text-[11px] font-semibold text-[#111111]">
+                Confirm action
+              </span>
+            </div>
+          </div>
+          <p className="text-[11px] text-[#8d8d8a]">
+            Uses your existing ChatGPT subscription · Zero server-side chat storage · Every write requires explicit approval.
+          </p>
+        </div>
+      )}
+
+      {tab === "creatives" && (
+        <div
+          id="mk-mock-panel-creatives"
+          role="tabpanel"
+          aria-labelledby="mk-mock-tab-creatives"
+          tabIndex={0}
+          className="space-y-3 p-3 text-left text-xs"
+        >
+          <div className="grid grid-cols-3 gap-2">
+            <div className="mk-mock-stat">
+              <span>Test Confidence</span>
+              <b className="mk-pos">95% (z-test)</b>
+            </div>
+            <div className="mk-mock-stat">
+              <span>Winning Lift</span>
+              <b className="mk-pos">+63.6% FTD CR</b>
+            </div>
+            <div className="mk-mock-stat">
+              <span>Ad Network Sync</span>
+              <b>Hourly FX</b>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table>
+              <thead>
+                <tr>
+                  <th>Creative</th>
+                  <th>Clicks</th>
+                  <th className="max-sm:hidden">Regs</th>
+                  <th>FTDs</th>
+                  <th>FTD CR</th>
+                  <th>Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                {CREATIVES.map((row) => (
+                  <tr key={row.label}>
+                    <td>{row.label}</td>
+                    <td>{number(row.clicks)}</td>
+                    <td className="max-sm:hidden">{number(row.regs)}</td>
+                    <td>{number(row.ftds)}</td>
+                    <td>{row.ftdCr}</td>
+                    <td className={row.status.startsWith("Winner") ? "mk-pos font-semibold" : "text-[#8d8d8a]"}>
+                      {row.status}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <figcaption className="border-t border-[#1f1f23] px-3 py-2 text-[11px] text-[#8d8d8a]">
+        Illustrative campaign data · not customer results
+      </figcaption>
     </figure>
   );
 }

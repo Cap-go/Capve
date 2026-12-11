@@ -52,6 +52,7 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
     subscriptionStatus: row.subscription_status, unlimited, clicks, clickLimit: plan.clicks, period,
     reportsAllowed: reason === null, reason,
     checkoutReady: !!(env.STRIPE_SECRET_KEY && env.STRIPE_PRICE_STARTER && env.STRIPE_PRICE_PRO),
+    annualReady: !!(env.STRIPE_PRICE_STARTER_ANNUAL && env.STRIPE_PRICE_PRO_ANNUAL),
     hasCustomer: !!row.stripe_customer_id,
   };
 }

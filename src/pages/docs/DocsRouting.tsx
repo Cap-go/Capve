@@ -2,9 +2,9 @@ import { CodeBlock } from "../../components/CodeBlock";
 import { appBaseUrl } from "../../lib/constants";
 
 const FIELDS: Array<[string, string]> = [
-  ["country", "ISO code from Cloudflare: DE, AT"],
+  ["country", "ISO country code detected at redirect: DE, AT"],
   ["continent", "AF, AN, AS, EU, NA, OC, SA"],
-  ["region, city", "Cloudflare region / city"],
+  ["region, city", "Detected region / city"],
   ["device_type", "mobile, tablet, desktop, bot"],
   ["os, browser", "Android, iOS, Windows · Chrome, Safari"],
   ["isp", "ISP / AS organization, substring match"],
@@ -86,7 +86,7 @@ curl -X POST ${base}/api/campaigns/CAMPAIGN_ID/paths \\
       <h2>Bots, blocklist and safe page</h2>
       <p>A click is flagged as a bot when any of these is true:</p>
       <ul>
-        <li>the user agent looks like a bot, or Cloudflare scores it as one;</li>
+        <li>the user agent looks like a bot, or automated bot detection flags the request;</li>
         <li>
           its IP / CIDR, ASN or user-agent substring is on the account blocklist (
           <code>/api/antifraud/blocklist</code>);

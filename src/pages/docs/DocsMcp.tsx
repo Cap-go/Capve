@@ -32,6 +32,7 @@ const TOOL_GROUPS: Array<[string, string[]]> = [
       "get_campaign_stats",
       "list_clicks",
       "list_conversions",
+      "send_test_conversion",
     ],
   ],
   ["Affiliates", ["list_affiliates", "create_affiliate"]],

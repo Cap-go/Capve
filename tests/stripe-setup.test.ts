@@ -30,7 +30,7 @@ function mockStripe(options: { webhookEnabled?: boolean; wrongPrice?: boolean; f
     if (url.pathname.startsWith("/v1/prices/")) {
       if (options.failPrices) return Response.json({ error: { type: "invalid_request_error", message: "Do not expose sk_test_private whsec_private", code: "resource_missing" } }, { status: 404 });
       const id = url.pathname.split("/").pop()!;
-      return Response.json({ id, active: true, currency: options.wrongPrice ? "eur" : "usd", unit_amount: id === "price_starter" ? 7450 : 14950,
+      return Response.json({ id, active: true, currency: options.wrongPrice ? "eur" : "usd", unit_amount: id === "price_starter" ? 2900 : 7900,
         recurring: { interval: "month", interval_count: 1, usage_type: "licensed" }, product: { id: `prod_${id}`, active: true } });
     }
     if (url.pathname === "/v1/billing_portal/configurations/bpc_test") return Response.json({ active: true,
