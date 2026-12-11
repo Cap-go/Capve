@@ -23,6 +23,7 @@ import {
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
 import { applyCostUpdate } from "../worker/db/sources";
+import { analyzeBidding } from "../worker/db/bidding";
 import { runClickArchiveCron } from "../worker/cron/archive-clicks";
 import { runRetention } from "../worker/lib/retention";
 import {
@@ -294,6 +295,17 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
     expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
+
+    // Re-visiting the same signed LP URL with the deduplication cookie must NOT emit another LP event!
+    const lpCookies = lpRes.headers.getSetCookie?.() ?? [lpRes.headers.get("set-cookie") ?? ""];
+    const lpDedupeCookie = lpCookies.find((c) => c.includes("velo_lp="));
+    expect(lpDedupeCookie).toBeTruthy();
+    const lpRepeatRes = await fetchWorker(
+      new Request(lpUrl, { headers: { cookie: lpDedupeCookie!.split(";")[0]! } }),
+      waeEnv,
+    );
+    expect(lpRepeatRes.status).toBe(302);
+    expect(points).toHaveLength(3); // still 3 — duplicate LP click was deduplicated!
 
     // 3. Fire conversion postback even when WAE returns no rows (simulating sampled-out burst click!).
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -828,6 +840,76 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
+      // Cost groups query for distributed cost updates and raw archive reconciliation
+      if (sql.includes("AS hour_mid_ms")) {
+        const isAdjCheck = sql.includes("blob12 = 'zone_post'");
+        return new Response(
+          JSON.stringify({
+            data: isAdjCheck
+              ? [
+                  {
+                    hour_mid_ms: cutoverAt + 3 * 3_600_000,
+                    blob2: seeded.affId,
+                    blob3: seeded.offerId,
+                    blob4: seeded.landerId,
+                    blob5: seeded.pathId,
+                    blob6: seeded.sourceId,
+                    blob7: "",
+                    blob8: "US",
+                    blob9: "desktop",
+                    blob10: "macOS",
+                    blob11: "Chrome",
+                    blob12: "zone_post",
+                    blob13: "ext_camp_9",
+                    blob14: "",
+                    blob15: "",
+                    blob16: "",
+                    blob18: "",
+                    blob19: "",
+                    clicks: 4,
+                    bots: 0,
+                    cost_cents: 20,
+                    unknown_costs: 0,
+                  },
+                ]
+              : [
+                  {
+                    hour_mid_ms: cutoverAt + 3 * 3_600_000,
+                    blob2: seeded.affId,
+                    blob3: seeded.offerId,
+                    blob4: seeded.landerId,
+                    blob5: seeded.pathId,
+                    blob6: seeded.sourceId,
+                    blob7: "",
+                    blob8: "US",
+                    blob9: "desktop",
+                    blob10: "macOS",
+                    blob11: "Chrome",
+                    blob12: "zone_post",
+                    blob13: "",
+                    blob14: "",
+                    blob15: "",
+                    blob16: "",
+                    blob18: "",
+                    blob19: "",
+                    clicks: 4,
+                    bots: 0,
+                    cost_cents: 100,
+                    unknown_costs: 0,
+                  },
+                ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      // Check for cost_adj rows when reconciling raw archive costs
+      if (sql.includes("blob1 = 'cost_adj'")) {
+        const isCutover = sql.includes(`double1 >= ${cutoverAt}`);
+        return new Response(
+          JSON.stringify({ data: [{ adj_total: isCutover ? 80 : 0, adj_rows: isCutover ? 1 : 0 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       // Grouped WAE aggregate queries (campaign, hour, dims)
       if (sql.includes("GROUP BY k0")) {
         const keyVal = sql.includes("blob8 AS k0")
@@ -873,8 +955,10 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(costRes.clicks_updated).toBe(4);
       expect(adjustments).toHaveLength(1);
       expect(adjustments[0]!.blobs?.[0]).toBe("cost_adj");
+      expect(adjustments[0]!.blobs?.[7]).toBe("US"); // distributed onto actual click's country!
       expect(adjustments[0]!.blobs?.[11]).toBe("zone_post");
       expect(adjustments[0]!.blobs?.[12]).toBe("ext_camp_9");
+      expect(adjustments[0]!.doubles?.[0]).toBe(cutoverAt + 3 * 3_600_000); // distributed onto actual click hour!
       expect(adjustments[0]!.doubles?.[5]).toBe(80);
 
       // B. Truncated WAE raw export (rawPageSize=1, maxRawPages=1 while 1 row returned = full page)
@@ -915,7 +999,10 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       const rawClicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, cutoverRawKeys[0]!);
       expect(rawClicks.map((c) => c.id)).toContain(preClickId);
       expect(rawClicks.map((c) => c.id)).toContain(waeClickId);
-      expect(rawClicks.find((c) => c.id === waeClickId)?.lp_clicked_at).toBe(cutoverAt + 3 * 3_600_000 + 5000);
+      const rawWae = rawClicks.find((c) => c.id === waeClickId);
+      expect(rawWae?.lp_clicked_at).toBe(cutoverAt + 3 * 3_600_000 + 5000);
+      // Raw WAE archive preserves reconciled per-click adjusted cost (100 cents / 4 humans = 25 cents)!
+      expect(rawWae?.cost_cents).toBe(25);
 
       // D. Retroactive cost update on an already-archived hot WAE day invalidates its watermark so
       //    the next archive run re-snapshots it with the updated spend.
@@ -986,5 +1073,116 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     });
     expect(rows.map((r) => r.key).sort()).toEqual(["z1", "z2", "z3"]);
     expect(rows.reduce((sum, r) => sum + r.metrics.clicks, 0)).toBe(3);
+  });
+
+  it("reads complete tiered WAE + D1 cohort in analyzeBidding including zero-conversion zones", async () => {
+    const seeded = await seedOwnerAndCampaign("bid1");
+    const now = Date.now();
+    const cutoverAt = now - 48 * 3_600_000;
+    await env.DB.prepare("UPDATE click_storage_state SET cutover_at = ? WHERE id = 1")
+      .bind(cutoverAt)
+      .run();
+
+    await env.DB.prepare(
+      `INSERT INTO bidding_settings (program_id, config, revision, next_run_at)
+       VALUES (?, ?, 1, 0)`,
+    )
+      .bind(
+        seeded.programId,
+        JSON.stringify({
+          enabled: true,
+          dimension: "sub1",
+          window_hours: 24,
+          conversion_lag_hours: 1,
+          min_clicks: 10,
+          currency: "USD",
+        }),
+      )
+      .run();
+
+    // Only the 1 converted click for zone_win exists in D1 (materialized clk_w_);
+    // zone_lose has 25 clicks in WAE and 0 conversions (0 rows in D1!).
+    const winClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: now - 5 * 3_600_000,
+      is_bot: false,
+    });
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, sub1, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, ?, 'zone_win', 10, 1, 0, ?)`,
+    )
+      .bind(winClickId, seeded.programId, seeded.affId, seeded.offerId, now - 5 * 3_600_000)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, currency, created_at)
+       VALUES (?, ?, ?, ?, 'ord_bid_1', 500, 'approved', 'USD', ?)`,
+    )
+      .bind(id("cnv"), seeded.programId, seeded.affId, winClickId, now - 4 * 3_600_000)
+      .run();
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICKS_AE: { writeDataPoint: () => {} },
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acc_test_123",
+      CF_ANALYTICS_API_TOKEN: "tok_test_123",
+      AI: {
+        run: async (_model: string, input: { messages: Array<{ content: string }> }) => {
+          const evidence = JSON.parse(input.messages[1]!.content) as Array<{
+            id: number;
+            allowed_change_pct: number;
+          }>;
+          return {
+            choices: [
+              {
+                finish_reason: "stop",
+                message: {
+                  content: JSON.stringify({
+                    decisions: evidence.map((e) => ({
+                      id: e.id,
+                      change_pct: e.allowed_change_pct,
+                      reason: "Based on tiered WAE+D1 cohort evidence.",
+                    })),
+                  }),
+                },
+              },
+            ],
+          };
+        },
+      } as unknown as Ai,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: [
+            { k: "zone_win", human_clicks: 20, cost_cents: 1000, unknown_costs: 0 },
+            { k: "zone_lose", human_clicks: 25, cost_cents: 1250, unknown_costs: 0 },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+
+    try {
+      const run = await analyzeBidding(waeEnv, seeded.programId, seeded.userId, now);
+      const byZone = new Map(run.result.decisions.map((d) => [d.zone, d]));
+      // Both zones appear with full WAE clicks & spend (zone_win loses money: $5 rev vs $10 cost!).
+      expect(byZone.get("zone_lose")?.clicks).toBe(25);
+      expect(byZone.get("zone_lose")?.cost_cents).toBe(1250);
+      expect(byZone.get("zone_lose")?.conversions).toBe(0);
+      expect(byZone.get("zone_win")?.clicks).toBe(20);
+      expect(byZone.get("zone_win")?.cost_cents).toBe(1000);
+      expect(byZone.get("zone_win")?.conversions).toBe(1);
+      expect(byZone.get("zone_win")?.revenue_cents).toBe(500);
+      expect(byZone.get("zone_win")?.change_pct).toBeLessThan(0);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
   });
 });

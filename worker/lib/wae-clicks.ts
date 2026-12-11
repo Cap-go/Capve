@@ -33,6 +33,7 @@
  * - double6: cost_cents (non-bot click cost, or signed delta on 'cost_adj')
  * - double7: asn (integer or 0)
  * - double8: billing_count (1 for real non-bot non-sample click, 0 otherwise)
+ * - double9: unknown_cost_count (1 for non-bot click with null/negative cost_cents, 0 otherwise)
  */
 
 import type { ClickLogRow, Env } from "../types";
@@ -140,12 +141,12 @@ export function waeDatasetName(env: Env): string {
   return /^[A-Za-z0-9_]+$/.test(name) ? name : DEFAULT_WAE_DATASET;
 }
 
-function packSubs6To10(c: WaeClickRecord): string {
+export function packSubs6To10(c: WaeClickRecord): string {
   const arr = [c.sub6 ?? "", c.sub7 ?? "", c.sub8 ?? "", c.sub9 ?? "", c.sub10 ?? ""];
   return arr.some(Boolean) ? JSON.stringify(arr) : "";
 }
 
-function packGeoNet(c: WaeClickRecord): string {
+export function packGeoNet(c: WaeClickRecord): string {
   const obj: Record<string, string> = {};
   if (c.continent) obj.co = c.continent;
   if (c.region) obj.rg = c.region;
@@ -239,9 +240,10 @@ export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickR
   const isUnique = click.is_unique === false ? 0 : 1;
   const isSample = click.id.startsWith("clk_test_") || click.user_agent === "Capve Funnel Test";
   const billingCount = isBot === 0 && !isSample ? 1 : 0;
-  const costCents = isBot === 0 && typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents)
-    ? click.cost_cents
-    : 0;
+  const costKnown =
+    typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
+  const costCents = isBot === 0 && costKnown ? click.cost_cents! : 0;
+  const unknownCostCount = isBot === 0 && !costKnown ? 1 : 0;
 
   ae.writeDataPoint({
     indexes: [click.program_id],
@@ -276,6 +278,7 @@ export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickR
       costCents,
       click.asn ?? 0,
       billingCount,
+      unknownCostCount,
     ],
   });
 }
@@ -344,17 +347,54 @@ export function writeLpClickDataPoint(
       0, // cost_cents
       0, // asn
       0, // billing_count
+      0, // unknown_cost_count
     ],
   });
 }
 
 /** Append-only cost adjustment datapoint for retroactive cost updates in WAE mode. */
+export type WaeCostAdjustmentGroup = {
+  hour_mid_ms: number;
+  affiliate_id: string;
+  offer_id: string;
+  lander_id: string;
+  path_id: string;
+  traffic_source_id: string;
+  creative_id: string;
+  country: string;
+  device_type: string;
+  os: string;
+  browser: string;
+  sub1: string;
+  sub2: string;
+  sub3: string;
+  sub4: string;
+  sub5: string;
+  packed_subs: string;
+  packed_geo: string;
+  humans: number;
+  existing_cost: number;
+  unknown_costs: number;
+};
+
+/**
+ * Append-only cost adjustment datapoint for retroactive cost updates in WAE mode.
+ * Carries the full click grouping dimensions so grouped reports (by date, country, sub1..10,
+ * offer, device, etc.) reflect the exact adjusted spend rather than leaking into a null group.
+ */
 export function writeCostAdjustmentDataPoint(
   ae: AnalyticsEngineDataset,
   adj: {
     program_id: string;
     delta_cost_cents: number;
     created_at: number;
+    resolved_unknown_costs?: number;
+    affiliate_id?: string | null;
+    offer_id?: string | null;
+    lander_id?: string | null;
+    path_id?: string | null;
+    traffic_source_id?: string | null;
+    creative_id?: string | null;
     country?: string | null;
     device_type?: string | null;
     os?: string | null;
@@ -369,18 +409,20 @@ export function writeCostAdjustmentDataPoint(
     sub8?: string | null;
     sub9?: string | null;
     sub10?: string | null;
+    packed_subs?: string | null;
+    packed_geo?: string | null;
   },
 ): void {
   ae.writeDataPoint({
     indexes: [adj.program_id],
     blobs: [
       "cost_adj",
-      "",
-      "",
-      "",
-      "",
-      "",
-      "",
+      adj.affiliate_id ?? "",
+      adj.offer_id ?? "",
+      adj.lander_id ?? "",
+      adj.path_id ?? "",
+      adj.traffic_source_id ?? "",
+      adj.creative_id ?? "",
       adj.country ?? "",
       adj.device_type ?? "",
       adj.os ?? "",
@@ -391,12 +433,255 @@ export function writeCostAdjustmentDataPoint(
       adj.sub4 ?? "",
       adj.sub5 ?? "",
       "",
-      packSubs6To10({ ...adj, id: "cost_adj", affiliate_id: "" }),
-      "",
+      adj.packed_subs ?? packSubs6To10({ ...adj, id: "cost_adj", affiliate_id: "" }),
+      adj.packed_geo ?? "",
       "",
     ],
-    doubles: [adj.created_at, 0, 0, 0, 0, adj.delta_cost_cents, 0, 0],
+    doubles: [
+      adj.created_at,
+      0,
+      0,
+      0,
+      0,
+      adj.delta_cost_cents,
+      0,
+      0,
+      -(adj.resolved_unknown_costs ?? 0),
+    ],
   });
+}
+
+/**
+ * Queries matching WAE human click groups (grouped by UTC hour + click dimensions) over
+ * `[fromMs, toMs]` so retroactive cost updates distribute deltas across the exact time and
+ * dimension buckets of the matching clicks.
+ */
+export async function queryWaeCostGroupsForAdjustment(
+  env: Env,
+  programId: string,
+  fromMs: number,
+  toMs: number,
+  filters: Array<{ dim: string; value: string }>,
+): Promise<WaeCostAdjustmentGroup[]> {
+  if (!isWaeReadReady(env) || toMs < fromMs) return [];
+  const dataset = waeDatasetName(env);
+  const conds = [
+    `index1 = ${sqlLiteral(programId)}`,
+    `double1 >= ${Math.floor(fromMs)}`,
+    `double1 <= ${Math.floor(toMs)}`,
+  ];
+  const packedSubFilters: Array<{ idx: number; value: string }> = [];
+
+  for (const f of filters) {
+    if (DIRECT_BLOB_DIM[f.dim]) {
+      conds.push(`${DIRECT_BLOB_DIM[f.dim]} = ${sqlLiteral(f.value)}`);
+    } else if (f.dim in PACKED_SUB_INDEX) {
+      packedSubFilters.push({ idx: PACKED_SUB_INDEX[f.dim], value: f.value });
+    } else {
+      return [];
+    }
+  }
+
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+            blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+            blob12, blob13, blob14, blob15, blob16, blob18, blob19,
+            SUM(double2 * _sample_interval) AS clicks,
+            SUM(double4 * _sample_interval) AS bots,
+            SUM(double6 * _sample_interval) AS cost_cents,
+            SUM(double9 * _sample_interval) AS unknown_costs
+     FROM ${dataset}
+     WHERE ${conds.join(" AND ")}
+     GROUP BY hour_mid_ms, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+              blob12, blob13, blob14, blob15, blob16, blob18, blob19`,
+  );
+
+  const out: WaeCostAdjustmentGroup[] = [];
+  for (const r of rows) {
+    const packedSubs = String(r.blob18 ?? "");
+    if (packedSubFilters.length > 0) {
+      const subs = unpackSubs6To10(packedSubs);
+      if (!packedSubFilters.every((pf) => subs[pf.idx] === pf.value)) continue;
+    }
+    const clicks = Math.round(Number(r.clicks ?? 0));
+    const bots = Math.round(Number(r.bots ?? 0));
+    const humans = Math.max(0, clicks - bots);
+    if (humans <= 0) continue;
+    const rawHourMid = Math.round(Number(r.hour_mid_ms ?? Math.floor((fromMs + toMs) / 2)));
+    const clampedMid = Math.min(toMs, Math.max(fromMs, rawHourMid));
+    out.push({
+      hour_mid_ms: clampedMid,
+      affiliate_id: String(r.blob2 ?? ""),
+      offer_id: String(r.blob3 ?? ""),
+      lander_id: String(r.blob4 ?? ""),
+      path_id: String(r.blob5 ?? ""),
+      traffic_source_id: String(r.blob6 ?? ""),
+      creative_id: String(r.blob7 ?? ""),
+      country: String(r.blob8 ?? ""),
+      device_type: String(r.blob9 ?? ""),
+      os: String(r.blob10 ?? ""),
+      browser: String(r.blob11 ?? ""),
+      sub1: String(r.blob12 ?? ""),
+      sub2: String(r.blob13 ?? ""),
+      sub3: String(r.blob14 ?? ""),
+      sub4: String(r.blob15 ?? ""),
+      sub5: String(r.blob16 ?? ""),
+      packed_subs: packedSubs,
+      packed_geo: String(r.blob19 ?? ""),
+      humans,
+      existing_cost: Number(r.cost_cents ?? 0),
+      unknown_costs: Math.max(0, Math.round(Number(r.unknown_costs ?? 0))),
+    });
+  }
+  return out;
+}
+
+/** Stable composite group key shared by cost-adjustment reconciliation and raw NDJSON export. */
+export function clickCostGroupKey(input: {
+  created_at: number;
+  affiliate_id?: string | null;
+  offer_id?: string | null;
+  lander_id?: string | null;
+  path_id?: string | null;
+  traffic_source_id?: string | null;
+  creative_id?: string | null;
+  country?: string | null;
+  device_type?: string | null;
+  os?: string | null;
+  browser?: string | null;
+  sub1?: string | null;
+  sub2?: string | null;
+  sub3?: string | null;
+  sub4?: string | null;
+  sub5?: string | null;
+  packed_subs?: string | null;
+  packed_geo?: string | null;
+}): string {
+  const hourBucket = Math.floor(input.created_at / 3_600_000);
+  return [
+    hourBucket,
+    input.affiliate_id ?? "",
+    input.offer_id ?? "",
+    input.lander_id ?? "",
+    input.path_id ?? "",
+    input.traffic_source_id ?? "",
+    input.creative_id ?? "",
+    input.country ?? "",
+    input.device_type ?? "",
+    input.os ?? "",
+    input.browser ?? "",
+    input.sub1 ?? "",
+    input.sub2 ?? "",
+    input.sub3 ?? "",
+    input.sub4 ?? "",
+    input.sub5 ?? "",
+    input.packed_subs ?? "",
+    input.packed_geo ?? "",
+  ].join("\u001f");
+}
+
+/**
+ * Checks whether any `cost_adj` datapoints exist for `(programId, [startMs, endMs))` and, if so,
+ * returns a map from `clickCostGroupKey` -> reconciled per-human-click cost in cents (plus a
+ * day-level fallback rate) so archived raw NDJSON rows preserve exact adjusted spend.
+ */
+export async function queryWaeReconciledCostPerClick(
+  env: Env,
+  programId: string,
+  startMs: number,
+  endMs: number,
+): Promise<{ byGroup: Map<string, number>; fallbackPerHuman: number } | null> {
+  if (!isWaeReadReady(env) || endMs <= startMs) return null;
+  const dataset = waeDatasetName(env);
+  const check = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT SUM(double6 * _sample_interval) AS adj_total, COUNT() AS adj_rows
+     FROM ${dataset}
+     WHERE index1 = ${sqlLiteral(programId)}
+       AND blob1 = 'cost_adj'
+       AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}`,
+  );
+  const adjRows = Number(check[0]?.adj_rows ?? 0);
+  if (adjRows <= 0) return null;
+
+  const groups = await queryWaeCostGroupsForAdjustment(env, programId, startMs, endMs - 1, []);
+  const byGroup = new Map<string, number>();
+  let totalHumans = 0;
+  let totalCost = 0;
+  for (const g of groups) {
+    const k = clickCostGroupKey({
+      created_at: g.hour_mid_ms,
+      affiliate_id: g.affiliate_id,
+      offer_id: g.offer_id,
+      lander_id: g.lander_id,
+      path_id: g.path_id,
+      traffic_source_id: g.traffic_source_id,
+      creative_id: g.creative_id,
+      country: g.country,
+      device_type: g.device_type,
+      os: g.os,
+      browser: g.browser,
+      sub1: g.sub1,
+      sub2: g.sub2,
+      sub3: g.sub3,
+      sub4: g.sub4,
+      sub5: g.sub5,
+      packed_subs: g.packed_subs,
+      packed_geo: g.packed_geo,
+    });
+    byGroup.set(k, g.existing_cost / g.humans);
+    totalHumans += g.humans;
+    totalCost += g.existing_cost;
+  }
+  return {
+    byGroup,
+    fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
+  };
+}
+
+/**
+ * Queries WAE human click cohort metrics (clicks, cost_cents, unknown_costs) grouped by a
+ * bidding dimension (`sub1..sub10`, `country`, etc.) over `[fromMs, toMs)`.
+ */
+export async function queryWaeBiddingCohort(
+  env: Env,
+  programId: string,
+  dimension: string,
+  fromMs: number,
+  toMs: number,
+): Promise<Map<string, { clicks: number; cost_cents: number; unknown_costs: number }>> {
+  const out = new Map<string, { clicks: number; cost_cents: number; unknown_costs: number }>();
+  if (!isWaeReadReady(env) || toMs <= fromMs) return out;
+  const spec = waeDimSpec(dimension, programId, 0);
+  if (!spec) return out;
+  const dataset = waeDatasetName(env);
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT ${spec.expr} AS k,
+            SUM(if(double4 = 0, double2 * _sample_interval, 0)) AS human_clicks,
+            SUM(double6 * _sample_interval) AS cost_cents,
+            SUM(double9 * _sample_interval) AS unknown_costs
+     FROM ${dataset}
+     WHERE index1 = ${sqlLiteral(programId)}
+       AND double1 >= ${Math.floor(fromMs)} AND double1 < ${Math.floor(toMs)}
+     GROUP BY k`,
+  );
+  for (const r of rows) {
+    const raw = r.k == null ? "" : String(r.k);
+    const decoded = spec.decode(raw)?.trim() ?? "";
+    if (!decoded) continue;
+    const clicks = Math.round(Number(r.human_clicks ?? 0));
+    const costCents = Number(r.cost_cents ?? 0);
+    const unknownCosts = Math.max(0, Math.round(Number(r.unknown_costs ?? 0)));
+    if (clicks <= 0 && costCents === 0) continue;
+    const prev = out.get(decoded) ?? { clicks: 0, cost_cents: 0, unknown_costs: 0 };
+    prev.clicks += clicks;
+    prev.cost_cents += costCents;
+    prev.unknown_costs += unknownCosts;
+    out.set(decoded, prev);
+  }
+  return out;
 }
 
 /**
@@ -650,7 +935,7 @@ export async function queryWaeGroupedClicks(
     SUM(double2 * _sample_interval) AS clicks,
     SUM(double3 * _sample_interval) AS unique_clicks,
     SUM(double4 * _sample_interval) AS bots,
-    SUM(double5 * _sample_interval) AS lp_clicks,
+    COUNT(DISTINCT if(double5 > 0, blob17, NULL)) * (SUM(double5 * _sample_interval) / if(SUM(double5) > 0, SUM(double5), 1)) AS lp_clicks,
     SUM(double6 * _sample_interval) AS click_cost_cents
   `;
 

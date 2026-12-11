@@ -29,7 +29,9 @@ import { evaluateTraffic } from "../lib/click-filter";
 import { selectRulePaths } from "../lib/rules";
 import type { ResolvedDestination, RoutingContext } from "../types-routing";
 import {
+  hasLpClickedCookie,
   hasUniqueCookie,
+  lpClickedCookieHeader,
   makeSignedClickId,
   signLpToken,
   uniqueCookieHeader,
@@ -483,7 +485,9 @@ lp.get("/:clickId", async (c) => {
       return c.text("Invalid offer URL", 503);
     }
     const now = Date.now();
-    if (c.env.CLICKS_AE) {
+    const cookieHeader = c.req.header("cookie") ?? null;
+    const alreadyLpClicked = hasLpClickedCookie(cookieHeader, payload.id);
+    if (c.env.CLICKS_AE && !alreadyLpClicked) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: payload.program_id,
         affiliate_id: payload.affiliate_id,
@@ -516,7 +520,14 @@ lp.get("/:clickId", async (c) => {
     }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
     url = withQueryParam(url, "click_id", payload.id);
-    return c.redirect(url.toString(), 302);
+    const headers = new Headers({ Location: url.toString() });
+    if (!alreadyLpClicked) {
+      headers.append(
+        "Set-Cookie",
+        lpClickedCookieHeader(cookieHeader, payload.id, isSecureRequest(new URL(c.req.url))),
+      );
+    }
+    return new Response(null, { status: 302, headers });
   }
 
   const click = await getLpClickTarget(c.env.DB, clickId);

@@ -306,3 +306,43 @@ export function hasUniqueCookie(cookieHeader: string | null, programId: string):
 export function uniqueCookieHeader(programId: string, secure: boolean): string {
   return `${uniqueCookieName(programId)}=1; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
+
+const LP_DEDUPE_COOKIE = "velo_lp";
+const MAX_LP_DEDUPE_IDS = 20;
+
+function lpClickTag(clickId: string): string {
+  return clickId.replace(/[^A-Za-z0-9_-]/g, "").slice(-16);
+}
+
+function readLpCookieTags(cookieHeader: string | null): string[] {
+  if (!cookieHeader) return [];
+  const prefix = `${LP_DEDUPE_COOKIE}=`;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      return trimmed
+        .slice(prefix.length)
+        .split(".")
+        .filter((s) => s.length > 0);
+    }
+  }
+  return [];
+}
+
+/** Fast browser-side check preventing repeat/double-click LP events for the same click_id. */
+export function hasLpClickedCookie(cookieHeader: string | null, clickId: string): boolean {
+  const tag = lpClickTag(clickId);
+  return tag.length > 0 && readLpCookieTags(cookieHeader).includes(tag);
+}
+
+export function lpClickedCookieHeader(
+  cookieHeader: string | null,
+  clickId: string,
+  secure: boolean,
+): string {
+  const tag = lpClickTag(clickId);
+  const existing = readLpCookieTags(cookieHeader).filter((t) => t !== tag);
+  existing.push(tag);
+  const value = existing.slice(-MAX_LP_DEDUPE_IDS).join(".");
+  return `${LP_DEDUPE_COOKIE}=${value}; Path=/lp; Max-Age=86400; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+}

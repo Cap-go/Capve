@@ -5,9 +5,10 @@ import type { Env } from "../types";
 import { getClickStorageState, invalidateArchivedWaeDays } from "../lib/click-archive";
 import {
   isWaeReadReady,
-  queryWaeFilteredClickCost,
+  queryWaeCostGroupsForAdjustment,
   resolveClickStorageMode,
   writeCostAdjustmentDataPoint,
+  type WaeCostAdjustmentGroup,
 } from "../lib/wae-clicks";
 
 export type SourceSettingsRow = {
@@ -284,22 +285,30 @@ export async function applyCostUpdate(
         targetProgramIds = (res.results ?? []).map((r) => r.id);
       }
 
-      const waeEntries: Array<{ pid: string; humans: number; existingCost: number }> = [];
+      const waeEntries: Array<{ pid: string; group: WaeCostAdjustmentGroup }> = [];
       if (waeFrom <= input.to && targetProgramIds.length > 0) {
         const queried = await Promise.all(
           targetProgramIds.map(async (pid) => ({
             pid,
-            ...(await queryWaeFilteredClickCost(env as Env, pid, waeFrom, input.to, filters)),
+            groups: await queryWaeCostGroupsForAdjustment(
+              env as Env,
+              pid,
+              waeFrom,
+              input.to,
+              filters,
+            ),
           })),
         );
         for (const item of queried) {
-          if (item.humans > 0) {
-            waeEntries.push(item);
+          for (const group of item.groups) {
+            if (group.humans > 0) {
+              waeEntries.push({ pid: item.pid, group });
+            }
           }
         }
       }
 
-      const waeHumans = waeEntries.reduce((sum, e) => sum + e.humans, 0);
+      const waeHumans = waeEntries.reduce((sum, e) => sum + e.group.humans, 0);
       const totalHumans = d1Count + waeHumans;
       updated = totalHumans;
 
@@ -324,60 +333,39 @@ export async function applyCostUpdate(
         }
 
         if (waeHumans > 0 && env?.CLICKS_AE) {
-          const anchorMs = Math.floor((waeFrom + input.to) / 2);
-          type AdjFilterKey =
-            | "country"
-            | "device_type"
-            | "os"
-            | "browser"
-            | "sub1"
-            | "sub2"
-            | "sub3"
-            | "sub4"
-            | "sub5"
-            | "sub6"
-            | "sub7"
-            | "sub8"
-            | "sub9"
-            | "sub10";
-          const allowedFilterDims = new Set<string>([
-            "country",
-            "device_type",
-            "os",
-            "browser",
-            "sub1",
-            "sub2",
-            "sub3",
-            "sub4",
-            "sub5",
-            "sub6",
-            "sub7",
-            "sub8",
-            "sub9",
-            "sub10",
-          ]);
-          const filterFields: Partial<Record<AdjFilterKey, string>> = {};
-          for (const f of filters) {
-            if (allowedFilterDims.has(f.dim)) {
-              filterFields[f.dim as AdjFilterKey] = f.value;
-            }
-          }
-          const adjustedProgramIds: string[] = [];
-          for (const entry of waeEntries) {
-            const targetCents = (waeTargetTotalCents * entry.humans) / waeHumans;
-            const deltaCents = targetCents - entry.existingCost;
-            if (Math.abs(deltaCents) > 0.0001) {
+          const adjustedProgramIds = new Set<string>();
+          for (const { pid, group } of waeEntries) {
+            const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
+            const deltaCents = targetCents - group.existing_cost;
+            if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
               writeCostAdjustmentDataPoint(env.CLICKS_AE, {
-                program_id: entry.pid,
-                created_at: anchorMs,
+                program_id: pid,
+                created_at: group.hour_mid_ms,
                 delta_cost_cents: deltaCents,
-                ...filterFields,
+                resolved_unknown_costs: group.unknown_costs,
+                affiliate_id: group.affiliate_id,
+                offer_id: group.offer_id,
+                lander_id: group.lander_id,
+                path_id: group.path_id,
+                traffic_source_id: group.traffic_source_id,
+                creative_id: group.creative_id,
+                country: group.country,
+                device_type: group.device_type,
+                os: group.os,
+                browser: group.browser,
+                sub1: group.sub1,
+                sub2: group.sub2,
+                sub3: group.sub3,
+                sub4: group.sub4,
+                sub5: group.sub5,
+                packed_subs: group.packed_subs,
+                packed_geo: group.packed_geo,
               });
-              adjustedProgramIds.push(entry.pid);
+              adjustedProgramIds.add(pid);
             }
           }
-          if (adjustedProgramIds.length > 0) {
-            await invalidateArchivedWaeDays(db, adjustedProgramIds, waeFrom, input.to, env, now);
+          if (adjustedProgramIds.size > 0) {
+            await invalidateArchivedWaeDays(db, [...adjustedProgramIds], waeFrom, input.to, env, now);
           }
         }
       }

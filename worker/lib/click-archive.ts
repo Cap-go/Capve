@@ -20,13 +20,17 @@
 import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
+  clickCostGroupKey,
   emptyBucket,
   forEachWaeRawClicksPageForDay,
   hotRetentionDays,
   isWaeReadReady,
   listActiveWaeProgramDays,
+  packGeoNet,
+  packSubs6To10,
   queryWaeGroupedClicks,
   queryWaeMonthlyBillingClicks,
+  queryWaeReconciledCostPerClick,
   resolveClickStorageMode,
   type ClickAggregateBucket,
   type WaeClickRecord,
@@ -835,7 +839,15 @@ export async function archiveWaeDaysToR2(
     }
 
     // B. Stream post-cutover WAE raw clicks for this day into compressed NDJSON parts.
+    //    If this day received retroactive `cost_adj` datapoints, reconcile each raw human click's
+    //    `cost_cents` to its group's adjusted per-click cost so raw-fallback reports match rollups.
     //    If pagination stops early (truncated), DO NOT finalize the archive watermark.
+    const reconciledCosts = await queryWaeReconciledCostPerClick(
+      env,
+      programId,
+      waeStartMs,
+      dayEndExclusive,
+    );
     const rawExport = await forEachWaeRawClicksPageForDay(
       env,
       programId,
@@ -843,6 +855,31 @@ export async function archiveWaeDaysToR2(
       dayEndExclusive,
       async (pageClicks) => {
         for (const c of pageClicks) {
+          let effectiveCostCents = c.cost_cents ?? null;
+          if (reconciledCosts && !c.is_bot) {
+            const groupKey = clickCostGroupKey({
+              created_at: c.created_at,
+              affiliate_id: c.affiliate_id,
+              offer_id: c.offer_id,
+              lander_id: c.lander_id,
+              path_id: c.path_id,
+              traffic_source_id: c.traffic_source_id,
+              creative_id: c.creative_id,
+              country: c.country,
+              device_type: c.device_type,
+              os: c.os,
+              browser: c.browser,
+              sub1: c.sub1,
+              sub2: c.sub2,
+              sub3: c.sub3,
+              sub4: c.sub4,
+              sub5: c.sub5,
+              packed_subs: packSubs6To10(c),
+              packed_geo: packGeoNet(c),
+            });
+            effectiveCostCents =
+              reconciledCosts.byGroup.get(groupKey) ?? reconciledCosts.fallbackPerHuman;
+          }
           await appendRawClick({
             id: c.id,
             program_id: c.program_id,
@@ -877,7 +914,7 @@ export async function archiveWaeDaysToR2(
             sub8: c.sub8 ?? null,
             sub9: c.sub9 ?? null,
             sub10: c.sub10 ?? null,
-            cost_cents: c.cost_cents ?? null,
+            cost_cents: effectiveCostCents,
             cpa_cost_cents: c.cpa_cost_cents ?? null,
             is_unique: c.is_unique,
             is_bot: c.is_bot,
