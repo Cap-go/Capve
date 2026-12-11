@@ -345,7 +345,7 @@ const contracts: Record<string, Schema> = {
     period: describe(text, "Usage month in UTC, formatted YYYY-MM."),
     reportsAllowed: describe(boolean, "Whether billing currently permits report access."),
     reason: describe(nullableText, "Reporting lock reason: traffic_limit or trial_expired; null when reports are allowed."),
-    checkoutReady: describe(boolean, "Whether Stripe key and Test, Starter and Pro price ids are configured; does not verify them with Stripe."),
+    checkoutReady: describe(boolean, "Whether Stripe key and Test, Starter and Pro monthly price ids are configured; does not verify them with Stripe."),
     hasCustomer: describe(boolean, "Whether the account has a stored Stripe customer id."),
   }),
   list_campaigns: object({ programs: array(program, "Campaigns visible to this account; archived campaigns are excluded.") }),
@@ -725,6 +725,11 @@ contracts.delete_campaign_creative = object({
   ok: describe(boolean, "True when the creative was archived."),
   archived: describe(boolean, "Always true. The creative and its history stay."),
   creative: describe(object(creativeFields), "The archived creative."),
+});
+contracts.send_test_conversion = object({
+  ok: describe(boolean, "True when the test click and $0 test conversion were recorded."),
+  click_id: describe(text, "Synthetic non-bot click id recorded for the test."),
+  conversion_id: describe(text, "Synthetic $0 approved test conversion id recorded for the test."),
 });
 
 for (const name of [

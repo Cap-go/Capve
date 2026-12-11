@@ -55,7 +55,7 @@ export function PricingPage() {
                       Capve
                     </th>
                     <td>{ENTRY_PRICE_SUMMARY}</td>
-                    <td>Managed on Cloudflare</td>
+                    <td>Managed cloud (zero VPS)</td>
                     <td>14 days, no card</td>
                   </tr>
                   {COMPETITORS.map((competitor) => (

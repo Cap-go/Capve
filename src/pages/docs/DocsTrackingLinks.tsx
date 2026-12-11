@@ -105,8 +105,8 @@ export function DocsTrackingLinks() {
           subdomain: most DNS providers don&apos;t allow a CNAME on the root domain.
         </li>
         <li>
-          At your DNS provider, add the CNAME record Capve shows. If your DNS is on Cloudflare, set
-          it to DNS only.
+          At your DNS provider, add the CNAME record Capve shows (disable any orange-cloud or proxy
+          toggle so the record stays DNS-only).
         </li>
         <li>
           Once the record is live, Capve issues the HTTPS certificate, usually within a few minutes,
@@ -118,8 +118,8 @@ export function DocsTrackingLinks() {
         </li>
       </ol>
       <p className="text-sm text-[var(--velo-muted)]">
-        Self-hosted installs without automatic setup add the hostname as a Custom Domain of the
-        Worker in Cloudflare instead. See the{" "}
+        Self-hosted installs without automatic certificate provisioning configure custom hostnames
+        directly in their hosting setup. See the{" "}
         <a href={`${GITHUB_REPO_URL}/blob/main/docs/tracking-domains.md`} rel="noreferrer" target="_blank">
           tracking domains guide
         </a>

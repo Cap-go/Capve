@@ -1,15 +1,15 @@
 import type { Feature } from "./types";
 
 /** Number of MCP tools in worker/mcp/tools.ts (tests/marketing.test.ts keeps it in sync). */
-export const MCP_TOOL_COUNT = 121;
+export const MCP_TOOL_COUNT = 122;
 
 export const FEATURES: Feature[] = [
   {
     slug: "click-tracking",
     icon: "cursor",
     name: "Click tracking",
-    summary: "Edge redirects with geo, device, ISP, 10 sub IDs and cost",
-    title: "Casino affiliate click tracking on Cloudflare's edge",
+    summary: "Fast global redirects with geo, device, ISP, 10 sub IDs and cost",
+    title: "Fast global click tracking for casino & performance affiliates",
     description:
       "Track casino affiliate traffic with geo, device, source tokens, external click IDs and per-click cost. Connect each click to its lander, offer and conversion events.",
     eyebrow: "Click tracking",
@@ -18,13 +18,13 @@ export const FEATURES: Feature[] = [
     highlights: [
       {
         icon: "globe",
-        title: "Edge redirects",
-        body: "Links run as a Cloudflare Worker close to the visitor. There is no VPS to size, patch or scale before a traffic spike.",
+        title: "Fast global redirects",
+        body: "Links resolve close to each visitor with managed global routing. There is no VPS to size, patch or scale before a traffic spike.",
       },
       {
         icon: "cursor",
         title: "Full click context",
-        body: "Country, region, city and ISP from Cloudflare. Device, OS and browser from the user agent. Referrer and language too.",
+        body: "Country, region, city and ISP detected automatically at redirect. Device, OS and browser from the user agent. Referrer and language too.",
       },
       {
         icon: "hash",
@@ -73,7 +73,7 @@ export const FEATURES: Feature[] = [
     faqs: [
       {
         q: "Do I need a server like with Binom or Keitaro?",
-        a: "No. Capve runs as a Cloudflare Worker with a D1 database. On capve.app we run it for you. If you self-host, it deploys to your own Cloudflare account. Either way there is no server to install, patch or scale.",
+        a: "No. On capve.app we run and scale the tracking infrastructure for you with global redirects and automatic HTTPS tracking domains — no VPS to install, patch, or monitor.",
       },
       {
         q: "How are unique clicks counted?",
@@ -307,7 +307,7 @@ export const FEATURES: Feature[] = [
       },
       {
         q: "Do bot clicks count against my plan?",
-        a: "Yes. Every recorded click counts, bots included, because Capve still has to process and store it.",
+        a: "No. Flagged bot clicks are recorded so you can spot bad zones and block them, but they do not count against your monthly click allowance.",
       },
     ],
   },
@@ -445,7 +445,7 @@ export const FEATURES: Feature[] = [
       },
       {
         q: "Does Capve send my data to an AI provider?",
-        a: "Your MCP client receives the results of the tools it calls, so review that assistant provider's data settings. Separately, the optional AI bidding beta sends aggregate zone metrics to Cloudflare Workers AI when you enable it and run an analysis. That beta is disabled by default.",
+        a: "Your MCP client (or your own ChatGPT account when you connect Ask Capve) receives the results of the tools you invoke, and Capve stores no chat transcripts or AI tokens on the server. Separately, the optional AI bidding beta is disabled by default and only sends aggregate zone metrics when you explicitly opt in and run an analysis.",
       },
     ],
   },
@@ -511,55 +511,55 @@ export const FEATURES: Feature[] = [
   {
     slug: "open-source",
     icon: "code",
-    name: "Open source on Cloudflare",
-    summary: "Source on GitHub, runs on Workers + D1",
-    title: "Open-source casino affiliate tracker on Cloudflare",
+    name: "Open source & no lock-in",
+    summary: "Public source on GitHub, full export, no license server",
+    title: "Open-source affiliate tracker with zero vendor lock-in",
     description:
-      "Capve's source is public on GitHub. Use the hosted service at capve.app, or run your own copy on Cloudflare Workers and D1. No VPS, no license server, no lock-in.",
+      "Capve's source is public on GitHub under AGPL-3.0. Use the managed service at capve.app from $19/month, or self-host your own copy. No VPS ops, no license server, no lock-in.",
     eyebrow: "Open source",
-    h1: "A tracker you can read, run and leave.",
-    lead: "Capve's source is on GitHub. Use capve.app and we run it for you, or deploy your own copy to Cloudflare. Your data model, postback URLs and API are the same either way.",
+    h1: "A tracker you can read, verify and leave anytime.",
+    lead: "Capve's source is public on GitHub. Use capve.app for managed global tracking from $19/month, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",
     highlights: [
       {
         icon: "code",
         title: "Public source",
-        body: "Licensed under AGPL-3.0. Read how attribution, routing and postbacks work before you trust them with your money.",
+        body: "Licensed under AGPL-3.0. Inspect how attribution, routing and postbacks work before you trust them with your ad spend.",
       },
       {
         icon: "globe",
-        title: "Workers + D1",
-        body: "A single Cloudflare Worker and a D1 database. Static assets, API, redirects and cron jobs in one deploy.",
+        title: "Managed, zero-VPS hosting",
+        body: "Global redirects, automatic HTTPS tracking domains, database backups and upgrades handled for you on capve.app.",
       },
       {
         icon: "lock",
         title: "No license server",
-        body: "Nothing phones home to decide whether your tracker may run.",
+        body: "Nothing phones home to decide whether your tracker may run, and redirects never stop if billing lapses.",
       },
       {
         icon: "swap",
         title: "No lock-in",
-        body: "Move between hosted and self-hosted. Postback URLs, macros and the API keep the same shape.",
+        body: "Export CSVs, pull everything over the HTTP API or MCP, or move to your own self-hosted install without changing postback formats.",
       },
     ],
     sections: [
       {
         title: "Hosted or self-hosted",
-        body: "**capve.app** is the hosted service: we run the Worker, the database, upgrades and email. **Self-hosting** puts the same code on your Cloudflare account, where you handle secrets, email, upgrades and support yourself.",
+        body: "**capve.app** is the managed service: we run the global infrastructure, database, upgrades, monitoring and email from $19/month. **Self-hosting** lets technical teams run the same public repository on their own infrastructure if they prefer.",
       },
       {
-        title: "Why Cloudflare",
-        body: "Redirect speed is conversion rate. Cloudflare runs the Worker in data centers around the world, so a click is answered near the visitor instead of from one VPS. It also removes the server work that self-hosted trackers usually need.",
+        title: "Why managed global redirects beat a single VPS",
+        body: "Redirect speed is conversion rate. A single VPS answers every click from one region and leaves you patching OS updates and scaling before traffic spikes. Capve's managed service resolves clicks near each visitor without server maintenance.",
       },
       {
         title: "Built in the open",
-        body: "Changes land as pull requests with tests for the tracking flow, redirect safety, auth and Binom parity. You can see what changed and why.",
+        body: "Changes land as pull requests with automated tests for the tracking flow, redirect safety, auth and Binom parity. You can see what changed and why.",
       },
     ],
     docs: [{ label: "Overview", href: "/docs" }],
     faqs: [
       {
         q: "If it's open source, why pay for capve.app?",
-        a: "Because running a tracker is work: secrets, email delivery, upgrades, migrations, monitoring and support. The hosted plans cost half of Binom's and you get none of the ops.",
+        a: "Because running a tracker in production takes ongoing ops: secrets, email delivery, custom domain certificates, migrations, monitoring and support. Hosted plans start at $19/month so you can focus on profitable campaigns instead of infrastructure.",
       },
       {
         q: "What license is Capve under?",

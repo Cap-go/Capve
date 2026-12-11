@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { PLANS } from "../shared/billing";
-import migration from "../migrations/0046_billing_plans.sql?raw";
+import migration from "../migrations/0047_billing_plans.sql?raw";
 import { initSql } from "./schema";
 
 async function exec(sql: string) {

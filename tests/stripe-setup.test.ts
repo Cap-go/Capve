@@ -103,12 +103,17 @@ describe("admin Stripe setup", () => {
     expect(JSON.stringify(status)).not.toContain("whsec_private");
   });
 
-  it("flags the retired Starter price without treating it as the USD 49 plan", async () => {
+  it("flags mismatched live prices without treating them as the new plan amounts", async () => {
     mockStripe();
-    const status = await stripeSetupStatus({ ...configured, STRIPE_PRICE_STARTER: "price_1UUFc0Pth1byRSsbw73wF7yf" });
-    expect(check(status, "price-starter").status).toBe("attention");
-    expect(check(status, "price-starter").detail).toContain("retired USD 74.50");
-    expect(check(status, "portal").status).toBe("attention");
+    const starter = await stripeSetupStatus({ ...configured, STRIPE_PRICE_STARTER: "price_1UlSbgPth1byRSsbuyKd1V3E" });
+    expect(check(starter, "price-starter").status).toBe("attention");
+    expect(check(starter, "price-starter").detail).toContain("USD 29.00");
+    const legacy = await stripeSetupStatus({ ...configured, STRIPE_PRICE_STARTER: "price_1UUFc0Pth1byRSsbw73wF7yf" });
+    expect(check(legacy, "price-starter").detail).toContain("retired USD 74.50");
+    const pro = await stripeSetupStatus({ ...configured, STRIPE_PRICE_PRO: "price_1UlSbiPth1byRSsblnLlteth" });
+    expect(check(pro, "price-pro").status).toBe("attention");
+    expect(check(pro, "price-pro").detail).toContain("USD 79.00");
+    expect(check(pro, "portal").status).toBe("attention");
   });
 
   it("flags mismatched Prices and distinguishes enabled endpoint settings from signed delivery verification", async () => {

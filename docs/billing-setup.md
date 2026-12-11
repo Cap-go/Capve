@@ -35,20 +35,24 @@ The same admin authorization applies to `GET /api/admin/stripe` and MCP `get_str
 | Starter | $49 | 5,000,000 |
 | Pro | $149.50 | 60,000,000 |
 
-Every feature is included on every plan. Every recorded click counts, including bots, across all campaigns owned by the account. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
+Every feature is included on every plan. Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance (`migrations/0046_billing_exclude_bots.sql`), while still visible in reports and click logs for zone blocking. LP clicks, postbacks, and conversions are free. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions. Checkout is monthly only.
 
-### Stripe prices to create before deploy
+### Stripe prices in `wrangler.toml` and what to change before checkout
 
-The Worker still has the October 2026 Starter price (`price_1UUFc0Pth1byRSsbw73wF7yf`, USD 74.50) in `STRIPE_PRICE_STARTER`. Checkout refuses that retired price. Create the new prices in the Capve US Stripe account, then update the production Worker vars:
+These ids are already in the live Worker from the December 11, 2026 price update. Checkout refuses every one that does not match Test $19, Starter $49, or Pro $149.50. Webhooks still map them so existing subscribers keep their plan.
 
-| Env var | Action |
-| --- | --- |
-| `STRIPE_PRICE_TEST` | Create a licensed USD 19.00/month Price (Product `capve_test` or the name you choose) and set this var to its `price_...` id. It is not in `wrangler.toml` until that price exists. |
-| `STRIPE_PRICE_STARTER` | Create a licensed USD 49.00/month Price and replace `price_1UUFc0Pth1byRSsbw73wF7yf`. |
-| `STRIPE_PRICE_PRO` | Unchanged: `price_1UUFcCPth1byRSsbOwrw6lvS` (USD 149.50/month). |
-| `STRIPE_PORTAL_CONFIGURATION` | Update `bpc_1UUFeHPth1byRSsb0svtijZb` so subscription updates offer Test, the new Starter price, and Pro. |
+| Env var | Current id | Action |
+| --- | --- | --- |
+| `STRIPE_PRICE_TEST` | not set | Create a licensed USD 19.00/month Price and set this var. It is not in `wrangler.toml` until that price exists. |
+| `STRIPE_PRICE_STARTER` | `price_1UlSbgPth1byRSsbuyKd1V3E` (USD 29.00/month) | Replace with a licensed USD 49.00/month Price. |
+| `STRIPE_PRICE_PRO` | `price_1UlSbiPth1byRSsblnLlteth` (USD 79.00/month) | Replace with the USD 149.50/month Price `price_1UUFcCPth1byRSsbOwrw6lvS`, or a new USD 149.50 monthly Price. |
+| `STRIPE_PRICE_STARTER_ANNUAL` | `price_1UlSbhPth1byRSsbRTeL48dw` | Leave in place. Checkout does not offer annual billing. Webhooks map it to Starter. |
+| `STRIPE_PRICE_PRO_ANNUAL` | `price_1UlSbjPth1byRSsbFkWSVtLg` | Leave in place. Checkout does not offer annual billing. Webhooks map it to Pro. |
+| `STRIPE_PRICE_STARTER_LEGACY` | `price_1UUFc0Pth1byRSsbw73wF7yf` (USD 74.50/month) | Leave in place. Webhooks map it to Starter. |
+| `STRIPE_PRICE_PRO_LEGACY` | `price_1UUFcCPth1byRSsbOwrw6lvS` (USD 149.50/month) | Leave in place. This is the correct Pro amount. Webhooks map it to Pro. |
+| `STRIPE_PORTAL_CONFIGURATION` | `bpc_1UUFeHPth1byRSsb0svtijZb` | Update the portal so plan changes offer Test, the USD 49 Starter price, and the USD 149.50 Pro price. |
 
-Until `STRIPE_PRICE_TEST` is set and `STRIPE_PRICE_STARTER` is the USD 49 price, in-app checkout stays unavailable. Existing subscriptions on `price_1UUFc0Pth1byRSsbw73wF7yf` still map to Starter (5M clicks, reports stay available). Move those subscriptions onto the USD 49 price in Stripe; until then they keep paying USD 74.50. Webhooks for an unknown price still set `unrecognized_price` and do not grant access.
+Until `STRIPE_PRICE_TEST` is set and `STRIPE_PRICE_STARTER` / `STRIPE_PRICE_PRO` are the USD 49 and USD 149.50 prices, in-app checkout stays unavailable. Subscribers on the USD 29, USD 79, annual, or USD 74.50 prices keep their plan and the new click allowance. They keep paying the price already on their subscription until it is moved in Stripe. The Founding 25 coupon `lrLWsHq5` and code `FOUNDING50` (`promo_1UlSbmPth1byRSsbep8uctYs`) stay available at Checkout once the new monthly prices are wired. Webhooks for an unknown price still set `unrecognized_price` and do not grant access.
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Test, Starter or Pro at signup starts the trial on that plan's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 
@@ -60,14 +64,14 @@ Live resources are already created in the **Capve US account**, owned by **Codep
 
 | Resource | ID |
 | --- | --- |
-| Starter Product / monthly USD 74.50 Price (retired; replace before deploy) | `capve_starter` / `price_1UUFc0Pth1byRSsbw73wF7yf` |
+| Starter Product / monthly USD 74.50 Price | `capve_starter` / `price_1UUFc0Pth1byRSsbw73wF7yf` |
 | Pro Product / monthly USD 149.50 Price | `capve_pro` / `price_1UUFcCPth1byRSsbOwrw6lvS` |
 | Capve portal configuration | `bpc_1UUFeHPth1byRSsb0svtijZb` |
 | Webhook endpoint (disabled pending launch) | `we_1UYnLwPth1byRSsbKJut6qQf` |
 
 Production Price IDs and portal configuration are committed in `wrangler.toml`. **Billing and automatic tax remain explicitly disabled.** Self-hosters supply their own account's resources. Local development and CI must use mocks or separate sandbox resources; never use these live IDs with sandbox keys.
 
-The API key was provided through private secret delivery and verified against this exact US account. Both original subscription Products have `statement_descriptor = CAPVE`. Those October 2026 prices were USD 74.50 and USD 149.50 per month. Current product prices are Test USD 19, Starter USD 49 and Pro USD 149.50; see the plan table above.
+The API key was provided through private secret delivery and verified against this exact US account. Both subscription Products now have `statement_descriptor = CAPVE`. Prices remain USD 74.50 and USD 149.50 per month.
 
 ### Runtime secrets deployed, billing disabled
 
@@ -88,7 +92,7 @@ The replacement uses `https://capve.app/api/billing/webhook`, API version `2026-
 5. After deployment, confirm an invalid webhook signature returns HTTP 400, then enable **only** `we_1UYnLwPth1byRSsbKJut6qQf` and verify a real signed delivery in Stripe Workbench. A Checkout redirect alone does not grant access.
 6. Set `BILLING_ENABLED = "true"` only in a later reviewed activation deployment after the above checks pass. Keep automatic tax separately disabled until the tax prerequisites below are met. Keep CI/deploy credentials at Cap-go org level and all runtime secrets out of git.
 
-The Capve portal allows billing address/name/email/tax-ID updates, payment method changes, invoice history/downloads, and switching only between the Prices enabled on the portal configuration. After the price change, that set is Test, Starter and Pro. Upgrades are prorated and invoiced immediately; downgrades and cancellations take effect at period end. Plan changes during a trial preserve the trial. Subscription Billing generates invoices automatically; do not create a second invoice for a subscription charge.
+The Capve portal allows billing address/name/email/tax-ID updates, payment method changes, invoice history/downloads, and switching only between Capve's two prices. Upgrades are prorated and invoiced immediately; downgrades and cancellations take effect at period end. Plan changes during a trial preserve the trial. Subscription Billing generates invoices automatically; do not create a second invoice for a subscription charge.
 
 Checkout collects a billing address and business tax ID, saves the Customer's address/name, uses flexible subscription billing and preserves the existing remaining trial. The signed webhook retrieves current subscription state before updating access. A paid invoice, Checkout completion, or success redirect alone cannot unlock reporting. Invoice/Checkout reconciliation does not advance the subscription-event timestamp, so those independent event streams cannot suppress later subscription updates. Migration 0028 adds a separate reconciliation revision: every successful webhook update increments it, and handlers retry if another handler has changed the revision since they read the account. This also prevents invoice/Checkout snapshots from overwriting one another. Apply the migration before deploying the updated handler.
 
@@ -96,7 +100,7 @@ Checkout collects a billing address and business tax ID, saves the Customer's ad
 
 The live Capve portal links to `https://capve.app/privacy` and `https://capve.app/terms`. The website's shared footer also links to `/imprint`; all three pages reuse the company details in `src/pages/Legal.tsx`.
 
-Stripe's account record identifies **CodepushGo, LLC**, a US LLC, at 131 Continental Dr, Suite 305, Newark, DE 19713, United States. The website's support contact is `support@capve.app`, telephone `+17759865200`. Stripe's account record previously listed `support@capgo.app`. The Privacy Policy, Terms and imprint use the Capve address. The earlier Digital Shift OÜ details were incorrect. No registration or tax identification number is published because Stripe did not return one.
+Stripe's account record identifies **CodepushGo, LLC**, a US LLC, at 131 Continental Dr, Suite 305, Newark, DE 19713, United States. The confirmed public support contact is `support@capgo.app`, telephone `+17759865200`. The website's Privacy Policy, Terms and imprint use these details; the earlier Digital Shift OÜ details were incorrect. No registration or tax identification number is published because Stripe did not return one.
 
 The account business profile already names Capve and links to `https://capve.app/`. The account-level statement descriptor and card prefix are still `CAPGO`, and the account support URL is empty. Both Products now specify `CAPVE` for subscription statements, but this does not change the account prefix. An authenticated update with the merchant's own API key was rejected by Stripe: the Account update endpoint only supports connected accounts, not the merchant's own account. Set the account descriptor/prefix to `CAPVE` and support URL to `https://capve.app/imprint` in the authenticated Dashboard before activation. Account-level Checkout policy URLs also require Dashboard review; the dedicated portal policy links are configured and verified separately.
 
@@ -148,7 +152,7 @@ This date override survives deployments. Reminder scheduling uses the stored int
 
 ## Verification checklist
 
-- Use Stripe test mode and a test account. Verify Test, Starter and Pro signup, email verification, Checkout, webhook confirmation, portal upgrades, cancellation at period end, failed payment and recovery.
+- Use Stripe test mode and a test account. Verify Starter and Pro signup, email verification, Checkout, webhook confirmation, portal upgrades, cancellation at period end, failed payment and recovery.
 - Send an invalid webhook signature and confirm HTTP 400. Replay an older event and verify current subscription state wins. A success redirect alone must not unlock reports.
 - Set trial expiry in the test DB. Confirm charts, logs, CSV and MCP report calls return 402 while `/r`, `/c`, `/lp`, `/click`, and convert continue recording.
 - Cross the allowance, upgrade, and verify reports unlock after webhook confirmation. Verify next UTC month's allowance resets without restarting an expired trial.

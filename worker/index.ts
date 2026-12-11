@@ -64,6 +64,27 @@ app.onError((err, c) => {
 });
 
 app.use("*", async (c, next) => {
+  const url = new URL(c.req.url);
+  const path = url.pathname;
+  const isMachineEndpoint =
+    path.startsWith("/.well-known/") ||
+    path.startsWith("/api/") ||
+    path.startsWith("/oauth/") ||
+    path === "/mcp" ||
+    path === "/mcp.json" ||
+    path.startsWith("/r/") ||
+    path.startsWith("/c/") ||
+    path.startsWith("/lp/") ||
+    path === "/click" ||
+    path.startsWith("/click/");
+  if (
+    url.hostname.toLowerCase() === "www.capve.app" &&
+    (c.req.method === "GET" || c.req.method === "HEAD") &&
+    !isMachineEndpoint
+  ) {
+    url.hostname = "capve.app";
+    return c.redirect(url.toString(), 301);
+  }
   await next();
   c.header("X-Content-Type-Options", "nosniff");
 });

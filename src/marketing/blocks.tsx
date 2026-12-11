@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "../components/Icon";
 import { CopyButton } from "../components/ui";
+import { trackGoal } from "../lib/analytics";
 import { FEATURES } from "./content/features";
 import type { Card, Faq } from "./content/types";
 import { Inline } from "./inline";
@@ -13,7 +14,11 @@ export function Container({ children, className = "" }: { children: ReactNode; c
 export function TrialButtons({ secondary }: { secondary?: { label: string; href: string } }) {
   return (
     <div className="flex flex-wrap items-center gap-3">
-      <Link className="btn btn-primary mk-btn-lg" to="/register">
+      <Link
+        className="btn btn-primary mk-btn-lg"
+        to="/register"
+        onClick={() => trackGoal("trial_cta_click", { location: "hero" })}
+      >
         Start 14-day free trial
         <Icon name="arrow" />
       </Link>
@@ -29,7 +34,7 @@ export function TrialButtons({ secondary }: { secondary?: { label: string; href:
 export function TrialNote({ className = "" }: { className?: string }) {
   return (
     <p className={`text-sm text-[var(--velo-muted)] ${className}`}>
-      No card required · Cancel anytime · Tracking keeps running if reports lock
+      No card required · Bots excluded from limits · Unlimited seats · Traffic never stops
     </p>
   );
 }
@@ -245,8 +250,8 @@ export function DocLinks({ links }: { links: Array<{ label: string; href: string
 }
 
 export function CtaBand({
-  title = "Bring your casino affiliate tracking together.",
-  body = "14-day free trial with every feature. No card, no server, no sales call.",
+  title = "Track every click, FTD and dollar of profit.",
+  body = "Start a 14-day free trial with every feature and unlimited seats. No card, no VPS, no sales call.",
 }: {
   title?: string;
   body?: string;
@@ -265,7 +270,11 @@ export function CtaBand({
             <p className="mk-lead mt-4 max-w-xl">{body}</p>
           </div>
           <div className="flex flex-wrap gap-3 lg:justify-end">
-            <Link className="btn mk-btn-brand mk-btn-lg" to="/register">
+            <Link
+              className="btn mk-btn-brand mk-btn-lg"
+              to="/register"
+              onClick={() => trackGoal("trial_cta_click", { location: "cta_band" })}
+            >
               Start free trial
               <Icon name="arrow" />
             </Link>

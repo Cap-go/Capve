@@ -3,8 +3,34 @@ import { PLANS, type BillingStatus, type PlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser } from "./access";
 
-/** Production Starter price at USD 74.50. Still grants Starter after STRIPE_PRICE_STARTER moves to USD 49. */
-export const LEGACY_STARTER_PRICE_ID = "price_1UUFc0Pth1byRSsbw73wF7yf";
+/**
+ * Live prices that do not match Test $19, Starter $49, or Pro $149.50.
+ * Checkout refuses them. Webhooks still map them so current subscribers keep access.
+ */
+const BLOCKED_CHECKOUT_PRICES: Record<string, string> = {
+  "price_1UUFc0Pth1byRSsbw73wF7yf": "the retired USD 74.50 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UlSbgPth1byRSsbuyKd1V3E": "the USD 29.00 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UlSbhPth1byRSsbRTeL48dw": "the Starter annual price. Checkout is monthly only.",
+  "price_1UlSbiPth1byRSsblnLlteth": "the USD 79.00 Pro price. Set STRIPE_PRICE_PRO to the USD 149.50 monthly price.",
+  "price_1UlSbjPth1byRSsbFkWSVtLg": "the Pro annual price. Checkout is monthly only.",
+};
+
+const STARTER_WEBHOOK_PRICES = new Set([
+  "price_1UUFc0Pth1byRSsbw73wF7yf",
+  "price_1UlSbgPth1byRSsbuyKd1V3E",
+  "price_1UlSbhPth1byRSsbRTeL48dw",
+]);
+
+const PRO_WEBHOOK_PRICES = new Set([
+  "price_1UUFcCPth1byRSsbOwrw6lvS",
+  "price_1UlSbiPth1byRSsblnLlteth",
+  "price_1UlSbjPth1byRSsbFkWSVtLg",
+]);
+
+export function checkoutPriceBlock(priceId: string | undefined): string | null {
+  if (!priceId) return null;
+  return BLOCKED_CHECKOUT_PRICES[priceId] ?? null;
+}
 
 function rawStripePriceId(env: Env, plan: PlanId): string | undefined {
   if (plan === "test") return env.STRIPE_PRICE_TEST;
@@ -12,19 +38,20 @@ function rawStripePriceId(env: Env, plan: PlanId): string | undefined {
   return env.STRIPE_PRICE_PRO;
 }
 
-/** Price charged at Checkout. The retired $74.50 Starter price is not offered. */
+/** Monthly price charged at Checkout. Mismatched and annual prices are not offered. */
 export function stripePriceId(env: Env, plan: PlanId): string | undefined {
   const id = rawStripePriceId(env, plan);
-  if (plan === "starter" && id === LEGACY_STARTER_PRICE_ID) return undefined;
+  if (!id || checkoutPriceBlock(id)) return undefined;
   return id;
 }
 
 export function planForStripePrice(env: Env, priceId: string | null | undefined): PlanId | null {
   if (!priceId) return null;
-  for (const plan of PLANS) {
-    if (priceId === rawStripePriceId(env, plan.id)) return plan.id;
-  }
-  if (priceId === LEGACY_STARTER_PRICE_ID) return "starter";
+  if (STARTER_WEBHOOK_PRICES.has(priceId)) return "starter";
+  if (PRO_WEBHOOK_PRICES.has(priceId)) return "pro";
+  if (priceId === env.STRIPE_PRICE_TEST) return "test";
+  if ([env.STRIPE_PRICE_STARTER, env.STRIPE_PRICE_STARTER_ANNUAL, env.STRIPE_PRICE_STARTER_LEGACY].includes(priceId)) return "starter";
+  if ([env.STRIPE_PRICE_PRO, env.STRIPE_PRICE_PRO_ANNUAL, env.STRIPE_PRICE_PRO_LEGACY].includes(priceId)) return "pro";
   return null;
 }
 

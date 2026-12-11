@@ -20,9 +20,9 @@ import { MarketingLayout } from "../Layout";
 
 const CAPVE_FACTS: Competitor["facts"] = {
   price: ENTRY_PRICE_SUMMARY,
-  hosting: "Managed on Cloudflare's edge, or self-host on your Cloudflare account",
+  hosting: "Managed global cloud (zero VPS), or self-host",
   source: "Public on GitHub",
-  ai: `Built-in MCP server, ${MCP_TOOL_COUNT} tools`,
+  ai: `Ask Capve AI + ${MCP_TOOL_COUNT} MCP tools`,
   trial: "14 days, no card",
 };
 

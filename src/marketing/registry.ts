@@ -17,9 +17,9 @@ export type PageMeta = {
   jsonLd?: object[];
 };
 
-export const DEFAULT_TITLE = "Capve — Tracking and optimization for casino affiliates";
+export const DEFAULT_TITLE = "Capve — Affiliate tracking with built-in AI & ad-network control";
 export const DEFAULT_DESCRIPTION =
-  "One tracking dashboard for casino affiliates. Compare offers, tracked conversions, reported commissions and traffic costs across the affiliate programs you promote.";
+  "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, unlimited seats, from $19/month.";
 
 const BRAND_SUFFIX = " | Capve";
 
@@ -88,9 +88,9 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/",
     section: "Home",
-    title: "Capve — One tracking dashboard for casino affiliates",
+    title: "Capve — Affiliate tracking with built-in AI & ad-network control",
     description:
-      "One tracking dashboard for casino affiliates. Compare offers, tracked conversions, reported commissions and traffic costs across the affiliate programs you promote.",
+      "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct ad-network controls, unlimited team seats, from $19/month.",
     jsonLd: [ORGANIZATION_LD, SOFTWARE_LD, faqLd(HOME_FAQS)],
   }),
   page({

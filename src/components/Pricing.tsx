@@ -9,18 +9,21 @@ const PLAN_SUBTITLE: Record<PlanId, string> = {
 
 const TRACKING = [
   "Unlimited campaigns & offers",
-  "Clicks, Reg & FTD tracking",
-  "Spend API sync",
-  "Profit & revenue calculation",
+  "S2S postbacks (Clicks, Reg & FTD)",
+  "Automatic Spend API sync",
+  "Revenue, profit & ROI reports",
 ];
 
 export function Pricing({
   onChoose,
   busy = false,
+  disabled = false,
   heading = "h2",
 }: {
   onChoose?: (plan: PlanId) => void;
   busy?: boolean;
+  /** Keeps the plan label and blocks checkout, for example until email is verified. */
+  disabled?: boolean;
   /** The pricing page renders this as its page title. */
   heading?: "h1" | "h2";
 }) {
@@ -34,7 +37,7 @@ export function Pricing({
         Track clicks, registrations and FTDs.
       </Heading>
       <p className="mt-3 text-[var(--velo-muted)]">
-        14-day free trial, no card required.
+        14-day free trial, no card required. Every feature included — clicks only, no overage fees.
       </p>
       <div className="mt-8 grid items-stretch gap-4 sm:gap-5 md:grid-cols-3">
         {PLANS.map((plan) => (
@@ -64,7 +67,7 @@ export function Pricing({
               ))}
             </ul>
             {onChoose ? (
-              <button className="btn btn-primary mt-auto min-h-12" type="button" disabled={busy} onClick={() => onChoose(plan.id)}>
+              <button className="btn btn-primary mt-auto min-h-12" type="button" disabled={busy || disabled} onClick={() => onChoose(plan.id)}>
                 {busy ? "Opening Stripe…" : `Choose ${plan.name}`}
               </button>
             ) : (

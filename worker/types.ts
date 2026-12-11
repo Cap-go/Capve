@@ -19,6 +19,11 @@ export type Env = {
   STRIPE_PRICE_TEST?: string;
   STRIPE_PRICE_STARTER?: string;
   STRIPE_PRICE_PRO?: string;
+  STRIPE_PRICE_STARTER_ANNUAL?: string;
+  STRIPE_PRICE_PRO_ANNUAL?: string;
+  /** Optional grandfathered Stripe Price IDs mapped to plans in webhooks. */
+  STRIPE_PRICE_STARTER_LEGACY?: string;
+  STRIPE_PRICE_PRO_LEGACY?: string;
   STRIPE_PORTAL_CONFIGURATION?: string;
   STRIPE_AUTOMATIC_TAX?: string;
   BENTO_SITE_UUID?: string;

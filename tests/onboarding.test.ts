@@ -230,3 +230,80 @@ it("uses renewed consent when it changes while an earlier Bento request is pendi
     { type: "capve_onboarding_welcome", fields: { capve_account_id: laterId } },
   ]);
 });
+
+it("records a zero-cost sample click and conversion via test-funnel without completing live onboarding or touching partners", async () => {
+  const fresh = await registerTestUser();
+  // Create a CPC traffic source with non-zero default cost to verify synthetic clicks stay $0.
+  const srcRes = await call("/api/entities/traffic-sources", "POST", {
+    name: "Paid CPC Source",
+    cost_type: "cpc",
+    default_cost_cents: 50,
+  }, fresh.authHeaders);
+  expect(srcRes.status).toBe(201);
+  const { traffic_source } = await srcRes.json<{ traffic_source: { id: string } }>();
+  const created = await call("/api/programs", "POST", {
+    name: "Sample Funnel Test",
+    traffic_source_id: traffic_source.id,
+  }, fresh.authHeaders);
+  expect(created.status).toBe(201);
+  const { program } = await created.json<{ program: { id: string } }>();
+  // Simulate legacy null campaign_key with a real partner literally named "Campaign traffic".
+  await env.DB.prepare("UPDATE programs SET campaign_key = NULL WHERE id = ?").bind(program.id).run();
+  const partnerRes = await call(`/api/programs/${program.id}/affiliates`, "POST", { name: "Campaign traffic" }, fresh.authHeaders);
+  expect(partnerRes.status).toBe(201);
+  const { affiliate: partner } = await partnerRes.json<{ affiliate: { id: string } }>();
+
+  const testRes = await call(`/api/programs/${program.id}/test-funnel`, "POST", {}, fresh.authHeaders);
+  expect(testRes.status).toBe(201);
+  const body = await testRes.json<{ ok: boolean; click_id: string; conversion_id: string }>();
+  expect(body.ok).toBe(true);
+  expect(body.click_id).toMatch(/^clk_/);
+  expect(body.conversion_id).toMatch(/^cnv_/);
+
+  const clickRow = await env.DB.prepare("SELECT affiliate_id, cost_cents, cpa_cost_cents FROM clicks WHERE id = ?")
+    .bind(body.click_id)
+    .first<{ affiliate_id: string; cost_cents: number; cpa_cost_cents: number | null }>();
+  expect(clickRow?.cost_cents).toBe(0);
+  expect(clickRow?.cpa_cost_cents).toBeNull();
+  expect(clickRow?.affiliate_id).not.toBe(partner.id);
+
+  const conv = await env.DB.prepare("SELECT amount_cents, event FROM conversions WHERE id = ?")
+    .bind(body.conversion_id)
+    .first<{ amount_cents: number; event: string }>();
+  expect(conv).toEqual({ amount_cents: 0, event: "test" });
+
+  // Synthetic preview records must not falsely mark live redirect/postback onboarding complete.
+  const after = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
+    complete: boolean;
+    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
+  }>();
+  expect(after.complete).toBe(false);
+  expect(after.steps).toEqual({ verify: true, campaign: true, click: false, conversion: false });
+
+  // A real click with a real conversion (even with NULL event and order_id "test_123") must still complete onboarding.
+  await env.DB.prepare(
+    "INSERT INTO clicks (id, affiliate_id, program_id, user_agent, is_bot, cost_cents, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)",
+  )
+    .bind("clk_real_test_order", partner.id, program.id, "Mozilla/5.0", Date.now())
+    .run();
+  await env.DB.prepare(
+    "INSERT INTO conversions (id, affiliate_id, program_id, click_id, order_id, amount_cents, status, event, created_at) VALUES (?, ?, ?, ?, ?, 1000, 'approved', NULL, ?)",
+  )
+    .bind("cnv_real_test_order", partner.id, program.id, "clk_real_test_order", "test_123", Date.now())
+    .run();
+  const completed = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
+    complete: boolean;
+    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
+  }>();
+  expect(completed.complete).toBe(true);
+  expect(completed.steps).toEqual({ verify: true, campaign: true, click: true, conversion: true });
+
+  // Clearing sample data removes only synthetic records and preserves the real partner's click & conversion.
+  const clearRes = await call(`/api/programs/${program.id}/test-funnel`, "DELETE", undefined, fresh.authHeaders);
+  expect(clearRes.status).toBe(200);
+  expect(await clearRes.json()).toEqual({ ok: true, cleared_clicks: 1, cleared_conversions: 1 });
+  const remainingClicks = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(program.id).all<{ id: string }>();
+  expect(remainingClicks.results.map((r) => r.id)).toEqual(["clk_real_test_order"]);
+  const remainingConvs = await env.DB.prepare("SELECT id FROM conversions WHERE program_id = ?").bind(program.id).all<{ id: string }>();
+  expect(remainingConvs.results.map((r) => r.id)).toEqual(["cnv_real_test_order"]);
+});

@@ -38,10 +38,10 @@ const FLOW = [
 ];
 
 const PROOF = [
-  { value: "50%", label: "of Binom's monthly price" },
-  { value: "0", label: "servers to install or patch" },
-  { value: String(MCP_TOOL_COUNT), label: "MCP tools for AI assistants" },
-  { value: "10", label: "sub IDs per click, named your way" },
+  { value: "$19/mo", label: "all features, unlimited team seats" },
+  { value: "0", label: "overage fees, bot taxes or VPS ops" },
+  { value: "4", label: "ad networks controlled directly" },
+  { value: String(MCP_TOOL_COUNT), label: "MCP tools + ChatGPT copilot" },
 ];
 
 export function HomePage() {
@@ -52,18 +52,19 @@ export function HomePage() {
         <div aria-hidden="true" className="mk-glow pointer-events-none absolute inset-0" />
         <Container className="relative grid items-center gap-12 pb-16 pt-10 sm:pt-16 lg:grid-cols-[1.05fr_1fr] lg:pb-24">
           <div className="min-w-0">
-            <Link className="mk-eyebrow" to="/solutions/affiliate-programs">
-              <b>For casino affiliates</b> Your tracking, in one place
+            <Link className="mk-eyebrow" to="/features/ai-mcp">
+              <b>Built-in AI &amp; ad control</b> Ask Capve + {MCP_TOOL_COUNT} MCP tools
               <Icon name="arrow" size={14} />
             </Link>
-            <h1 className="mk-h1 mt-6">One tracking dashboard for casino affiliates.</h1>
+            <h1 className="mk-h1 mt-6">Affiliate tracking with built-in AI &amp; ad control.</h1>
             <p className="mk-lead mt-6 max-w-xl">
-              Bring the casino offers you promote, your traffic costs and the conversions and commissions
-              your affiliate programs report into one dashboard. Compare performance across programs and
-              traffic sources, then improve your campaigns.
+              Track clicks, registrations, FTDs and true multi-currency profit across every casino and
+              performance program you promote. Spot bleeding zones with Ask Capve, push bid or pause
+              changes straight to PropellerAds, Adcash, RichAds and TrafficStars — with unlimited
+              seats and zero VPS maintenance.
             </p>
             <div className="mt-8">
-              <TrialButtons secondary={{ label: "Compare trackers", href: "/compare" }} />
+              <TrialButtons secondary={{ label: "View pricing", href: "/pricing" }} />
             </div>
             <TrialNote className="mt-4" />
           </div>
@@ -141,12 +142,14 @@ export function HomePage() {
       <section className="mk-dark py-16 sm:py-24">
         <Container className="grid items-center gap-12 lg:grid-cols-2">
           <div className="min-w-0">
-            <p className="mk-kicker">Your affiliate workflow, through MCP</p>
-            <h2 className="mk-h2 mt-2">Ask about FTDs. Act on the evidence.</h2>
+            <p className="mk-kicker">Ask Capve &amp; MCP automation</p>
+            <h2 className="mk-h2 mt-2">Ask about FTDs. Push live changes with one click.</h2>
             <p className="mk-lead mt-4">
-              Capve ships an MCP server with {MCP_TOOL_COUNT} tools. Connect your assistant with one token and
-              ask it to compare cost per FTD, investigate weak zones, rotate casino offers and manage your Capve
-              campaigns, with your account's permissions.
+              Use the built-in <strong>Ask Capve</strong> copilot with your own ChatGPT plan (zero extra API bill,
+              with an explicit confirmation card before every write) or connect Claude, Cursor and VS Code via{" "}
+              {MCP_TOOL_COUNT} MCP tools (where your MCP client controls write confirmations). Compare cost per FTD,
+              test creatives with 95% z-tests, rotate offers and adjust PropellerAds, Adcash, RichAds or TrafficStars
+              campaigns.
             </p>
             <ul className="mt-6 space-y-3">
               {CASINO_PROMPTS.map((prompt) => (
@@ -235,9 +238,9 @@ export function HomePage() {
                       Capve
                     </th>
                     <td>{ENTRY_PRICE_SUMMARY}</td>
-                    <td>Cloudflare edge, managed</td>
+                    <td>Managed cloud (zero VPS)</td>
                     <td>Public on GitHub</td>
-                    <td>MCP server, {MCP_TOOL_COUNT} tools</td>
+                    <td>Ask Capve + {MCP_TOOL_COUNT} MCP tools</td>
                   </tr>
                   {COMPETITORS.map((competitor) => (
                     <tr key={competitor.slug}>

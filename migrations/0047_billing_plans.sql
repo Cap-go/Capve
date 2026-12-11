@@ -1,5 +1,6 @@
 -- Widen account_billing.plan to test, starter, and pro.
 -- SQLite cannot alter a CHECK in place. Rebuild the table and copy every row.
+-- 0046_billing_exclude_bots.sql does not add account_billing columns.
 CREATE TABLE account_billing_new (
   account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   plan TEXT NOT NULL DEFAULT 'starter' CHECK (plan IN ('test', 'starter', 'pro')),

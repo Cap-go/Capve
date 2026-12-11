@@ -1,6 +1,6 @@
 import Stripe from "stripe";
 import { PLANS } from "../../shared/billing";
-import { LEGACY_STARTER_PRICE_ID, stripePriceId } from "./billing";
+import { checkoutPriceBlock, stripePriceId } from "./billing";
 import type { StripeSetupCheck, StripeSetupStatus } from "../../shared/stripe-setup";
 import type { Env } from "../types";
 
@@ -61,9 +61,10 @@ export async function stripeSetupStatus(env: Env): Promise<StripeSetupStatus> {
       const priceId = plan.id === "test" ? env.STRIPE_PRICE_TEST : plan.id === "starter" ? env.STRIPE_PRICE_STARTER : env.STRIPE_PRICE_PRO;
       return probe(`price-${plan.id}`, `${plan.name} price`, `${dashboard}products`, async () => {
         if (!priceId) return [{ id: `price-${plan.id}`, label: `${plan.name} price`, status: "attention", detail: "Price ID is missing from the running Worker." }];
-        if (plan.id === "starter" && priceId === LEGACY_STARTER_PRICE_ID) {
+        const blocked = checkoutPriceBlock(priceId);
+        if (blocked) {
           return [{ id: `price-${plan.id}`, label: `${plan.name} price`, status: "attention", href: `${dashboard}products`,
-            detail: `${priceId} is the retired USD 74.50 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.` }];
+            detail: `${priceId} is ${blocked}` }];
         }
         const price = await stripe.prices.retrieve(priceId, { expand: ["product"] });
         const product = price.product;

@@ -90,7 +90,8 @@ CREATE TABLE billing_checkouts (
   plan TEXT NOT NULL,
   trial_end INTEGER,
   expires_at INTEGER NOT NULL,
-  session_id TEXT
+  session_id TEXT,
+  metadata_json TEXT
 );
 
 CREATE TABLE billing_rollout_accounts (

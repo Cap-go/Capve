@@ -3,6 +3,7 @@ import { PLANS, isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
+import { trackGoal } from "../lib/analytics";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/auth";
 
@@ -71,7 +72,8 @@ export function RegisterPage() {
   useEffect(() => {
     if (user && returnTo) window.location.assign(returnTo);
   }, [user, returnTo]);
-  const selectedPlan = new URLSearchParams(window.location.search).get("plan");
+  const params = new URLSearchParams(window.location.search);
+  const selectedPlan = params.get("plan");
   const plan = isPlanId(selectedPlan) ? selectedPlan : "starter";
   const planName = PLANS.find((item) => item.id === plan)?.name ?? "Starter";
   const [name, setName] = useState("");
@@ -89,6 +91,7 @@ export function RegisterPage() {
     setError("");
     try {
       const { user: next } = await api.register({ email, password, name: name || undefined, plan, emailTips });
+      trackGoal("signup_completed", { plan });
       setUser(next);
       if (!returnTo) navigate("/app/getting-started");
     } catch (err) {
@@ -228,6 +231,7 @@ export function ResetPasswordPage() {
 
 export function VerifyEmailPage() {
   const { user, loading, refresh } = useAuth();
+  const navigate = useNavigate();
   const token = new URLSearchParams(window.location.search).get("token") ?? "";
   const [state, setState] = useState<"working" | "done" | "error">(token ? "working" : "error");
   const [error, setError] = useState("");
@@ -241,6 +245,7 @@ export function VerifyEmailPage() {
     api
       .verifyEmail(token)
       .then(async () => {
+        trackGoal("email_verified");
         await refresh();
         setState("done");
       })
@@ -249,6 +254,12 @@ export function VerifyEmailPage() {
         setState("error");
       });
   }, [token]);
+
+  useEffect(() => {
+    if (state !== "done") return;
+    const timer = window.setTimeout(() => navigate("/app/getting-started", { replace: true }), 1200);
+    return () => window.clearTimeout(timer);
+  }, [state, navigate]);
 
   async function resendVerification() {
     setBusy(true);
