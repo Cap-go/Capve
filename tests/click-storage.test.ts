@@ -17,6 +17,7 @@ import {
   ensureWaeCutoverAt,
   getGzipJson,
   pruneArchivedD1Clicks,
+  putGzipNdjson,
   readGzipNdjson,
   syncWaeBillingUsage,
   utcDayString,
@@ -1688,5 +1689,130 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     expect(byExternalId.find((r) => r.key === "old-1")?.metrics.cost_cents).toBe(300);
     expect(byExternalId.find((r) => r.key === "old-2")?.metrics.cost_cents).toBe(300);
     expect(byExternalId.find((r) => r.key === "old-3")?.metrics.cost_cents).toBe(300);
+  });
+
+  it("handles large incompressible gzip payloads without deadlocking, resolves tokenless /lp/{signed_click_id} in WAE mode, and preserves prototype-named dimension keys", async () => {
+    const seeded = await seedOwnerAndCampaign("6601");
+
+    // 1. Large >250 KB incompressible NDJSON payload compresses and decompresses without stream deadlock.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let seed = 0x12345678;
+    const randStr = (len: number) => {
+      let s = "";
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        s += alphabet[seed & 63];
+      }
+      return s;
+    };
+    const bigLines = Array.from({ length: 600 }, (_, idx) =>
+      JSON.stringify({ id: `clk_${idx}`, blob: randStr(512) }),
+    );
+    await putGzipNdjson(env.CLICKS_ARCHIVE, "raw/v1/test-big/part-0000.ndjson.gz", bigLines);
+    const decodedBig = await readGzipNdjson<{ id: string; blob: string }>(
+      env.CLICKS_ARCHIVE,
+      "raw/v1/test-big/part-0000.ndjson.gz",
+    );
+    expect(decodedBig.length).toBe(600);
+    expect(decodedBig[0]?.id).toBe("clk_0");
+    expect(decodedBig[599]?.id).toBe("clk_599");
+
+    // 2. Tokenless `/lp/{signed_click_id}` (no `?t=`) resolves in WAE mode without any D1 click row.
+    const writtenPoints: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
+    const mockAe: AnalyticsEngineDataset = {
+      writeDataPoint(dp) {
+        if (!dp) return;
+        writtenPoints.push({
+          indexes: dp.indexes?.map(String),
+          blobs: dp.blobs?.map((b) => (typeof b === "string" ? b : "")),
+          doubles: dp.doubles,
+        });
+      },
+    };
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r6",
+      CF_ANALYTICS_API_TOKEN: "tok-r6",
+      CLICKS_AE: mockAe,
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const clickTs = Date.now() - 10_000;
+    const signedId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: clickTs,
+      is_bot: false,
+    });
+
+    const lpRes = await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(signedId)}`, {
+        headers: { "cf-ipcountry": "CA" },
+      }),
+      waeEnv,
+    );
+    expect(lpRes.status).toBe(302);
+    const loc = lpRes.headers.get("location") ?? "";
+    expect(loc).toContain("https://offer.example.com/go");
+    expect(loc).toContain(`click_id=${encodeURIComponent(signedId)}`);
+    expect(loc).toContain("velo_ref=");
+    expect(lpRes.headers.get("set-cookie") ?? "").toContain("velo_lp=");
+    expect(writtenPoints.length).toBe(1);
+    expect(writtenPoints[0]?.blobs?.[0]).toBe("lp");
+    expect(writtenPoints[0]?.blobs?.[16]).toBe(signedId);
+    expect(writtenPoints[0]?.blobs?.[7]).toBe("CA");
+
+    // Tampered tokenless signed click ID must still return 404.
+    const badRes = await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(`${signedId.slice(0, -1)}X`)}`),
+      waeEnv,
+    );
+    expect(badRes.status).toBe(404);
+
+    // 3. Prototype-named dimension keys (`constructor`, `toString`, `__proto__`) survive rollup & query.
+    const protoDay = Date.UTC(2026, 3, 15, 12, 0, 0);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, 'constructor', 10, 1, 0, ?)`,
+      ).bind(id("clk"), seeded.programId, seeded.affId, protoDay + 1_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, 'toString', 20, 1, 0, ?)`,
+      ).bind(id("clk"), seeded.programId, seeded.affId, protoDay + 2_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, '__proto__', 30, 1, 0, ?)`,
+      ).bind(id("clk"), seeded.programId, seeded.affId, protoDay + 3_000),
+    ]);
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await archiveD1ClicksToR2(r2Env, { now: fixedNow });
+    await pruneArchivedD1Clicks(r2Env, { now: fixedNow });
+
+    const bySub1 = await getGroupedReport(env.DB, seeded.userId, "sub1", {
+      campaign_id: seeded.programId,
+      from: Date.UTC(2026, 3, 15, 0, 0, 0),
+      to: Date.UTC(2026, 3, 15, 23, 59, 59),
+      storage_env: r2Env,
+    });
+    const byKey = new Map(bySub1.map((r) => [r.key, r.metrics]));
+    expect(byKey.get("constructor")?.clicks).toBe(1);
+    expect(byKey.get("constructor")?.cost_cents).toBe(10);
+    expect(byKey.get("toString")?.clicks).toBe(1);
+    expect(byKey.get("toString")?.cost_cents).toBe(20);
+    expect(byKey.get("__proto__")?.clicks).toBe(1);
+    expect(byKey.get("__proto__")?.cost_cents).toBe(30);
   });
 });

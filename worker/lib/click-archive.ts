@@ -135,10 +135,16 @@ export function rawPartKeyFor(programId: string, day: string, partIndex: number)
 
 async function gzipBytes(input: Uint8Array): Promise<Uint8Array> {
   const cs = new CompressionStream("gzip");
-  const writer = cs.writable.getWriter();
-  await writer.write(input as BufferSource);
-  await writer.close();
-  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(input);
+      controller.close();
+    },
+  });
+  const compressed = source.pipeThrough(
+    cs as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+  );
+  return new Uint8Array(await new Response(compressed).arrayBuffer());
 }
 
 async function gunzipText(body: ReadableStream<Uint8Array>): Promise<string> {
@@ -307,13 +313,18 @@ function addToDimMap(
   delta: ClickAggregateBucket,
   maxKeys = MAX_ROLLUP_KEYS_PER_DIM,
 ): boolean {
-  const existing = map[key];
+  const existing = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
   if (existing) {
     addBucket(existing, delta);
     return false;
   }
   if (Object.keys(map).length >= maxKeys) return true;
-  map[key] = { ...delta };
+  Object.defineProperty(map, key, {
+    value: { ...delta },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
   return false;
 }
 
@@ -377,7 +388,9 @@ function addClickToRollup(
   };
 
   for (const dim of ROLLUP_DIMENSIONS) {
-    const dimMap = rollup.byDim[dim] ?? (rollup.byDim[dim] = {});
+    const dimMap =
+      (Object.prototype.hasOwnProperty.call(rollup.byDim, dim) ? rollup.byDim[dim] : undefined) ??
+      (rollup.byDim[dim] = Object.create(null) as Record<string, ClickAggregateBucket>);
     if (addToDimMap(dimMap, dimValues[dim], delta, maxKeysPerDim)) {
       markRollupOverflow(rollup, dim);
     }
@@ -391,8 +404,8 @@ export function createEmptyRollup(programId: string, day: string, source: "d1" |
     day,
     source,
     total: emptyBucket(),
-    byHour: {},
-    byDim: {},
+    byHour: Object.create(null) as Record<string, ClickAggregateBucket>,
+    byDim: Object.create(null) as Record<string, Record<string, ClickAggregateBucket>>,
   };
 }
 
@@ -971,7 +984,9 @@ export async function archiveWaeDaysToR2(
           dayEndInclusive,
           0,
         );
-        const dimMap = rollup.byDim[dim] ?? (rollup.byDim[dim] = {});
+        const dimMap =
+          (Object.prototype.hasOwnProperty.call(rollup.byDim, dim) ? rollup.byDim[dim] : undefined) ??
+          (rollup.byDim[dim] = Object.create(null) as Record<string, ClickAggregateBucket>);
         for (const [k, bucket] of grouped) {
           if (addToDimMap(dimMap, k ?? "", bucket)) {
             markRollupOverflow(rollup, dim);

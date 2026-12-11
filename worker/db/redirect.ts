@@ -110,3 +110,36 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
     .bind(clickId)
     .first<LpClickTarget>();
 }
+
+export type SignedLpTarget = {
+  program_id: string;
+  program_status: string;
+  campaign_key: string | null;
+  traffic_source_id: string | null;
+  affiliate_code: string | null;
+  offer_url: string | null;
+};
+
+/**
+ * Resolves campaign, affiliate code, and owner-scoped offer URL for a tokenless `/lp/{click_id}`
+ * request carrying a verified signed `clk_w_...` ID in WAE mode (no `clicks` row in D1).
+ */
+export async function getSignedLpTarget(
+  db: D1Database,
+  programId: string,
+  affiliateId: string,
+  offerId: string,
+) {
+  return db
+    .prepare(
+      `SELECT p.id AS program_id, p.status AS program_status, p.campaign_key, p.traffic_source_id,
+        a.code AS affiliate_code,
+        o.url AS offer_url
+       FROM programs p
+       JOIN affiliates a ON a.id = ? AND a.program_id = p.id
+       JOIN offers o ON o.id = ? AND o.user_id = p.user_id
+       WHERE p.id = ?`,
+    )
+    .bind(affiliateId, offerId, programId)
+    .first<SignedLpTarget>();
+}

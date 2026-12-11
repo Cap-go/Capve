@@ -268,6 +268,38 @@ export async function applyCostUpdate(
           now,
         });
 
+        // Fast path: when no R2-archived days or WAE slices overlap this range, run a single
+        // scoped D1 update directly (avoids per-program round-trips and WAE invalidation).
+        if (!plan.hasNonD1Data && plan.mode !== "wae") {
+          const where = [
+            scope.sql,
+            "created_at >= ?",
+            "created_at <= ?",
+            "is_bot = 0",
+            ...filters.map((f) => `${f.dim} = ?`),
+          ].join(" AND ");
+          const binds = [...scope.binds, input.from, input.to, ...filters.map((f) => f.value)];
+          const count = await db
+            .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${where}`)
+            .bind(...binds)
+            .first<{ n: number }>();
+          updated = count?.n ?? 0;
+          if (updated > 0) {
+            const base = Math.floor(input.totalCents / updated);
+            const remainder = input.totalCents - base * updated;
+            await db
+              .prepare(
+                `WITH matched AS (
+                   SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn FROM clicks WHERE ${where}
+                 )
+                 UPDATE clicks SET cost_cents = ? + CASE
+                   WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
+                 WHERE id IN (SELECT id FROM matched)`,
+              )
+              .bind(...binds, base, remainder)
+              .run();
+          }
+        } else {
         const d1FilterSql = filters.map((f) => `${f.dim} = ?`);
         const d1FilterVals = filters.map((f) => f.value);
         const excludeWaeSql = plan.excludeMaterializedWae ? "substr(id, 1, 6) != 'clk_w_'" : null;
@@ -424,9 +456,10 @@ export async function applyCostUpdate(
 
           // Invalidate any still-hot archived WAE day (including mid-day cutover days whose
           // pre-cutover D1 slice changed) so the next archive run refreshes its R2 snapshot.
-          if (d1Count > 0 || waeHumans > 0) {
+          if (plan.mode === "wae" && (d1Count > 0 || waeHumans > 0)) {
             await invalidateArchivedWaeDays(db, targetProgramIds, input.from, input.to, fullEnv, now);
           }
+        }
         }
       }
     } else {

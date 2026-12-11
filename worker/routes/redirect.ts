@@ -2,7 +2,12 @@ import { Hono } from "hono";
 import { markLpClick, recordClick } from "../db/queries";
 import { getTriggersForEvent } from "../db/ops";
 import { getCreativeById } from "../db/creatives";
-import { getAffiliateLinkTarget, getCampaignLinkTarget, getLpClickTarget } from "../db/redirect";
+import {
+  getAffiliateLinkTarget,
+  getCampaignLinkTarget,
+  getLpClickTarget,
+  getSignedLpTarget,
+} from "../db/redirect";
 import { getOrCreateCampaignAffiliate, getRotationConfig } from "../db/routing";
 import type { Env } from "../types";
 import { affiliateCookie, isSecureRequest } from "../lib/auth";
@@ -31,11 +36,13 @@ import type { ResolvedDestination, RoutingContext } from "../types-routing";
 import {
   hasLpClickedCookie,
   hasUniqueCookie,
+  isSignedClickId,
   lpClickedCookieHeader,
   makeSignedClickId,
   signLpToken,
   uniqueCookieHeader,
   verifyLpToken,
+  verifySignedClickId,
 } from "../lib/click-token";
 import {
   resolveClickStorageMode,
@@ -547,7 +554,81 @@ lp.get("/:clickId", async (c) => {
   }
 
   const click = await getLpClickTarget(c.env.DB, clickId);
-  if (!click?.offer_id) {
+  if (!click) {
+    // Support documented tokenless `/lp/{click_id}` CTAs in WAE mode by verifying the HMAC-signed
+    // `clk_w_...` click ID and resolving its owner-scoped offer directly from D1 config tables.
+    if (isSignedClickId(clickId) && c.env.AUTH_SECRET) {
+      const signed = await verifySignedClickId(c.env.AUTH_SECRET, clickId);
+      if (signed?.offer_id) {
+        const target = await getSignedLpTarget(
+          c.env.DB,
+          signed.program_id,
+          signed.affiliate_id,
+          signed.offer_id,
+        );
+        if (!target) {
+          return c.text("Offer not found", 404);
+        }
+        if (target.program_status !== "active") {
+          return c.text("Campaign not found", 404);
+        }
+        if (!target.offer_url || !target.affiliate_code) {
+          return c.text("Offer not found", 404);
+        }
+
+        const country = c.req.header("cf-ipcountry") ?? null;
+        const ctx: RoutingContext = {
+          click_id: clickId,
+          velo_ref: target.affiliate_code,
+          campaign_key: target.campaign_key,
+          campaign_id: signed.program_id,
+          offer_id: signed.offer_id,
+          lander_id: null,
+          country,
+          external_id: null,
+          subs: {},
+        };
+        const parsed = parseHttpUrl(substituteMacros(target.offer_url, ctx));
+        if (!parsed) {
+          return c.text("Invalid offer URL", 503);
+        }
+
+        const now = Date.now();
+        const cookieHeader = c.req.header("cookie") ?? null;
+        const alreadyLpClicked = hasLpClickedCookie(cookieHeader, clickId);
+        if (c.env.CLICKS_AE && !alreadyLpClicked) {
+          writeLpClickDataPoint(c.env.CLICKS_AE, {
+            program_id: signed.program_id,
+            affiliate_id: signed.affiliate_id,
+            offer_id: signed.offer_id,
+            traffic_source_id: target.traffic_source_id ?? null,
+            country,
+            click_id: clickId,
+            is_bot: signed.is_bot,
+            created_at: signed.created_at,
+          });
+          if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
+            backgroundTasks(c)(
+              invalidateArchivedDayForLateLp(c.env.DB, signed.program_id, signed.created_at, c.env, now),
+            );
+          }
+        }
+
+        let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
+        url = withQueryParam(url, "click_id", clickId);
+        const headers = new Headers({ Location: url.toString() });
+        if (!alreadyLpClicked) {
+          headers.append(
+            "Set-Cookie",
+            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url))),
+          );
+        }
+        return new Response(null, { status: 302, headers });
+      }
+    }
+    return c.text("Offer not found", 404);
+  }
+  if (!click.offer_id) {
     return c.text("Offer not found", 404);
   }
   if (click.program_status !== "active") {
