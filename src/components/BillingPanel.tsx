@@ -69,12 +69,12 @@ export function BillingPanel({
   billing,
   owner,
   emailVerified = true,
-  onBillingUpdated,
+  onRefreshBilling,
 }: {
   billing: BillingStatus | null;
   owner: boolean;
   emailVerified?: boolean;
-  onBillingUpdated?: (next: BillingStatus) => void;
+  onRefreshBilling?: () => Promise<BillingStatus | null>;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -83,8 +83,18 @@ export function BillingPanel({
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("checkout") === "success",
   );
   const [confirmedCheckout, setConfirmedCheckout] = useState(false);
-  const onBillingUpdatedRef = useRef(onBillingUpdated);
-  onBillingUpdatedRef.current = onBillingUpdated;
+  const confirmedRef = useRef(false);
+  const onRefreshBillingRef = useRef(onRefreshBilling);
+  onRefreshBillingRef.current = onRefreshBilling;
+
+  function markCheckoutConfirmed(plan: PlanId) {
+    if (confirmedRef.current) return;
+    confirmedRef.current = true;
+    trackGoal("subscription_confirmed", { plan });
+    setConfirmedCheckout(true);
+    setVerifyingCheckout(false);
+    window.history.replaceState({}, "", "/app/billing");
+  }
 
   useEffect(() => {
     const reset = (event: PageTransitionEvent) => {
@@ -93,6 +103,13 @@ export function BillingPanel({
     window.addEventListener("pageshow", reset);
     return () => window.removeEventListener("pageshow", reset);
   }, []);
+
+  useEffect(() => {
+    if (!verifyingCheckout || !billing) return;
+    if (["active", "trialing"].includes(billing.subscriptionStatus ?? "")) {
+      markCheckoutConfirmed(billing.plan);
+    }
+  }, [verifyingCheckout, billing]);
 
   // Fast-poll /api/billing right after Stripe redirects back with ?checkout=success.
   useEffect(() => {
@@ -104,14 +121,12 @@ export function BillingPanel({
       while (!cancelled && attempts < 15) {
         attempts += 1;
         try {
-          const latest = await api.billing();
+          const latest = onRefreshBillingRef.current
+            ? await onRefreshBillingRef.current()
+            : await api.billing();
           if (cancelled) return;
-          onBillingUpdatedRef.current?.(latest);
-          if (["active", "trialing"].includes(latest.subscriptionStatus ?? "")) {
-            trackGoal("subscription_confirmed", { plan: latest.plan });
-            setConfirmedCheckout(true);
-            setVerifyingCheckout(false);
-            window.history.replaceState({}, "", "/app/billing");
+          if (latest && ["active", "trialing"].includes(latest.subscriptionStatus ?? "")) {
+            markCheckoutConfirmed(latest.plan);
             return;
           }
         } catch {

@@ -188,49 +188,47 @@ function DashboardContent({ page }: { page: DashboardView }) {
     () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
   );
   const billingSeqRef = useRef(0);
-  const handleBillingUpdated = useCallback(
-    (next: BillingStatus) => {
-      billingSeqRef.current += 1;
-      writeCached(accountId, "/api/billing", next);
-      setBilling(next);
-    },
-    [accountId],
-  );
+  const billingAccountRef = useRef(accountId);
+  billingAccountRef.current = accountId;
+  const refreshBilling = useCallback(async (fresh = true): Promise<BillingStatus | null> => {
+    const currentAccountId = billingAccountRef.current;
+    if (!currentAccountId) return null;
+    const seq = ++billingSeqRef.current;
+    if (!fresh) {
+      const hit = readCached<BillingStatus>(currentAccountId, "/api/billing");
+      if (hit?.fresh) {
+        setBilling(hit.data);
+        return hit.data;
+      }
+    }
+    const value = await api.billing();
+    if (seq !== billingSeqRef.current || billingAccountRef.current !== currentAccountId) return null;
+    writeCached(currentAccountId, "/api/billing", value);
+    setBilling(value);
+    return value;
+  }, []);
   const reportsLocked = billing?.reportsAllowed === false;
   useEffect(() => {
     if (!user || !accountId) return;
     let cancelled = false;
     const refresh = (fresh = false) => {
-      const seq = ++billingSeqRef.current;
-      if (!fresh) {
-        const hit = readCached<BillingStatus>(accountId, "/api/billing");
-        if (hit?.fresh) {
-          setBilling(hit.data);
-          return Promise.resolve();
-        }
-      }
-      return api
-        .billing()
-        .then((value) => {
-          if (!cancelled && seq === billingSeqRef.current) {
-            writeCached(accountId, "/api/billing", value);
-            setBilling(value);
-          }
-        })
-        .catch(() => {});
+      if (cancelled) return;
+      void refreshBilling(fresh).catch(() => {});
     };
-    void refresh(false);
-    const interval = window.setInterval(() => void refresh(true), 60_000);
-    const onFocus = () => void refresh(false);
-    const onChanged = () => void refresh(true);
+    refresh(false);
+    const interval = window.setInterval(() => refresh(true), 60_000);
+    const onFocus = () => refresh(false);
+    const onChanged = () => refresh(true);
     window.addEventListener("focus", onFocus);
     window.addEventListener("capve:billing-changed", onChanged);
     return () => {
-      cancelled = true; window.clearInterval(interval);
+      cancelled = true;
+      billingSeqRef.current += 1;
+      window.clearInterval(interval);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("capve:billing-changed", onChanged);
     };
-  }, [user, accountId]);
+  }, [user, accountId, refreshBilling]);
 
   const initialPrograms = readCached<{ programs: Program[] }>(accountId, "/api/programs");
   const [programs, setPrograms] = useState<Program[]>(() => initialPrograms?.data.programs ?? []);
@@ -665,7 +663,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
             billing={billing}
             owner={user.role === "owner" && !user.impersonating}
             emailVerified={user.email_verified !== false}
-            onBillingUpdated={handleBillingUpdated}
+            onRefreshBilling={() => refreshBilling(true)}
           />
         ) : page === "admin" ? (
           <AdminPanel />
