@@ -40,6 +40,4 @@ export type BillingStatus = {
   checkoutReady: boolean;
   annualReady?: boolean;
   hasCustomer: boolean;
-  /** Lightweight summary shown on the locked-reports card so users see data waiting. */
-  lockedSummary?: { clicks: number; conversions: number } | null;
 };

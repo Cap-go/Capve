@@ -33,6 +33,7 @@ export function Pricing({
   busy = false,
   heading = "h2",
   annualAvailable = true,
+  defaultInterval = "month",
 }: {
   onChoose?: (plan: PlanId, interval: BillingInterval) => void;
   busy?: boolean;
@@ -40,9 +41,10 @@ export function Pricing({
   heading?: "h1" | "h2";
   /** Inside /app/billing, hide the annual toggle until annual Stripe prices are configured. */
   annualAvailable?: boolean;
+  defaultInterval?: BillingInterval;
 }) {
   const Heading = heading;
-  const [interval, setInterval] = useState<BillingInterval>("month");
+  const [interval, setInterval] = useState<BillingInterval>(defaultInterval);
   const effectiveInterval: BillingInterval = annualAvailable ? interval : "month";
 
   return (
@@ -169,7 +171,7 @@ export function Pricing({
               ) : (
                 <Link
                   className="btn btn-primary min-h-12"
-                  to={`/register?plan=${plan.id}`}
+                  to={`/register?plan=${plan.id}&interval=${effectiveInterval}`}
                   onClick={() => trackGoal("pricing_plan_click", { plan: plan.id, interval: effectiveInterval })}
                 >
                   Start {plan.name} 14-day free trial

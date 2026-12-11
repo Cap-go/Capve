@@ -47,19 +47,6 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
   const unlimited = row.unlimited === 1;
   const reason = !enabled || unlimited ? null : clicks > plan.clicks ? "traffic_limit" :
     !subscribed && row.trial_ends_at <= now ? "trial_expired" : null;
-  let lockedSummary: { clicks: number; conversions: number } | null = null;
-  if (reason !== null) {
-    const summary = await env.DB.prepare(
-      `SELECT
-        (SELECT COUNT(*) FROM clicks c JOIN programs p ON p.id = c.program_id WHERE p.user_id = ? AND c.is_bot = 0) AS clicks,
-        (SELECT COUNT(*) FROM conversions v JOIN programs p ON p.id = v.program_id WHERE p.user_id = ?) AS conversions`,
-    )
-      .bind(accountId, accountId)
-      .first<{ clicks: number; conversions: number }>();
-    if (summary && (summary.clicks > 0 || summary.conversions > 0)) {
-      lockedSummary = { clicks: Number(summary.clicks ?? 0), conversions: Number(summary.conversions ?? 0) };
-    }
-  }
   return {
     enabled, plan: isPlanId(row.plan) ? row.plan : "starter", trialEndsAt: row.trial_ends_at,
     subscriptionStatus: row.subscription_status, unlimited, clicks, clickLimit: plan.clicks, period,
@@ -67,7 +54,6 @@ export async function billingStatus(env: Env, accountId: string, now = Date.now(
     checkoutReady: !!(env.STRIPE_SECRET_KEY && env.STRIPE_PRICE_STARTER && env.STRIPE_PRICE_PRO),
     annualReady: !!(env.STRIPE_PRICE_STARTER_ANNUAL && env.STRIPE_PRICE_PRO_ANNUAL),
     hasCustomer: !!row.stripe_customer_id,
-    lockedSummary,
   };
 }
 

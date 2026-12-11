@@ -38,11 +38,33 @@ function readCookie(header: string | undefined, name: string): string | undefine
     const idx = part.indexOf("=");
     if (idx === -1) continue;
     if (part.slice(0, idx).trim() === name) {
-      const val = decodeURIComponent(part.slice(idx + 1).trim());
-      if (/^[a-zA-Z0-9._-]{1,128}$/.test(val)) return val;
+      try {
+        const val = decodeURIComponent(part.slice(idx + 1).trim());
+        if (/^[a-zA-Z0-9._-]{1,128}$/.test(val)) return val;
+      } catch {
+        return undefined;
+      }
     }
   }
   return undefined;
+}
+
+function parseCheckoutMetadata(raw: string | null | undefined, fallbackAccountId: string): Record<string, string> {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string") out[k] = v;
+        }
+        if (out.capve_account_id) return out;
+      }
+    } catch {
+      // Fall back to account id only.
+    }
+  }
+  return { capve_account_id: fallbackAccountId };
 }
 
 function resolvePriceId(env: Env, plan: PlanId, interval: BillingInterval): string | undefined {
@@ -85,7 +107,14 @@ billing.post("/checkout", async (c) => {
   const subscriptions = await stripe.subscriptions.list({ customer, status: "all", limit: 100 });
   if (subscriptions.data.some((sub) => !["canceled", "incomplete_expired"].includes(sub.status)))
     return c.json({ error: "A subscription already exists. Use Manage subscription." }, 409);
-  type CheckoutRow = { request_id: string; plan: string; trial_end: number | null; expires_at: number; session_id: string | null };
+  type CheckoutRow = {
+    request_id: string;
+    plan: string;
+    trial_end: number | null;
+    expires_at: number;
+    session_id: string | null;
+    metadata_json?: string | null;
+  };
   let attempt = await c.env.DB.prepare("SELECT * FROM billing_checkouts WHERE account_id = ?")
     .bind(session.account_id).first<CheckoutRow>();
   if (attempt?.session_id) {
@@ -106,11 +135,19 @@ billing.post("/checkout", async (c) => {
       .bind(session.account_id, attempt.request_id).run();
   }
   const now = Date.now();
+  const cookieHeader = c.req.header("cookie");
+  const datafastVisitorId = readCookie(cookieHeader, "datafast_visitor_id");
+  const datafastSessionId = readCookie(cookieHeader, "datafast_session_id");
+  const initialMetadata: Record<string, string> = {
+    capve_account_id: session.account_id,
+    ...(datafastVisitorId ? { datafast_visitor_id: datafastVisitorId } : {}),
+    ...(datafastSessionId ? { datafast_session_id: datafastSessionId } : {}),
+  };
   await c.env.DB.prepare(`INSERT OR IGNORE INTO billing_checkouts
-    (account_id, request_id, plan, trial_end, expires_at) VALUES (?, ?, ?, ?, ?)`)
+    (account_id, request_id, plan, trial_end, expires_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?)`)
     .bind(session.account_id, crypto.randomUUID(), planKey,
       row.trial_ends_at > now ? Math.max(Math.ceil(row.trial_ends_at / 1000), Math.ceil(now / 1000) + 48 * 3600 + 60) : null,
-      now + 24 * 3600_000).run();
+      now + 24 * 3600_000, JSON.stringify(initialMetadata)).run();
   attempt = await c.env.DB.prepare("SELECT * FROM billing_checkouts WHERE account_id = ?")
     .bind(session.account_id).first<CheckoutRow>();
   if (!attempt || attempt.plan !== planKey) return c.json({ error: "Another checkout is opening. Try again shortly." }, 409);
@@ -118,14 +155,7 @@ billing.post("/checkout", async (c) => {
   if (attempt.trial_end && attempt.trial_end > Math.ceil(now / 1000) + 730 * 86400)
     return c.json({ error: "Your extended trial is already active. Subscribe closer to its end." }, 400);
   const automaticTax = c.env.STRIPE_AUTOMATIC_TAX === "true";
-  const cookieHeader = c.req.header("cookie");
-  const datafastVisitorId = readCookie(cookieHeader, "datafast_visitor_id");
-  const datafastSessionId = readCookie(cookieHeader, "datafast_session_id");
-  const checkoutMetadata: Record<string, string> = {
-    capve_account_id: session.account_id,
-    ...(datafastVisitorId ? { datafast_visitor_id: datafastVisitorId } : {}),
-    ...(datafastSessionId ? { datafast_session_id: datafastSessionId } : {}),
-  };
+  const checkoutMetadata = parseCheckoutMetadata(attempt.metadata_json, session.account_id);
   let checkout: Stripe.Checkout.Session;
   try {
     checkout = await stripe.checkout.sessions.create({

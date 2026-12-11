@@ -91,7 +91,7 @@ describe("hosted billing", () => {
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const locked = await billingStatus(billingEnv, accountId);
     expect(locked.reason).toBe("traffic_limit");
-    expect(locked.lockedSummary?.clicks).toBeGreaterThan(0);
+    expect(locked.clicks).toBe(2_000_001);
     await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
     expect((await billingStatus(billingEnv, accountId)).clicks).toBe(2_000_001);
     await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
@@ -321,6 +321,73 @@ describe("hosted billing", () => {
     expect(params.get("subscription_data[billing_mode][type]")).toBe("flexible");
     expect(params.get("integration_identifier")).toMatch(/^capve_checkout_[a-z]{8}$/);
     expect(params.has("payment_method_types")).toBe(false);
+  });
+
+  it("ignores malformed analytics cookies and keeps checkout metadata stable across idempotent retries", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("UPDATE account_billing SET stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter" };
+    const checkoutBodies: string[] = [];
+    let failCheckout = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_retry_meta" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (init?.method === "POST") {
+        checkoutBodies.push(String(init.body));
+        // First request simulates a transient 500 where billing_checkouts retains its request_id.
+        if (failCheckout) return Response.json({ error: { type: "api_error", message: "Upstream hiccup" } }, { status: 500 });
+        return Response.json({ id: "cs_retry_ok", url: "https://checkout.stripe.com/retry", status: "open" });
+      }
+      return Response.json({ id: "cs_retry_ok", url: "https://checkout.stripe.com/retry", status: "open" });
+    });
+    // First attempt has malformed visitor cookie (must not 500 on decodeURIComponent) + valid session cookie.
+    const first = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=%E0%A4%A; datafast_session_id=df_sess_orig` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
+    expect(first.status).toBe(500);
+    failCheckout = false;
+    // Retry arrives with a different cookie value; it MUST replay the persisted metadata snapshot for the same idempotency key.
+    const second = await call("/api/billing/checkout", {
+      method: "POST",
+      headers: { Cookie: `${headers.Cookie}; datafast_visitor_id=df_vis_new; datafast_session_id=df_sess_changed` },
+      body: JSON.stringify({ plan: "starter" }),
+    }, configured);
+    expect(second.status).toBe(200);
+    expect(checkoutBodies.length).toBeGreaterThanOrEqual(2);
+    const firstParams = new URLSearchParams(checkoutBodies[0]);
+    const lastParams = new URLSearchParams(checkoutBodies[checkoutBodies.length - 1]);
+    expect(firstParams.get("metadata[datafast_visitor_id]")).toBeNull();
+    expect(firstParams.get("metadata[datafast_session_id]")).toBe("df_sess_orig");
+    expect(lastParams.get("metadata[datafast_visitor_id]")).toBeNull();
+    expect(lastParams.get("metadata[datafast_session_id]")).toBe("df_sess_orig");
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
+  it("reconciles existing bot clicks out of billing_usage in migration 0046", async () => {
+    const month = new Date().toISOString().slice(0, 7);
+    const now = Date.now();
+    const aff = await env.DB.prepare("SELECT id FROM affiliates WHERE code = ?").bind(affiliateCode).first<{ id: string }>();
+    await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
+    // Simulate legacy pre-0046 state: 5 total clicks recorded in billing_usage (2 retained bots + 3 real/pruned).
+    await env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, 5) ON CONFLICT (account_id, period) DO UPDATE SET clicks = 5")
+      .bind(accountId, month).run();
+    await env.DB.prepare("INSERT INTO clicks (id, program_id, affiliate_id, is_unique, is_bot, created_at) VALUES (?, ?, ?, 1, 1, ?), (?, ?, ?, 1, 1, ?)")
+      .bind("clk_bot_reconcile_1", programId, aff!.id, now, "clk_bot_reconcile_2", programId, aff!.id, now).run();
+    const updateSql = botExclusionMigration.slice(
+      botExclusionMigration.indexOf("UPDATE billing_usage"),
+      botExclusionMigration.indexOf("));") + 3,
+    );
+    await env.DB.prepare(updateSql).run();
+    const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
+      .bind(accountId, month).first<{ clicks: number }>();
+    expect(after?.clicks).toBe(3);
+    await env.DB.prepare("DELETE FROM clicks WHERE id IN ('clk_bot_reconcile_1', 'clk_bot_reconcile_2')").run();
   });
 
   it("allows subscribing again after a completed Checkout's subscription was canceled", async () => {

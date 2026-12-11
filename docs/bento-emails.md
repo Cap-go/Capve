@@ -93,15 +93,17 @@ Founder, Capve
 
 Event: `capve_trial_ending`
 
-Subject: 3 days left on your Capve trial (lock 50% off for life)
+Subject: 3 days left on your Capve trial
 
 ```text
 Hey — quick heads up from Martin.
 
-Your Capve trial ends within three days. After that, redirects and conversion recording keep running uninterrupted, while reports pause until you subscribe.
+Your Capve trial ends within three days.
 
-Lock in the Founding 25 rate (50% off for life with code FOUNDING50 — $14.50/mo Starter or $39.50/mo Pro, 30-day money-back guarantee):
+If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan. You can lock in the Founding 25 rate (50% off for life with code FOUNDING50 — $14.50/mo Starter or $39.50/mo Pro, backed by a 30-day money-back guarantee) at:
 https://capve.app/app/billing
+
+Already set up a subscription during your trial? You're all set — your plan will continue automatically, and you can review or change it anytime under Manage subscription at https://capve.app/app/billing.
 
 Questions or need a few extra days to finish a parallel test? Just reply to this email.
 

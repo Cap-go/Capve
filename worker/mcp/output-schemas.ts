@@ -348,10 +348,6 @@ const contracts: Record<string, Schema> = {
     checkoutReady: describe(boolean, "Whether Stripe key and both plan price ids are configured; does not verify them with Stripe."),
     annualReady: describe(boolean, "Whether annual Stripe price ids are configured for both plans."),
     hasCustomer: describe(boolean, "Whether the account has a stored Stripe customer id."),
-    lockedSummary: describe(nullable(object({
-      clicks: describe(integer, "Non-bot clicks recorded on the account."),
-      conversions: describe(integer, "Conversions recorded on the account."),
-    })), "Recorded clicks and conversions summary shown when reports are locked; null when reports are allowed or empty."),
   }),
   list_campaigns: object({ programs: array(program, "Campaigns visible to this account; archived campaigns are excluded.") }),
   get_campaign: object({ program }),

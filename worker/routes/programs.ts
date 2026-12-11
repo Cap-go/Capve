@@ -376,7 +376,7 @@ programs.post("/:id/test-funnel", async (c) => {
 
   const affiliate = program.campaign_key
     ? await getOrCreateCampaignAffiliate(c.env.DB, program.id, program.campaign_key)
-    : ((await listAffiliates(c.env.DB, program.id))[0] ??
+    : ((await listAffiliates(c.env.DB, program.id)).find((a) => a.name === "Campaign traffic") ??
       (await createAffiliateWithUniqueCode(c.env.DB, { program_id: program.id, name: "Campaign traffic" })));
 
   const now = Date.now();
@@ -386,6 +386,7 @@ programs.post("/:id/test-funnel", async (c) => {
     program_id: program.id,
     affiliate_id: affiliate.id,
     user_agent: "Capve Funnel Test",
+    cost_cents: 0,
     is_unique: true,
     is_bot: false,
     created_at: now,

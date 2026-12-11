@@ -1,5 +1,5 @@
 import { oauthReturnTo } from "../lib/oauth";
-import { FOUNDING_OFFER, isPlanId } from "../../shared/billing";
+import { FOUNDING_OFFER, isBillingInterval, isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
@@ -72,8 +72,18 @@ export function RegisterPage() {
   useEffect(() => {
     if (user && returnTo) window.location.assign(returnTo);
   }, [user, returnTo]);
-  const selectedPlan = new URLSearchParams(window.location.search).get("plan");
+  const params = new URLSearchParams(window.location.search);
+  const selectedPlan = params.get("plan");
+  const selectedInterval = params.get("interval");
   const plan = isPlanId(selectedPlan) ? selectedPlan : "starter";
+  useEffect(() => {
+    if (!isBillingInterval(selectedInterval)) return;
+    try {
+      window.sessionStorage.setItem("capve.preferred_interval", selectedInterval);
+    } catch {
+      // Ignore private-mode storage rejections.
+    }
+  }, [selectedInterval]);
   const [name, setName] = useState("");
   const [emailTips, setEmailTips] = useState(false);
   const [email, setEmail] = useState("");

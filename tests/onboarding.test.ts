@@ -231,25 +231,52 @@ it("uses renewed consent when it changes while an earlier Bento request is pendi
   ]);
 });
 
-it("completes click and conversion onboarding steps via 1-click test-funnel without inflating revenue", async () => {
+it("records a zero-cost sample click and conversion via test-funnel without completing live onboarding or touching partners", async () => {
   const fresh = await registerTestUser();
-  const created = await call("/api/programs", "POST", { name: "One-Click Test" }, fresh.authHeaders);
+  // Create a CPC traffic source with non-zero default cost to verify synthetic clicks stay $0.
+  const srcRes = await call("/api/entities/traffic-sources", "POST", {
+    name: "Paid CPC Source",
+    cost_type: "cpc",
+    default_cost_cents: 50,
+  }, fresh.authHeaders);
+  expect(srcRes.status).toBe(201);
+  const { traffic_source } = await srcRes.json<{ traffic_source: { id: string } }>();
+  const created = await call("/api/programs", "POST", {
+    name: "Sample Funnel Test",
+    traffic_source_id: traffic_source.id,
+  }, fresh.authHeaders);
   expect(created.status).toBe(201);
   const { program } = await created.json<{ program: { id: string } }>();
+  // Simulate legacy null campaign_key with an existing partner affiliate.
+  await env.DB.prepare("UPDATE programs SET campaign_key = NULL WHERE id = ?").bind(program.id).run();
+  const partnerRes = await call(`/api/programs/${program.id}/affiliates`, "POST", { name: "Real Partner" }, fresh.authHeaders);
+  expect(partnerRes.status).toBe(201);
+  const { affiliate: partner } = await partnerRes.json<{ affiliate: { id: string } }>();
+
   const testRes = await call(`/api/programs/${program.id}/test-funnel`, "POST", {}, fresh.authHeaders);
   expect(testRes.status).toBe(201);
   const body = await testRes.json<{ ok: boolean; click_id: string; conversion_id: string }>();
   expect(body.ok).toBe(true);
   expect(body.click_id).toMatch(/^clk_/);
   expect(body.conversion_id).toMatch(/^cnv_/);
-  const after = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
-    complete: boolean;
-    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
-  }>();
-  expect(after.complete).toBe(true);
-  expect(after.steps).toEqual({ verify: true, campaign: true, click: true, conversion: true });
+
+  const clickRow = await env.DB.prepare("SELECT affiliate_id, cost_cents, cpa_cost_cents FROM clicks WHERE id = ?")
+    .bind(body.click_id)
+    .first<{ affiliate_id: string; cost_cents: number; cpa_cost_cents: number | null }>();
+  expect(clickRow?.cost_cents).toBe(0);
+  expect(clickRow?.cpa_cost_cents).toBeNull();
+  expect(clickRow?.affiliate_id).not.toBe(partner.id);
+
   const conv = await env.DB.prepare("SELECT amount_cents, event FROM conversions WHERE id = ?")
     .bind(body.conversion_id)
     .first<{ amount_cents: number; event: string }>();
   expect(conv).toEqual({ amount_cents: 0, event: "test" });
+
+  // Synthetic preview records must not falsely mark live redirect/postback onboarding complete.
+  const after = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
+    complete: boolean;
+    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
+  }>();
+  expect(after.complete).toBe(false);
+  expect(after.steps).toEqual({ verify: true, campaign: true, click: false, conversion: false });
 });

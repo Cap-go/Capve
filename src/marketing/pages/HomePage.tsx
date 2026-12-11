@@ -144,10 +144,11 @@ export function HomePage() {
             <p className="mk-kicker">Ask Capve &amp; MCP automation</p>
             <h2 className="mk-h2 mt-2">Ask about FTDs. Push live changes with one click.</h2>
             <p className="mk-lead mt-4">
-              Use the built-in <strong>Ask Capve</strong> copilot with your own ChatGPT plan (zero extra API bill)
-              or connect Claude, Cursor and VS Code via {MCP_TOOL_COUNT} MCP tools. Compare cost per FTD, test
-              creatives with 95% z-tests, rotate offers and adjust PropellerAds, Adcash, RichAds or TrafficStars
-              campaigns with explicit confirmation on every write.
+              Use the built-in <strong>Ask Capve</strong> copilot with your own ChatGPT plan (zero extra API bill,
+              with an explicit confirmation card before every write) or connect Claude, Cursor and VS Code via{" "}
+              {MCP_TOOL_COUNT} MCP tools (where your MCP client controls write confirmations). Compare cost per FTD,
+              test creatives with 95% z-tests, rotate offers and adjust PropellerAds, Adcash, RichAds or TrafficStars
+              campaigns.
             </p>
             <ul className="mt-6 space-y-3">
               {CASINO_PROMPTS.map((prompt) => (

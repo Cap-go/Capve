@@ -412,13 +412,15 @@ export function TermsPage() {
       <ul>
         {PLANS.map((plan) => (
           <li key={plan.id}>
-            <strong>{plan.name}.</strong> USD {(plan.monthlyCents / 100).toFixed(2)} per month, up to{" "}
-            {plan.clicks.toLocaleString("en-US")} recorded clicks in each UTC calendar month.
+            <strong>{plan.name}.</strong> USD {(plan.monthlyCents / 100).toFixed(2)} per month (or USD{" "}
+            {(plan.annualCents / 100).toFixed(2)} per year), up to{" "}
+            {plan.clicks.toLocaleString("en-US")} real (non-bot) clicks in each UTC calendar month.
           </li>
         ))}
       </ul>
       <p>
-        Every recorded click counts, including bots, across the campaigns on the account. The
+        Every non-bot click counts across the campaigns on the account; flagged bot clicks, landing-page
+        clicks, postbacks, and conversions do not count against the allowance. The
         allowance resets on the first day of each UTC month. It does not roll over. There is no
         overage charge. When the allowance is used up, or when the trial has ended and there is no
         active subscription, reports, raw logs, and CSV exports stop. Redirects, landing-page clicks,
@@ -426,7 +428,7 @@ export function TermsPage() {
         when an upgrade is confirmed, whichever comes first.
       </p>
       <p>
-        Paid plans are billed monthly in US dollars through Stripe. Prices exclude taxes. Where a tax
+        Paid plans are billed monthly or annually in US dollars through Stripe. Prices exclude taxes. Where a tax
         must be added, it is added at checkout. Only a verified owner of the account can start
         checkout or open the billing portal. Team members use the owner's plan and allowance.
       </p>
@@ -438,8 +440,10 @@ export function TermsPage() {
       </p>
       <p>
         Fees are charged in advance and are not refundable, except where the law requires a refund,
-        where we shut the service down under section 8, or where we remove a core function under
-        section 1. The trial is the period for deciding whether the service fits.
+        under the Founding 25 30-day money-back guarantee (within 30 days of a qualifying founding
+        subscription's first payment), where we shut the service down under section 8, or where we
+        remove a core function under section 1. The trial is the period for deciding whether the
+        service fits.
       </p>
       <p>
         We may change prices or allowances. We will email the account owner at least 30 days before a

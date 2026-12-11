@@ -38,12 +38,13 @@ Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance 
 
 ### Founding 25 offer & Stripe price update (action required by Martin before production deploy)
 
-1. In Stripe (`acct_1UUFFLPth1byRSsb`), create new recurring USD Prices on existing Products `capve_starter` (`$29/mo` and optional `$276/yr`) and `capve_pro` (`$79/mo` and optional `$756/yr`), both with `statement_descriptor = CAPVE`.
-2. Update `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_PRO` (and optionally `STRIPE_PRICE_STARTER_ANNUAL`, `STRIPE_PRICE_PRO_ANNUAL`, plus `STRIPE_PRICE_STARTER_LEGACY` / `STRIPE_PRICE_PRO_LEGACY` if keeping legacy Price IDs recognized by webhooks) in `wrangler.toml` `[env.production].vars`.
-3. Update Customer Portal configuration `bpc_1UUFeHPth1byRSsb0svtijZb` (`features.subscription_update.products`) to include the new Price IDs.
-4. Create a Stripe Coupon (`50% off`, `duration = forever`, `max_redemptions = 25`) and attach Promotion Code **`FOUNDING50`** — Checkout already enables `allow_promotion_codes: true`.
-5. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified.
-6. Verify `/app/admin` shows green checks for both new plan Prices, portal configuration, statement descriptor (`CAPVE`), and support URL (`https://capve.app/imprint`).
+1. In Stripe (`acct_1UUFFLPth1byRSsb`), create new recurring USD Prices on existing Products `capve_starter` (**`$29/mo`** AND **`$276/yr`**) and `capve_pro` (**`$79/mo`** AND **`$756/yr`**), both with `statement_descriptor = CAPVE`. Both monthly and annual Prices are required before advertising the Annual toggle in production.
+2. Update `STRIPE_PRICE_STARTER`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_STARTER_ANNUAL`, and `STRIPE_PRICE_PRO_ANNUAL` in `wrangler.toml` `[env.production].vars`.
+3. **Preserve existing Price IDs while any subscriber uses them:** set `STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf"` and `STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS"` in `wrangler.toml` so webhooks for any grandfathered subscription never resolve to `unrecognized_price`.
+4. Update Customer Portal configuration `bpc_1UUFeHPth1byRSsb0svtijZb` (`features.subscription_update.products`) to include all four new monthly and annual Price IDs.
+5. Create a Stripe Coupon (`50% off`, `duration = forever`, `max_redemptions = 25`) and attach Promotion Code **`FOUNDING50`** — Checkout already enables `allow_promotion_codes: true`.
+6. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified.
+7. Verify `/app/admin` shows green checks for both new plan Prices, portal configuration, statement descriptor (`CAPVE`), and support URL (`https://capve.app/imprint`).
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Pro at signup starts the trial on Pro's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 

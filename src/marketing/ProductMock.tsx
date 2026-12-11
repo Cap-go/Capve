@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 
 type MockTab = "reports" | "assistant" | "creatives";
 
@@ -30,6 +30,19 @@ const TABS: Array<{ id: MockTab; label: string; path: string }> = [
 
 export function ProductMock() {
   const [tab, setTab] = useState<MockTab>("reports");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % TABS.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + TABS.length) % TABS.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setTab(TABS[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  }
 
   const total = ROWS.reduce(
     (sum, row) => ({
@@ -59,27 +72,37 @@ export function ProductMock() {
           <span className="ml-1.5 text-[11px]">{activePath}</span>
         </span>
         <div className="ml-auto flex items-center gap-1" role="tablist" aria-label="Product preview views">
-          {TABS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
-              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ${
-                tab === item.id
-                  ? "bg-[#b4f042] text-[#111111]"
-                  : "border border-[#26262a] text-[#b4b4b0] hover:text-white"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+          {TABS.map((item, index) => {
+            const selected = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  tabRefs.current[index] = el;
+                }}
+                id={`mk-mock-tab-${item.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`mk-mock-panel-${item.id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setTab(item.id)}
+                onKeyDown={(event) => onTabKeyDown(event, index)}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ${
+                  selected
+                    ? "bg-[#b4f042] text-[#111111]"
+                    : "border border-[#26262a] text-[#b4b4b0] hover:text-white"
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {tab === "reports" && (
-        <>
+        <div id="mk-mock-panel-reports" role="tabpanel" aria-labelledby="mk-mock-tab-reports" tabIndex={0}>
           <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4">
             <div className="mk-mock-stat">
               <span>Real Clicks</span>
@@ -149,11 +172,17 @@ export function ProductMock() {
               </tbody>
             </table>
           </div>
-        </>
+        </div>
       )}
 
       {tab === "assistant" && (
-        <div className="space-y-3 p-4 text-left text-xs leading-relaxed text-[#d6d6d3]">
+        <div
+          id="mk-mock-panel-assistant"
+          role="tabpanel"
+          aria-labelledby="mk-mock-tab-assistant"
+          tabIndex={0}
+          className="space-y-3 p-4 text-left text-xs leading-relaxed text-[#d6d6d3]"
+        >
           <div className="rounded-xl border border-[#242429] bg-[#16161a] p-3">
             <p className="text-[11px] font-semibold uppercase tracking-wide text-[#8d8d8a]">You</p>
             <p className="mt-1 text-white">
@@ -182,7 +211,13 @@ export function ProductMock() {
       )}
 
       {tab === "creatives" && (
-        <div className="space-y-3 p-3 text-left text-xs">
+        <div
+          id="mk-mock-panel-creatives"
+          role="tabpanel"
+          aria-labelledby="mk-mock-tab-creatives"
+          tabIndex={0}
+          className="space-y-3 p-3 text-left text-xs"
+        >
           <div className="grid grid-cols-3 gap-2">
             <div className="mk-mock-stat">
               <span>Test Confidence</span>

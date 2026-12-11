@@ -13,19 +13,16 @@ export function ReportingLock({
   showLink?: boolean;
   billing?: BillingStatus | null;
 }) {
-  const summary = billing?.lockedSummary;
+  const clicks = billing?.clicks ?? 0;
   return (
     <div className="card my-4 border-[#e5c56b] bg-[#fffdf5] p-5" role="status">
       <h2 className="font-semibold">Reports are locked</h2>
       <p className="mt-2 text-sm">
         Your traffic is still running — redirects, clicks and conversions keep recording.
-        {summary ? (
+        {clicks > 0 && billing?.period ? (
           <>
             {" "}
-            <strong>
-              {summary.clicks.toLocaleString("en-US")} real clicks and {summary.conversions.toLocaleString("en-US")} conversions
-            </strong>{" "}
-            are waiting in your reports.
+            <strong>{clicks.toLocaleString("en-US")} real clicks</strong> recorded in {billing.period} are waiting in your reports.
           </>
         ) : null}
       </p>
@@ -170,7 +167,15 @@ export function BillingPanel({
       )}
       {confirmedCheckout && (
         <div className="card border-[#c9e87c] bg-[#f6fce6] p-4 text-sm" role="status">
-          <strong>Subscription active!</strong> Welcome aboard — all reports and features are unlocked. Need help migrating a campaign? Reply to your welcome email or reach out at <span className="mono">support@capve.app</span>.
+          {billing.reportsAllowed ? (
+            <>
+              <strong>Subscription active!</strong> Welcome aboard — all reports and features are unlocked. Need help migrating a campaign? Reply to your welcome email or reach out at <span className="mono">support@capve.app</span>.
+            </>
+          ) : (
+            <>
+              <strong>Subscription active!</strong> Your {billing.plan} subscription is confirmed, but reports remain locked because this month&apos;s clicks ({billing.clicks.toLocaleString("en-US")}) exceed your plan&apos;s {billing.clickLimit.toLocaleString("en-US")} click allowance. Upgrade in Manage subscription or wait for the monthly reset.
+            </>
+          )}
         </div>
       )}
 
@@ -223,6 +228,11 @@ export function BillingPanel({
         <Pricing
           busy={busy || !emailVerified}
           annualAvailable={billing.annualReady ?? false}
+          defaultInterval={
+            typeof window !== "undefined" && window.sessionStorage.getItem("capve.preferred_interval") === "year"
+              ? "year"
+              : "month"
+          }
           onChoose={(plan, interval) => openStripe(plan, interval)}
         />
       )}

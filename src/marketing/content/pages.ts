@@ -77,7 +77,7 @@ export const PRICING_FAQS: Faq[] = [
   },
   {
     q: "Do you offer refunds?",
-    a: "Fees are charged in advance and aren't refundable, except where the law requires it or in the cases listed in the [Terms of Service](/terms#payment). The trial is there so you can decide first.",
+    a: "Founding 25 subscriptions include a 30-day money-back guarantee from the first payment. Otherwise, fees are charged in advance and aren't refundable except where the law requires it or in the cases listed in the [Terms of Service](/terms#payment). The 14-day free trial is there so you can decide first.",
   },
   {
     q: "Are taxes included?",

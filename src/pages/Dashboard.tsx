@@ -641,7 +641,10 @@ function DashboardContent({ page }: { page: DashboardView }) {
             billing={billing}
             owner={user.role === "owner" && !user.impersonating}
             emailVerified={user.email_verified !== false}
-            onBillingUpdated={setBilling}
+            onBillingUpdated={(next) => {
+              writeCached(accountId, "/api/billing", next);
+              setBilling(next);
+            }}
           />
         ) : page === "admin" ? (
           <AdminPanel />
@@ -697,6 +700,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
               .then(({ tracking: t }) => setTracking(t))
               .catch(() => undefined)
           }
+          onTestFunnelSent={() => setDetailVersion((v) => v + 1)}
         />
       ) : (
         <CampaignList
@@ -792,6 +796,7 @@ function OverviewPanel({
   onError,
   onClone,
   onTrackingChanged,
+  onTestFunnelSent,
   onDelete,
 }: {
   section: CampaignSection;
@@ -813,6 +818,7 @@ function OverviewPanel({
   onError: (message: string) => void;
   onClone: () => void;
   onTrackingChanged: () => void;
+  onTestFunnelSent: () => void;
   onDelete: () => void;
 }) {
   const [affiliates, setAffiliates] = useState<Affiliate[] | null>(null);
@@ -916,8 +922,13 @@ function OverviewPanel({
       const res = await api.sendTestFunnel(selectedId);
       setTestFunnelResult({ click_id: res.click_id, conversion_id: res.conversion_id });
       trackGoal("test_funnel_sent");
+      onTestFunnelSent();
+      api
+        .affiliates(selectedId)
+        .then(({ affiliates: items }) => setAffiliates(items))
+        .catch(() => undefined);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Could not send test click & conversion");
+      onError(err instanceof Error ? err.message : "Could not send sample click & conversion");
     } finally {
       setTestFunnelBusy(false);
     }
@@ -1109,9 +1120,9 @@ function OverviewPanel({
               <div className="rounded-xl border border-[var(--velo-border)] bg-[#fafaf8] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <p className="text-sm font-semibold">Verify tracking in one click</p>
+                    <p className="text-sm font-semibold">Preview reporting in one click</p>
                     <p className="text-xs text-[var(--velo-muted)]">
-                      Records 1 non-bot test click and 1 $0 approved test conversion (no outgoing postbacks fired).
+                      Records 1 $0 sample click and conversion (no spend or outgoing postbacks). Still test your live link and network postback before sending paid traffic.
                     </p>
                   </div>
                   <button
@@ -1120,7 +1131,7 @@ function OverviewPanel({
                     onClick={runTestFunnel}
                     type="button"
                   >
-                    {testFunnelBusy ? "Sending test…" : "Send test click & conversion"}
+                    {testFunnelBusy ? "Sending sample…" : "Send sample click & conversion"}
                   </button>
                 </div>
                 {testFunnelResult && (
