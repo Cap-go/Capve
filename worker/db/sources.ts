@@ -2,10 +2,10 @@ import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
 import { id } from "../lib/utils";
 import type { Env } from "../types";
-import { getClickStorageState } from "../lib/click-archive";
+import { getClickStorageState, invalidateArchivedWaeDays } from "../lib/click-archive";
 import {
   isWaeReadReady,
-  queryWaeGroupedClicks,
+  queryWaeFilteredClickCost,
   resolveClickStorageMode,
   writeCostAdjustmentDataPoint,
 } from "../lib/wae-clicks";
@@ -245,11 +245,11 @@ export async function applyCostUpdate(
     );
     const storageState = waeActive ? await getClickStorageState(db) : null;
     const cutoverAt = storageState?.cutover_at ?? null;
-    const useTieredUpdate = waeActive && cutoverAt != null && input.to >= cutoverAt && filters.length <= 1;
+    const useTieredUpdate = waeActive && cutoverAt != null && input.to >= cutoverAt;
 
     if (useTieredUpdate && cutoverAt != null) {
       // Partition [input.from, input.to] cleanly around cutover_at so materialized clk_w_ rows
-      // in D1 never shadow post-cutover WAE cost adjustments.
+      // in D1 never shadow post-cutover WAE cost adjustments, and support multi-filter conjunctions.
       const d1To = Math.min(input.to, cutoverAt - 1);
       const waeFrom = Math.max(input.from, cutoverAt);
 
@@ -286,27 +286,15 @@ export async function applyCostUpdate(
 
       const waeEntries: Array<{ pid: string; humans: number; existingCost: number }> = [];
       if (waeFrom <= input.to && targetProgramIds.length > 0) {
-        const singleFilter = filters[0];
-        const dim = singleFilter ? singleFilter.dim : "campaign";
         const queried = await Promise.all(
-          targetProgramIds.map(async (pid) => {
-            const grouped = await queryWaeGroupedClicks(
-              env as Env,
-              pid,
-              dim,
-              waeFrom,
-              input.to,
-              0,
-            );
-            const bucket = singleFilter ? grouped.get(singleFilter.value) : grouped.get(pid);
-            return { pid, bucket };
-          }),
+          targetProgramIds.map(async (pid) => ({
+            pid,
+            ...(await queryWaeFilteredClickCost(env as Env, pid, waeFrom, input.to, filters)),
+          })),
         );
-        for (const { pid, bucket } of queried) {
-          if (!bucket) continue;
-          const humans = Math.max(0, bucket.clicks - bucket.bots);
-          if (humans > 0) {
-            waeEntries.push({ pid, humans, existingCost: bucket.click_cost_cents });
+        for (const item of queried) {
+          if (item.humans > 0) {
+            waeEntries.push(item);
           }
         }
       }
@@ -337,21 +325,44 @@ export async function applyCostUpdate(
 
         if (waeHumans > 0 && env?.CLICKS_AE) {
           const anchorMs = Math.floor((waeFrom + input.to) / 2);
-          const filterFields: Partial<
-            Record<"country" | "sub1" | "sub2" | "sub3" | "sub4" | "sub5", string>
-          > = {};
-          const f = filters[0];
-          if (
-            f &&
-            (f.dim === "country" ||
-              f.dim === "sub1" ||
-              f.dim === "sub2" ||
-              f.dim === "sub3" ||
-              f.dim === "sub4" ||
-              f.dim === "sub5")
-          ) {
-            filterFields[f.dim] = f.value;
+          type AdjFilterKey =
+            | "country"
+            | "device_type"
+            | "os"
+            | "browser"
+            | "sub1"
+            | "sub2"
+            | "sub3"
+            | "sub4"
+            | "sub5"
+            | "sub6"
+            | "sub7"
+            | "sub8"
+            | "sub9"
+            | "sub10";
+          const allowedFilterDims = new Set<string>([
+            "country",
+            "device_type",
+            "os",
+            "browser",
+            "sub1",
+            "sub2",
+            "sub3",
+            "sub4",
+            "sub5",
+            "sub6",
+            "sub7",
+            "sub8",
+            "sub9",
+            "sub10",
+          ]);
+          const filterFields: Partial<Record<AdjFilterKey, string>> = {};
+          for (const f of filters) {
+            if (allowedFilterDims.has(f.dim)) {
+              filterFields[f.dim as AdjFilterKey] = f.value;
+            }
           }
+          const adjustedProgramIds: string[] = [];
           for (const entry of waeEntries) {
             const targetCents = (waeTargetTotalCents * entry.humans) / waeHumans;
             const deltaCents = targetCents - entry.existingCost;
@@ -362,7 +373,11 @@ export async function applyCostUpdate(
                 delta_cost_cents: deltaCents,
                 ...filterFields,
               });
+              adjustedProgramIds.push(entry.pid);
             }
+          }
+          if (adjustedProgramIds.length > 0) {
+            await invalidateArchivedWaeDays(db, adjustedProgramIds, waeFrom, input.to, env, now);
           }
         }
       }

@@ -291,6 +291,8 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(offerLoc.searchParams.get("s1")).toBe("zoneA");
     expect(points).toHaveLength(3);
     expect(points[2]!.blobs?.[0]).toBe("lp");
+    expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
+    expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
 
     // 3. Fire conversion postback even when WAE returns no rows (simulating sampled-out burst click!).
@@ -684,11 +686,12 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
 
   it("archives WAE backlog + raw NDJSON + mid-day cutover pre-cutover D1 slice, and applies WAE cost updates despite materialized D1 rows", async () => {
     const seeded = await seedOwnerAndCampaign("wae3");
-    const cutoverDay = "2026-08-15";
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const cutoverDay = new Date(now - 5 * DAY).toISOString().slice(0, 10);
     const cutoverDayStart = Date.parse(`${cutoverDay}T00:00:00Z`);
     const cutoverAt = Date.parse(`${cutoverDay}T12:00:00Z`);
-    const dayAfter = "2026-08-16";
-    const now = Date.parse("2026-08-20T04:00:00Z");
+    const dayAfter = new Date(now - 4 * DAY).toISOString().slice(0, 10);
 
     await env.DB.prepare("UPDATE click_storage_state SET cutover_at = ? WHERE id = 1")
       .bind(cutoverAt)
@@ -843,15 +846,15 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       }
       return new Response(
         JSON.stringify({
-          data: [{ clicks: 4, unique_clicks: 4, bots: 0, lp_clicks: 1, click_cost_cents: 20 }],
+          data: [{ clicks: 4, unique_clicks: 4, bots: 0, lp_clicks: 1, click_cost_cents: 20, cost_cents: 20 }],
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     });
 
     try {
-      // A. Cost update spanning post-cutover WAE window WITH a materialized clk_w_ row in D1
-      //    must STILL emit a WAE cost_adj datapoint (delta = 100 - 20 = +80 cents).
+      // A. Multi-filter cost update spanning post-cutover WAE window WITH a materialized clk_w_ row
+      //    in D1 must STILL emit a WAE cost_adj datapoint carrying all filter dims (delta = 100 - 20 = +80).
       const costRes = await applyCostUpdate(
         env.DB,
         {
@@ -859,6 +862,10 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
           programId: seeded.programId,
           from: cutoverAt,
           to: cutoverAt + 6 * 3_600_000,
+          filters: [
+            { dim: "sub1", value: "zone_post" },
+            { dim: "sub2", value: "ext_camp_9" },
+          ],
           totalCents: 100,
         },
         waeEnv,
@@ -866,9 +873,26 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(costRes.clicks_updated).toBe(4);
       expect(adjustments).toHaveLength(1);
       expect(adjustments[0]!.blobs?.[0]).toBe("cost_adj");
+      expect(adjustments[0]!.blobs?.[11]).toBe("zone_post");
+      expect(adjustments[0]!.blobs?.[12]).toBe("ext_camp_9");
       expect(adjustments[0]!.doubles?.[5]).toBe(80);
 
-      // B. Archive WAE backlog: archives BOTH missed days (cutoverDay + dayAfter), writes raw NDJSON,
+      // B. Truncated WAE raw export (rawPageSize=1, maxRawPages=1 while 1 row returned = full page)
+      //    must NOT finalize the archive watermark!
+      const truncatedRes = await archiveWaeDaysToR2(waeEnv, {
+        now,
+        rawPageSize: 1,
+        maxRawPages: 1,
+      });
+      expect(truncatedRes.archivedDays).toBe(0);
+      const afterTruncated = await env.DB.prepare(
+        "SELECT COUNT(*) AS n FROM click_archive_days WHERE program_id = ?",
+      )
+        .bind(seeded.programId)
+        .first<{ n: number }>();
+      expect(afterTruncated?.n).toBe(0);
+
+      // C. Complete WAE archive backlog: archives BOTH missed days (cutoverDay + dayAfter), writes raw NDJSON,
       //    and merges the pre-cutover D1 click (DE / zone_pre) into cutoverDay's rollup & raw NDJSON!
       const res = await archiveWaeDaysToR2(waeEnv, { now });
       expect(res.archivedDays).toBe(2);
@@ -892,9 +916,75 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(rawClicks.map((c) => c.id)).toContain(preClickId);
       expect(rawClicks.map((c) => c.id)).toContain(waeClickId);
       expect(rawClicks.find((c) => c.id === waeClickId)?.lp_clicked_at).toBe(cutoverAt + 3 * 3_600_000 + 5000);
+
+      // D. Retroactive cost update on an already-archived hot WAE day invalidates its watermark so
+      //    the next archive run re-snapshots it with the updated spend.
+      const dayAfterStart = Date.parse(`${dayAfter}T00:00:00Z`);
+      await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: dayAfterStart,
+          to: dayAfterStart + 6 * 3_600_000,
+          totalCents: 250,
+        },
+        waeEnv,
+      );
+      const invalidated = await env.DB.prepare(
+        "SELECT day FROM click_archive_days WHERE program_id = ? AND day = ?",
+      )
+        .bind(seeded.programId, dayAfter)
+        .first();
+      expect(invalidated).toBeNull();
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
+  });
+
+  it("falls back to raw NDJSON when a dimension exceeds the rollup key cap", async () => {
+    const seeded = await seedOwnerAndCampaign("ovf1");
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const oldDay = now - 110 * 86_400_000;
+
+    for (const sub of ["z1", "z2", "z3"]) {
+      await env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 5, 1, 0, ?)`,
+      )
+        .bind(id("clk"), seeded.programId, seeded.affId, sub, oldDay + 1000)
+        .run();
+    }
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+
+    // Archive with maxKeysPerDim=2 so `sub1` (3 distinct keys) overflows and records overflowDims.
+    const archived = await archiveD1ClicksToR2(r2Env, { now, maxKeysPerDim: 2 });
+    expect(archived.archivedDays).toBe(1);
+    await pruneArchivedD1Clicks(r2Env, { now });
+
+    const meta = await env.DB.prepare(
+      "SELECT rollup_key FROM click_archive_days WHERE program_id = ?",
+    )
+      .bind(seeded.programId)
+      .first<{ rollup_key: string }>();
+    const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, meta!.rollup_key);
+    expect(rollup?.overflowDims).toContain("sub1");
+
+    // Grouped report on sub1 MUST fall back to raw NDJSON and return ALL 3 zones (no silent truncation!).
+    const rows = await getGroupedReport(env.DB, seeded.userId, "sub1", {
+      campaign_id: seeded.programId,
+      from: oldDay - 86_400_000,
+      to: now,
+      storage_env: r2Env,
+    });
+    expect(rows.map((r) => r.key).sort()).toEqual(["z1", "z2", "z3"]);
+    expect(rows.reduce((sum, r) => sum + r.metrics.clicks, 0)).toBe(3);
   });
 });

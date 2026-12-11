@@ -21,12 +21,12 @@ import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
   emptyBucket,
+  forEachWaeRawClicksPageForDay,
   hotRetentionDays,
   isWaeReadReady,
   listActiveWaeProgramDays,
   queryWaeGroupedClicks,
   queryWaeMonthlyBillingClicks,
-  queryWaeRawClicksForDay,
   resolveClickStorageMode,
   type ClickAggregateBucket,
   type WaeClickRecord,
@@ -82,6 +82,8 @@ export type DailyClickRollup = {
   byHour: Record<string, ClickAggregateBucket>;
   /** Dimension -> key ("" represents NULL) -> ClickAggregateBucket. */
   byDim: Record<string, Record<string, ClickAggregateBucket>>;
+  /** Dimensions that hit MAX_ROLLUP_KEYS_PER_DIM; readers automatically fall back to raw NDJSON. */
+  overflowDims?: string[];
   /** Optional creative-fallback index: subSlot -> key -> ClickAggregateBucket (clicks where creative_id is null). */
   byCreativeSlot?: Record<string, Record<string, ClickAggregateBucket>>;
 };
@@ -290,21 +292,32 @@ export async function listArchivedDays(
   }
 }
 
+function markRollupOverflow(rollup: DailyClickRollup, dim: string): void {
+  if (!rollup.overflowDims) rollup.overflowDims = [dim];
+  else if (!rollup.overflowDims.includes(dim)) rollup.overflowDims.push(dim);
+}
+
 function addToDimMap(
   map: Record<string, ClickAggregateBucket>,
   key: string,
   delta: ClickAggregateBucket,
-): void {
+  maxKeys = MAX_ROLLUP_KEYS_PER_DIM,
+): boolean {
   const existing = map[key];
   if (existing) {
     addBucket(existing, delta);
-    return;
+    return false;
   }
-  if (Object.keys(map).length >= MAX_ROLLUP_KEYS_PER_DIM) return;
+  if (Object.keys(map).length >= maxKeys) return true;
   map[key] = { ...delta };
+  return false;
 }
 
-function addClickToRollup(rollup: DailyClickRollup, click: ArchivedRawClick): void {
+function addClickToRollup(
+  rollup: DailyClickRollup,
+  click: ArchivedRawClick,
+  maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
+): void {
   const isBot = click.is_bot ? 1 : 0;
   const isUnique = click.is_unique === false ? 0 : 1;
   const isLp = isBot === 0 && click.lp_clicked_at != null ? 1 : 0;
@@ -361,7 +374,9 @@ function addClickToRollup(rollup: DailyClickRollup, click: ArchivedRawClick): vo
 
   for (const dim of ROLLUP_DIMENSIONS) {
     const dimMap = rollup.byDim[dim] ?? (rollup.byDim[dim] = {});
-    addToDimMap(dimMap, dimValues[dim], delta);
+    if (addToDimMap(dimMap, dimValues[dim], delta, maxKeysPerDim)) {
+      markRollupOverflow(rollup, dim);
+    }
   }
 }
 
@@ -384,7 +399,7 @@ export function createEmptyRollup(programId: string, day: string, source: "d1" |
  */
 export async function archiveD1ClicksToR2(
   env: Env,
-  opts: { now?: number; hotDays?: number; maxDaysPerRun?: number } = {},
+  opts: { now?: number; hotDays?: number; maxDaysPerRun?: number; maxKeysPerDim?: number } = {},
 ): Promise<{ archivedDays: number; archivedClicks: number }> {
   if (!env.CLICKS_ARCHIVE) return { archivedDays: 0, archivedClicks: 0 };
   const now = opts.now ?? Date.now();
@@ -491,7 +506,7 @@ export async function archiveD1ClicksToR2(
           lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
           created_at: Number(r.created_at),
         };
-        addClickToRollup(rollup, click);
+        addClickToRollup(rollup, click, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
         partLines.push(JSON.stringify(click));
         totalClicks++;
         if (!click.is_bot) realClicks++;
@@ -730,7 +745,15 @@ async function collectPreCutoverD1ClicksForSlice(
  */
 export async function archiveWaeDaysToR2(
   env: Env,
-  opts: { now?: number; lookbackDays?: number; maxPairsPerRun?: number; maxProgramsPerRun?: number } = {},
+  opts: {
+    now?: number;
+    lookbackDays?: number;
+    maxPairsPerRun?: number;
+    maxProgramsPerRun?: number;
+    rawPageSize?: number;
+    maxRawPages?: number;
+    maxKeysPerDim?: number;
+  } = {},
 ): Promise<{ archivedDays: number }> {
   if (!env.CLICKS_ARCHIVE || !isWaeReadReady(env)) return { archivedDays: 0 };
   const mode = resolveClickStorageMode(env);
@@ -805,56 +828,69 @@ export async function archiveWaeDaysToR2(
         dayStart,
         state.cutover_at!,
         async (click) => {
-          addClickToRollup(rollup, click);
+          addClickToRollup(rollup, click, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
           await appendRawClick(click);
         },
       );
     }
 
-    // B. Export post-cutover WAE raw clicks for this day into compressed NDJSON parts.
-    const waeRawClicks = await queryWaeRawClicksForDay(env, programId, waeStartMs, dayEndExclusive);
-    for (const c of waeRawClicks) {
-      await appendRawClick({
-        id: c.id,
-        program_id: c.program_id,
-        affiliate_id: c.affiliate_id,
-        ip: c.ip ?? null,
-        user_agent: c.user_agent ?? null,
-        path_id: c.path_id ?? null,
-        lander_id: c.lander_id ?? null,
-        offer_id: c.offer_id ?? null,
-        creative_id: c.creative_id ?? null,
-        traffic_source_id: c.traffic_source_id ?? null,
-        country: c.country ?? null,
-        continent: c.continent ?? null,
-        region: c.region ?? null,
-        city: c.city ?? null,
-        device_type: c.device_type ?? null,
-        os: c.os ?? null,
-        browser: c.browser ?? null,
-        isp: c.isp ?? null,
-        asn: c.asn ?? null,
-        language: c.language ?? null,
-        connection: c.connection ?? null,
-        referrer_domain: c.referrer_domain ?? null,
-        external_id: c.external_id ?? null,
-        sub1: c.sub1 ?? null,
-        sub2: c.sub2 ?? null,
-        sub3: c.sub3 ?? null,
-        sub4: c.sub4 ?? null,
-        sub5: c.sub5 ?? null,
-        sub6: c.sub6 ?? null,
-        sub7: c.sub7 ?? null,
-        sub8: c.sub8 ?? null,
-        sub9: c.sub9 ?? null,
-        sub10: c.sub10 ?? null,
-        cost_cents: c.cost_cents ?? null,
-        cpa_cost_cents: c.cpa_cost_cents ?? null,
-        is_unique: c.is_unique,
-        is_bot: c.is_bot,
-        lp_clicked_at: c.lp_clicked_at ?? null,
-        created_at: c.created_at,
-      });
+    // B. Stream post-cutover WAE raw clicks for this day into compressed NDJSON parts.
+    //    If pagination stops early (truncated), DO NOT finalize the archive watermark.
+    const rawExport = await forEachWaeRawClicksPageForDay(
+      env,
+      programId,
+      waeStartMs,
+      dayEndExclusive,
+      async (pageClicks) => {
+        for (const c of pageClicks) {
+          await appendRawClick({
+            id: c.id,
+            program_id: c.program_id,
+            affiliate_id: c.affiliate_id,
+            ip: c.ip ?? null,
+            user_agent: c.user_agent ?? null,
+            path_id: c.path_id ?? null,
+            lander_id: c.lander_id ?? null,
+            offer_id: c.offer_id ?? null,
+            creative_id: c.creative_id ?? null,
+            traffic_source_id: c.traffic_source_id ?? null,
+            country: c.country ?? null,
+            continent: c.continent ?? null,
+            region: c.region ?? null,
+            city: c.city ?? null,
+            device_type: c.device_type ?? null,
+            os: c.os ?? null,
+            browser: c.browser ?? null,
+            isp: c.isp ?? null,
+            asn: c.asn ?? null,
+            language: c.language ?? null,
+            connection: c.connection ?? null,
+            referrer_domain: c.referrer_domain ?? null,
+            external_id: c.external_id ?? null,
+            sub1: c.sub1 ?? null,
+            sub2: c.sub2 ?? null,
+            sub3: c.sub3 ?? null,
+            sub4: c.sub4 ?? null,
+            sub5: c.sub5 ?? null,
+            sub6: c.sub6 ?? null,
+            sub7: c.sub7 ?? null,
+            sub8: c.sub8 ?? null,
+            sub9: c.sub9 ?? null,
+            sub10: c.sub10 ?? null,
+            cost_cents: c.cost_cents ?? null,
+            cpa_cost_cents: c.cpa_cost_cents ?? null,
+            is_unique: c.is_unique,
+            is_bot: c.is_bot,
+            lp_clicked_at: c.lp_clicked_at ?? null,
+            created_at: c.created_at,
+          });
+        }
+      },
+      { pageSize: opts.rawPageSize, maxPages: opts.maxRawPages },
+    );
+    if (rawExport.truncated) {
+      // Never mark a day archived if raw export did not reach exhaustion.
+      continue;
     }
     await flushPart();
 
@@ -868,7 +904,7 @@ export async function archiveWaeDaysToR2(
       0,
     );
     const waeTotal = campaignTotals.get(programId);
-    if (!waeTotal && preCutoverD1Count === 0 && waeRawClicks.length === 0) {
+    if (!waeTotal && preCutoverD1Count === 0 && rawExport.totalExported === 0) {
       continue;
     }
     if (waeTotal) {
@@ -898,7 +934,9 @@ export async function archiveWaeDaysToR2(
         );
         const dimMap = rollup.byDim[dim] ?? (rollup.byDim[dim] = {});
         for (const [k, bucket] of grouped) {
-          addToDimMap(dimMap, k ?? "", bucket);
+          if (addToDimMap(dimMap, k ?? "", bucket)) {
+            markRollupOverflow(rollup, dim);
+          }
         }
       }
     }
@@ -1159,14 +1197,17 @@ export async function queryR2ArchivedGroupedClicks(
         return;
       }
 
-      const dimMap = rollup.byDim[rollupDim] ?? {};
-      for (const [rawKey, bucket] of Object.entries(dimMap)) {
-        const key = rawKey === "" ? null : rawKey;
-        const b = out.get(key) ?? emptyBucket();
-        addBucket(b, bucket);
-        out.set(key, b);
+      // If this high-cardinality dimension hit MAX_ROLLUP_KEYS_PER_DIM, fall through to raw NDJSON.
+      if (!(rollup.overflowDims?.includes(rollupDim) && rawKeys.length > 0)) {
+        const dimMap = rollup.byDim[rollupDim] ?? {};
+        for (const [rawKey, bucket] of Object.entries(dimMap)) {
+          const key = rawKey === "" ? null : rawKey;
+          const b = out.get(key) ?? emptyBucket();
+          addBucket(b, bucket);
+          out.set(key, b);
+        }
+        return;
       }
-      return;
     }
 
     // Raw fallback path: stream compressed NDJSON parts for raw-only dims or exact sub-day boundaries.
@@ -1439,6 +1480,47 @@ export async function lookupArchivedLegacyClickById(
     }),
   );
   return match;
+}
+
+/**
+ * Marks still-hot archived WAE days as dirty (by removing their `click_archive_days` watermark)
+ * after a retroactive cost adjustment so the next archive run re-snapshots them from WAE with
+ * the updated spend before they leave the 90-day hot window. Never touches days that have
+ * already aged out of WAE's hot window.
+ */
+export async function invalidateArchivedWaeDays(
+  db: D1Database,
+  programIds: string[],
+  fromMs: number,
+  toMs: number,
+  env?: Partial<Env>,
+  now = Date.now(),
+): Promise<void> {
+  if (programIds.length === 0 || toMs < fromMs) return;
+  const hotDays = hotRetentionDays((env ?? {}) as Env);
+  // Keep 2-day safety margin matching loadTieredClickPlan's waeHotStartMs boundary.
+  const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
+  const fromDay = utcDayString(fromMs);
+  const toDay = utcDayString(toMs);
+  const effectiveFromDay = fromDay < minRefreshableDay ? minRefreshableDay : fromDay;
+  if (toDay < effectiveFromDay) return;
+
+  try {
+    for (let i = 0; i < programIds.length; i += 80) {
+      const chunk = programIds.slice(i, i + 80);
+      await db
+        .prepare(
+          `DELETE FROM click_archive_days
+           WHERE source = 'wae'
+             AND program_id IN (${chunk.map(() => "?").join(",")})
+             AND day >= ? AND day <= ?`,
+        )
+        .bind(...chunk, effectiveFromDay, toDay)
+        .run();
+    }
+  } catch {
+    // Table may not exist in older unit-test schemas.
+  }
 }
 
 /** Returns earliest archived day start timestamp (ms) for open-ended "all time" report bounds. */

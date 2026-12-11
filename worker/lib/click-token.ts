@@ -32,7 +32,12 @@ export type SignedLpPayload = {
   lander_id: string | null;
   offer_id: string;
   offer_url: string;
+  traffic_source_id?: string | null;
+  creative_id?: string | null;
   country: string | null;
+  device_type?: string | null;
+  os?: string | null;
+  browser?: string | null;
   external_id: string | null;
   subs: Record<string, string | null>;
   is_bot: boolean;

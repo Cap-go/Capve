@@ -293,6 +293,9 @@ export function writeLpClickDataPoint(
     traffic_source_id?: string | null;
     creative_id?: string | null;
     country?: string | null;
+    device_type?: string | null;
+    os?: string | null;
+    browser?: string | null;
     sub1?: string | null;
     sub2?: string | null;
     sub3?: string | null;
@@ -319,9 +322,9 @@ export function writeLpClickDataPoint(
       lp.traffic_source_id ?? "",
       lp.creative_id ?? "",
       lp.country ?? "",
-      "",
-      "",
-      "",
+      lp.device_type ?? "",
+      lp.os ?? "",
+      lp.browser ?? "",
       lp.sub1 ?? "",
       lp.sub2 ?? "",
       lp.sub3 ?? "",
@@ -353,11 +356,19 @@ export function writeCostAdjustmentDataPoint(
     delta_cost_cents: number;
     created_at: number;
     country?: string | null;
+    device_type?: string | null;
+    os?: string | null;
+    browser?: string | null;
     sub1?: string | null;
     sub2?: string | null;
     sub3?: string | null;
     sub4?: string | null;
     sub5?: string | null;
+    sub6?: string | null;
+    sub7?: string | null;
+    sub8?: string | null;
+    sub9?: string | null;
+    sub10?: string | null;
   },
 ): void {
   ae.writeDataPoint({
@@ -371,21 +382,92 @@ export function writeCostAdjustmentDataPoint(
       "",
       "",
       adj.country ?? "",
-      "",
-      "",
-      "",
+      adj.device_type ?? "",
+      adj.os ?? "",
+      adj.browser ?? "",
       adj.sub1 ?? "",
       adj.sub2 ?? "",
       adj.sub3 ?? "",
       adj.sub4 ?? "",
       adj.sub5 ?? "",
       "",
-      "",
+      packSubs6To10({ ...adj, id: "cost_adj", affiliate_id: "" }),
       "",
       "",
     ],
     doubles: [adj.created_at, 0, 0, 0, 0, adj.delta_cost_cents, 0, 0],
   });
+}
+
+/**
+ * Queries WAE human click count and existing click cost for a campaign over `[fromMs, toMs]`
+ * matching an arbitrary conjunction of cost-update filters (including multi-filter Adcash /
+ * PropellerAds campaign+zone syncs and packed `sub6..sub10` tokens).
+ */
+export async function queryWaeFilteredClickCost(
+  env: Env,
+  programId: string,
+  fromMs: number,
+  toMs: number,
+  filters: Array<{ dim: string; value: string }>,
+): Promise<{ humans: number; existingCost: number }> {
+  if (!isWaeReadReady(env) || toMs < fromMs) return { humans: 0, existingCost: 0 };
+  const dataset = waeDatasetName(env);
+  const conds = [
+    `index1 = ${sqlLiteral(programId)}`,
+    `double1 >= ${Math.floor(fromMs)}`,
+    `double1 <= ${Math.floor(toMs)}`,
+  ];
+  const packedSubFilters: Array<{ idx: number; value: string }> = [];
+
+  for (const f of filters) {
+    if (DIRECT_BLOB_DIM[f.dim]) {
+      conds.push(`${DIRECT_BLOB_DIM[f.dim]} = ${sqlLiteral(f.value)}`);
+    } else if (f.dim in PACKED_SUB_INDEX) {
+      packedSubFilters.push({ idx: PACKED_SUB_INDEX[f.dim], value: f.value });
+    } else {
+      // Unsupported filter dimension on WAE schema.
+      return { humans: 0, existingCost: 0 };
+    }
+  }
+
+  if (packedSubFilters.length === 0) {
+    const rows = await queryWaeSql<Record<string, unknown>>(
+      env,
+      `SELECT SUM(double2 * _sample_interval) AS clicks,
+              SUM(double4 * _sample_interval) AS bots,
+              SUM(double6 * _sample_interval) AS cost_cents
+       FROM ${dataset}
+       WHERE ${conds.join(" AND ")}`,
+    );
+    const r = rows[0];
+    if (!r) return { humans: 0, existingCost: 0 };
+    const clicks = Math.round(Number(r.clicks ?? 0));
+    const bots = Math.round(Number(r.bots ?? 0));
+    return { humans: Math.max(0, clicks - bots), existingCost: Number(r.cost_cents ?? 0) };
+  }
+
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob18,
+            SUM(double2 * _sample_interval) AS clicks,
+            SUM(double4 * _sample_interval) AS bots,
+            SUM(double6 * _sample_interval) AS cost_cents
+     FROM ${dataset}
+     WHERE ${conds.join(" AND ")}
+     GROUP BY blob18`,
+  );
+  let clicks = 0;
+  let bots = 0;
+  let cost = 0;
+  for (const r of rows) {
+    const subs = unpackSubs6To10(String(r.blob18 ?? ""));
+    if (!packedSubFilters.every((pf) => subs[pf.idx] === pf.value)) continue;
+    clicks += Math.round(Number(r.clicks ?? 0));
+    bots += Math.round(Number(r.bots ?? 0));
+    cost += Number(r.cost_cents ?? 0);
+  }
+  return { humans: Math.max(0, clicks - bots), existingCost: cost };
 }
 
 function sqlLiteral(value: string): string {
@@ -888,21 +970,23 @@ export async function listActiveWaeProgramDays(
 }
 
 /**
- * Exports raw click rows for one `(programId, [startMs, endMs))` slice from WAE using
- * keyset pagination `(double1, blob17)` so R2 preserves full raw NDJSON click logs,
- * multi-dim drilldowns, raw dimensions, and delayed conversion enrichment beyond 90 days.
+ * Streams raw click pages for one `(programId, [startMs, endMs))` slice from WAE using
+ * keyset pagination `(double1, blob17)` without buffering the entire day in memory.
+ * Returns `{ totalExported, truncated }` so callers NEVER finalize an archive watermark
+ * if pagination hit `maxPages` before exhausting the day's rows.
  */
-export async function queryWaeRawClicksForDay(
+export async function forEachWaeRawClicksPageForDay(
   env: Env,
   programId: string,
   startMs: number,
   endMs: number,
+  onPage: (clicks: Array<WaeClickRecord & { lp_clicked_at: number | null }>) => Promise<void>,
   opts: { pageSize?: number; maxPages?: number } = {},
-): Promise<Array<WaeClickRecord & { lp_clicked_at: number | null }>> {
-  if (!isWaeReadReady(env) || endMs <= startMs) return [];
+): Promise<{ totalExported: number; truncated: boolean }> {
+  if (!isWaeReadReady(env) || endMs <= startMs) return { totalExported: 0, truncated: false };
   const dataset = waeDatasetName(env);
-  const pageSize = opts.pageSize ?? 2_000;
-  const maxPages = opts.maxPages ?? 200;
+  const pageSize = opts.pageSize ?? 5_000;
+  const maxPages = opts.maxPages ?? Number.POSITIVE_INFINITY;
 
   // Fetch LP click timestamps for this program/day in one query so raw clicks preserve lp_clicked_at.
   const lpRows = await queryWaeSql<Record<string, unknown>>(
@@ -921,11 +1005,16 @@ export async function queryWaeRawClicksForDay(
     if (cid && lpAt > 0) lpMap.set(cid, lpAt);
   }
 
-  const out: Array<WaeClickRecord & { lp_clicked_at: number | null }> = [];
+  let totalExported = 0;
   let cursorMs = -1;
   let cursorId = "";
+  let pages = 0;
 
-  for (let page = 0; page < maxPages; page++) {
+  while (true) {
+    if (pages >= maxPages) {
+      return { totalExported, truncated: true };
+    }
+    pages++;
     const cursorClause =
       cursorMs >= 0
         ? ` AND (double1 > ${cursorMs} OR (double1 = ${cursorMs} AND blob17 > ${sqlLiteral(cursorId)}))`
@@ -944,6 +1033,7 @@ export async function queryWaeRawClicksForDay(
     );
     if (rows.length === 0) break;
 
+    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null }> = [];
     for (const r of rows) {
       const clickId = String(r.blob17 ?? "");
       if (!clickId) continue;
@@ -953,7 +1043,7 @@ export async function queryWaeRawClicksForDay(
       const meta = unpackRawMeta(String(r.blob20 ?? ""));
       const asnVal = Math.round(Number(r.double7 ?? 0));
 
-      out.push({
+      batch.push({
         id: clickId,
         program_id: programId,
         affiliate_id: String(r.blob2 ?? ""),
@@ -999,8 +1089,13 @@ export async function queryWaeRawClicksForDay(
       cursorId = clickId;
     }
 
+    if (batch.length > 0) {
+      await onPage(batch);
+      totalExported += batch.length;
+    }
+
     if (rows.length < pageSize) break;
   }
 
-  return out;
+  return { totalExported, truncated: false };
 }
