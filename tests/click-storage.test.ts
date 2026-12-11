@@ -28,7 +28,8 @@ import { queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
-import { runClickArchiveCron } from "../worker/cron/archive-clicks";
+import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "../worker/cron/archive-clicks";
+import { CRON_JOBS } from "../worker/cron";
 import { runRetention } from "../worker/lib/retention";
 import {
   exportClickLogCsv,
@@ -2478,6 +2479,214 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         storage_env: waeEnv,
       });
       expect(afterMulti[0]?.metrics.cost_cents).toBe(250);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+  });
+
+  it("schedules archive-clicks on a dedicated 10-minute resumable cron and preserves is_unique_dim (double10) on WAE LP and cost_adj datapoints", async () => {
+    // 1. Dedicated 10-minute resumable cron (144 batches/day) separated from daily retention.
+    expect(CRON_JOBS[CLICK_ARCHIVE_CRON]?.map((j) => j.name)).toEqual(["archive-clicks"]);
+    expect(CRON_JOBS["17 3 * * *"]?.some((j) => j.name === "archive-clicks")).toBe(false);
+
+    // 2. LP click & cost_adj preserve original click uniqueness in double10 while keeping double3=0.
+    const seeded = await seedOwnerAndCampaign("1101");
+    const now = Date.now();
+    const cutoverAt = now - 3_600_000;
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    )
+      .bind(cutoverAt)
+      .run();
+
+    const writtenPoints: Array<{ blobs?: string[]; doubles?: number[] }> = [];
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r11",
+      CF_ANALYTICS_API_TOKEN: "tok-r11",
+      CLICKS_AE: {
+        writeDataPoint(dp) {
+          if (!dp) return;
+          writtenPoints.push({
+            blobs: dp.blobs?.map((b) => (typeof b === "string" ? b : "")),
+            doubles: dp.doubles,
+          });
+        },
+      },
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const uniqueClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: now - 5_000,
+      is_bot: false,
+    });
+    const repeatClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: now - 4_000,
+      is_bot: false,
+    });
+    const uniqueToken = await signLpToken(AUTH_SECRET, {
+      id: uniqueClickId,
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      affiliate_code: "aff-1101",
+      campaign_key: seeded.campaignKey,
+      path_id: seeded.pathId,
+      lander_id: seeded.landerId,
+      offer_id: seeded.offerId,
+      offer_url: "https://offer.example.com/go",
+      country: "US",
+      external_id: null,
+      subs: {},
+      is_bot: false,
+      is_unique: true,
+      created_at: now - 5_000,
+    });
+    const repeatToken = await signLpToken(AUTH_SECRET, {
+      id: repeatClickId,
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      affiliate_code: "aff-1101",
+      campaign_key: seeded.campaignKey,
+      path_id: seeded.pathId,
+      lander_id: seeded.landerId,
+      offer_id: seeded.offerId,
+      offer_url: "https://offer.example.com/go",
+      country: "US",
+      external_id: null,
+      subs: {},
+      is_bot: false,
+      is_unique: false,
+      created_at: now - 4_000,
+    });
+
+    await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(uniqueClickId)}?t=${encodeURIComponent(uniqueToken)}`),
+      waeEnv,
+    );
+    await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(repeatClickId)}?t=${encodeURIComponent(repeatToken)}`),
+      waeEnv,
+    );
+
+    expect(writtenPoints.length).toBe(2);
+    // Unique LP event: double3 (additive unique_count) = 0, double10 (is_unique_dim) = 1.
+    expect(writtenPoints[0]?.blobs?.[0]).toBe("lp");
+    expect(writtenPoints[0]?.doubles?.[2]).toBe(0);
+    expect(writtenPoints[0]?.doubles?.[9]).toBe(1);
+    // Repeat LP event: double3 = 0, double10 = 0.
+    expect(writtenPoints[1]?.blobs?.[0]).toBe("lp");
+    expect(writtenPoints[1]?.doubles?.[2]).toBe(0);
+    expect(writtenPoints[1]?.doubles?.[9]).toBe(0);
+
+    // Cost adjustment preserves is_unique_dim separately for unique vs repeat click groups,
+    // and uniqueness report queries use `if(double10 > 0 OR double3 > 0, 'unique', 'repeat')`.
+    const hourMid = Math.floor(now / 3_600_000) * 3_600_000 + 1_800_000;
+    const capturedSqls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      capturedSqls.push(sql);
+      if (sql.includes("AS is_unique_dim")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                hour_mid_ms: hourMid,
+                is_unique_dim: 1,
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                clicks: 1,
+                bots: 0,
+                cost_cents: 10,
+                unknown_costs: 0,
+              },
+              {
+                hour_mid_ms: hourMid,
+                is_unique_dim: 0,
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                clicks: 1,
+                bots: 0,
+                cost_cents: 10,
+                unknown_costs: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: cutoverAt,
+          to: now,
+          totalCents: 200,
+        },
+        waeEnv,
+      );
+      const costAdjs = writtenPoints.filter((p) => p.blobs?.[0] === "cost_adj");
+      expect(costAdjs.length).toBe(2);
+      expect(costAdjs.map((p) => p.doubles?.[9]).sort()).toEqual([0, 1]);
+      expect(costAdjs.every((p) => p.doubles?.[2] === 0)).toBe(true);
+
+      await getGroupedReport(env.DB, seeded.userId, "uniqueness", {
+        campaign_id: seeded.programId,
+        from: cutoverAt,
+        to: now,
+        storage_env: waeEnv,
+      });
+      expect(
+        capturedSqls.some((s) => s.includes("if(double10 > 0 OR double3 > 0, 'unique', 'repeat')")),
+      ).toBe(true);
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();

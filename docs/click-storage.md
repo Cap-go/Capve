@@ -21,7 +21,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
    - In WAE mode, Capve mints compact HMAC-SHA256-authenticated click IDs (`clk_w_...`, ~54–65 chars) embedding `(program_id, affiliate_id, offer_id, created_at, is_bot)` and signs `/lp/:clickId?t=...` offer redirect URLs.
    - Conversion postbacks (`/click?cnv_id=...` and `POST /api/v1/convert`) verify the HMAC signature, best-effort enrich full click context from WAE or R2, and materialize the single converted click row into D1 `clicks` (`INSERT OR IGNORE`). Even if WAE sampled out the click or a conversion arrives >90 days later, attribution never drops.
 2. **Archive-first, verify-before-prune**:
-   - The daily cron (`17 3 * * *`, `worker/cron/archive-clicks.ts`) archives completed UTC days older than `CLICK_HOT_DAYS` (default `90`) from D1 to R2 (rollup + raw NDJSON), verifies every object via `R2.head()`, and records the partition in `click_archive_days`.
+   - The resumable archive cron (`5,15,25,35,45,55 * * * *`, every 10 minutes in its own Worker invocation, `worker/cron/archive-clicks.ts`) archives completed UTC days from D1 (> `CLICK_HOT_DAYS`, default `90`) and WAE into R2 (rollup + raw NDJSON, up to 25 campaign-days per batch = 3,600 campaign-days/day), verifies every object via `R2.head()`, and records each partition in `click_archive_days`.
    - `pruneArchivedD1Clicks` only deletes **non-converted** D1 rows on days already verified in R2. Converted clicks remain in D1 forever.
    - When `CLICKS_ARCHIVE` is bound, `runRetention` never deletes unarchived raw clicks.
 3. **Zero double-counting**:

@@ -34,6 +34,7 @@
  * - double7: asn (integer or 0)
  * - double8: billing_count (1 for real non-bot non-sample click, 0 otherwise)
  * - double9: unknown_cost_count (1 for non-bot click with null/negative cost_cents, 0 otherwise)
+ * - double10: is_unique_dim (1 if originating click is unique, 0 if repeat; preserved on 'click', 'lp', and 'cost_adj')
  */
 
 import type { ClickLogRow, Env } from "../types";
@@ -279,6 +280,7 @@ export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickR
       click.asn ?? 0,
       billingCount,
       unknownCostCount,
+      isUnique, // double10: is_unique_dim (preserved for grouping non-click events)
     ],
   });
 }
@@ -310,10 +312,12 @@ export function writeLpClickDataPoint(
     sub9?: string | null;
     sub10?: string | null;
     is_bot?: boolean;
+    is_unique?: boolean;
     created_at: number;
   },
 ): void {
   const isBot = lp.is_bot ? 1 : 0;
+  const isUniqueDim = lp.is_unique === false ? 0 : 1;
   ae.writeDataPoint({
     indexes: [lp.program_id],
     blobs: [
@@ -348,6 +352,7 @@ export function writeLpClickDataPoint(
       0, // asn
       0, // billing_count
       0, // unknown_cost_count
+      isUniqueDim, // double10: is_unique_dim
     ],
   });
 }
@@ -373,6 +378,7 @@ export type WaeCostAdjustmentGroup = {
   packed_subs: string;
   packed_geo: string;
   external_id?: string;
+  is_unique: boolean;
   humans: number;
   existing_cost: number;
   unknown_costs: number;
@@ -413,8 +419,10 @@ export function writeCostAdjustmentDataPoint(
     packed_subs?: string | null;
     packed_geo?: string | null;
     external_id?: string | null;
+    is_unique?: boolean;
   },
 ): void {
+  const isUniqueDim = adj.is_unique === false ? 0 : 1;
   ae.writeDataPoint({
     indexes: [adj.program_id],
     blobs: [
@@ -449,6 +457,7 @@ export function writeCostAdjustmentDataPoint(
       0,
       0,
       -(adj.resolved_unknown_costs ?? 0),
+      isUniqueDim, // double10: is_unique_dim
     ],
   });
 }
@@ -495,16 +504,18 @@ export async function queryWaeCostGroupsForAdjustment(
   const selectCols =
     targetExternalId !== null
       ? `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+            if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
             blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, blob1 AS event_kind`
       : `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+            if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
             blob12, blob13, blob14, blob15, blob16, blob18, blob19`;
   const groupCols =
     targetExternalId !== null
-      ? `hour_mid_ms, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+      ? `hour_mid_ms, is_unique_dim, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
               blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`
-      : `hour_mid_ms, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+      : `hour_mid_ms, is_unique_dim, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
               blob12, blob13, blob14, blob15, blob16, blob18, blob19`;
 
   const rows = await queryWaeSql<Record<string, unknown>>(
@@ -552,6 +563,7 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_subs: string;
       packed_geo: string;
       external_id?: string;
+      is_unique: boolean;
       clicks: number;
       bots: number;
       existing_cost: number;
@@ -567,6 +579,7 @@ export async function queryWaeCostGroupsForAdjustment(
     }
     const rawHourMid = Math.round(Number(r.hour_mid_ms ?? Math.floor((fromMs + toMs) / 2)));
     const clampedMid = Math.min(toMs, Math.max(fromMs, rawHourMid));
+    const isUnique = r.is_unique_dim == null ? true : Number(r.is_unique_dim) > 0;
     const fields = {
       created_at: clampedMid,
       affiliate_id: String(r.blob2 ?? ""),
@@ -586,6 +599,7 @@ export async function queryWaeCostGroupsForAdjustment(
       sub5: String(r.blob16 ?? ""),
       packed_subs: packedSubs,
       packed_geo: String(r.blob19 ?? ""),
+      is_unique: isUnique,
     };
     const baseKey = clickCostGroupKey(fields);
     const clicks = Number(r.clicks ?? 0);
@@ -643,6 +657,7 @@ export async function queryWaeCostGroupsForAdjustment(
         packed_subs: fields.packed_subs,
         packed_geo: fields.packed_geo,
         ...(targetExternalId !== null ? { external_id: targetExternalId } : {}),
+        is_unique: isUnique,
         clicks,
         bots,
         existing_cost: costCents,
@@ -686,6 +701,7 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_subs: g.packed_subs,
       packed_geo: g.packed_geo,
       ...(g.external_id !== undefined ? { external_id: g.external_id } : {}),
+      is_unique: g.is_unique,
       humans,
       existing_cost: existingCost,
       unknown_costs: Math.max(0, Math.round(unknownCosts)),
@@ -714,6 +730,7 @@ export function clickCostGroupKey(input: {
   sub5?: string | null;
   packed_subs?: string | null;
   packed_geo?: string | null;
+  is_unique?: boolean;
 }): string {
   const hourBucket = Math.floor(input.created_at / 3_600_000);
   return [
@@ -735,6 +752,7 @@ export function clickCostGroupKey(input: {
     input.sub5 ?? "",
     input.packed_subs ?? "",
     input.packed_geo ?? "",
+    input.is_unique === false ? "0" : "1",
   ].join("\u001f");
 }
 
@@ -773,6 +791,7 @@ export async function queryWaeReconciledCostPerClick(
     const rows = await queryWaeSql<Record<string, unknown>>(
       env,
       `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+              if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
               blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
               blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20,
               SUM(double2 * _sample_interval) AS clicks,
@@ -781,7 +800,7 @@ export async function queryWaeReconciledCostPerClick(
        FROM ${dataset}
        WHERE index1 = ${sqlLiteral(programId)}
          AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
-       GROUP BY hour_mid_ms, blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9,
+       GROUP BY hour_mid_ms, is_unique_dim, blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9,
                 blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`,
     );
     const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number }>();
@@ -811,6 +830,7 @@ export async function queryWaeReconciledCostPerClick(
         sub5: String(r.blob16 ?? ""),
         packed_subs: String(r.blob18 ?? ""),
         packed_geo: String(r.blob19 ?? ""),
+        is_unique: r.is_unique_dim == null ? true : Number(r.is_unique_dim) > 0,
       });
       const humans =
         kind === "click"
@@ -880,6 +900,7 @@ export async function queryWaeReconciledCostPerClick(
       sub5: g.sub5,
       packed_subs: g.packed_subs,
       packed_geo: g.packed_geo,
+      is_unique: g.is_unique,
     });
     byGroup.set(k, g.existing_cost / g.humans);
     totalHumans += g.humans;
@@ -1171,7 +1192,7 @@ function waeDimSpec(
     };
   }
   if (dimension === "uniqueness") {
-    return { expr: "if(double3 > 0, 'unique', 'repeat')", decode: (raw) => raw || null };
+    return { expr: "if(double10 > 0 OR double3 > 0, 'unique', 'repeat')", decode: (raw) => raw || null };
   }
   if (dimension === "bot") {
     return { expr: "if(double4 > 0, 'bot', 'human')", decode: (raw) => raw || null };

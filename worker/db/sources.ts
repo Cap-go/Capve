@@ -449,6 +449,7 @@ export async function applyCostUpdate(
                   packed_subs: group.packed_subs,
                   packed_geo: group.packed_geo,
                   external_id: group.external_id ?? null,
+                  is_unique: group.is_unique,
                 });
               }
             }

@@ -17,6 +17,9 @@ import {
   pruneArchivedD1Clicks,
 } from "../lib/click-archive";
 
+/** Runs every 10 minutes in its own Worker invocation to drain D1/WAE archive backlogs smoothly. */
+export const CLICK_ARCHIVE_CRON = "5,15,25,35,45,55 * * * *";
+
 export type ClickArchiveCronResult = {
   archivedD1Days: number;
   archivedD1Clicks: number;

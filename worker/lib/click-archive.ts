@@ -900,6 +900,7 @@ export async function archiveWaeDaysToR2(
               sub5: c.sub5,
               packed_subs: packSubs6To10(c),
               packed_geo: packGeoNet(c),
+              is_unique: c.is_unique,
             });
             effectiveCostCents =
               reconciledCosts.byGroupWithEx?.get(`${groupKey}\u001f${c.external_id ?? ""}`) ??

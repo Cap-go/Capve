@@ -41,6 +41,7 @@ export type SignedLpPayload = {
   external_id: string | null;
   subs: Record<string, string | null>;
   is_bot: boolean;
+  is_unique?: boolean;
   created_at: number;
 };
 
@@ -227,6 +228,7 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
   if (payload.browser) compact.br = payload.browser;
   if (payload.external_id) compact.x = payload.external_id;
   if (payload.is_bot) compact.b = 1;
+  if (payload.is_unique === false) compact.u = 0;
   const nonEmptySubs: Record<string, string> = {};
   for (const [k, v] of Object.entries(payload.subs)) {
     if (v) nonEmptySubs[k] = v;
@@ -272,6 +274,7 @@ export async function verifyLpToken(
       x?: string;
       s?: Record<string, string>;
       b?: number;
+      u?: number;
       ts?: number;
     };
     if (!parsed.id || parsed.id !== expectedClickId || !parsed.p || !parsed.a || !parsed.ac || !parsed.o || !parsed.ou) {
@@ -296,6 +299,7 @@ export async function verifyLpToken(
       external_id: parsed.x ?? null,
       subs: parsed.s ?? {},
       is_bot: parsed.b === 1,
+      is_unique: parsed.u !== 0,
       created_at: (parsed.ts ?? 0) * 1000,
     };
   } catch {

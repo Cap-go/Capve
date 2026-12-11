@@ -80,6 +80,7 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
 }
 
 export type LpClickTarget = TrackedClick & {
+  is_unique: number;
   program_user_id: string;
   program_status: string;
   campaign_key: string | null;
@@ -97,7 +98,7 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
       `SELECT c.id, c.program_id, c.affiliate_id, c.path_id, c.lander_id, c.offer_id,
         c.external_id, c.country,
         c.sub1, c.sub2, c.sub3, c.sub4, c.sub5, c.sub6, c.sub7, c.sub8, c.sub9, c.sub10,
-        c.lp_clicked_at, c.created_at,
+        c.is_unique, c.lp_clicked_at, c.created_at,
         p.user_id AS program_user_id, p.status AS program_status, p.campaign_key,
         a.code AS affiliate_code,
         o.url AS offer_url

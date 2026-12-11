@@ -12,7 +12,7 @@ import { automationJob } from "./alerts";
 import { syncAllSourceCosts } from "./cost-sync";
 import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
-import { runClickArchiveCron } from "./archive-clicks";
+import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "./archive-clicks";
 import { syncWaeBillingUsage } from "../lib/click-archive";
 import { resolveClickStorageMode } from "../lib/wae-clicks";
 
@@ -68,10 +68,11 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "cost-sync", run: (env) => syncAllSourceCosts(env) },
     { name: "tracking-domain-cleanup", run: (env) => retryHostnameCleanup(env) },
   ],
-  // Daily: archive >90d clicks to R2 (and prune verified archived D1 rows), postback delivery log
-  // pruning, and OAuth token cleanup.
+  // Every 10 minutes (own invocation): archive completed D1 (>90d) and WAE days to R2 in
+  // resumable oldest-first batches and prune verified archived non-converted D1 rows.
+  [CLICK_ARCHIVE_CRON]: [{ name: "archive-clicks", run: (env) => runClickArchiveCron(env) }],
+  // Daily: postback delivery log pruning and OAuth token cleanup.
   "17 3 * * *": [
-    { name: "archive-clicks", run: (env) => runClickArchiveCron(env) },
     { name: "retention", run: (env) => runRetention(env) },
     { name: "oauth-retention", run: (env) => purgeOAuth(env.DB) },
   ],

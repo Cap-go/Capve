@@ -224,6 +224,8 @@ async function handleClickRedirect(
       })
     : id("clk");
 
+  const isUniqueCookie = !hasUniqueCookie(cookieHeader, program.id);
+
   let lpToken: string | null = null;
   if (useWaeOnly && offerId && offerUrl) {
     lpToken = await signLpToken(authSecret, {
@@ -245,6 +247,7 @@ async function handleClickRedirect(
       external_id: clickContext.external_id,
       subs,
       is_bot,
+      is_unique: isUniqueCookie,
       created_at: now,
     });
   }
@@ -283,7 +286,6 @@ async function handleClickRedirect(
     program.source_cost_type,
     program.source_default_cost_cents,
   );
-  const isUniqueCookie = !hasUniqueCookie(cookieHeader, program.id);
 
   if (useWaeOnly) {
     // Zero D1 writes on the hot click path: write directly to Workers Analytics Engine.
@@ -525,6 +527,7 @@ lp.get("/:clickId", async (c) => {
         sub10: payload.subs.sub10 ?? null,
         click_id: payload.id,
         is_bot: payload.is_bot,
+        is_unique: payload.is_unique,
         // Anchor LP events to the original click's timestamp (matching D1's GROUP BY c.created_at)
         // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
         created_at: payload.created_at,
@@ -658,6 +661,7 @@ lp.get("/:clickId", async (c) => {
             sub10: enriched?.sub10 ?? null,
             click_id: clickId,
             is_bot: signed.is_bot,
+            is_unique: enriched?.is_unique,
             created_at: signed.created_at,
           });
           if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
@@ -739,6 +743,7 @@ lp.get("/:clickId", async (c) => {
         sub10: click.sub10 ?? null,
         click_id: click.id,
         is_bot: false,
+        is_unique: click.is_unique !== 0,
         created_at: click.created_at,
       });
     }
