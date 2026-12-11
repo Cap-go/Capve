@@ -496,14 +496,14 @@ export async function queryWaeCostGroupsForAdjustment(
     targetExternalId !== null
       ? `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-            blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`
+            blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, blob1 AS event_kind`
       : `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
             blob12, blob13, blob14, blob15, blob16, blob18, blob19`;
   const groupCols =
     targetExternalId !== null
       ? `hour_mid_ms, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-              blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`
+              blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`
       : `hour_mid_ms, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
               blob12, blob13, blob14, blob15, blob16, blob18, blob19`;
 
@@ -522,9 +522,17 @@ export async function queryWaeCostGroupsForAdjustment(
   // Merge rows that share the same logical (hour, dims, external_id) key so original click rows
   // (whose blob20 also contains ip/ua) and prior cost_adj rows (whose blob20 carries { ex })
   // combine into a single idempotent group before filtering on humans > 0.
+  // When filtering by `external_id`, also track total humans and any prior unscoped `cost_adj`
+  // (`blob20 = ''`) per base `(hour, dims)` key so earlier unfiltered cost updates are allocated
+  // proportionally to the matching external_id cohort rather than double-added.
+  const baseTotals = new Map<
+    string,
+    { clicks: number; bots: number; unscopedAdjCost: number; unscopedAdjUnknown: number }
+  >();
   const merged = new Map<
     string,
     {
+      baseKey: string;
       hour_mid_ms: number;
       affiliate_id: string;
       offer_id: string;
@@ -557,10 +565,6 @@ export async function queryWaeCostGroupsForAdjustment(
       const subs = unpackSubs6To10(packedSubs);
       if (!packedSubFilters.every((pf) => subs[pf.idx] === pf.value)) continue;
     }
-    if (targetExternalId !== null) {
-      const meta = unpackRawMeta(String(r.blob20 ?? ""));
-      if ((meta.external_id ?? "") !== targetExternalId) continue;
-    }
     const rawHourMid = Math.round(Number(r.hour_mid_ms ?? Math.floor((fromMs + toMs) / 2)));
     const clampedMid = Math.min(toMs, Math.max(fromMs, rawHourMid));
     const fields = {
@@ -584,12 +588,34 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_geo: String(r.blob19 ?? ""),
     };
     const baseKey = clickCostGroupKey(fields);
-    const key = targetExternalId !== null ? `${baseKey}\u001f${targetExternalId}` : baseKey;
-    const prev = merged.get(key);
     const clicks = Number(r.clicks ?? 0);
     const bots = Number(r.bots ?? 0);
     const costCents = Number(r.cost_cents ?? 0);
     const unknownCosts = Number(r.unknown_costs ?? 0);
+
+    if (targetExternalId !== null) {
+      const rawMeta = String(r.blob20 ?? "");
+      const eventKind = String(r.event_kind ?? "");
+      const base = baseTotals.get(baseKey) ?? {
+        clicks: 0,
+        bots: 0,
+        unscopedAdjCost: 0,
+        unscopedAdjUnknown: 0,
+      };
+      base.clicks += clicks;
+      base.bots += bots;
+      if ((eventKind === "cost_adj" || (eventKind === "" && clicks === 0 && bots === 0)) && !rawMeta) {
+        base.unscopedAdjCost += costCents;
+        base.unscopedAdjUnknown += unknownCosts;
+      }
+      baseTotals.set(baseKey, base);
+
+      const meta = unpackRawMeta(rawMeta);
+      if ((meta.external_id ?? "") !== targetExternalId) continue;
+    }
+
+    const key = targetExternalId !== null ? `${baseKey}\u001f${targetExternalId}` : baseKey;
+    const prev = merged.get(key);
     if (prev) {
       prev.clicks += clicks;
       prev.bots += bots;
@@ -597,6 +623,7 @@ export async function queryWaeCostGroupsForAdjustment(
       prev.unknown_costs += unknownCosts;
     } else {
       merged.set(key, {
+        baseKey,
         hour_mid_ms: clampedMid,
         affiliate_id: fields.affiliate_id,
         offer_id: fields.offer_id,
@@ -628,6 +655,17 @@ export async function queryWaeCostGroupsForAdjustment(
   for (const g of merged.values()) {
     const humans = Math.max(0, Math.round(g.clicks) - Math.round(g.bots));
     if (humans <= 0) continue;
+    let existingCost = g.existing_cost;
+    let unknownCosts = g.unknown_costs;
+    if (targetExternalId !== null) {
+      const base = baseTotals.get(g.baseKey);
+      const baseHumans = base ? Math.max(0, Math.round(base.clicks) - Math.round(base.bots)) : 0;
+      if (base && baseHumans > 0 && (base.unscopedAdjCost !== 0 || base.unscopedAdjUnknown !== 0)) {
+        const share = humans / baseHumans;
+        existingCost += base.unscopedAdjCost * share;
+        unknownCosts += base.unscopedAdjUnknown * share;
+      }
+    }
     out.push({
       hour_mid_ms: g.hour_mid_ms,
       affiliate_id: g.affiliate_id,
@@ -649,8 +687,8 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_geo: g.packed_geo,
       ...(g.external_id !== undefined ? { external_id: g.external_id } : {}),
       humans,
-      existing_cost: g.existing_cost,
-      unknown_costs: Math.max(0, Math.round(g.unknown_costs)),
+      existing_cost: existingCost,
+      unknown_costs: Math.max(0, Math.round(unknownCosts)),
     });
   }
   return out;
@@ -1059,7 +1097,9 @@ function waeTimeExpr(dimension: string, tzOffsetMinutes: number): string | null 
     case "weekday":
       return `formatDateTime(${shifted}, '%u %W')`;
     case "week":
-      return `formatDateTime(${shifted}, '%Y-W%V')`;
+      // Group by local YYYY-MM-DD and map to SQLite's Monday-based week-zero (%Y-W%W)
+      // convention in `normalizeTimeKey` so WAE, D1, and R2 week buckets match 100%.
+      return `formatDateTime(${shifted}, '%Y-%m-%d')`;
     case "month":
       return `formatDateTime(${shifted}, '%Y-%m')`;
     default:
@@ -1077,10 +1117,28 @@ const WEEKDAY_LABELS: Record<string, string> = {
   "7": "7 Sunday",
 };
 
+function sqliteWeekFromYmd(ymd: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return ymd;
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  const jan1 = Date.UTC(y, 0, 1);
+  const dayOfYear = Math.floor((Date.UTC(y, mo, d) - jan1) / 86_400_000);
+  const jan1Dow = new Date(jan1).getUTCDay(); // 0=Sun..6=Sat
+  const firstMondayOffset = (8 - jan1Dow) % 7;
+  const weekNum =
+    dayOfYear < firstMondayOffset ? 0 : Math.floor((dayOfYear - firstMondayOffset) / 7) + 1;
+  return `${y}-W${String(weekNum).padStart(2, "0")}`;
+}
+
 function normalizeTimeKey(dimension: string, rawKey: string): string {
   if (dimension === "weekday") {
     const num = rawKey.split(" ")[0];
     return WEEKDAY_LABELS[num] ?? rawKey;
+  }
+  if (dimension === "week") {
+    return sqliteWeekFromYmd(rawKey);
   }
   return rawKey;
 }

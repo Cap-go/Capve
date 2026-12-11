@@ -2082,4 +2082,194 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     expect(amRow?.cost_cents).toBe(111);
     expect(pmRow).toBeUndefined();
   });
+
+  it("allocates prior unfiltered WAE cost_adj into external_id cost updates and matches SQLite %Y-W%W week numbers across WAE/D1/R2", async () => {
+    const seeded = await seedOwnerAndCampaign("9901");
+    const now = Date.now();
+    const cutoverAt = now - 3_600_000;
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    )
+      .bind(cutoverAt)
+      .run();
+
+    const writtenPoints: Array<{ blobs?: string[]; doubles?: number[] }> = [];
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r9",
+      CF_ANALYTICS_API_TOKEN: "tok-r9",
+      CLICKS_AE: {
+        writeDataPoint(dp) {
+          if (!dp) return;
+          writtenPoints.push({
+            blobs: dp.blobs?.map((b) => (typeof b === "string" ? b : "")),
+            doubles: dp.doubles,
+          });
+        },
+      },
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    const hourMid = Math.floor(now / 3_600_000) * 3_600_000 + 1_800_000;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      if (sql.includes("blob20")) {
+        // Two zero-cost clicks (ext-A, ext-B) plus a prior unfiltered cost_adj (+200c = 100c each).
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                hour_mid_ms: hourMid,
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ex: "ext-A" }),
+                event_kind: "click",
+                clicks: 1,
+                bots: 0,
+                cost_cents: 0,
+                unknown_costs: 0,
+              },
+              {
+                hour_mid_ms: hourMid,
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ex: "ext-B" }),
+                event_kind: "click",
+                clicks: 1,
+                bots: 0,
+                cost_cents: 0,
+                unknown_costs: 0,
+              },
+              {
+                hour_mid_ms: hourMid,
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: "",
+                event_kind: "cost_adj",
+                clicks: 0,
+                bots: 0,
+                cost_cents: 200,
+                unknown_costs: 0,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("'%Y-%m-%d'")) {
+        // Weekly report query over WAE groups by local YYYY-MM-DD and converts to SQLite %Y-W%W.
+        return new Response(
+          JSON.stringify({
+            data: [
+              { k0: "2026-01-04", clicks: 1, unique_clicks: 1, bots: 0, lp_clicks: 0, click_cost_cents: 10 },
+              { k0: "2026-01-05", clicks: 2, unique_clicks: 2, bots: 0, lp_clicks: 0, click_cost_cents: 20 },
+              { k0: "2026-01-06", clicks: 3, unique_clicks: 3, bots: 0, lp_clicks: 0, click_cost_cents: 30 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      // Setting ext-A to 100c (its exact share of the prior +200c unfiltered adjustment) emits 0 delta.
+      await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: cutoverAt,
+          to: now,
+          filters: [{ dim: "external_id", value: "ext-A" }],
+          totalCents: 100,
+        },
+        waeEnv,
+      );
+      expect(writtenPoints.length).toBe(0);
+
+      // Setting ext-A to 150c emits only the +50c delta above its 100c share.
+      await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: cutoverAt,
+          to: now,
+          filters: [{ dim: "external_id", value: "ext-A" }],
+          totalCents: 150,
+        },
+        waeEnv,
+      );
+      expect(writtenPoints.length).toBe(1);
+      expect(writtenPoints[0]?.doubles?.[5]).toBe(50);
+
+      // WAE weekly report maps 2026-01-04 -> 2026-W00 and merges 2026-01-05 + 2026-01-06 -> 2026-W01.
+      const weekly = await getGroupedReport(env.DB, seeded.userId, "week", {
+        campaign_id: seeded.programId,
+        from: cutoverAt,
+        to: now,
+        storage_env: waeEnv,
+      });
+      const byWeek = new Map(weekly.map((r) => [r.key, r.metrics]));
+      expect(byWeek.get("2026-W00")?.clicks).toBe(1);
+      expect(byWeek.get("2026-W01")?.clicks).toBe(5);
+      expect(byWeek.get("2026-W01")?.cost_cents).toBe(50);
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+  });
 });
