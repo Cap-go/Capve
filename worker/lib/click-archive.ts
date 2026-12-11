@@ -1534,70 +1534,91 @@ export async function lookupR2ArchivedClickById(
 }
 
 /**
- * Restores a legacy (non-signed `clk_...`) click from pruned R2 raw NDJSON archives when a
- * delayed conversion postback arrives after its D1 row was pruned. Returns immediately with
- * zero R2 reads when no pruned archive partitions exist.
+ * Restores a legacy (non-signed `clk_...`) click from verified R2 raw NDJSON archives when a
+ * delayed conversion postback arrives after its D1 row was deleted (including while D1 pruning
+ * of that day is still in progress and `pruned_at` is NULL). Paginates newest-day-first with
+ * keyset pagination so installations with >365 campaign-day partitions never silently drop older
+ * archived clicks. Returns immediately with zero R2 reads when no archived partitions exist.
  */
 export async function lookupArchivedLegacyClickById(
   env: Env,
   clickId: string,
   programId?: string,
+  opts: { pageSize?: number } = {},
 ): Promise<ArchivedRawClick | null> {
   if (!env.CLICKS_ARCHIVE) return null;
-  let rows: Array<{ raw_keys_json: string }>;
-  try {
-    const res = programId
-      ? await env.DB.prepare(
-          `SELECT raw_keys_json FROM click_archive_days
-           WHERE program_id = ? AND pruned_at IS NOT NULL AND raw_keys_json != '[]'
-           ORDER BY day DESC LIMIT 365`,
-        )
-          .bind(programId)
-          .all<{ raw_keys_json: string }>()
-      : await env.DB.prepare(
-          `SELECT raw_keys_json FROM click_archive_days
-           WHERE pruned_at IS NOT NULL AND raw_keys_json != '[]'
-           ORDER BY day DESC LIMIT 365`,
-        ).all<{ raw_keys_json: string }>();
-    rows = res.results ?? [];
-  } catch {
-    return null;
-  }
-  if (rows.length === 0) return null;
+  const pageSize = Math.max(1, opts.pageSize ?? 200);
+  let cursorDay: string | null = null;
+  let cursorProgramId: string | null = null;
 
-  const partKeys: string[] = [];
-  for (const row of rows) {
+  while (true) {
+    let rows: Array<{ program_id: string; day: string; raw_keys_json: string }>;
     try {
-      const parsed = JSON.parse(row.raw_keys_json);
-      if (Array.isArray(parsed)) {
-        for (const k of parsed) {
-          if (typeof k === "string" && k) partKeys.push(k);
-        }
+      const conds = ["raw_keys_json != '[]'"];
+      const binds: unknown[] = [];
+      if (programId) {
+        conds.push("program_id = ?");
+        binds.push(programId);
       }
+      if (cursorDay !== null && cursorProgramId !== null) {
+        conds.push("(day < ? OR (day = ? AND program_id > ?))");
+        binds.push(cursorDay, cursorDay, cursorProgramId);
+      }
+      binds.push(pageSize);
+      const res = await env.DB.prepare(
+        `SELECT program_id, day, raw_keys_json FROM click_archive_days
+         WHERE ${conds.join(" AND ")}
+         ORDER BY day DESC, program_id ASC
+         LIMIT ?`,
+      )
+        .bind(...binds)
+        .all<{ program_id: string; day: string; raw_keys_json: string }>();
+      rows = res.results ?? [];
     } catch {
-      // skip malformed metadata
+      return null;
     }
-  }
-  if (partKeys.length === 0) return null;
+    if (rows.length === 0) return null;
 
-  let match: ArchivedRawClick | null = null;
-  let cursor = 0;
-  const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (!match && cursor < partKeys.length) {
-        const key = partKeys[cursor++]!;
-        const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-        if (match) return;
-        const found = clicks.find((c) => c.id === clickId);
-        if (found) {
-          match = found;
-          return;
+    const partKeys: string[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.raw_keys_json);
+        if (Array.isArray(parsed)) {
+          for (const k of parsed) {
+            if (typeof k === "string" && k) partKeys.push(k);
+          }
         }
+      } catch {
+        // skip malformed metadata
       }
-    }),
-  );
-  return match;
+    }
+
+    if (partKeys.length > 0) {
+      let match: ArchivedRawClick | null = null;
+      let cursor = 0;
+      const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!match && cursor < partKeys.length) {
+            const key = partKeys[cursor++]!;
+            const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
+            if (match) return;
+            const found = clicks.find((c) => c.id === clickId);
+            if (found) {
+              match = found;
+              return;
+            }
+          }
+        }),
+      );
+      if (match) return match;
+    }
+
+    if (rows.length < pageSize) return null;
+    const last = rows[rows.length - 1]!;
+    cursorDay = last.day;
+    cursorProgramId = last.program_id;
+  }
 }
 
 /**

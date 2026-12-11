@@ -16,6 +16,7 @@ import {
   archiveWaeDaysToR2,
   ensureWaeCutoverAt,
   getGzipJson,
+  lookupArchivedLegacyClickById,
   pruneArchivedD1Clicks,
   putGzipNdjson,
   readGzipNdjson,
@@ -2691,5 +2692,60 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
+  });
+
+  it("restores legacy clicks from partially-pruned days (pruned_at IS NULL) and paginates beyond a single partition page without a global cap", async () => {
+    const seededA = await seedOwnerAndCampaign("1201");
+    const seededB = await seedOwnerAndCampaign("1202");
+
+    const dayOld = Date.UTC(2026, 1, 10, 12, 0, 0); // 2026-02-10
+    const dayNewer = Date.UTC(2026, 1, 12, 12, 0, 0); // 2026-02-12
+    const clkOld1 = id("clk");
+    const clkOld2 = id("clk");
+    const clkNewer = id("clk");
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'US', 5, 1, 0, ?)`,
+      ).bind(clkOld1, seededA.programId, seededA.affId, seededA.offerId, dayOld + 1_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'US', 5, 1, 0, ?)`,
+      ).bind(clkOld2, seededA.programId, seededA.affId, seededA.offerId, dayOld + 2_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'DE', 5, 1, 0, ?)`,
+      ).bind(clkNewer, seededB.programId, seededB.affId, seededB.offerId, dayNewer + 1_000),
+    ]);
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await archiveD1ClicksToR2(r2Env, { now: fixedNow });
+
+    // Partially prune seededA's day (deletes 1 of 2 clicks, leaving pruned_at = NULL).
+    await pruneArchivedD1Clicks(r2Env, { now: fixedNow, batchSize: 1, maxBatches: 1 });
+    const remainingA = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?")
+      .bind(seededA.programId)
+      .all<{ id: string }>();
+    const deletedId = remainingA.results.some((r) => r.id === clkOld1) ? clkOld2 : clkOld1;
+
+    // Even with `pruned_at IS NULL` AND paging with `pageSize: 1` across multiple partitions
+    // without a programId, `lookupArchivedLegacyClickById` finds the deleted click cleanly!
+    const found = await lookupArchivedLegacyClickById(r2Env, deletedId, undefined, { pageSize: 1 });
+    expect(found?.id).toBe(deletedId);
+    expect(found?.program_id).toBe(seededA.programId);
+
+    // Delayed S2S postback `/click?cnv_id=...` for that partially-pruned click succeeds (200).
+    const pbRes = await fetchWorker(
+      new Request(`https://capve.app/click?cnv_id=${encodeURIComponent(deletedId)}&payout=12.50`),
+      r2Env,
+    );
+    expect(pbRes.status).toBe(200);
   });
 });
