@@ -81,7 +81,7 @@ export const COMPETITORS: Competitor[] = [
       hosting: "Your own server, or Binom Cloud",
       source: "Proprietary",
       ai: "Not advertised",
-      trial: "14 days (Cloud: 7)",
+      trial: "14–30 days (Cloud: 7)",
     },
     rows: [
       {
@@ -116,7 +116,7 @@ export const COMPETITORS: Competitor[] = [
         them: "Rules-based filtering, plus the Binom Protect add-on ($99/month).",
       },
       { label: "AI assistant access", capve: CAPVE.ai, them: "No MCP server advertised." },
-      { label: "Free trial", capve: CAPVE.trial, them: "14 days, extendable to 30 on request. Binom Cloud: 7 days." },
+      { label: "Free trial", capve: CAPVE.trial, them: "Pricing page lists 30 days for v2; FAQ states 14 days (extendable to 30 on request). Binom Cloud: 7 days." },
     ],
     switchReasons: [
       {

@@ -369,6 +369,44 @@ describe("hosted billing", () => {
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
   });
 
+  it("recovers a pending checkout reservation before switching billing interval", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("UPDATE account_billing SET stripe_subscription_id = NULL, subscription_status = NULL WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'pending-month', 'starter', ?, NULL)")
+      .bind(accountId, Date.now() + 86400_000).run();
+    const configured = {
+      ...billingEnv,
+      STRIPE_SECRET_KEY: "sk_test_fake",
+      STRIPE_PRICE_STARTER: "price_starter",
+      STRIPE_PRICE_STARTER_ANNUAL: "price_starter_yr",
+    };
+    const expired: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_switch_interval" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/checkout/sessions") && (init?.method ?? "GET") === "GET") {
+        return Response.json({ data: [{ id: "cs_orphan_open", status: "open", subscription: null }] });
+      }
+      if (url.includes("/cs_orphan_open/expire")) {
+        expired.push("cs_orphan_open");
+        return Response.json({ id: "cs_orphan_open", status: "expired" });
+      }
+      return Response.json({ id: "cs_annual_new", url: "https://checkout.stripe.com/annual", status: "open" });
+    });
+    const res = await call("/api/billing/checkout", {
+      method: "POST",
+      body: JSON.stringify({ plan: "starter", interval: "year" }),
+    }, configured);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/annual" });
+    expect(expired).toEqual(["cs_orphan_open"]);
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+  });
+
   it("reconciles existing bot clicks out of billing_usage in migration 0046", async () => {
     const month = new Date().toISOString().slice(0, 7);
     const now = Date.now();

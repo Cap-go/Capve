@@ -133,6 +133,35 @@ billing.post("/checkout", async (c) => {
   if (attempt && attempt.expires_at <= Date.now()) {
     await c.env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ? AND request_id = ?")
       .bind(session.account_id, attempt.request_id).run();
+    attempt = null;
+  }
+  // If a prior attempt lost its Stripe response (session_id IS NULL) and the user switches
+  // plan or interval, check Stripe for an already-created session so we can expire an open
+  // one before switching; if Stripe is still failing or no session is found yet, preserve
+  // the reservation so the existing 409 idempotency guard stays intact.
+  if (attempt && !attempt.session_id && attempt.plan !== planKey) {
+    try {
+      const existingSessions = await stripe.checkout.sessions.list({ customer, limit: 10 });
+      let expiredOpen = false;
+      for (const prev of existingSessions.data) {
+        const prevSub = typeof prev.subscription === "string" ? prev.subscription : prev.subscription?.id;
+        const ended = prevSub === row.stripe_subscription_id &&
+          ["canceled", "incomplete_expired"].includes(row.subscription_status ?? "");
+        if (prev.status === "complete" && !ended)
+          return c.json({ error: "Payment received. Waiting for Stripe confirmation." }, 409);
+        if (prev.status === "open") {
+          await stripe.checkout.sessions.expire(prev.id);
+          expiredOpen = true;
+        }
+      }
+      if (expiredOpen) {
+        await c.env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ? AND request_id = ? AND session_id IS NULL")
+          .bind(session.account_id, attempt.request_id).run();
+        attempt = null;
+      }
+    } catch {
+      // Keep the reservation intact and let the 409 guard below handle it.
+    }
   }
   const now = Date.now();
   const cookieHeader = c.req.header("cookie");

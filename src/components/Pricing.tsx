@@ -17,7 +17,7 @@ const PLAN_NOTES: Record<PlanId, { audience: string; highlight: string }> = {
   },
   pro: {
     audience: "For scaling buyers, iGaming teams and high-volume sources.",
-    highlight: "60M real clicks for less than half of Binom v2, Voluum Profit or RedTrack Solo.",
+    highlight: "60M real clicks for almost half of Binom v2 ($149 + VPS) or Voluum Profit ($149), and less than half of RedTrack Solo ($169) or Binom Cloud ($299).",
   },
 };
 

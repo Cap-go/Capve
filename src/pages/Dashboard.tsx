@@ -916,6 +916,13 @@ function OverviewPanel({
     }
   }
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [testFunnelBusy, setTestFunnelBusy] = useState(false);
   const [testFunnelResult, setTestFunnelResult] = useState<{ click_id: string; conversion_id: string } | null>(null);
 
@@ -924,17 +931,22 @@ function OverviewPanel({
     onError("");
     try {
       const res = await api.sendTestFunnel(selectedId);
+      if (!mountedRef.current) return;
       setTestFunnelResult({ click_id: res.click_id, conversion_id: res.conversion_id });
       trackGoal("test_funnel_sent");
       onTestFunnelSent();
       api
         .affiliates(selectedId)
-        .then(({ affiliates: items }) => setAffiliates(items))
+        .then(({ affiliates: items }) => {
+          if (mountedRef.current) setAffiliates(items);
+        })
         .catch(() => undefined);
     } catch (err) {
-      onError(err instanceof Error ? err.message : "Could not send sample click & conversion");
+      if (mountedRef.current) {
+        onError(err instanceof Error ? err.message : "Could not send sample click & conversion");
+      }
     } finally {
-      setTestFunnelBusy(false);
+      if (mountedRef.current) setTestFunnelBusy(false);
     }
   }
 
