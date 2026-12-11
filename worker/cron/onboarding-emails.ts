@@ -22,7 +22,7 @@ export async function onboardingEmails(env: Env, now = Date.now()) {
     let processed = 0;
     for (const user of page.results) {
       if (Date.now() - started >= 20_000) break;
-      const { status, consentAt } = await onboardingSnapshot(env.DB, user.id);
+      const { status, consentAt } = await onboardingSnapshot(env.DB, user.id, env);
       // Recheck consent after reading the page, before dispatching any event.
       if (status.emailTips && !status.dismissed && status.steps.verify && consentAt !== null) {
         const age = now - consentAt;

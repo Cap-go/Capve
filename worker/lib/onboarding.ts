@@ -1,13 +1,23 @@
 import { approvedStatusSql } from "./metrics";
 import { ONBOARDING_STEPS, type OnboardingStatus } from "../../shared/onboarding";
+import type { Env } from "../types";
+import { isWaeReadReady, queryWaeProgramsWithRealClicks, resolveClickStorageMode } from "./wae-clicks";
 
 /** Progress comes from one real campaign's funnel, never from clicking a checkbox. */
-export async function onboardingStatus(db: D1Database, accountId: string): Promise<OnboardingStatus> {
-  return (await onboardingSnapshot(db, accountId)).status;
+export async function onboardingStatus(
+  db: D1Database,
+  accountId: string,
+  env?: Env,
+): Promise<OnboardingStatus> {
+  return (await onboardingSnapshot(db, accountId, env)).status;
 }
 
 /** Keep the email clock and consent flags in the same database observation. */
-export async function onboardingSnapshot(db: D1Database, accountId: string): Promise<{ status: OnboardingStatus; consentAt: number | null }> {
+export async function onboardingSnapshot(
+  db: D1Database,
+  accountId: string,
+  env?: Env,
+): Promise<{ status: OnboardingStatus; consentAt: number | null }> {
   const [accountRes, campaignRes] = await db.batch([
     db.prepare(`SELECT u.email_verified, o.dismissed, o.email_tips, o.consent_at
       FROM users u LEFT JOIN account_onboarding o ON o.account_id = u.id WHERE u.id = ?`)
@@ -27,7 +37,44 @@ export async function onboardingSnapshot(db: D1Database, accountId: string): Pro
       .bind(accountId),
   ]);
   const account = (accountRes.results?.[0] as { email_verified: number; dismissed: number | null; email_tips: number | null; consent_at: number | null } | undefined) ?? null;
-  const campaign = (campaignRes.results?.[0] as { id: string; has_click: number; has_conversion: number } | undefined) ?? null;
+  let campaign = (campaignRes.results?.[0] as { id: string; has_click: number; has_conversion: number } | undefined) ?? null;
+
+  // When WAE-only or R2-archived click storage is active and D1 has no non-conversion click yet,
+  // check WAE + archived days so real clicks complete the onboarding click milestone.
+  if (campaign && !campaign.has_click && env) {
+    const programsRes = await db
+      .prepare(
+        "SELECT id FROM programs WHERE user_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC",
+      )
+      .bind(accountId)
+      .all<{ id: string }>();
+    const programIds = (programsRes.results ?? []).map((r) => r.id);
+
+    let clickedProgramId: string | null = null;
+    if (programIds.length > 0 && resolveClickStorageMode(env) === "wae" && isWaeReadReady(env)) {
+      const waeHit = await queryWaeProgramsWithRealClicks(env, programIds);
+      clickedProgramId = programIds.find((pid) => waeHit.has(pid)) ?? null;
+    }
+    if (!clickedProgramId && programIds.length > 0 && env.CLICKS_ARCHIVE) {
+      try {
+        const archHit = await db
+          .prepare(
+            `SELECT program_id FROM click_archive_days
+             WHERE program_id IN (${programIds.map(() => "?").join(",")}) AND real_clicks_count > 0
+             LIMIT 1`,
+          )
+          .bind(...programIds)
+          .first<{ program_id: string }>();
+        if (archHit?.program_id) clickedProgramId = archHit.program_id;
+      } catch {
+        // Table not migrated in minimal test schemas.
+      }
+    }
+    if (clickedProgramId) {
+      campaign = { ...campaign, id: clickedProgramId, has_click: 1 };
+    }
+  }
+
   const steps = {
     verify: account?.email_verified === 1,
     campaign: !!campaign,

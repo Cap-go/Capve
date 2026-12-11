@@ -1177,9 +1177,13 @@ export async function queryR2ArchivedGroupedClicks(
   const allDims = [dimension, ...extraDims];
   const isMultiDim = extraDims.length > 0;
   const isTimeDim = !isMultiDim && ["date", "hour", "weekday", "week", "month"].includes(dimension);
+  const fractionalTzOffset = isTimeDim && Math.trunc(tzOffsetMinutes) % 60 !== 0;
   const rawOnlyDim = isMultiDim || ["ip", "ip_range", "user_agent", "external_id"].includes(dimension);
   const rollupDim = dimension === "network" ? "offer" : dimension;
-  const canUseRollup = !rawOnlyDim && (dimension === "campaign" || isTimeDim || ROLLUP_DIM_SET.has(rollupDim));
+  const canUseRollup =
+    !rawOnlyDim &&
+    !fractionalTzOffset &&
+    (dimension === "campaign" || isTimeDim || ROLLUP_DIM_SET.has(rollupDim));
 
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
     const dayStart = utcDayStartMs(row.day);

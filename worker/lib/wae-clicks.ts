@@ -1200,6 +1200,50 @@ export async function queryWaeClickLog(
     });
 }
 
+/** Counts raw WAE click datapoints for one campaign in `[fromMs, toMs]` (for deep click-log pagination). */
+export async function queryWaeClickCount(
+  env: Env,
+  programId: string,
+  fromMs?: number,
+  toMs?: number,
+): Promise<number> {
+  if (!isWaeReadReady(env)) return 0;
+  const dataset = waeDatasetName(env);
+  const conds = [`index1 = ${sqlLiteral(programId)}`, `blob1 = 'click'`];
+  if (fromMs != null) conds.push(`double1 >= ${Math.floor(fromMs)}`);
+  if (toMs != null) conds.push(`double1 <= ${Math.floor(toMs)}`);
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT COUNT() AS n FROM ${dataset} WHERE ${conds.join(" AND ")}`,
+  );
+  return Math.max(0, Math.round(Number(rows[0]?.n ?? 0)));
+}
+
+/** Returns program IDs from `programIds` that have at least one real (non-bot, non-sample) WAE click. */
+export async function queryWaeProgramsWithRealClicks(
+  env: Env,
+  programIds: string[],
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!isWaeReadReady(env) || programIds.length === 0) return out;
+  const dataset = waeDatasetName(env);
+  for (let i = 0; i < programIds.length; i += 50) {
+    const chunk = programIds.slice(i, i + 50);
+    const inList = chunk.map(sqlLiteral).join(", ");
+    const rows = await queryWaeSql<Record<string, unknown>>(
+      env,
+      `SELECT index1 AS program_id FROM ${dataset}
+       WHERE index1 IN (${inList}) AND double8 > 0
+       GROUP BY program_id`,
+    );
+    for (const r of rows) {
+      const pid = String(r.program_id ?? "");
+      if (pid) out.add(pid);
+    }
+  }
+  return out;
+}
+
 /** Queries WAE for monthly billable real-click counts per program (for periodic billing_usage sync). */
 export async function queryWaeMonthlyBillingClicks(
   env: Env,
@@ -1274,13 +1318,14 @@ export async function forEachWaeRawClicksPageForDay(
   const maxPages = opts.maxPages ?? Number.POSITIVE_INFINITY;
 
   // Fetch LP click timestamps for this program/day in one query so raw clicks preserve lp_clicked_at.
+  // Widen the upper bound by 1 day so any cross-midnight LP event is still matched to its click.
   const lpRows = await queryWaeSql<Record<string, unknown>>(
     env,
     `SELECT blob17 AS click_id, MIN(double1) AS lp_at
      FROM ${dataset}
      WHERE index1 = ${sqlLiteral(programId)}
        AND blob1 = 'lp'
-       AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
+       AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs + 86_400_000)}
      GROUP BY click_id`,
   );
   const lpMap = new Map<string, number>();

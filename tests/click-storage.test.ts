@@ -24,6 +24,7 @@ import {
 } from "../worker/lib/click-archive";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
+import { onboardingStatus } from "../worker/lib/onboarding";
 import { runClickArchiveCron } from "../worker/cron/archive-clicks";
 import { runRetention } from "../worker/lib/retention";
 import {
@@ -294,6 +295,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points[2]!.blobs?.[0]).toBe("lp");
     expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
     expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
+    expect(points[2]!.doubles?.[0]).toBe(Math.floor(points[0]!.doubles![0]! / 1000) * 1000); // anchored to original click timestamp
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
 
     // Re-visiting the same signed LP URL with the deduplication cookie must NOT emit another LP event!
@@ -1184,5 +1186,110 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
+  });
+
+  it("handles deep WAE click-log pagination (>2000 offset), WAE onboarding click detection, and fractional-hour TZ R2 rollups", async () => {
+    const seeded = await seedOwnerAndCampaign("p2fix");
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const cutoverAt = now - 24 * 3_600_000;
+    await env.DB.prepare("UPDATE click_storage_state SET cutover_at = ? WHERE id = 1")
+      .bind(cutoverAt)
+      .run();
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICKS_AE: { writeDataPoint: () => {} },
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acc_test_123",
+      CF_ANALYTICS_API_TOKEN: "tok_test_123",
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      if (sql.includes("SELECT COUNT() AS n")) {
+        return new Response(JSON.stringify({ data: [{ n: 3_000 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (sql.includes("OFFSET 2500")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "clk_w_deep_2501",
+                affiliate_id: seeded.affId,
+                offer_id: seeded.offerId,
+                lander_id: "",
+                path_id: "",
+                raw_meta: JSON.stringify({ ip: "1.1.1.1", ua: "Chrome" }),
+                created_at: cutoverAt + 10_000,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("AND double8 > 0")) {
+        return new Response(JSON.stringify({ data: [{ program_id: seeded.programId }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      // 1. Deep pagination (offset=2500 > 2000 cap) fetches directly from WAE at OFFSET 2500.
+      const deepPage = await listClickLog(
+        env.DB,
+        seeded.programId,
+        { from: cutoverAt, to: now, limit: 50, offset: 2500 },
+        waeEnv,
+      );
+      expect(deepPage.map((r) => r.id)).toEqual(["clk_w_deep_2501"]);
+
+      // 2. Onboarding detects real WAE clicks even when 0 rows exist in D1 `clicks`.
+      const ob = await onboardingStatus(env.DB, seeded.userId, waeEnv);
+      expect(ob.steps.click).toBe(true);
+      expect(ob.nextStep).toBe("conversion");
+    } finally {
+      fetchSpy.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+
+    // 3. Fractional timezone offset (UTC+05:30 = +330 min): an 18:45 UTC click on Aug 12
+    //    belongs to Aug 13 local time (00:15 IST), not Aug 12 (18:00 UTC = 23:30 IST)!
+    const fracClickAt = Date.UTC(2026, 7, 12, 18, 45, 0); // 2026-08-12 18:45 UTC = 2026-08-13 00:15 UTC+05:30
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, 'IN', 5, 1, 0, ?)`,
+    )
+      .bind(id("clk"), seeded.programId, seeded.affId, fracClickAt)
+      .run();
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    await archiveD1ClicksToR2(r2Env, { now });
+    await pruneArchivedD1Clicks(r2Env, { now });
+
+    const byDateIst = await getGroupedReport(env.DB, seeded.userId, "date", {
+      campaign_id: seeded.programId,
+      from: Date.UTC(2026, 7, 12, 0, 0, 0),
+      to: Date.UTC(2026, 7, 14, 0, 0, 0),
+      tz_offset_minutes: 330,
+      storage_env: r2Env,
+    });
+    expect(byDateIst.map((r) => r.key)).toEqual(["2026-08-13"]);
+    expect(byDateIst[0]?.metrics.clicks).toBe(1);
   });
 });

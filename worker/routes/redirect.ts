@@ -512,7 +512,9 @@ lp.get("/:clickId", async (c) => {
         sub10: payload.subs.sub10 ?? null,
         click_id: payload.id,
         is_bot: payload.is_bot,
-        created_at: now,
+        // Anchor LP events to the original click's timestamp (matching D1's GROUP BY c.created_at)
+        // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
+        created_at: payload.created_at,
       });
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
@@ -582,7 +584,7 @@ lp.get("/:clickId", async (c) => {
         sub10: click.sub10 ?? null,
         click_id: click.id,
         is_bot: false,
-        created_at: now,
+        created_at: click.created_at,
       });
     }
   }
