@@ -21,6 +21,7 @@ import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
   clickCostGroupKey,
+  clickCostGroupKeyWithExternalId,
   emptyBucket,
   forEachWaeRawClicksPageForDay,
   hotRetentionDays,
@@ -28,7 +29,6 @@ import {
   listActiveWaeProgramDays,
   packGeoNet,
   packSubs6To10,
-  queryWaeGroupedClicks,
   queryWaeMonthlyBillingClicks,
   queryWaeReconciledCostPerClick,
   resolveClickStorageMode,
@@ -116,6 +116,7 @@ export type ArchiveDayRow = {
   raw_keys_json: string;
   archived_at: number;
   pruned_at: number | null;
+  needs_refresh?: number;
 };
 
 export type StorageState = {
@@ -185,17 +186,40 @@ export async function putGzipNdjson(bucket: R2Bucket, key: string, lines: string
   });
 }
 
-export async function readGzipNdjson<T>(bucket: R2Bucket, key: string): Promise<T[]> {
+export async function putGzipNdjsonIfMatch(
+  bucket: R2Bucket,
+  key: string,
+  lines: string[],
+  etag?: string,
+): Promise<boolean> {
+  const bytes = await gzipBytes(new TextEncoder().encode(lines.join("\n")));
+  const res = await bucket.put(key, bytes, {
+    httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+    ...(etag ? { onlyIf: { etagMatches: etag } } : {}),
+  });
+  return res != null;
+}
+
+export async function readGzipNdjsonWithEtag<T>(
+  bucket: R2Bucket,
+  key: string,
+): Promise<{ items: T[]; etag: string } | null> {
   const obj = await bucket.get(key);
-  if (!obj) return [];
+  if (!obj) return null;
   const text = await gunzipText(obj.body);
-  if (!text) return [];
   const out: T[] = [];
-  for (const line of text.split("\n")) {
-    if (!line) continue;
-    out.push(JSON.parse(line) as T);
+  if (text) {
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      out.push(JSON.parse(line) as T);
+    }
   }
-  return out;
+  return { items: out, etag: obj.etag };
+}
+
+export async function readGzipNdjson<T>(bucket: R2Bucket, key: string): Promise<T[]> {
+  const res = await readGzipNdjsonWithEtag<T>(bucket, key);
+  return res ? res.items : [];
 }
 
 async function mapConcurrent<T, R>(
@@ -312,6 +336,8 @@ export async function listArchivedDays(
   }
 }
 
+const dimKeyCounts = new WeakMap<object, number>();
+
 function markRollupOverflow(rollup: DailyClickRollup, dim: string): void {
   if (!rollup.overflowDims) rollup.overflowDims = [dim];
   else if (!rollup.overflowDims.includes(dim)) rollup.overflowDims.push(dim);
@@ -328,13 +354,19 @@ function addToDimMap(
     addBucket(existing, delta);
     return false;
   }
-  if (Object.keys(map).length >= maxKeys) return true;
+  let count = dimKeyCounts.get(map);
+  if (count === undefined) {
+    count = Object.keys(map).length;
+    dimKeyCounts.set(map, count);
+  }
+  if (count >= maxKeys) return true;
   Object.defineProperty(map, key, {
     value: { ...delta },
     enumerable: true,
     writable: true,
     configurable: true,
   });
+  dimKeyCounts.set(map, count + 1);
   return false;
 }
 
@@ -347,9 +379,10 @@ function addClickToRollup(
   const isBot = click.is_bot ? 1 : 0;
   const isUnique = click.is_unique === false ? 0 : 1;
   const isLp = isBot === 0 && click.lp_clicked_at != null ? 1 : 0;
-  const cost = isBot === 0 && typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents)
-    ? click.cost_cents
-    : 0;
+  const hasKnownCost =
+    typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
+  const cost = isBot === 0 && hasKnownCost ? click.cost_cents! : 0;
+  const isUnknownCost = isBot === 0 && !hasKnownCost ? 1 : 0;
 
   const delta: ClickAggregateBucket = {
     clicks: w,
@@ -357,6 +390,7 @@ function addClickToRollup(
     bots: isBot * w,
     lp_clicks: isLp * w,
     click_cost_cents: cost * w,
+    ...(isUnknownCost > 0 ? { unknown_costs: isUnknownCost * w } : {}),
   };
 
   addBucket(rollup.total, delta);
@@ -457,6 +491,7 @@ export async function archiveD1ClicksToR2(
   let archivedClicks = 0;
 
   for (const { program_id: programId, day } of candidates.results) {
+    const archiveStartedAt = Date.now();
     const startMs = utcDayStartMs(day);
     const endMs = startMs + DAY_MS;
     const rollup = createEmptyRollup(programId, day, "d1");
@@ -572,16 +607,30 @@ export async function archiveD1ClicksToR2(
     }
     if (!allPartsOk) continue;
 
+    // Guard against a late LP click updating D1 while this day was mid-archive:
+    // if any click in this partition recorded `lp_clicked_at >= archiveStartedAt`, skip
+    // finalizing the watermark so the next run re-archives with the updated LP timestamp.
+    const lateLpCheck = await env.DB.prepare(
+      `SELECT 1 AS hit FROM clicks
+       WHERE program_id = ? AND created_at >= ? AND created_at < ?
+         AND lp_clicked_at IS NOT NULL AND lp_clicked_at >= ?
+       LIMIT 1`,
+    )
+      .bind(programId, startMs, endMs, archiveStartedAt)
+      .first<{ hit: number }>();
+    if (lateLpCheck) continue;
+
     await env.DB.prepare(
       `INSERT INTO click_archive_days
-         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
-       VALUES (?, ?, 'd1', ?, ?, ?, ?, ?, NULL)
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+       VALUES (?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0)
        ON CONFLICT (program_id, day) DO UPDATE SET
          clicks_count = excluded.clicks_count,
          real_clicks_count = excluded.real_clicks_count,
          rollup_key = excluded.rollup_key,
          raw_keys_json = excluded.raw_keys_json,
-         archived_at = excluded.archived_at`,
+         archived_at = excluded.archived_at,
+         needs_refresh = 0`,
     )
       .bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now)
       .run();
@@ -600,22 +649,31 @@ export async function archiveD1ClicksToR2(
  */
 export async function pruneArchivedD1Clicks(
   env: Env,
-  opts: { now?: number; hotDays?: number; batchSize?: number; maxBatches?: number } = {},
+  opts: {
+    now?: number;
+    hotDays?: number;
+    batchSize?: number;
+    maxBatches?: number;
+    /** Optional grace window after `archived_at` so in-flight D1 report scans finish before deletion. */
+    pruneGraceMs?: number;
+  } = {},
 ): Promise<{ prunedClicks: number; finalizedDays: number }> {
   if (!env.CLICKS_ARCHIVE) return { prunedClicks: 0, finalizedDays: 0 };
   const now = opts.now ?? Date.now();
   const hotDays = opts.hotDays ?? hotRetentionDays(env);
   const batchSize = opts.batchSize ?? 1_000;
   const maxBatches = opts.maxBatches ?? 50;
+  const pruneGraceMs = Math.max(0, opts.pruneGraceMs ?? 0);
   const cutoffDay = utcDayString(now - hotDays * DAY_MS);
+  const maxArchivedAt = now - pruneGraceMs;
 
   const pending = await env.DB.prepare(
-    `SELECT program_id, day, rollup_key FROM click_archive_days
-     WHERE pruned_at IS NULL AND day < ?
+    `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
+     WHERE pruned_at IS NULL AND day < ? AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
-    .bind(cutoffDay)
-    .all<{ program_id: string; day: string; rollup_key: string }>();
+    .bind(cutoffDay, maxArchivedAt)
+    .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
 
   let prunedClicks = 0;
   let finalizedDays = 0;
@@ -623,8 +681,29 @@ export async function pruneArchivedD1Clicks(
 
   for (const row of pending.results) {
     if (batchesUsed >= maxBatches) break;
-    // Double-check R2 rollup is still present before pruning D1 rows.
+    // Double-check R2 rollup AND every recorded raw part are still present before pruning D1 rows.
     if (!(await env.CLICKS_ARCHIVE.head(row.rollup_key))) continue;
+    let rawKeys: string[] = [];
+    let rawKeysValid = true;
+    try {
+      const parsed = JSON.parse(row.raw_keys_json);
+      if (Array.isArray(parsed)) {
+        rawKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
+      } else {
+        rawKeysValid = false;
+      }
+    } catch {
+      rawKeysValid = false;
+    }
+    if (!rawKeysValid) continue;
+    let allRawPartsPresent = true;
+    for (const pk of rawKeys) {
+      if (!(await env.CLICKS_ARCHIVE.head(pk))) {
+        allRawPartsPresent = false;
+        break;
+      }
+    }
+    if (!allRawPartsPresent) continue;
 
     const startMs = utcDayStartMs(row.day);
     const endMs = startMs + DAY_MS;
@@ -789,13 +868,14 @@ export async function archiveWaeDaysToR2(
 
   const now = opts.now ?? Date.now();
   const state = await getClickStorageState(env.DB);
+  // Never archive hybrid history from WAE before cutover_at is persisted.
+  if (state.cutover_at == null) return { archivedDays: 0 };
   const hotDays = opts.lookbackDays ?? hotRetentionDays(env);
   const todayDay = utcDayString(now);
   const todayStartMs = utcDayStartMs(todayDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
   const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
-  const windowStartMs =
-    state.cutover_at != null ? Math.max(state.cutover_at, retentionFloorMs) : retentionFloorMs;
+  const windowStartMs = Math.max(state.cutover_at, retentionFloorMs);
   if (windowStartMs >= todayStartMs) return { archivedDays: 0 };
 
   const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
@@ -804,14 +884,19 @@ export async function archiveWaeDaysToR2(
   const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
   if (activePairs.length === 0) return { archivedDays: 0 };
 
-  // 2. Exclude partitions already durably archived in D1 `click_archive_days`.
+  // 2. Exclude partitions already durably archived in D1 `click_archive_days` unless flagged `needs_refresh = 1`.
   const windowStartDay = utcDayString(windowStartMs);
   const existingRes = await env.DB.prepare(
-    `SELECT program_id, day FROM click_archive_days WHERE day >= ? AND day < ?`,
+    `SELECT program_id, day, COALESCE(needs_refresh, 0) AS needs_refresh
+     FROM click_archive_days WHERE day >= ? AND day < ?`,
   )
     .bind(windowStartDay, todayDay)
-    .all<{ program_id: string; day: string }>();
-  const existingSet = new Set(existingRes.results.map((r) => `${r.program_id}|${r.day}`));
+    .all<{ program_id: string; day: string; needs_refresh: number }>();
+  const existingSet = new Set(
+    existingRes.results
+      .filter((r) => Number(r.needs_refresh ?? 0) === 0)
+      .map((r) => `${r.program_id}|${r.day}`),
+  );
 
   const pending = activePairs
     .filter((p) => !existingSet.has(`${p.program_id}|${p.day}`))
@@ -902,12 +987,13 @@ export async function archiveWaeDaysToR2(
               packed_geo: packGeoNet(c),
               is_unique: c.is_unique,
             });
+            const groupKeyWithEx = clickCostGroupKeyWithExternalId(groupKey, c.external_id ?? "");
             effectiveCostCents =
-              reconciledCosts.byGroupWithEx?.get(`${groupKey}\u001f${c.external_id ?? ""}`) ??
+              reconciledCosts.byGroupWithEx?.get(groupKeyWithEx) ??
               reconciledCosts.byGroup.get(groupKey) ??
               reconciledCosts.fallbackPerHuman;
           }
-          await appendRawClick({
+          const archivedClick: ArchivedRawClick = {
             id: c.id,
             program_id: c.program_id,
             affiliate_id: c.affiliate_id,
@@ -950,7 +1036,11 @@ export async function archiveWaeDaysToR2(
             ...(c.sample_weight != null && c.sample_weight > 1
               ? { sample_weight: c.sample_weight }
               : {}),
-          });
+          };
+          // Build the daily rollup from the exact same reconciled click stream as raw NDJSON
+          // so raw parts and rollups can never publish mixed spend from an intervening cost update.
+          addClickToRollup(rollup, archivedClick, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
+          await appendRawClick(archivedClick);
         }
       },
       { pageSize: opts.rawPageSize, maxPages: opts.maxRawPages },
@@ -961,53 +1051,8 @@ export async function archiveWaeDaysToR2(
     }
     await flushPart();
 
-    // C. Merge _sample_interval-weighted WAE aggregates into the rollup (keeps burst-sampled totals exact).
-    const campaignTotals = await queryWaeGroupedClicks(
-      env,
-      programId,
-      "campaign",
-      waeStartMs,
-      dayEndInclusive,
-      0,
-    );
-    const waeTotal = campaignTotals.get(programId);
-    if (!waeTotal && preCutoverD1Count === 0 && rawExport.totalExported === 0) {
+    if (preCutoverD1Count === 0 && rawExport.totalExported === 0) {
       continue;
-    }
-    if (waeTotal) {
-      addBucket(rollup.total, waeTotal);
-      const hourBuckets = await queryWaeGroupedClicks(
-        env,
-        programId,
-        "hour",
-        waeStartMs,
-        dayEndInclusive,
-        0,
-      );
-      for (const [hr, bucket] of hourBuckets) {
-        if (!hr) continue;
-        const dst = rollup.byHour[hr] ?? (rollup.byHour[hr] = emptyBucket());
-        addBucket(dst, bucket);
-      }
-
-      for (const dim of ROLLUP_DIMENSIONS) {
-        const grouped = await queryWaeGroupedClicks(
-          env,
-          programId,
-          dim,
-          waeStartMs,
-          dayEndInclusive,
-          0,
-        );
-        const dimMap =
-          (Object.prototype.hasOwnProperty.call(rollup.byDim, dim) ? rollup.byDim[dim] : undefined) ??
-          (rollup.byDim[dim] = Object.create(null) as Record<string, ClickAggregateBucket>);
-        for (const [k, bucket] of grouped) {
-          if (addToDimMap(dimMap, k ?? "", bucket)) {
-            markRollupOverflow(rollup, dim);
-          }
-        }
-      }
     }
 
     const rKey = rollupKeyFor(programId, day);
@@ -1028,14 +1073,15 @@ export async function archiveWaeDaysToR2(
     const prunedAt = preCutoverD1Count > 0 ? null : now;
     await env.DB.prepare(
       `INSERT INTO click_archive_days
-         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
-       VALUES (?, ?, 'wae', ?, ?, ?, ?, ?, ?)
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+       VALUES (?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0)
        ON CONFLICT (program_id, day) DO UPDATE SET
          clicks_count = excluded.clicks_count,
          real_clicks_count = excluded.real_clicks_count,
          rollup_key = excluded.rollup_key,
          raw_keys_json = excluded.raw_keys_json,
-         archived_at = excluded.archived_at`,
+         archived_at = excluded.archived_at,
+         needs_refresh = 0`,
     )
       .bind(
         programId,
@@ -1055,68 +1101,129 @@ export async function archiveWaeDaysToR2(
 }
 
 /**
- * Syncs current UTC month billable real-click counts from WAE into D1 `billing_usage`.
+ * Syncs UTC month billable real-click counts from WAE into D1 `billing_usage`.
  * Runs periodically (1 write per active account per 15 min instead of 1 D1 trigger write per click).
+ * Reconciles the prior UTC month after month rollover if `wae_billing_synced_at` predates the
+ * current month start, and bounds D1 queries via `opts.maxQueries` so cron budgets stay safe.
  */
-export async function syncWaeBillingUsage(env: Env, now = Date.now()): Promise<{ accountsUpdated: number }> {
-  if (resolveClickStorageMode(env) !== "wae") return { accountsUpdated: 0 };
-  const period = new Date(now).toISOString().slice(0, 7);
-  const monthStartMs = Date.parse(`${period}-01T00:00:00.000Z`);
-  const nextMonth = new Date(monthStartMs);
-  nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+export async function syncWaeBillingUsage(
+  env: Env,
+  now = Date.now(),
+  opts: { maxQueries?: number } = {},
+): Promise<{ accountsUpdated: number; queriesUsed: number }> {
+  if (resolveClickStorageMode(env) !== "wae") return { accountsUpdated: 0, queriesUsed: 0 };
+  const maxQueries = opts.maxQueries ?? Number.POSITIVE_INFINITY;
+  if (maxQueries < 2) return { accountsUpdated: 0, queriesUsed: 0 };
+
+  let queriesUsed = 1;
   const state = await getClickStorageState(env.DB);
-  const queryFrom = state.cutover_at && state.cutover_at > monthStartMs ? state.cutover_at : monthStartMs;
+  const currentPeriod = new Date(now).toISOString().slice(0, 7);
+  const currentMonthStartMs = Date.parse(`${currentPeriod}-01T00:00:00.000Z`);
 
-  const waeByProgram = await queryWaeMonthlyBillingClicks(env, queryFrom, nextMonth.getTime());
-  if (waeByProgram.size === 0) return { accountsUpdated: 0 };
-
-  const programIds = [...waeByProgram.keys()];
-  const accountWaeTotals = new Map<string, number>();
-
-  for (let i = 0; i < programIds.length; i += 50) {
-    const chunk = programIds.slice(i, i + 50);
-    const res = await env.DB.prepare(
-      `SELECT id, user_id FROM programs WHERE id IN (${chunk.map(() => "?").join(",")})`,
-    )
-      .bind(...chunk)
-      .all<{ id: string; user_id: string }>();
-    for (const row of res.results) {
-      accountWaeTotals.set(
-        row.user_id,
-        (accountWaeTotals.get(row.user_id) ?? 0) + (waeByProgram.get(row.id) ?? 0),
-      );
+  const periodsToSync: Array<{ period: string; monthStartMs: number; nextMonthStartMs: number }> = [];
+  // After a UTC month rollover, reconcile the just-finished month once so clicks between the
+  // last run (~23:47 UTC) and 00:00 UTC are never omitted from that month's billing_usage.
+  if (state.wae_billing_synced_at == null || state.wae_billing_synced_at < currentMonthStartMs) {
+    const prevDate = new Date(currentMonthStartMs);
+    prevDate.setUTCMonth(prevDate.getUTCMonth() - 1);
+    const prevStartMs = prevDate.getTime();
+    const prevPeriod = prevDate.toISOString().slice(0, 7);
+    if (state.cutover_at == null || state.cutover_at < currentMonthStartMs) {
+      periodsToSync.push({
+        period: prevPeriod,
+        monthStartMs: prevStartMs,
+        nextMonthStartMs: currentMonthStartMs,
+      });
     }
   }
+  const nextMonth = new Date(currentMonthStartMs);
+  nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+  periodsToSync.push({
+    period: currentPeriod,
+    monthStartMs: currentMonthStartMs,
+    nextMonthStartMs: nextMonth.getTime(),
+  });
 
   let accountsUpdated = 0;
-  for (const [accountId, waeClicks] of accountWaeTotals) {
-    // Preserve any pre-cutover D1 clicks recorded earlier in this same UTC month.
-    let preCutoverClicks = 0;
-    if (state.cutover_at && state.cutover_at > monthStartMs) {
-      const pre = await env.DB.prepare(
-        `SELECT COUNT(*) AS n FROM clicks c JOIN programs p ON p.id = c.program_id
-         WHERE p.user_id = ? AND c.created_at >= ? AND c.created_at < ?
-           AND c.is_bot = 0 AND substr(c.id, 1, 9) != 'clk_test_' AND substr(c.id, 1, 6) != 'clk_w_'`,
+  let allCompleted = true;
+
+  for (const { period, monthStartMs, nextMonthStartMs } of periodsToSync) {
+    const queryFrom =
+      state.cutover_at && state.cutover_at > monthStartMs ? state.cutover_at : monthStartMs;
+    if (queryFrom >= nextMonthStartMs) continue;
+
+    const waeByProgram = await queryWaeMonthlyBillingClicks(env, queryFrom, nextMonthStartMs);
+    if (waeByProgram.size === 0) continue;
+
+    const programIds = [...waeByProgram.keys()];
+    const accountWaeTotals = new Map<string, number>();
+
+    for (let i = 0; i < programIds.length; i += 50) {
+      if (queriesUsed >= maxQueries) {
+        allCompleted = false;
+        break;
+      }
+      const chunk = programIds.slice(i, i + 50);
+      queriesUsed++;
+      const res = await env.DB.prepare(
+        `SELECT id, user_id FROM programs WHERE id IN (${chunk.map(() => "?").join(",")})`,
       )
-        .bind(accountId, monthStartMs, state.cutover_at)
-        .first<{ n: number }>();
-      preCutoverClicks = Number(pre?.n ?? 0);
+        .bind(...chunk)
+        .all<{ id: string; user_id: string }>();
+      for (const row of res.results) {
+        accountWaeTotals.set(
+          row.user_id,
+          (accountWaeTotals.get(row.user_id) ?? 0) + (waeByProgram.get(row.id) ?? 0),
+        );
+      }
     }
-    const totalMonthClicks = preCutoverClicks + waeClicks;
-    await env.DB.prepare(
-      `INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, ?)
-       ON CONFLICT (account_id, period) DO UPDATE SET clicks = MAX(billing_usage.clicks, excluded.clicks)`,
-    )
-      .bind(accountId, period, totalMonthClicks)
-      .run();
-    accountsUpdated++;
+    if (!allCompleted) break;
+
+    const needsPreCutover = Boolean(
+      state.cutover_at && state.cutover_at > monthStartMs && state.cutover_at < nextMonthStartMs,
+    );
+    const perAccountQueries = needsPreCutover ? 2 : 1;
+
+    for (const [accountId, waeClicks] of accountWaeTotals) {
+      // Reserve 1 query for the final wae_billing_synced_at update if we finish all accounts.
+      if (queriesUsed + perAccountQueries > maxQueries) {
+        allCompleted = false;
+        break;
+      }
+      // Preserve any pre-cutover D1 clicks recorded earlier in this same UTC month.
+      let preCutoverClicks = 0;
+      if (needsPreCutover) {
+        queriesUsed++;
+        const pre = await env.DB.prepare(
+          `SELECT COUNT(*) AS n FROM clicks c JOIN programs p ON p.id = c.program_id
+           WHERE p.user_id = ? AND c.created_at >= ? AND c.created_at < ?
+             AND c.is_bot = 0 AND substr(c.id, 1, 9) != 'clk_test_' AND substr(c.id, 1, 6) != 'clk_w_'`,
+        )
+          .bind(accountId, monthStartMs, state.cutover_at)
+          .first<{ n: number }>();
+        preCutoverClicks = Number(pre?.n ?? 0);
+      }
+      const totalMonthClicks = preCutoverClicks + waeClicks;
+      queriesUsed++;
+      await env.DB.prepare(
+        `INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, ?)
+         ON CONFLICT (account_id, period) DO UPDATE SET clicks = MAX(billing_usage.clicks, excluded.clicks)`,
+      )
+        .bind(accountId, period, totalMonthClicks)
+        .run();
+      accountsUpdated++;
+    }
+    if (!allCompleted) break;
   }
 
-  await env.DB.prepare("UPDATE click_storage_state SET wae_billing_synced_at = ? WHERE id = 1")
-    .bind(now)
-    .run();
+  if (allCompleted && queriesUsed < maxQueries) {
+    queriesUsed++;
+    await env.DB.prepare("UPDATE click_storage_state SET wae_billing_synced_at = ? WHERE id = 1")
+      .bind(now)
+      .run();
+  }
 
-  return { accountsUpdated };
+  return { accountsUpdated, queriesUsed };
 }
 
 function localTimeKey(utcMs: number, dimension: string, tzOffsetMinutes: number): string {
@@ -1294,14 +1401,17 @@ export async function queryR2ArchivedGroupedClicks(
           : rawClickDimKey(click, dimension, tzOffsetMinutes);
         const w = clickSampleWeight(click);
         const isBot = click.is_bot ? 1 : 0;
+        const hasKnownCost =
+          typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
+        const isUnknownCost = isBot === 0 && !hasKnownCost ? 1 : 0;
         const b = out.get(key) ?? emptyBucket();
         addBucket(b, {
           clicks: w,
           unique_clicks: (click.is_unique === false ? 0 : 1) * w,
           bots: isBot * w,
           lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * w,
-          click_cost_cents:
-            (isBot === 0 && typeof click.cost_cents === "number" ? click.cost_cents : 0) * w,
+          click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
+          ...(isUnknownCost > 0 ? { unknown_costs: isUnknownCost * w } : {}),
         });
         out.set(key, b);
       }
@@ -1535,23 +1645,28 @@ export async function lookupR2ArchivedClickById(
 
 /**
  * Restores a legacy (non-signed `clk_...`) click from verified R2 raw NDJSON archives when a
- * delayed conversion postback arrives after its D1 row was deleted (including while D1 pruning
- * of that day is still in progress and `pruned_at` is NULL). Paginates newest-day-first with
- * keyset pagination so installations with >365 campaign-day partitions never silently drop older
- * archived clicks. Returns immediately with zero R2 reads when no archived partitions exist.
+ * delayed conversion postback or legacy `/lp/:clickId` request arrives after its D1 row was
+ * pruned (including while D1 pruning of that day is still in progress and `pruned_at` is NULL).
+ * Bounded by `maxDays` and `maxParts` so mistyped/bogus legacy IDs cannot scan an unbounded
+ * archive, and resilient to individual R2 part read errors so a transient failure on one part
+ * does not discard a match found in another part.
  */
 export async function lookupArchivedLegacyClickById(
   env: Env,
   clickId: string,
   programId?: string,
-  opts: { pageSize?: number } = {},
+  opts: { pageSize?: number; maxParts?: number; maxDays?: number } = {},
 ): Promise<ArchivedRawClick | null> {
   if (!env.CLICKS_ARCHIVE) return null;
-  const pageSize = Math.max(1, opts.pageSize ?? 200);
+  const maxDays = Math.max(1, opts.maxDays ?? 60);
+  const maxParts = Math.max(1, opts.maxParts ?? 48);
+  const pageSize = Math.max(1, Math.min(opts.pageSize ?? 60, maxDays));
   let cursorDay: string | null = null;
   let cursorProgramId: string | null = null;
+  let scannedDays = 0;
+  let scannedParts = 0;
 
-  while (true) {
+  while (scannedDays < maxDays && scannedParts < maxParts) {
     let rows: Array<{ program_id: string; day: string; raw_keys_json: string }>;
     try {
       const conds = ["raw_keys_json != '[]'"];
@@ -1564,7 +1679,8 @@ export async function lookupArchivedLegacyClickById(
         conds.push("(day < ? OR (day = ? AND program_id > ?))");
         binds.push(cursorDay, cursorDay, cursorProgramId);
       }
-      binds.push(pageSize);
+      const limit = Math.min(pageSize, maxDays - scannedDays);
+      binds.push(limit);
       const res = await env.DB.prepare(
         `SELECT program_id, day, raw_keys_json FROM click_archive_days
          WHERE ${conds.join(" AND ")}
@@ -1578,14 +1694,19 @@ export async function lookupArchivedLegacyClickById(
       return null;
     }
     if (rows.length === 0) return null;
+    scannedDays += rows.length;
 
     const partKeys: string[] = [];
     for (const row of rows) {
+      if (scannedParts + partKeys.length >= maxParts) break;
       try {
         const parsed = JSON.parse(row.raw_keys_json);
         if (Array.isArray(parsed)) {
           for (const k of parsed) {
-            if (typeof k === "string" && k) partKeys.push(k);
+            if (typeof k === "string" && k) {
+              partKeys.push(k);
+              if (scannedParts + partKeys.length >= maxParts) break;
+            }
           }
         }
       } catch {
@@ -1594,6 +1715,7 @@ export async function lookupArchivedLegacyClickById(
     }
 
     if (partKeys.length > 0) {
+      scannedParts += partKeys.length;
       let match: ArchivedRawClick | null = null;
       let cursor = 0;
       const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
@@ -1601,12 +1723,16 @@ export async function lookupArchivedLegacyClickById(
         Array.from({ length: workerCount }, async () => {
           while (!match && cursor < partKeys.length) {
             const key = partKeys[cursor++]!;
-            const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-            if (match) return;
-            const found = clicks.find((c) => c.id === clickId);
-            if (found) {
-              match = found;
-              return;
+            try {
+              const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
+              if (match) return;
+              const found = clicks.find((c) => c.id === clickId);
+              if (found) {
+                match = found;
+                return;
+              }
+            } catch {
+              // Ignore single-part read failure so other parts can still resolve the click.
             }
           }
         }),
@@ -1619,13 +1745,14 @@ export async function lookupArchivedLegacyClickById(
     cursorDay = last.day;
     cursorProgramId = last.program_id;
   }
+  return null;
 }
 
 /**
- * Marks still-hot archived WAE days as dirty (by removing their `click_archive_days` watermark)
- * after a retroactive cost adjustment so the next archive run re-snapshots them from WAE with
- * the updated spend before they leave the 90-day hot window. Never touches days that have
- * already aged out of WAE's hot window.
+ * Marks still-hot archived WAE days as needing refresh (`needs_refresh = 1`) after a retroactive
+ * cost adjustment so the next archive run re-snapshots them from WAE with the updated spend before
+ * they leave the 90-day hot window — while keeping the last verified archive manifest intact until
+ * its replacement is written and verified.
  */
 export async function invalidateArchivedWaeDays(
   db: D1Database,
@@ -1649,7 +1776,8 @@ export async function invalidateArchivedWaeDays(
       const chunk = programIds.slice(i, i + 80);
       await db
         .prepare(
-          `DELETE FROM click_archive_days
+          `UPDATE click_archive_days
+           SET needs_refresh = 1
            WHERE source = 'wae'
              AND program_id IN (${chunk.map(() => "?").join(",")})
              AND day >= ? AND day <= ?`,
@@ -1665,13 +1793,12 @@ export async function invalidateArchivedWaeDays(
 /**
  * Refreshes an archived partition when a late LP click arrives after the click's UTC day
  * has already been archived (e.g., Monday's click followed on Tuesday after the 03:17 cron):
- * - For still-hot WAE partitions (`source = 'wae' AND day >= minRefreshableDay`, strictly
- *   newer than the D1 pruning cutoff), deletes the watermark so the next `archiveWaeDaysToR2`
- *   run re-snapshots the full day from WAE.
+ * - For still-hot WAE partitions (`source = 'wae' AND day >= minRefreshableDay`), sets
+ *   `needs_refresh = 1` (preserving the last verified manifest until re-archived).
  * - For `source = 'd1'` partitions (which may already be partially or fully pruned!) and
- *   aged-out `source = 'wae'` partitions, NEVER deletes the watermark — instead patches
- *   `lp_clicked_at` in place inside R2 raw NDJSON and rebuilds the day's rollup so no pruned
- *   D1 rows are ever lost.
+ *   aged-out `source = 'wae'` partitions, patches `lp_clicked_at` in place inside R2 raw NDJSON
+ *   using ETag compare-and-swap (preventing concurrent cost updates from being clobbered) and
+ *   rebuilds the day's rollup.
  */
 export async function invalidateArchivedDayForLateLp(
   db: D1Database,
@@ -1687,78 +1814,107 @@ export async function invalidateArchivedDayForLateLp(
   if (clickDay >= todayDay) return;
 
   const hotDays = hotRetentionDays((env ?? {}) as Env);
-  // Strictly newer than `now - hotDays * DAY_MS`, so D1 pruning cannot have started on this day.
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
 
+  let existing: ArchiveDayRow | null = null;
   try {
-    const existing = await db
+    existing = await db
       .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
       .bind(programId, clickDay)
       .first<ArchiveDayRow>();
-    if (!existing) return;
+  } catch {
+    // Table may not exist in older unit-test schemas.
+    return;
+  }
+  if (!existing) return;
 
-    if (existing.source === "wae" && existing.day >= minRefreshableDay) {
+  if (existing.source === "wae" && existing.day >= minRefreshableDay) {
+    try {
       await db
         .prepare(
-          "DELETE FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae' AND day >= ?",
+          "UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ? AND day = ? AND source = 'wae' AND day >= ?",
         )
         .bind(programId, clickDay, minRefreshableDay)
         .run();
-      return;
-    }
-
-    // Preserve watermark for archived D1 partitions (may be partially or fully pruned) and
-    // aged-out WAE partitions; patch the archived click's `lp_clicked_at` in place in R2.
-    if (!clickId || !env?.CLICKS_ARCHIVE) return;
-    let partKeys: string[] = [];
-    try {
-      const parsed = JSON.parse(existing.raw_keys_json);
-      if (Array.isArray(parsed)) {
-        partKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
-      }
     } catch {
-      return;
+      // Table may not exist in older unit-test schemas.
     }
-    if (partKeys.length === 0) return;
+    return;
+  }
 
-    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }> = [];
-    let updated = false;
+  // Preserve watermark for archived D1 partitions (may be partially or fully pruned) and
+  // aged-out WAE partitions; patch the archived click's `lp_clicked_at` in place in R2 with CAS.
+  if (!clickId || !env?.CLICKS_ARCHIVE) return;
+  let partKeys: string[] = [];
+  try {
+    const parsed = JSON.parse(existing.raw_keys_json);
+    if (Array.isArray(parsed)) {
+      partKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
+    }
+  } catch {
+    return;
+  }
+  if (partKeys.length === 0) return;
+
+  const MAX_CAS_RETRIES = 3;
+  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }> = [];
+    let matchedClick = false;
+    let rawModified = false;
+
     for (const key of partKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+      const loaded = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+      if (!loaded) throw new Error(`Archived raw part missing: ${key}`);
       let dirty = false;
-      for (const c of clicks) {
-        if (c.id === clickId && c.lp_clicked_at == null) {
-          c.lp_clicked_at = now;
-          dirty = true;
-          updated = true;
+      for (const c of loaded.items) {
+        if (c.id === clickId) {
+          matchedClick = true;
+          if (c.lp_clicked_at == null) {
+            c.lp_clicked_at = now;
+            dirty = true;
+            rawModified = true;
+          }
         }
       }
-      parts.push({ key, clicks, dirty });
+      parts.push({ key, clicks: loaded.items, etag: loaded.etag, dirty });
     }
-    if (!updated) return;
+    if (!matchedClick) return;
 
+    let casConflict = false;
+    if (rawModified) {
+      for (const part of parts) {
+        if (!part.dirty) continue;
+        const ok = await putGzipNdjsonIfMatch(
+          env.CLICKS_ARCHIVE,
+          part.key,
+          part.clicks.map((c) => JSON.stringify(c)),
+          part.etag,
+        );
+        if (!ok) {
+          casConflict = true;
+          break;
+        }
+      }
+    }
+    if (casConflict) continue;
+
+    // Always rebuild and write the rollup whenever the click matched (even if a previous attempt
+    // already persisted `lp_clicked_at` to raw NDJSON before failing on the rollup write).
     const rollup = createEmptyRollup(existing.program_id, existing.day, existing.source);
     for (const part of parts) {
       for (const click of part.clicks) {
         addClickToRollup(rollup, click);
       }
-      if (part.dirty) {
-        await putGzipNdjson(
-          env.CLICKS_ARCHIVE,
-          part.key,
-          part.clicks.map((c) => JSON.stringify(c)),
-        );
-      }
     }
     await putGzipJson(env.CLICKS_ARCHIVE, existing.rollup_key, rollup);
-  } catch {
-    // Table may not exist in older unit-test schemas.
+    return;
   }
+  throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${MAX_CAS_RETRIES} CAS retries`);
 }
 
 export type LoadedR2CostDay = {
   row: ArchiveDayRow;
-  parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }>;
+  parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }>;
   matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }>;
 };
 
@@ -1776,7 +1932,8 @@ function matchesArchivedCostFilters(
 /**
  * Loads raw NDJSON parts for archived R2 days overlapping a cost update range and identifies
  * all matching human clicks so retroactive cost updates reconcile R2 rollups and raw archives
- * identically to D1.
+ * identically to D1. Throws if any recorded archive part is missing from R2 so cost allocation
+ * never silently concentrates spend onto surviving parts.
  */
 export async function loadArchivedR2CostMatches(
   env: Env,
@@ -1799,13 +1956,17 @@ export async function loadArchivedR2CostMatches(
     }
     if (partKeys.length === 0) return null;
 
-    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; dirty: boolean }> = [];
+    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }> = [];
     const matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }> = [];
 
     for (let partIdx = 0; partIdx < partKeys.length; partIdx++) {
       const key = partKeys[partIdx]!;
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-      parts.push({ key, clicks, dirty: false });
+      const partObj = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
+      if (!partObj) {
+        throw new Error(`Archived raw part missing in R2: ${key}`);
+      }
+      const clicks = partObj.items;
+      parts.push({ key, clicks, etag: partObj.etag, dirty: false });
       for (let clickIdx = 0; clickIdx < clicks.length; clickIdx++) {
         const c = clicks[clickIdx]!;
         if (c.is_bot) continue;
@@ -1834,8 +1995,10 @@ export async function loadArchivedR2CostMatches(
 
 /**
  * Applies `targetCents` across all matched archived R2 clicks (ordered by `created_at, id`),
- * rewrites modified raw NDJSON parts and rebuilt `DailyClickRollup` objects in R2, and keeps
- * any still-unpruned D1 click rows for those archived D1 days in sync.
+ * rewrites modified raw NDJSON parts with ETag compare-and-swap (re-reading and merging only the
+ * targeted click IDs on conflict so concurrent cost updates or late LP clicks on unrelated clicks
+ * are never overwritten), rebuilds `DailyClickRollup` objects in R2, and keeps any still-unpruned
+ * D1 click rows for those archived D1 days in sync.
  */
 export async function applyArchivedR2CostUpdate(
   env: Env,
@@ -1869,6 +2032,7 @@ export async function applyArchivedR2CostUpdate(
   const weightedPerClick = totalWeight > 0 ? targetCents / totalWeight : 0;
 
   const unprunedD1Updates: Array<{ id: string; cost_cents: number }> = [];
+  const costByDayPart = new Map<string, Map<string, number>>();
 
   for (let rank = 0; rank < n; rank++) {
     const ref = allRefs[rank]!;
@@ -1878,23 +2042,56 @@ export async function applyArchivedR2CostUpdate(
     const newCost = hasSampledWeight ? weightedPerClick : base + (rank < remainder ? 1 : 0);
     click.cost_cents = newCost;
     part.dirty = true;
+    const partMapKey = `${ref.dayIdx}:${ref.partIdx}`;
+    let idMap = costByDayPart.get(partMapKey);
+    if (!idMap) {
+      idMap = new Map<string, number>();
+      costByDayPart.set(partMapKey, idMap);
+    }
+    idMap.set(click.id, newCost);
     if (day.row.source === "d1" && day.row.pruned_at == null) {
       unprunedD1Updates.push({ id: click.id, cost_cents: Math.round(newCost) });
     }
   }
 
+  const MAX_CAS_RETRIES = 3;
   await mapConcurrent(days, R2_READ_CONCURRENCY, async (day) => {
+    const dayIdx = days.indexOf(day);
+    for (let partIdx = 0; partIdx < day.parts.length; partIdx++) {
+      const part = day.parts[partIdx]!;
+      if (!part.dirty) continue;
+      const targetCosts = costByDayPart.get(`${dayIdx}:${partIdx}`) ?? new Map<string, number>();
+      let written = false;
+      for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+        const ok = await putGzipNdjsonIfMatch(
+          env.CLICKS_ARCHIVE!,
+          part.key,
+          part.clicks.map((c) => JSON.stringify(c)),
+          part.etag,
+        );
+        if (ok) {
+          written = true;
+          break;
+        }
+        // ETag conflict: re-read the latest part and merge only our targeted click cost updates.
+        const fresh = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE!, part.key);
+        if (!fresh) throw new Error(`Archived raw part disappeared during cost update: ${part.key}`);
+        for (const c of fresh.items) {
+          const updated = targetCosts.get(c.id);
+          if (updated !== undefined) c.cost_cents = updated;
+        }
+        part.clicks = fresh.items;
+        part.etag = fresh.etag;
+      }
+      if (!written) {
+        throw new Error(`Concurrent update conflict on archived part ${part.key} after ${MAX_CAS_RETRIES} retries`);
+      }
+    }
+
     const rollup = createEmptyRollup(day.row.program_id, day.row.day, day.row.source);
     for (const part of day.parts) {
       for (const click of part.clicks) {
         addClickToRollup(rollup, click, maxKeysPerDim);
-      }
-      if (part.dirty) {
-        await putGzipNdjson(
-          env.CLICKS_ARCHIVE!,
-          part.key,
-          part.clicks.map((c) => JSON.stringify(c)),
-        );
       }
     }
     await putGzipJson(env.CLICKS_ARCHIVE!, day.row.rollup_key, rollup);

@@ -1209,11 +1209,14 @@ export async function getGroupedReport(
   const costCurrencyCalls = options.preloaded_cost_currencies
     ? 0
     : Math.ceil(programIds.length / D1_BIND_CHUNK);
+  const tieredLabelCalls =
+    storageEnv && clickPlan?.hasNonD1Data ? (options.then_by ? 4 : 2) : 0;
   budget.reserve(
     clickQueries.length +
       Math.ceil(programIds.length / D1_META_BATCH_SIZE) +
       1 +
-      costCurrencyCalls,
+      costCurrencyCalls +
+      tieredLabelCalls,
   );
 
   const [clickRowSets, extraClickParts, convRows, costCurrencies] = await Promise.all([
@@ -1711,7 +1714,7 @@ function planImportedClickCost(
           from: utcDayStartMs(d.day),
           to: utcDayEndMs(d.day),
         }));
-        if (part.waeRange) excluded.push(part.waeRange);
+        for (const wr of part.waeRanges) excluded.push(wr);
         return subtractIntervals({ from: window.from, to: window.to }, excluded).map((sub) => ({
           programId: window.programId,
           from: sub.from,

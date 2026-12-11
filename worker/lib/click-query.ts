@@ -40,7 +40,7 @@ export type TimeInterval = { from: number; to: number };
 export type ProgramClickPartition = {
   programId: string;
   d1Ranges: TimeInterval[];
-  waeRange: TimeInterval | null;
+  waeRanges: TimeInterval[];
   r2Days: ArchiveDayRow[];
   /** Effective [from, to] across all tiers for this program. */
   effectiveRange: TimeInterval | null;
@@ -126,7 +126,7 @@ export async function loadTieredClickPlan(
       byProgram.set(programId, {
         programId,
         d1Ranges: b ? [b] : [],
-        waeRange: null,
+        waeRanges: [],
         r2Days: [],
         effectiveRange: b,
       });
@@ -177,17 +177,29 @@ export async function loadTieredClickPlan(
         else archivedByProgram.set(row.program_id, [row]);
       }
     }
-  } catch {
-    // Tables not yet migrated in older unit-test fixtures; treat as D1-only.
+  } catch (err) {
+    // Only treat missing migration tables in older unit-test fixtures as D1-only;
+    // propagate real D1 read failures so callers do not silently serve empty archives.
+    if (!/no such table/i.test(String(err))) {
+      throw err;
+    }
   }
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
-  // Keep a 2-day safety margin inside WAE's 90-day retention; strictly older archived WAE days read from R2.
-  const waeRetentionBoundary = utcDayStartMs(
+  // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
+  // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
+  // WAE's full `hotDays` (default 90d) retention boundary so delayed archive runs never drop days.
+  const waeArchivePreferBoundary = utcDayStartMs(
     new Date(now - Math.max(1, hotDays - 2) * DAY_MS).toISOString().slice(0, 10),
   );
+  const waeRetentionBoundary = utcDayStartMs(
+    new Date(now - Math.max(1, hotDays) * DAY_MS).toISOString().slice(0, 10),
+  );
   const waeHotStartMs = waeReadActive
+    ? Math.max(state.cutover_at!, waeArchivePreferBoundary)
+    : null;
+  const waeRetentionFloorMs = waeReadActive
     ? Math.max(state.cutover_at!, waeRetentionBoundary)
     : null;
 
@@ -223,7 +235,7 @@ export async function loadTieredClickPlan(
       byProgram.set(programId, {
         programId,
         d1Ranges: [],
-        waeRange: null,
+        waeRanges: [],
         r2Days: [],
         effectiveRange: null,
       });
@@ -233,7 +245,8 @@ export async function loadTieredClickPlan(
     // 1. Determine which archived days should be read from R2:
     //    - Every archived 'd1' day overlapping effectiveRange (already verified in R2; avoids D1
     //      under/double-counting during or after pruning).
-    //    - Every archived 'wae' day strictly older than waeHotStartMs overlapping effectiveRange.
+    //    - Every archived 'wae' day strictly older than waeHotStartMs (unless marked `needs_refresh`
+    //      while still inside WAE retention, in which case live WAE has the fresher data).
     const r2Days: ArchiveDayRow[] = [];
     const r2ExcludedIntervals: TimeInterval[] = [];
 
@@ -244,24 +257,23 @@ export async function loadTieredClickPlan(
       if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
         r2Days.push(dayRow);
         r2ExcludedIntervals.push({ from: ds, to: de });
-      } else if (
-        dayRow.source === "wae" &&
-        env.CLICKS_ARCHIVE &&
-        (waeHotStartMs == null || de < waeHotStartMs)
-      ) {
-        r2Days.push(dayRow);
-        r2ExcludedIntervals.push({ from: ds, to: de });
+      } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
+        const staleButInWae =
+          waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs;
+        if (waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
+          r2Days.push(dayRow);
+          r2ExcludedIntervals.push({ from: ds, to: de });
+        }
       }
     }
 
-    // 2. WAE hot range (post-cutover within hot window).
-    let waeRange: TimeInterval | null = null;
-    if (waeReadActive && waeHotStartMs != null) {
-      waeRange = intersectInterval(effectiveRange, { from: waeHotStartMs, to: now });
-      if (waeRange && r2ExcludedIntervals.length > 0) {
-        // If any archived WAE day overlapped waeRange (shouldn't happen due to de < waeHotStartMs), trim.
-        const remaining = subtractIntervals(waeRange, r2ExcludedIntervals);
-        waeRange = remaining.length > 0 ? { from: remaining[0]!.from, to: remaining[remaining.length - 1]!.to } : null;
+    // 2. WAE ranges: post-cutover within WAE retention, minus R2-covered days (preserving split
+    //    intervals when an archived day sits between two WAE spans).
+    let waeRanges: TimeInterval[] = [];
+    if (waeReadActive && waeRetentionFloorMs != null) {
+      const baseWaeRange = intersectInterval(effectiveRange, { from: waeRetentionFloorMs, to: now });
+      if (baseWaeRange) {
+        waeRanges = subtractIntervals(baseWaeRange, r2ExcludedIntervals);
       }
     }
 
@@ -278,14 +290,14 @@ export async function loadTieredClickPlan(
       d1Ranges = subtractIntervals(baseD1Range, r2ExcludedIntervals);
     }
 
-    if (r2Days.length > 0 || waeRange != null) {
+    if (r2Days.length > 0 || waeRanges.length > 0) {
       hasNonD1Data = true;
     }
 
     byProgram.set(programId, {
       programId,
       d1Ranges,
-      waeRange,
+      waeRanges,
       r2Days,
       effectiveRange,
     });
@@ -530,25 +542,26 @@ export async function queryTieredExtraGroupedClicks(
     addBucket(entry.bucket, delta);
   };
 
-  // 1. WAE hot queries (per-program in parallel).
+  // 1. WAE hot queries (per-program & per-interval in parallel).
   const waeTasks: Promise<void>[] = [];
   for (const part of plan.byProgram.values()) {
-    if (!part.waeRange) continue;
-    waeTasks.push(
-      queryWaeGroupedClicks(
-        env,
-        part.programId,
-        storageBy,
-        part.waeRange.from,
-        part.waeRange.to,
-        tzOffset,
-        storageThenBy,
-      ).then((map) => {
-        for (const [rawKey, bucket] of map) {
-          mergeProgramBucket(part.programId, rawKey, bucket);
-        }
-      }),
-    );
+    for (const wr of part.waeRanges) {
+      waeTasks.push(
+        queryWaeGroupedClicks(
+          env,
+          part.programId,
+          storageBy,
+          wr.from,
+          wr.to,
+          tzOffset,
+          storageThenBy,
+        ).then((map) => {
+          for (const [rawKey, bucket] of map) {
+            mergeProgramBucket(part.programId, rawKey, bucket);
+          }
+        }),
+      );
+    }
   }
 
   // 2. R2 archived day queries (parallel per program, bounded internally by R2_READ_CONCURRENCY).
@@ -613,9 +626,9 @@ export async function queryTieredImportedDayClickCosts(
     const part = plan.byProgram.get(programId);
     if (!part || !part.effectiveRange) continue;
 
-    if (part.waeRange) {
+    for (const wr of part.waeRanges) {
       tasks.push(
-        queryWaeDayClickCosts(env, programId, part.waeRange.from, part.waeRange.to, tz).then(
+        queryWaeDayClickCosts(env, programId, wr.from, wr.to, tz).then(
           (byDay) => {
             let sum = 0;
             for (const [day, cents] of byDay) {
@@ -694,16 +707,14 @@ export async function queryTieredAffiliateTotals(
     }
   };
 
-  const [waeMap, r2Map] = await Promise.all([
-    part.waeRange
-      ? queryWaeAffiliateTotals(env, programId, part.waeRange.from)
-      : Promise.resolve(new Map<string, { clicks: number; bots: number }>()),
+  const [waeMaps, r2Map] = await Promise.all([
+    Promise.all(part.waeRanges.map((wr) => queryWaeAffiliateTotals(env, programId, wr.from, wr.to))),
     part.r2Days.length > 0
       ? queryR2ArchivedAffiliateTotals(env, part.r2Days)
       : Promise.resolve(new Map<string, { clicks: number; bots: number }>()),
   ]);
 
-  merge(waeMap);
+  for (const waeMap of waeMaps) merge(waeMap);
   merge(r2Map);
 
   return {
@@ -772,10 +783,10 @@ export async function queryTieredCreativeClicks(
     }
   };
 
-  const [waeMap, r2Map] = await Promise.all([
-    part.waeRange
-      ? queryWaeCreativeClicks(env, programId, slot, part.waeRange.from, part.waeRange.to)
-      : Promise.resolve(new Map<string, { clicks: number; bots: number; cost_cents: number }>()),
+  const [waeMaps, r2Map] = await Promise.all([
+    Promise.all(
+      part.waeRanges.map((wr) => queryWaeCreativeClicks(env, programId, slot, wr.from, wr.to)),
+    ),
     part.r2Days.length > 0 && part.effectiveRange
       ? queryR2ArchivedCreativeClicks(
           env,
@@ -787,7 +798,7 @@ export async function queryTieredCreativeClicks(
       : Promise.resolve(new Map<string, { clicks: number; bots: number; cost_cents: number }>()),
   ]);
 
-  addMap(waeMap);
+  for (const waeMap of waeMaps) addMap(waeMap);
   addMap(r2Map);
 
   return {
@@ -838,8 +849,8 @@ type ClickLogSegment =
 
 function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
-  if (part.waeRange) {
-    segments.push({ kind: "wae", from: part.waeRange.from, to: part.waeRange.to });
+  for (const wr of part.waeRanges) {
+    segments.push({ kind: "wae", from: wr.from, to: wr.to });
   }
   for (const r of part.d1Ranges) {
     segments.push({ kind: "d1", from: r.from, to: r.to });
@@ -1155,6 +1166,26 @@ export async function exportTieredClickLogCsvPages(
 
   async function* generate(): AsyncGenerator<Array<Array<string | number>>> {
     const affMap = await programAffiliateInfo(env.DB, programId);
+    // Preload converted click IDs for this program in a single D1 query when the program
+    // has <= 50k distinct converted clicks in range, avoiding 5-7 chunked D1 queries per 500-row
+    // WAE/R2 CSV page (keeps exports well within Cloudflare's 50-query invocation budget).
+    let preloadedConverted: Set<string> | null = null;
+    if (segments.some((s) => s.kind === "wae" || s.kind === "r2")) {
+      const minTs = part?.effectiveRange?.from ?? 0;
+      const convRes = await env.DB.prepare(
+        "SELECT DISTINCT click_id FROM conversions WHERE program_id = ? AND click_id IS NOT NULL AND created_at >= ? LIMIT 50001",
+      )
+        .bind(programId, minTs)
+        .all<{ click_id: string }>();
+      const convRows = convRes.results ?? [];
+      if (convRows.length <= 50_000) {
+        preloadedConverted = new Set(convRows.map((r) => r.click_id));
+      }
+    }
+    const getConvertedSet = async (ids: string[]): Promise<Set<string>> => {
+      if (preloadedConverted) return preloadedConverted;
+      return findConvertedClickIds(env.DB, ids);
+    };
     let emitted = 0;
 
     for (const seg of segments) {
@@ -1171,10 +1202,7 @@ export async function exportTieredClickLogCsvPages(
             offset,
           });
           if (rows.length === 0) break;
-          const convertedSet = await findConvertedClickIds(
-            env.DB,
-            rows.map((r) => r.id),
-          );
+          const convertedSet = await getConvertedSet(rows.map((r) => r.id));
           yield rows.map((r) => {
             const aff = affMap.get(r.affiliate_id);
             return [
@@ -1254,10 +1282,7 @@ export async function exportTieredClickLogCsvPages(
       const dayClicks = await readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to);
       for (let i = 0; i < dayClicks.length && emitted < maxRows; i += pageSize) {
         const slice = dayClicks.slice(i, Math.min(dayClicks.length, i + Math.min(pageSize, maxRows - emitted)));
-        const convertedSet = await findConvertedClickIds(
-          env.DB,
-          slice.map((c) => c.id),
-        );
+        const convertedSet = await getConvertedSet(slice.map((c) => c.id));
         yield slice.map((c) => {
           const aff = affMap.get(c.affiliate_id);
           return [

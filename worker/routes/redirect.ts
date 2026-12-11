@@ -34,6 +34,8 @@ import { evaluateTraffic } from "../lib/click-filter";
 import { selectRulePaths } from "../lib/rules";
 import type { ResolvedDestination, RoutingContext } from "../types-routing";
 import {
+  getClickSigningSecret,
+  getClickVerifySecrets,
   hasLpClickedCookie,
   hasUniqueCookie,
   isSignedClickId,
@@ -53,6 +55,7 @@ import {
 import {
   ensureWaeCutoverAt,
   invalidateArchivedDayForLateLp,
+  lookupArchivedLegacyClickById,
   lookupR2ArchivedClickById,
   utcDayString,
 } from "../lib/click-archive";
@@ -66,13 +69,14 @@ const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
 const cutoverRecorded = new WeakSet<D1Database>();
 
-async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<void> {
-  if (cutoverRecorded.has(db)) return;
+async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<boolean> {
+  if (cutoverRecorded.has(db)) return true;
   try {
     await ensureWaeCutoverAt(db, now);
     cutoverRecorded.add(db);
+    return true;
   } catch {
-    // Best-effort; next click will retry.
+    return false;
   }
 }
 
@@ -177,6 +181,7 @@ async function handleClickRedirect(
       campaign_id: program.id,
       country: clickContext.country,
       external_id: clickContext.external_id,
+      lp_click_url: lpClickUrl(c.env.APP_URL, program.tracking_hostname, c.req.url, "chk", null),
       subs,
     }))) {
       creativeUrl = hitUrl;
@@ -211,11 +216,16 @@ async function handleClickRedirect(
   const offerUrl = pickedPath?.offer_url ?? null;
 
   const storageMode = resolveClickStorageMode(c.env);
-  const authSecret = c.env.AUTH_SECRET?.trim() || "";
-  const useWaeOnly = storageMode === "wae" && Boolean(c.env.CLICKS_AE) && authSecret.length > 0;
+  const signingSecret = getClickSigningSecret(c.env) ?? "";
+  let useWaeOnly = storageMode === "wae" && Boolean(c.env.CLICKS_AE) && signingSecret.length > 0;
+  if (useWaeOnly) {
+    // Persist the WAE cutover boundary before accepting the first WAE-only click in this isolate
+    // so the click is never invisible to WAE reads if deferred D1 initialization fails.
+    useWaeOnly = await ensureWaeCutoverOnce(c.env.DB, now);
+  }
 
-  const clickId = useWaeOnly
-    ? await makeSignedClickId(authSecret, {
+  let clickId = useWaeOnly
+    ? await makeSignedClickId(signingSecret, {
         program_id: program.id,
         affiliate_id: affiliate.id,
         offer_id: offerId,
@@ -228,7 +238,7 @@ async function handleClickRedirect(
 
   let lpToken: string | null = null;
   if (useWaeOnly && offerId && offerUrl) {
-    lpToken = await signLpToken(authSecret, {
+    lpToken = await signLpToken(signingSecret, {
       id: clickId,
       program_id: program.id,
       affiliate_id: affiliate.id,
@@ -241,6 +251,7 @@ async function handleClickRedirect(
       traffic_source_id: program.traffic_source_id ?? null,
       creative_id: requestedCreative,
       country: clickContext.country,
+      region: clickContext.region ?? null,
       device_type: clickContext.device_type ?? null,
       os: clickContext.os ?? null,
       browser: clickContext.browser ?? null,
@@ -252,7 +263,7 @@ async function handleClickRedirect(
     });
   }
 
-  const ctx: RoutingContext = {
+  let ctx: RoutingContext = {
     click_id: clickId,
     velo_ref: affiliate.code,
     campaign_key: program.campaign_key,
@@ -270,7 +281,27 @@ async function handleClickRedirect(
     destination = fallbackDestination(creativeUrl, ctx);
   } else if (pickedPath) {
     const finalized = finalizePathDestination(pickedPath, ctx);
-    destination = "url" in finalized ? finalized : fallbackDestination(baseDestination, ctx);
+    if ("url" in finalized) {
+      destination = finalized;
+    } else {
+      // Discard path/offer attribution in the signed click ID & LP URL when falling back to campaign destination.
+      if (useWaeOnly && offerId) {
+        clickId = await makeSignedClickId(signingSecret, {
+          program_id: program.id,
+          affiliate_id: affiliate.id,
+          offer_id: null,
+          created_at: now,
+          is_bot,
+        });
+        lpToken = null;
+        ctx = {
+          ...ctx,
+          click_id: clickId,
+          lp_click_url: lpClickUrl(c.env.APP_URL, program.tracking_hostname, c.req.url, clickId, null),
+        };
+      }
+      destination = fallbackDestination(baseDestination, ctx);
+    }
   } else {
     destination = fallbackDestination(baseDestination, ctx);
   }
@@ -329,7 +360,6 @@ async function handleClickRedirect(
       is_bot,
       created_at: now,
     });
-    defer(ensureWaeCutoverOnce(c.env.DB, now));
   } else {
     // Awaited: /lp and conversions look this click up, so it must exist before the redirect.
     // Uniqueness is computed inside the INSERT (one round trip).
@@ -470,19 +500,28 @@ const lp = new Hono<AppContext>();
 lp.get("/:clickId", async (c) => {
   const clickId = c.req.param("clickId");
   const lpToken = c.req.query("t")?.trim();
-  const authSecret = c.env.AUTH_SECRET?.trim() || "";
+  const verifySecrets = getClickVerifySecrets(c.env);
 
   // Stateless signed LP token path (WAE mode): zero D1 writes and works with no click row in D1.
-  if (lpToken && authSecret) {
-    const payload = await verifyLpToken(authSecret, lpToken, clickId);
+  if (lpToken && verifySecrets.length > 0) {
+    const payload = await verifyLpToken(verifySecrets, lpToken, clickId);
     if (!payload) {
       return c.text("Offer not found", 404);
     }
-    const program = await c.env.DB.prepare("SELECT status FROM programs WHERE id = ?")
-      .bind(payload.program_id)
-      .first<{ status: string }>();
-    if (!program || program.status !== "active") {
+    const row = await c.env.DB.prepare(
+      `SELECT p.status AS program_status, o.url AS offer_url
+       FROM programs p
+       LEFT JOIN offers o ON o.id = ? AND o.user_id = p.user_id
+       WHERE p.id = ?`,
+    )
+      .bind(payload.offer_id, payload.program_id)
+      .first<{ program_status: string; offer_url: string | null }>();
+    if (!row || row.program_status !== "active") {
       return c.text("Campaign not found", 404);
+    }
+    const liveOfferUrl = row.offer_url;
+    if (!liveOfferUrl) {
+      return c.text("Offer not found", 404);
     }
     const ctx: RoutingContext = {
       click_id: payload.id,
@@ -495,7 +534,7 @@ lp.get("/:clickId", async (c) => {
       external_id: payload.external_id,
       subs: payload.subs,
     };
-    const parsed = parseHttpUrl(substituteMacros(payload.offer_url, ctx));
+    const parsed = parseHttpUrl(substituteMacros(liveOfferUrl, ctx));
     if (!parsed) {
       return c.text("Invalid offer URL", 503);
     }
@@ -512,6 +551,7 @@ lp.get("/:clickId", async (c) => {
         traffic_source_id: payload.traffic_source_id ?? null,
         creative_id: payload.creative_id ?? null,
         country: payload.country ?? null,
+        region: payload.region ?? null,
         device_type: payload.device_type ?? null,
         os: payload.os ?? null,
         browser: payload.browser ?? null,
@@ -580,8 +620,8 @@ lp.get("/:clickId", async (c) => {
   if (!click) {
     // Support documented tokenless `/lp/{click_id}` CTAs in WAE mode by verifying the HMAC-signed
     // `clk_w_...` click ID and resolving its owner-scoped offer directly from D1 config tables.
-    if (isSignedClickId(clickId) && c.env.AUTH_SECRET) {
-      const signed = await verifySignedClickId(c.env.AUTH_SECRET, clickId);
+    if (isSignedClickId(clickId) && verifySecrets.length > 0) {
+      const signed = await verifySignedClickId(verifySecrets, clickId);
       if (signed?.offer_id) {
         const target = await getSignedLpTarget(
           c.env.DB,
@@ -646,6 +686,7 @@ lp.get("/:clickId", async (c) => {
             traffic_source_id: enriched?.traffic_source_id ?? target.traffic_source_id ?? null,
             creative_id: enriched?.creative_id ?? null,
             country,
+            region: enriched?.region ?? null,
             device_type: enriched?.device_type ?? null,
             os: enriched?.os ?? null,
             browser: enriched?.browser ?? null,
@@ -680,6 +721,70 @@ lp.get("/:clickId", async (c) => {
 
         let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
         url = withQueryParam(url, "click_id", clickId);
+        const headers = new Headers({ Location: url.toString() });
+        if (!alreadyLpClicked) {
+          headers.append(
+            "Set-Cookie",
+            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url))),
+          );
+        }
+        return new Response(null, { status: 302, headers });
+      }
+    }
+    // Preserve legacy `/lp/{click_id}` redirects for pre-cutover/D1 clicks that were archived to R2
+    // and pruned from D1.
+    if (!isSignedClickId(clickId) && c.env.CLICKS_ARCHIVE) {
+      const archived = await lookupArchivedLegacyClickById(c.env, clickId).catch(() => null);
+      if (archived?.offer_id) {
+        const target = await getSignedLpTarget(
+          c.env.DB,
+          archived.program_id,
+          archived.affiliate_id,
+          archived.offer_id,
+        );
+        if (!target) {
+          return c.text("Offer not found", 404);
+        }
+        if (target.program_status !== "active") {
+          return c.text("Campaign not found", 404);
+        }
+        if (!target.offer_url || !target.affiliate_code) {
+          return c.text("Offer not found", 404);
+        }
+        const subs = Object.fromEntries(SUB_KEYS.map((key) => [key, archived[key] ?? null]));
+        const ctx: RoutingContext = {
+          click_id: archived.id,
+          velo_ref: target.affiliate_code,
+          campaign_key: target.campaign_key,
+          campaign_id: archived.program_id,
+          offer_id: archived.offer_id,
+          lander_id: archived.lander_id ?? null,
+          country: archived.country ?? null,
+          external_id: archived.external_id ?? null,
+          subs,
+        };
+        const parsed = parseHttpUrl(substituteMacros(target.offer_url, ctx));
+        if (!parsed) {
+          return c.text("Invalid offer URL", 503);
+        }
+        const now = Date.now();
+        const cookieHeader = c.req.header("cookie") ?? null;
+        const alreadyLpClicked =
+          archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
+        if (!alreadyLpClicked && archived.created_at > 0) {
+          backgroundTasks(c)(
+            invalidateArchivedDayForLateLp(
+              c.env.DB,
+              archived.program_id,
+              archived.created_at,
+              c.env,
+              now,
+              archived.id,
+            ),
+          );
+        }
+        let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
+        url = withQueryParam(url, "click_id", archived.id);
         const headers = new Headers({ Location: url.toString() });
         if (!alreadyLpClicked) {
           headers.append(
@@ -730,7 +835,13 @@ lp.get("/:clickId", async (c) => {
         offer_id: click.offer_id,
         lander_id: click.lander_id,
         path_id: click.path_id,
+        traffic_source_id: (click as { traffic_source_id?: string | null }).traffic_source_id ?? null,
+        creative_id: (click as { creative_id?: string | null }).creative_id ?? null,
         country: click.country ?? null,
+        region: (click as { region?: string | null }).region ?? null,
+        device_type: (click as { device_type?: string | null }).device_type ?? null,
+        os: (click as { os?: string | null }).os ?? null,
+        browser: (click as { browser?: string | null }).browser ?? null,
         sub1: click.sub1 ?? null,
         sub2: click.sub2 ?? null,
         sub3: click.sub3 ?? null,

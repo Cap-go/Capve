@@ -497,6 +497,7 @@ export async function recordConversion(
   db: D1Database,
   conversion: ConversionInput,
   update?: { status?: string; status2?: string | null; amount_cents?: number },
+  preStatements?: D1PreparedStatement[],
 ): Promise<{ status: ConversionRecordStatus; conversion: StoredConversion; previous_status?: string }> {
   const inserted: StoredConversion = {
     id: conversion.id,
@@ -510,7 +511,7 @@ export async function recordConversion(
     warning_flags: conversion.warning_flags ?? null,
   };
   try {
-    await db
+    const insertStmt = db
       .prepare(
         `INSERT INTO conversions (
           id, program_id, affiliate_id, click_id, order_id,
@@ -530,8 +531,12 @@ export async function recordConversion(
         inserted.currency,
         inserted.warning_flags,
         conversion.created_at,
-      )
-      .run();
+      );
+    if (preStatements && preStatements.length > 0) {
+      await db.batch([...preStatements, insertStmt]);
+    } else {
+      await insertStmt.run();
+    }
     return { status: "created", conversion: inserted };
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;

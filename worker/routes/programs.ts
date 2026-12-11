@@ -28,6 +28,7 @@ import { ensurePostbackKey } from "../db/postback-key";
 import { campaignTrackingBaseUrl, getCampaignTrackingDomain } from "../db/tracking-domains";
 import { inferNetworkId } from "../lib/network-infer";
 import { findNetworkTemplate } from "../lib/source-templates";
+import { resolveClickStorageMode, writeClickDataPoint } from "../lib/wae-clicks";
 
 const programs = new Hono<{ Bindings: Env }>();
 
@@ -392,6 +393,20 @@ programs.post("/:id/test-funnel", async (c) => {
     is_bot: false,
     created_at: now,
   });
+  // Mirror the test click into WAE when WAE is enabled so post-cutover tiered click logs
+  // and reports include the sample click immediately.
+  if (resolveClickStorageMode(c.env) !== "d1" && c.env.CLICKS_AE) {
+    writeClickDataPoint(c.env.CLICKS_AE, {
+      id: clickId,
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      user_agent: "Capve Funnel Test",
+      cost_cents: 0,
+      is_unique: true,
+      is_bot: false,
+      created_at: now,
+    });
+  }
 
   const orderId = `test_${clickId}`;
   await createConversion(

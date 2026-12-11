@@ -697,6 +697,7 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
   raw_keys_json TEXT NOT NULL DEFAULT '[]',
   archived_at INTEGER NOT NULL,
   pruned_at INTEGER,
+  needs_refresh INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (program_id, day)
 );
 

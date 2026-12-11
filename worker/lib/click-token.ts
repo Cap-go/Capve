@@ -10,9 +10,65 @@
  *   guarantees 100% conversion attribution reliability with ZERO D1 writes on the click hot path.
  */
 
+import type { Env } from "../types";
+
 export const SIGNED_CLICK_PREFIX = "clk_w_";
 const PREFIX_SIGNED_CLICK = SIGNED_CLICK_PREFIX;
 const HEX_ID_RE = /^(prg|aff|off)_([0-9a-f]{16})$/;
+/** Safe URL length budget well under Cloudflare Workers' 16 KB URL limit. */
+export const MAX_LP_URL_BYTES = 12_000;
+const MAX_LP_TOKEN_CHARS = 8_192;
+
+/** Returns the active signing secret for new signed click IDs and LP tokens. */
+export function getClickSigningSecret(env: Pick<Env, "AUTH_SECRET" | "CLICK_SIGNING_SECRET">): string | null {
+  const dedicated = env.CLICK_SIGNING_SECRET?.trim();
+  if (dedicated) return dedicated;
+  const auth = env.AUTH_SECRET?.trim();
+  return auth || null;
+}
+
+/**
+ * Returns all valid verification secrets (current + retired rotation keys + AUTH_SECRET fallback),
+ * deduplicated and trimmed, so outstanding click IDs remain valid across secret rotations.
+ */
+export function getClickVerifySecrets(
+  env: Pick<Env, "AUTH_SECRET" | "CLICK_SIGNING_SECRET" | "CLICK_SIGNING_PREVIOUS_SECRETS">,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (raw?: string | null) => {
+    const trimmed = raw?.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  };
+  add(env.CLICK_SIGNING_SECRET);
+  if (env.CLICK_SIGNING_PREVIOUS_SECRETS) {
+    for (const part of env.CLICK_SIGNING_PREVIOUS_SECRETS.split(",")) {
+      add(part);
+    }
+  }
+  add(env.AUTH_SECRET);
+  return out;
+}
+
+function normalizeSecrets(secret: string | readonly string[]): string[] {
+  if (typeof secret === "string") {
+    const trimmed = secret.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const s of secret) {
+    const trimmed = s.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
 
 export type SignedClickPayload = {
   program_id: string;
@@ -31,10 +87,12 @@ export type SignedLpPayload = {
   path_id: string | null;
   lander_id: string | null;
   offer_id: string;
-  offer_url: string;
+  /** Cached offer URL; may be null when omitted to keep LP URLs under the Workers URL limit. */
+  offer_url: string | null;
   traffic_source_id?: string | null;
   creative_id?: string | null;
   country: string | null;
+  region?: string | null;
   device_type?: string | null;
   os?: string | null;
   browser?: string | null;
@@ -153,15 +211,27 @@ export async function makeSignedClickId(secret: string, payload: SignedClickPayl
   return `${PREFIX_SIGNED_CLICK}${bytesToBase64Url(combined)}`;
 }
 
-/** Verifies an HMAC-signed `clk_w_...` ID and returns its embedded attribution payload, or null if invalid. */
-export async function verifySignedClickId(secret: string, clickId: string): Promise<SignedClickPayload | null> {
+/** Verifies an HMAC-signed `clk_w_...` ID against one or more secrets and returns its embedded attribution payload, or null if invalid. */
+export async function verifySignedClickId(
+  secret: string | readonly string[],
+  clickId: string,
+): Promise<SignedClickPayload | null> {
   if (!isSignedClickId(clickId)) return null;
+  const secrets = normalizeSecrets(secret);
+  if (secrets.length === 0) return null;
   const raw = base64UrlToBytes(clickId.slice(PREFIX_SIGNED_CLICK.length));
   if (!raw || raw.length < 12) return null;
   const body = raw.subarray(0, raw.length - 8);
   const mac = raw.subarray(raw.length - 8);
-  const expected = (await hmacSha256(secret, "capve:click-id:v2", body)).subarray(0, 8);
-  if (!timingSafeEqual(mac, expected)) return null;
+  let matched = false;
+  for (const candidate of secrets) {
+    const expected = (await hmacSha256(candidate, "capve:click-id:v2", body)).subarray(0, 8);
+    if (timingSafeEqual(mac, expected)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return null;
 
   const version = body[0];
   if (version === 0x02) {
@@ -206,53 +276,75 @@ export async function verifySignedClickId(secret: string, clickId: string): Prom
   return null;
 }
 
-/** Signs a compact `/lp/:clickId?t=...` token so LP clicks resolve with zero D1 reads/writes. */
+/** Signs a compact `/lp/:clickId?t=...` token so LP clicks resolve with zero D1 writes. */
 export async function signLpToken(secret: string, payload: SignedLpPayload): Promise<string> {
-  const compact: Record<string, unknown> = {
-    id: payload.id,
-    p: payload.program_id,
-    a: payload.affiliate_id,
-    ac: payload.affiliate_code,
-    o: payload.offer_id,
-    ou: payload.offer_url,
-    ts: Math.floor(payload.created_at / 1000),
+  const buildCompact = (includeOfferUrl: boolean, includeSubs: boolean): Record<string, unknown> => {
+    const compact: Record<string, unknown> = {
+      id: payload.id,
+      p: payload.program_id,
+      a: payload.affiliate_id,
+      ac: payload.affiliate_code,
+      o: payload.offer_id,
+      ts: Math.max(0, Math.trunc(payload.created_at)),
+    };
+    if (includeOfferUrl && payload.offer_url) compact.ou = payload.offer_url;
+    if (payload.campaign_key) compact.ck = payload.campaign_key;
+    if (payload.path_id) compact.pa = payload.path_id;
+    if (payload.lander_id) compact.l = payload.lander_id;
+    if (payload.traffic_source_id) compact.ts_id = payload.traffic_source_id;
+    if (payload.creative_id) compact.cr = payload.creative_id;
+    if (payload.country) compact.c = payload.country;
+    if (payload.region) compact.rg = payload.region;
+    if (payload.device_type) compact.dt = payload.device_type;
+    if (payload.os) compact.os = payload.os;
+    if (payload.browser) compact.br = payload.browser;
+    if (payload.external_id) compact.x = payload.external_id;
+    if (payload.is_bot) compact.b = 1;
+    if (payload.is_unique === false) compact.u = 0;
+    if (includeSubs) {
+      const nonEmptySubs: Record<string, string> = {};
+      for (const [k, v] of Object.entries(payload.subs)) {
+        if (v) nonEmptySubs[k] = v;
+      }
+      if (Object.keys(nonEmptySubs).length > 0) compact.s = nonEmptySubs;
+    }
+    return compact;
   };
-  if (payload.campaign_key) compact.ck = payload.campaign_key;
-  if (payload.path_id) compact.pa = payload.path_id;
-  if (payload.lander_id) compact.l = payload.lander_id;
-  if (payload.traffic_source_id) compact.ts_id = payload.traffic_source_id;
-  if (payload.creative_id) compact.cr = payload.creative_id;
-  if (payload.country) compact.c = payload.country;
-  if (payload.device_type) compact.dt = payload.device_type;
-  if (payload.os) compact.os = payload.os;
-  if (payload.browser) compact.br = payload.browser;
-  if (payload.external_id) compact.x = payload.external_id;
-  if (payload.is_bot) compact.b = 1;
-  if (payload.is_unique === false) compact.u = 0;
-  const nonEmptySubs: Record<string, string> = {};
-  for (const [k, v] of Object.entries(payload.subs)) {
-    if (v) nonEmptySubs[k] = v;
-  }
-  if (Object.keys(nonEmptySubs).length > 0) compact.s = nonEmptySubs;
 
-  const body = new TextEncoder().encode(JSON.stringify(compact));
+  let body = new TextEncoder().encode(JSON.stringify(buildCompact(true, true)));
+  if (Math.ceil((body.length * 4) / 3) > MAX_LP_TOKEN_CHARS) {
+    // Omit offer_url first (the LP handler resolves the current offer URL by offer_id from D1).
+    body = new TextEncoder().encode(JSON.stringify(buildCompact(false, true)));
+  }
+  if (Math.ceil((body.length * 4) / 3) > MAX_LP_TOKEN_CHARS) {
+    body = new TextEncoder().encode(JSON.stringify(buildCompact(false, false)));
+  }
   const mac = (await hmacSha256(secret, "capve:lp-token:v1", body)).subarray(0, 16);
   return `${bytesToBase64Url(body)}.${bytesToBase64Url(mac)}`;
 }
 
-/** Verifies a `/lp/:clickId?t=...` token and ensures it belongs to `expectedClickId`. */
+/** Verifies a `/lp/:clickId?t=...` token against one or more secrets and ensures it belongs to `expectedClickId`. */
 export async function verifyLpToken(
-  secret: string,
+  secret: string | readonly string[],
   token: string,
   expectedClickId: string,
 ): Promise<SignedLpPayload | null> {
+  const secrets = normalizeSecrets(secret);
+  if (secrets.length === 0) return null;
   const dot = token.indexOf(".");
   if (dot <= 0) return null;
   const body = base64UrlToBytes(token.slice(0, dot));
   const mac = base64UrlToBytes(token.slice(dot + 1));
   if (!body || !mac || mac.length !== 16) return null;
-  const expected = (await hmacSha256(secret, "capve:lp-token:v1", body)).subarray(0, 16);
-  if (!timingSafeEqual(mac, expected)) return null;
+  let matched = false;
+  for (const candidate of secrets) {
+    const expected = (await hmacSha256(candidate, "capve:lp-token:v1", body)).subarray(0, 16);
+    if (timingSafeEqual(mac, expected)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return null;
 
   try {
     const parsed = JSON.parse(new TextDecoder().decode(body)) as {
@@ -268,6 +360,7 @@ export async function verifyLpToken(
       ts_id?: string;
       cr?: string;
       c?: string;
+      rg?: string;
       dt?: string;
       os?: string;
       br?: string;
@@ -277,9 +370,11 @@ export async function verifyLpToken(
       u?: number;
       ts?: number;
     };
-    if (!parsed.id || parsed.id !== expectedClickId || !parsed.p || !parsed.a || !parsed.ac || !parsed.o || !parsed.ou) {
+    if (!parsed.id || parsed.id !== expectedClickId || !parsed.p || !parsed.a || !parsed.ac || !parsed.o) {
       return null;
     }
+    const rawTs = parsed.ts ?? 0;
+    const createdAt = rawTs >= 1e12 ? rawTs : rawTs * 1000;
     return {
       id: parsed.id,
       program_id: parsed.p,
@@ -289,10 +384,11 @@ export async function verifyLpToken(
       path_id: parsed.pa ?? null,
       lander_id: parsed.l ?? null,
       offer_id: parsed.o,
-      offer_url: parsed.ou,
+      offer_url: parsed.ou ?? null,
       traffic_source_id: parsed.ts_id ?? null,
       creative_id: parsed.cr ?? null,
       country: parsed.c ?? null,
+      region: parsed.rg ?? null,
       device_type: parsed.dt ?? null,
       os: parsed.os ?? null,
       browser: parsed.br ?? null,
@@ -300,7 +396,7 @@ export async function verifyLpToken(
       subs: parsed.s ?? {},
       is_bot: parsed.b === 1,
       is_unique: parsed.u !== 0,
-      created_at: (parsed.ts ?? 0) * 1000,
+      created_at: createdAt,
     };
   } catch {
     return null;

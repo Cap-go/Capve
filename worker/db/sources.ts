@@ -10,6 +10,7 @@ import {
 } from "../lib/click-archive";
 import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from "../lib/click-query";
 import {
+  MAX_WAE_COST_WRITES_PER_INVOCATION,
   queryWaeCostGroupsForAdjustment,
   writeCostAdjustmentDataPoint,
   type WaeCostAdjustmentGroup,
@@ -304,33 +305,8 @@ export async function applyCostUpdate(
         const d1FilterVals = filters.map((f) => f.value);
         const excludeWaeSql = plan.excludeMaterializedWae ? "substr(id, 1, 6) != 'clk_w_'" : null;
 
-        // 1. Count matching human clicks in unarchived D1 slices (indexed per program + range).
-        const d1Slices: Array<{ pid: string; from: number; to: number; count: number }> = [];
-        for (const pid of targetProgramIds) {
-          const part = plan.byProgram.get(pid);
-          if (!part) continue;
-          for (const range of part.d1Ranges) {
-            const conds = [
-              "program_id = ?",
-              "created_at >= ?",
-              "created_at <= ?",
-              "is_bot = 0",
-              ...(excludeWaeSql ? [excludeWaeSql] : []),
-              ...d1FilterSql,
-            ];
-            const count = await db
-              .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${conds.join(" AND ")}`)
-              .bind(pid, range.from, range.to, ...d1FilterVals)
-              .first<{ n: number }>();
-            const n = count?.n ?? 0;
-            if (n > 0) {
-              d1Slices.push({ pid, from: range.from, to: range.to, count: n });
-            }
-          }
-        }
-        const d1Count = d1Slices.reduce((sum, s) => sum + s.count, 0);
-
-        // 2. Load matching human clicks across R2-archived days (both archived D1 days & aged-out WAE days).
+        // 1. Count matching human clicks across R2-archived days in bounded memory and fail
+        //    loudly if any manifest part is missing (before any tier is mutated).
         const allR2Days: ArchiveDayRow[] = [];
         for (const pid of targetProgramIds) {
           const part = plan.byProgram.get(pid);
@@ -345,20 +321,18 @@ export async function applyCostUpdate(
         );
         const r2Humans = r2Loaded.totalMatched;
 
-        // 3. Query matching human click groups in hot WAE slices.
+        // 2. Query matching human click groups in hot WAE slices.
         const waeEntries: Array<{ pid: string; group: WaeCostAdjustmentGroup }> = [];
         const waeQueried = await Promise.all(
           targetProgramIds.map(async (pid) => {
             const part = plan.byProgram.get(pid);
-            if (!part?.waeRange) return { pid, groups: [] as WaeCostAdjustmentGroup[] };
-            const groups = await queryWaeCostGroupsForAdjustment(
-              fullEnv,
-              pid,
-              part.waeRange.from,
-              part.waeRange.to,
-              filters,
+            if (!part || part.waeRanges.length === 0) return { pid, groups: [] as WaeCostAdjustmentGroup[] };
+            const nested = await Promise.all(
+              part.waeRanges.map((wr) =>
+                queryWaeCostGroupsForAdjustment(fullEnv, pid, wr.from, wr.to, filters),
+              ),
             );
-            return { pid, groups };
+            return { pid, groups: nested.flat() };
           }),
         );
         for (const item of waeQueried) {
@@ -367,6 +341,37 @@ export async function applyCostUpdate(
           }
         }
         const waeHumans = waeEntries.reduce((sum, e) => sum + e.group.humans, 0);
+
+        // 3. Count matching human clicks in unarchived D1 slices RIGHT before writing (with zero
+        //    remote I/O between count and update) and cap each slice with `created_at <= snapshotTs`
+        //    and `LIMIT slice.count` so concurrent arrivals cannot inflate the written total.
+        const d1SnapshotTs = Math.min(input.to, Date.now());
+        const d1Slices: Array<{ pid: string; from: number; to: number; count: number }> = [];
+        for (const pid of targetProgramIds) {
+          const part = plan.byProgram.get(pid);
+          if (!part) continue;
+          for (const range of part.d1Ranges) {
+            const sliceTo = Math.min(range.to, d1SnapshotTs);
+            if (sliceTo < range.from) continue;
+            const conds = [
+              "program_id = ?",
+              "created_at >= ?",
+              "created_at <= ?",
+              "is_bot = 0",
+              ...(excludeWaeSql ? [excludeWaeSql] : []),
+              ...d1FilterSql,
+            ];
+            const count = await db
+              .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${conds.join(" AND ")}`)
+              .bind(pid, range.from, sliceTo, ...d1FilterVals)
+              .first<{ n: number }>();
+            const n = count?.n ?? 0;
+            if (n > 0) {
+              d1Slices.push({ pid, from: range.from, to: sliceTo, count: n });
+            }
+          }
+        }
+        const d1Count = d1Slices.reduce((sum, s) => sum + s.count, 0);
 
         const totalHumans = d1Count + r2Humans + waeHumans;
         updated = totalHumans;
@@ -383,50 +388,39 @@ export async function applyCostUpdate(
               : 0;
           const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
 
-          if (d1Count > 0) {
-            let remCents = d1TargetCents;
-            let remCount = d1Count;
-            for (const slice of d1Slices) {
-              const sliceTarget =
-                slice.count === remCount
-                  ? remCents
-                  : Math.round((remCents * slice.count) / remCount);
-              remCents -= sliceTarget;
-              remCount -= slice.count;
-              const base = Math.floor(sliceTarget / slice.count);
-              const remainder = sliceTarget - base * slice.count;
-              const conds = [
-                "program_id = ?",
-                "created_at >= ?",
-                "created_at <= ?",
-                "is_bot = 0",
-                ...(excludeWaeSql ? [excludeWaeSql] : []),
-                ...d1FilterSql,
-              ].join(" AND ");
-              await db
-                .prepare(
-                  `WITH matched AS (
-                     SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn FROM clicks WHERE ${conds}
-                   )
-                   UPDATE clicks SET cost_cents = ? + CASE
-                     WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
-                   WHERE id IN (SELECT id FROM matched)`,
-                )
-                .bind(slice.pid, slice.from, slice.to, ...d1FilterVals, base, remainder)
-                .run();
-            }
-          }
-
-          if (r2Humans > 0) {
-            await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
-          }
-
+          // Precompute WAE adjustment payloads BEFORE mutating any tier so we reject oversized
+          // updates (>200 WAE writes, below Cloudflare's 250/invocation limit) atomically.
+          const pendingWaeWrites: Array<{
+            program_id: string;
+            created_at: number;
+            delta_cost_cents: number;
+            resolved_unknown_costs: number;
+            affiliate_id: string;
+            offer_id: string;
+            lander_id: string;
+            path_id: string;
+            traffic_source_id: string;
+            creative_id: string;
+            country: string;
+            device_type: string;
+            os: string;
+            browser: string;
+            sub1: string;
+            sub2: string;
+            sub3: string;
+            sub4: string;
+            sub5: string;
+            packed_subs: string;
+            packed_geo: string;
+            external_id: string | null;
+            is_unique: boolean;
+          }> = [];
           if (waeHumans > 0 && fullEnv.CLICKS_AE) {
             for (const { pid, group } of waeEntries) {
               const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
               const deltaCents = targetCents - group.existing_cost;
               if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
-                writeCostAdjustmentDataPoint(fullEnv.CLICKS_AE, {
+                pendingWaeWrites.push({
                   program_id: pid,
                   created_at: group.hour_mid_ms,
                   delta_cost_cents: deltaCents,
@@ -453,10 +447,72 @@ export async function applyCostUpdate(
                 });
               }
             }
+            if (pendingWaeWrites.length > MAX_WAE_COST_WRITES_PER_INVOCATION) {
+              throw new Error(
+                `Cost update spans ${pendingWaeWrites.length} Analytics Engine groups (max ${MAX_WAE_COST_WRITES_PER_INVOCATION} per request). Narrow the date range or add filters and retry.`,
+              );
+            }
           }
 
-          // Invalidate any still-hot archived WAE day (including mid-day cutover days whose
-          // pre-cutover D1 slice changed) so the next archive run refreshes its R2 snapshot.
+          // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
+          // D1 (single atomic db.batch across all slices) -> WAE (in-memory fire-and-forget).
+          // Because every tier is overwritten or reconciled against existing_cost, retrying a
+          // failed call converges to the exact requested totalCents without double-applying.
+          if (r2Humans > 0) {
+            await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
+          }
+
+          if (d1Count > 0) {
+            let remCents = d1TargetCents;
+            let remCount = d1Count;
+            const d1Stmts: D1PreparedStatement[] = [];
+            for (const slice of d1Slices) {
+              const sliceTarget =
+                slice.count === remCount
+                  ? remCents
+                  : Math.round((remCents * slice.count) / remCount);
+              remCents -= sliceTarget;
+              remCount -= slice.count;
+              const base = Math.floor(sliceTarget / slice.count);
+              const remainder = sliceTarget - base * slice.count;
+              const conds = [
+                "program_id = ?",
+                "created_at >= ?",
+                "created_at <= ?",
+                "is_bot = 0",
+                ...(excludeWaeSql ? [excludeWaeSql] : []),
+                ...d1FilterSql,
+              ].join(" AND ");
+              d1Stmts.push(
+                db
+                  .prepare(
+                    `WITH matched AS (
+                       SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn
+                       FROM clicks
+                       WHERE ${conds}
+                       ORDER BY created_at, id
+                       LIMIT ?
+                     )
+                     UPDATE clicks SET cost_cents = ? + CASE
+                       WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
+                     WHERE id IN (SELECT id FROM matched)`,
+                  )
+                  .bind(slice.pid, slice.from, slice.to, ...d1FilterVals, slice.count, base, remainder),
+              );
+            }
+            if (d1Stmts.length > 0) {
+              await db.batch(d1Stmts);
+            }
+          }
+
+          if (pendingWaeWrites.length > 0 && fullEnv.CLICKS_AE) {
+            for (const payload of pendingWaeWrites) {
+              writeCostAdjustmentDataPoint(fullEnv.CLICKS_AE, payload);
+            }
+          }
+
+          // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
+          // manifest intact until the replacement snapshot is written and verified).
           if (plan.mode === "wae" && (d1Count > 0 || waeHumans > 0)) {
             await invalidateArchivedWaeDays(db, targetProgramIds, input.from, input.to, fullEnv, now);
           }

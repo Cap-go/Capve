@@ -46,11 +46,15 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
     queriesUsed = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET;
   }
   if (resolveClickStorageMode(env) === "wae") {
-    try {
-      const wae = await syncWaeBillingUsage(env, now);
-      queriesUsed += Math.min(10, 2 + wae.accountsUpdated * 2);
-    } catch (err) {
-      console.error("[cron] wae-billing-usage failed", err);
+    const waeBudget = Math.max(0, Math.min(15, BILLING_EMAIL_QUERY_BUDGET - queriesUsed - 10));
+    if (waeBudget > 0) {
+      try {
+        const wae = await syncWaeBillingUsage(env, now, { maxQueries: waeBudget });
+        queriesUsed += wae.queriesUsed;
+      } catch (err) {
+        console.error("[cron] wae-billing-usage failed", err);
+        queriesUsed += waeBudget;
+      }
     }
   }
   await billingEmails(env, now, Math.max(0, BILLING_EMAIL_QUERY_BUDGET - queriesUsed));

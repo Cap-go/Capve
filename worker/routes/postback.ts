@@ -39,7 +39,9 @@ postback.get("/", async (c) => {
     return c.text("cnv_id required", 400);
   }
 
-  const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, undefined, c.env);
+  const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, undefined, c.env, {
+    materialize: false,
+  });
   
   const warnings: string[] = [];
   let click: { id: string; program_id: string; affiliate_id: string } | null = null;
@@ -162,9 +164,15 @@ postback.get("/", async (c) => {
   // No payout on a plain postback → fall back to the clicked offer's payout.
   // Events (registration, ftd, ...) only carry the payout they send.
   const needsOffer = (payout === undefined && !event) || (payout !== undefined && payout !== null && !keyValid);
-  const tracked = click && needsOffer ? await getTrackedClick(c.env.DB, click.id) : null;
-  const offer = tracked?.offer_id
-    ? await getOfferForUser(c.env.DB, tracked.offer_id, program.user_id)
+  const pendingOfferId =
+    resolved?.pendingMaterialize?.enriched?.offer_id ?? resolved?.pendingMaterialize?.offer_id ?? null;
+  const tracked =
+    click && needsOffer && !resolved?.pendingMaterialize
+      ? await getTrackedClick(c.env.DB, click.id)
+      : null;
+  const offerId = tracked?.offer_id ?? pendingOfferId;
+  const offer = offerId
+    ? await getOfferForUser(c.env.DB, offerId, program.user_id)
     : null;
   let amount: number;
   if (payout !== null && payout !== undefined) {
@@ -188,6 +196,7 @@ postback.get("/", async (c) => {
     disable_s2s: disableS2s,
     warning_flags: warnings.length > 0 ? warnings.join(",") : null,
     upsert: { status: explicitStatus !== undefined, amount: payout !== undefined },
+    materialize_click: resolved?.pendingMaterialize ?? null,
   }, backgroundTasks(c));
 
   return c.json({ ok: true, ...result });

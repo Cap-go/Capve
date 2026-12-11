@@ -42,9 +42,25 @@ export async function runClickArchiveCron(
     };
   }
 
-  const archivedD1 = await archiveD1ClicksToR2(env, { now });
-  const prunedD1 = await pruneArchivedD1Clicks(env, { now });
-  const archivedWae = await archiveWaeDaysToR2(env, { now });
+  let archivedD1 = { archivedDays: 0, archivedClicks: 0 };
+  let prunedD1 = { prunedClicks: 0, finalizedDays: 0 };
+  let archivedWae = { archivedDays: 0 };
+
+  try {
+    archivedD1 = await archiveD1ClicksToR2(env, { now });
+  } catch (err) {
+    console.error("[cron] archive-clicks D1 archive stage failed", err);
+  }
+  try {
+    prunedD1 = await pruneArchivedD1Clicks(env, { now, pruneGraceMs: 60_000 });
+  } catch (err) {
+    console.error("[cron] archive-clicks D1 prune stage failed", err);
+  }
+  try {
+    archivedWae = await archiveWaeDaysToR2(env, { now });
+  } catch (err) {
+    console.error("[cron] archive-clicks WAE archive stage failed", err);
+  }
 
   console.log(
     `click-archive: archived ${archivedD1.archivedDays} D1 day(s) (${archivedD1.archivedClicks} clicks), ` +

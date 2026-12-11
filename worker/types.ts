@@ -47,6 +47,10 @@ export type Env = {
   ASSETS?: Fetcher;
   APP_URL: string;
   AUTH_SECRET: string;
+  /** Optional dedicated HMAC secret for signed click IDs and LP tokens; falls back to AUTH_SECRET. */
+  CLICK_SIGNING_SECRET?: string;
+  /** Optional comma-separated retired click-signing secrets kept for verifying outstanding click IDs during key rotation. */
+  CLICK_SIGNING_PREVIOUS_SECRETS?: string;
   EMAIL?: EmailBinding;
   EMAIL_FROM?: string;
   PLATFORM_ADMIN_EMAILS?: string;

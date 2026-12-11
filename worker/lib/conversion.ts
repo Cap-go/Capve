@@ -15,9 +15,22 @@ import type { Defer } from "./background";
 import { fireTriggerWebhooks } from "./triggers";
 import { id } from "./utils";
 import type { Env } from "../types";
-import { isSignedClickId, verifySignedClickId } from "./click-token";
+import { getClickVerifySecrets, isSignedClickId, verifySignedClickId } from "./click-token";
 import { isWaeReadReady, queryWaeClickById, type WaeClickRecord } from "./wae-clicks";
 import { lookupArchivedLegacyClickById, lookupR2ArchivedClickById } from "./click-archive";
+
+export type PendingClickMaterialize = {
+  id: string;
+  program_id: string;
+  affiliate_id: string;
+  offer_id: string | null;
+  is_bot: boolean;
+  created_at: number;
+  traffic_source_id: string | null;
+  enriched: Partial<WaeClickRecord> | null;
+  /** True when `enriched` came from a stored click snapshot (R2/WAE) whose `cpa_cost_cents` (even null) must be preserved. */
+  has_cpa_snapshot?: boolean;
+};
 
 export type CreateConversionParams = {
   program_id: string;
@@ -37,6 +50,12 @@ export type CreateConversionParams = {
    * the stored conversion. Only fields flagged here overwrite stored values.
    */
   upsert?: { status: boolean; amount: boolean };
+  /**
+   * Optional click row to materialize atomically in the same D1 batch/transaction
+   * as the conversion insert (prevents unvalidated postbacks from writing clicks
+   * and prevents concurrent archive pruning from deleting a restored click mid-flight).
+   */
+  materialize_click?: PendingClickMaterialize | null;
 };
 
 /** Deterministic sampling so every status change of one click is sent (or not) consistently. */
@@ -153,6 +172,9 @@ export async function createConversion(
   };
 }> {
   const amountCents = Math.round(params.amount * 100);
+  const preStatements = params.materialize_click
+    ? [buildMaterializeClickStatement(db, params.materialize_click)]
+    : undefined;
   const recorded = await recordConversion(
     db,
     {
@@ -176,6 +198,7 @@ export async function createConversion(
           amount_cents: params.upsert.amount ? amountCents : undefined,
         }
       : undefined,
+    preStatements,
   );
 
   const stored = recorded.conversion;
@@ -236,27 +259,24 @@ export async function createConversion(
 }
 
 /**
- * Materializes a single converted WAE/archived click into D1 `clicks` (`INSERT OR IGNORE`)
- * so the `conversions.click_id REFERENCES clicks(id)` FK and all conversion attribution joins
- * (`reports`, `creatives`, `deal-revenue`, `bidding`, `postbacks`) stay 100% intact.
- * Because `clk_w_` IDs are excluded from `billing_count_click` and WAE click scans,
- * materializing converted clicks never double-counts billing or report clicks.
+ * Builds the `INSERT OR IGNORE INTO clicks` statement for materializing a single converted
+ * WAE/archived click into D1.
+ * - Optional routing FKs (`path_id`, `lander_id`, `offer_id`, `creative_id`, `traffic_source_id`)
+ *   resolve via scalar subqueries so deleted entities become NULL instead of failing FK checks.
+ * - Preserves an explicit archived `cpa_cost_cents` snapshot (including NULL) rather than
+ *   falling back to the traffic source's current CPA rate.
+ * - Because `clk_w_` IDs are excluded from `billing_count_click` and WAE click scans,
+ *   materializing converted clicks never double-counts billing or report clicks.
  */
-async function materializeConvertedClick(
+export function buildMaterializeClickStatement(
   db: D1Database,
-  click: {
-    id: string;
-    program_id: string;
-    affiliate_id: string;
-    offer_id: string | null;
-    is_bot: boolean;
-    created_at: number;
-    traffic_source_id: string | null;
-    enriched: Partial<WaeClickRecord> | null;
-  },
-): Promise<void> {
+  click: PendingClickMaterialize,
+): D1PreparedStatement {
   const e = click.enriched;
-  await db
+  const hasCpaSnapshot =
+    click.has_cpa_snapshot === true ||
+    Boolean(e && Object.prototype.hasOwnProperty.call(e, "cpa_cost_cents") && e.cpa_cost_cents !== undefined);
+  return db
     .prepare(
       `INSERT OR IGNORE INTO clicks (
         id, program_id, affiliate_id, ip, user_agent,
@@ -268,15 +288,20 @@ async function materializeConvertedClick(
         is_unique, is_bot, created_at
       ) VALUES (
         ?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
+        (SELECT id FROM paths WHERE id = ?),
+        (SELECT id FROM landers WHERE id = ?),
+        (SELECT id FROM offers WHERE id = ?),
+        ?,
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, COALESCE(?, (
+        ?,
+        ?,
+        CASE WHEN ? = 1 THEN ? ELSE (
           SELECT CASE WHEN ts.cost_type = 'cpa' THEN ts.default_cost_cents END
           FROM programs p JOIN traffic_sources ts ON ts.id = p.traffic_source_id
           WHERE p.id = ?
-        )),
+        ) END,
         ?, ?, ?
       )`,
     )
@@ -315,13 +340,20 @@ async function materializeConvertedClick(
       e?.sub10 ?? null,
       e?.cost_cents ?? null,
       e?.traffic_source_id ?? click.traffic_source_id ?? null,
+      hasCpaSnapshot ? 1 : 0,
       e?.cpa_cost_cents ?? null,
       click.program_id,
       e?.is_unique === false ? 0 : 1,
       click.is_bot ? 1 : 0,
       click.created_at,
-    )
-    .run();
+    );
+}
+
+async function materializeConvertedClick(
+  db: D1Database,
+  click: PendingClickMaterialize,
+): Promise<void> {
+  await buildMaterializeClickStatement(db, click).run();
 }
 
 export async function resolveAffiliateFromClick(
@@ -329,11 +361,15 @@ export async function resolveAffiliateFromClick(
   clickId: string,
   programId?: string,
   env?: Env,
+  options?: { materialize?: boolean },
 ) {
+  const shouldMaterialize = options?.materialize !== false;
   let click = await getClickById(db, clickId);
 
-  if (!click && env && isSignedClickId(clickId) && env.AUTH_SECRET?.trim()) {
-    const payload = await verifySignedClickId(env.AUTH_SECRET.trim(), clickId);
+  if (!click && env && isSignedClickId(clickId)) {
+    const verifySecrets = getClickVerifySecrets(env);
+    if (verifySecrets.length === 0) return null;
+    const payload = await verifySignedClickId(verifySecrets, clickId);
     if (!payload) return null;
     if (programId && payload.program_id !== programId) return null;
 
@@ -346,20 +382,27 @@ export async function resolveAffiliateFromClick(
       .first<{ id: string; program_id: string; name: string; code: string; created_at: number }>();
     if (!affiliate || affiliate.program_id !== program.id) return null;
 
-    // Best-effort enrichment from WAE or R2 raw archive; never fail or drop a conversion if unavailable.
+    // Best-effort enrichment from WAE or R2 raw archive; handle failures independently
+    // so a WAE error still falls back to R2 before resorting to a bare click row.
     let enriched: Partial<WaeClickRecord> | null = null;
-    try {
-      if (isWaeReadReady(env)) {
+    let hasCpaSnapshot = false;
+    if (isWaeReadReady(env)) {
+      try {
         enriched = await queryWaeClickById(env, payload.program_id, clickId, payload.created_at);
+      } catch {
+        enriched = null;
       }
-      if (!enriched && env.CLICKS_ARCHIVE) {
+    }
+    if (!enriched && env.CLICKS_ARCHIVE) {
+      try {
         enriched = await lookupR2ArchivedClickById(env, payload.program_id, clickId, payload.created_at);
+        if (enriched) hasCpaSnapshot = true;
+      } catch {
+        enriched = null;
       }
-    } catch {
-      enriched = null;
     }
 
-    await materializeConvertedClick(db, {
+    const pendingMaterialize: PendingClickMaterialize = {
       id: clickId,
       program_id: payload.program_id,
       affiliate_id: payload.affiliate_id,
@@ -368,17 +411,35 @@ export async function resolveAffiliateFromClick(
       created_at: payload.created_at,
       traffic_source_id: program.traffic_source_id ?? null,
       enriched,
-    });
-
-    const materialized = (await getClickById(db, clickId)) ?? {
-      id: clickId,
-      program_id: payload.program_id,
-      affiliate_id: payload.affiliate_id,
-      ip: enriched?.ip ?? null,
-      user_agent: enriched?.user_agent ?? null,
-      created_at: payload.created_at,
+      has_cpa_snapshot: hasCpaSnapshot,
     };
-    return { click: materialized, program, affiliate };
+
+    if (shouldMaterialize) {
+      await materializeConvertedClick(db, pendingMaterialize);
+      const materialized = (await getClickById(db, clickId)) ?? {
+        id: clickId,
+        program_id: payload.program_id,
+        affiliate_id: payload.affiliate_id,
+        ip: enriched?.ip ?? null,
+        user_agent: enriched?.user_agent ?? null,
+        created_at: payload.created_at,
+      };
+      return { click: materialized, program, affiliate, pendingMaterialize: null };
+    }
+
+    return {
+      click: {
+        id: clickId,
+        program_id: payload.program_id,
+        affiliate_id: payload.affiliate_id,
+        ip: enriched?.ip ?? null,
+        user_agent: enriched?.user_agent ?? null,
+        created_at: payload.created_at,
+      },
+      program,
+      affiliate,
+      pendingMaterialize,
+    };
   }
 
   if (!click && env && !isSignedClickId(clickId) && env.CLICKS_ARCHIVE) {
@@ -392,7 +453,7 @@ export async function resolveAffiliateFromClick(
         .first<{ id: string; program_id: string; name: string; code: string; created_at: number }>();
       if (!affiliate || affiliate.program_id !== program.id) return null;
 
-      await materializeConvertedClick(db, {
+      const pendingMaterialize: PendingClickMaterialize = {
         id: archived.id,
         program_id: archived.program_id,
         affiliate_id: archived.affiliate_id,
@@ -401,17 +462,35 @@ export async function resolveAffiliateFromClick(
         created_at: archived.created_at,
         traffic_source_id: archived.traffic_source_id ?? program.traffic_source_id ?? null,
         enriched: archived,
-      });
-
-      const restored = (await getClickById(db, archived.id)) ?? {
-        id: archived.id,
-        program_id: archived.program_id,
-        affiliate_id: archived.affiliate_id,
-        ip: archived.ip ?? null,
-        user_agent: archived.user_agent ?? null,
-        created_at: archived.created_at,
+        has_cpa_snapshot: true,
       };
-      return { click: restored, program, affiliate };
+
+      if (shouldMaterialize) {
+        await materializeConvertedClick(db, pendingMaterialize);
+        const restored = (await getClickById(db, archived.id)) ?? {
+          id: archived.id,
+          program_id: archived.program_id,
+          affiliate_id: archived.affiliate_id,
+          ip: archived.ip ?? null,
+          user_agent: archived.user_agent ?? null,
+          created_at: archived.created_at,
+        };
+        return { click: restored, program, affiliate, pendingMaterialize: null };
+      }
+
+      return {
+        click: {
+          id: archived.id,
+          program_id: archived.program_id,
+          affiliate_id: archived.affiliate_id,
+          ip: archived.ip ?? null,
+          user_agent: archived.user_agent ?? null,
+          created_at: archived.created_at,
+        },
+        program,
+        affiliate,
+        pendingMaterialize,
+      };
     }
   }
 
@@ -428,7 +507,7 @@ export async function resolveAffiliateFromClick(
 
   if (!affiliates) return null;
 
-  return { click, program, affiliate: affiliates };
+  return { click, program, affiliate: affiliates, pendingMaterialize: null };
 }
 
 export async function resolveAffiliateByCode(

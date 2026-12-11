@@ -2,6 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../worker/index";
 import type { Env } from "../worker/types";
+import migration0048Sql from "../migrations/0048_click_archive_watermarks.sql?raw";
 import { initSql } from "./schema";
 import {
   isSignedClickId,
@@ -52,10 +53,33 @@ async function fetchWorker(req: Request, customEnv: Env): Promise<Response> {
 const AUTH_SECRET = "test-secret-for-signed-click-ids-at-least-32-chars";
 
 async function execSql(sql: string) {
-  for (const stmt of sql
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean)) {
+  // Split SQL statements while keeping `CREATE TRIGGER ... BEGIN ... END;` blocks intact.
+  const stripped = sql
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n");
+  const stmts: string[] = [];
+  let buf = "";
+  let inTrigger = false;
+  for (const part of stripped.split(";")) {
+    const chunk = part.trim();
+    if (!chunk) continue;
+    if (inTrigger) {
+      buf += `;\n${chunk}`;
+      if (/\bEND\s*$/i.test(chunk)) {
+        stmts.push(buf);
+        buf = "";
+        inTrigger = false;
+      }
+    } else if (/^CREATE\s+TRIGGER\b/i.test(chunk) && /\bBEGIN\b/i.test(chunk) && !/\bEND\s*$/i.test(chunk)) {
+      buf = chunk;
+      inTrigger = true;
+    } else {
+      stmts.push(chunk);
+    }
+  }
+  if (buf.trim()) stmts.push(buf.trim());
+  for (const stmt of stmts) {
     await env.DB.prepare(stmt).run();
   }
 }
@@ -120,25 +144,8 @@ async function seedOwnerAndCampaign(suffix: string) {
 
 beforeAll(async () => {
   await execSql(initSql);
-  // Install the migration 0048 billing_count_click trigger so we verify clk_w_ and archived-day exclusion too.
-  await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
-  await env.DB.prepare(
-    `CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
-     WHEN NEW.is_bot = 0
-       AND substr(NEW.id, 1, 9) != 'clk_test_'
-       AND substr(NEW.id, 1, 6) != 'clk_w_'
-       AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test'
-       AND NOT EXISTS (
-         SELECT 1 FROM click_archive_days a
-         WHERE a.program_id = NEW.program_id
-           AND a.day = strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')
-       ) BEGIN
-       INSERT INTO billing_usage (account_id, period, clicks)
-       SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
-       FROM programs WHERE id = NEW.program_id
-       ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
-     END`,
-  ).run();
+  // Apply migration 0048 directly so the billing trigger and archive schema match production.
+  await execSql(migration0048Sql);
 });
 
 describe("signed stateless click IDs and LP tokens", () => {
@@ -300,7 +307,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points[2]!.blobs?.[0]).toBe("lp");
     expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
     expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
-    expect(points[2]!.doubles?.[0]).toBe(Math.floor(points[0]!.doubles![0]! / 1000) * 1000); // anchored to original click timestamp
+    expect(points[2]!.doubles?.[0]).toBe(points[0]!.doubles![0]); // anchored to original click timestamp
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
 
     // Re-visiting the same signed LP URL with the deduplication cookie must NOT emit another LP event!
@@ -356,7 +363,11 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
 describe("WAE SQL aggregation with _sample_interval weighting and cutover_at separation", () => {
   it("merges pre-cutover D1 clicks and post-cutover WAE clicks without double-counting materialized clk_w_ rows", async () => {
     const seeded = await seedOwnerAndCampaign("wae2");
-    const now = Date.now();
+    // Pin at least 12h into the current UTC month so `cutoverAt = now - 1h` and pre-cutover clicks
+    // always fall in the same UTC month even if tests run near 00:00 UTC on the 1st of a month.
+    const realNow = new Date();
+    const minSameMonthTs = Date.UTC(realNow.getUTCFullYear(), realNow.getUTCMonth(), 1, 12, 0, 0);
+    const now = Math.max(realNow.getTime(), minSameMonthTs);
     const cutoverAt = now - 3_600_000; // 1 hour ago
     await ensureWaeCutoverAt(env.DB, cutoverAt);
     // Pin exact cutover_at for deterministic boundary test.
@@ -602,12 +613,17 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     });
     expect(ret.clicks).toBe(0);
 
-    // Run daily archive + prune cron!
+    // Run daily archive + prune cron! First run archives; prune waits for pruneGraceMs (60s).
     const cronRes = await runClickArchiveCron(r2Env, now);
     expect(cronRes.archivedD1Days).toBe(2);
     expect(cronRes.archivedD1Clicks).toBe(5);
-    expect(cronRes.prunedD1Clicks).toBe(3); // 3 unconverted >90d rows pruned!
-    expect(cronRes.finalizedD1Days).toBe(2);
+    expect(cronRes.prunedD1Clicks).toBe(0);
+    expect(cronRes.finalizedD1Days).toBe(0);
+
+    // After the 60s grace window, the next cron run prunes the 3 unconverted >90d rows and finalizes both days.
+    const pruneRes = await runClickArchiveCron(r2Env, now + 61_000);
+    expect(pruneRes.prunedD1Clicks).toBe(3); // 3 unconverted >90d rows pruned!
+    expect(pruneRes.finalizedD1Days).toBe(2);
 
     // Confirm D1 now holds ONLY the 2 converted >90d clicks + 2 recent (<90d) clicks = 4 rows.
     const remainingD1 = await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?")
@@ -814,6 +830,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                     double4: 0,
                     double6: 5,
                     double7: 0,
+                    sample_interval: 4,
                   },
                 ]
               : [
@@ -1027,11 +1044,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         waeEnv,
       );
       const invalidated = await env.DB.prepare(
-        "SELECT day FROM click_archive_days WHERE program_id = ? AND day = ?",
+        "SELECT day, needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
       )
         .bind(seeded.programId, dayAfter)
-        .first();
-      expect(invalidated).toBeNull();
+        .first<{ day: string; needs_refresh: number }>();
+      expect(invalidated?.needs_refresh).toBe(1);
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -1340,7 +1357,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     let appliedFirstAdj = false;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
-      if (sql.includes("ex_adj_rows")) {
+      if (sql.includes("AS ex_adj_rows")) {
         return new Response(
           JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -1453,10 +1470,15 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
             blob18: "",
             blob19: "",
             blob20: JSON.stringify({ ip: "1.2.3.4", ex: "ext-A" }),
-            clicks: 1,
-            bots: 0,
-            cost_cents: 100,
-            unknown_costs: 0,
+            in_range_clicks: 1,
+            in_range_bots: 0,
+            in_range_cost_cents: 100,
+            in_range_unknown_costs: 0,
+            hour_clicks: 1,
+            hour_bots: 0,
+            hour_cost_cents: 100,
+            hour_unknown_costs: 0,
+            anchor_ms: hourMid,
           },
           {
             hour_mid_ms: hourMid,
@@ -1478,10 +1500,15 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
             blob18: "",
             blob19: "",
             blob20: JSON.stringify({ ip: "5.6.7.8", ex: "ext-B" }),
-            clicks: 1,
-            bots: 0,
-            cost_cents: 200,
-            unknown_costs: 0,
+            in_range_clicks: 1,
+            in_range_bots: 0,
+            in_range_cost_cents: 200,
+            in_range_unknown_costs: 0,
+            hour_clicks: 1,
+            hour_bots: 0,
+            hour_cost_cents: 200,
+            hour_unknown_costs: 0,
+            anchor_ms: hourMid,
           },
         ];
         if (appliedFirstAdj) {
@@ -1505,10 +1532,15 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
             blob18: "",
             blob19: "",
             blob20: JSON.stringify({ ex: "ext-A" }),
-            clicks: 0,
-            bots: 0,
-            cost_cents: 650,
-            unknown_costs: 0,
+            in_range_clicks: 0,
+            in_range_bots: 0,
+            in_range_cost_cents: 650,
+            in_range_unknown_costs: 0,
+            hour_clicks: 0,
+            hour_bots: 0,
+            hour_cost_cents: 650,
+            hour_unknown_costs: 0,
+            anchor_ms: 0,
           });
         }
         return new Response(JSON.stringify({ data: rows }), {
@@ -1568,8 +1600,8 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       );
       expect(reconciled?.byGroupWithEx).toBeDefined();
       const exValues = [...(reconciled?.byGroupWithEx?.entries() ?? [])];
-      expect(exValues.find(([k]) => k.endsWith("\u001fext-A"))?.[1]).toBe(750);
-      expect(exValues.find(([k]) => k.endsWith("\u001fext-B"))?.[1]).toBe(200);
+      expect(exValues.find(([k]) => k.endsWith('"ext-A"]'))?.[1]).toBe(750);
+      expect(exValues.find(([k]) => k.endsWith('"ext-B"]'))?.[1]).toBe(200);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1613,11 +1645,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     );
     expect(lpRes.status).toBe(302);
     const remainingWatermark = await env.DB.prepare(
-      "SELECT day FROM click_archive_days WHERE program_id = ? AND day = ?",
+      "SELECT day, needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
     )
       .bind(seeded.programId, yesterdayDay)
-      .first<{ day: string }>();
-    expect(remainingWatermark).toBeNull();
+      .first<{ day: string; needs_refresh: number }>();
+    expect(remainingWatermark?.needs_refresh).toBe(1);
 
     // 3. Retroactive cost update on an already-archived & pruned D1 day reconciles R2 rollups + raw NDJSON.
     await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -1704,7 +1736,8 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       let s = "";
       for (let i = 0; i < len; i++) {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        s += alphabet[seed & 63];
+        // Use high bits of the LCG so the output has full entropy and does not collapse under gzip.
+        s += alphabet[(seed >>> 24) & 63];
       }
       return s;
     };
@@ -1712,6 +1745,8 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       JSON.stringify({ id: `clk_${idx}`, blob: randStr(512) }),
     );
     await putGzipNdjson(env.CLICKS_ARCHIVE, "raw/v1/test-big/part-0000.ndjson.gz", bigLines);
+    const storedBig = await env.CLICKS_ARCHIVE.head("raw/v1/test-big/part-0000.ndjson.gz");
+    expect(storedBig?.size ?? 0).toBeGreaterThan(150_000);
     const decodedBig = await readGzipNdjson<{ id: string; blob: string }>(
       env.CLICKS_ARCHIVE,
       "raw/v1/test-big/part-0000.ndjson.gz",
@@ -2733,7 +2768,9 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const remainingA = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?")
       .bind(seededA.programId)
       .all<{ id: string }>();
+    expect(remainingA.results.length).toBe(1);
     const deletedId = remainingA.results.some((r) => r.id === clkOld1) ? clkOld2 : clkOld1;
+    expect(remainingA.results.some((r) => r.id === deletedId)).toBe(false);
 
     // Even with `pruned_at IS NULL` AND paging with `pageSize: 1` across multiple partitions
     // without a programId, `lookupArchivedLegacyClickById` finds the deleted click cleanly!
@@ -2741,11 +2778,16 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     expect(found?.id).toBe(deletedId);
     expect(found?.program_id).toBe(seededA.programId);
 
-    // Delayed S2S postback `/click?cnv_id=...` for that partially-pruned click succeeds (200).
+    // Delayed S2S postback `/click?cnv_id=...` for that partially-pruned click succeeds (200)
+    // and atomically restores the click row into D1.
     const pbRes = await fetchWorker(
       new Request(`https://capve.app/click?cnv_id=${encodeURIComponent(deletedId)}&payout=12.50`),
       r2Env,
     );
     expect(pbRes.status).toBe(200);
+    const restoredRow = await env.DB.prepare("SELECT id FROM clicks WHERE id = ?")
+      .bind(deletedId)
+      .first<{ id: string }>();
+    expect(restoredRow?.id).toBe(deletedId);
   });
 });

@@ -109,14 +109,30 @@ async function loadTieredBiddingCohort(
         return res.results ?? [];
       }),
     ),
-    part.waeRange
-      ? queryWaeBiddingCohort(
-          env,
-          campaignId,
-          config.dimension,
-          part.waeRange.from,
-          Math.min(to, part.waeRange.to + 1),
-        )
+    part.waeRanges.length > 0
+      ? Promise.all(
+          part.waeRanges.map((wr) =>
+            queryWaeBiddingCohort(
+              env,
+              campaignId,
+              config.dimension,
+              wr.from,
+              Math.min(to, wr.to + 1),
+            ),
+          ),
+        ).then((maps) => {
+          const merged = new Map<string, { clicks: number; cost_cents: number; unknown_costs: number }>();
+          for (const m of maps) {
+            for (const [k, v] of m) {
+              const cur = merged.get(k) ?? { clicks: 0, cost_cents: 0, unknown_costs: 0 };
+              cur.clicks += v.clicks;
+              cur.cost_cents += v.cost_cents;
+              cur.unknown_costs += v.unknown_costs;
+              merged.set(k, cur);
+            }
+          }
+          return merged;
+        })
       : Promise.resolve(
           new Map<string, { clicks: number; cost_cents: number; unknown_costs: number }>(),
         ),
@@ -167,10 +183,13 @@ async function loadTieredBiddingCohort(
     const zone = rawKey?.trim();
     if (!zone) continue;
     const humans = Math.max(0, bucket.clicks - bucket.bots);
-    if (humans <= 0 && bucket.click_cost_cents === 0) continue;
+    if (humans <= 0 && bucket.click_cost_cents === 0 && !(bucket.unknown_costs && bucket.unknown_costs > 0)) {
+      continue;
+    }
     const acc = accFor(zone);
     acc.clicks += humans;
     acc.cost_cents += bucket.click_cost_cents;
+    acc.unknown_costs += bucket.unknown_costs ?? 0;
   }
   for (const r of convRows.results ?? []) {
     const acc = accFor(r.zone);

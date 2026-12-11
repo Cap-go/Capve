@@ -42,28 +42,36 @@ export async function onboardingSnapshot(
   // When WAE-only or R2-archived click storage is active and D1 has no non-conversion click yet,
   // check WAE + archived days so real clicks complete the onboarding click milestone.
   if (campaign && !campaign.has_click && env) {
-    const programsRes = await db
-      .prepare(
-        "SELECT id FROM programs WHERE user_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC",
-      )
-      .bind(accountId)
-      .all<{ id: string }>();
-    const programIds = (programsRes.results ?? []).map((r) => r.id);
-
     let clickedProgramId: string | null = null;
-    if (programIds.length > 0 && resolveClickStorageMode(env) === "wae" && isWaeReadReady(env)) {
-      const waeHit = await queryWaeProgramsWithRealClicks(env, programIds);
-      clickedProgramId = programIds.find((pid) => waeHit.has(pid)) ?? null;
+    if (resolveClickStorageMode(env) === "wae" && isWaeReadReady(env)) {
+      const programsRes = await db
+        .prepare(
+          "SELECT id FROM programs WHERE user_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC",
+        )
+        .bind(accountId)
+        .all<{ id: string }>();
+      const programIds = (programsRes.results ?? []).map((r) => r.id);
+      if (programIds.length > 0) {
+        try {
+          const waeHit = await queryWaeProgramsWithRealClicks(env, programIds);
+          clickedProgramId = programIds.find((pid) => waeHit.has(pid)) ?? null;
+        } catch {
+          // Treat WAE query errors/timeouts as unavailable and fall through to archive check.
+        }
+      }
     }
-    if (!clickedProgramId && programIds.length > 0 && env.CLICKS_ARCHIVE) {
+    if (!clickedProgramId && env.CLICKS_ARCHIVE) {
       try {
         const archHit = await db
           .prepare(
-            `SELECT program_id FROM click_archive_days
-             WHERE program_id IN (${programIds.map(() => "?").join(",")}) AND real_clicks_count > 0
+            `SELECT a.program_id
+             FROM click_archive_days a
+             JOIN programs p ON p.id = a.program_id
+             WHERE p.user_id = ? AND p.status != 'archived' AND a.real_clicks_count > 0
+             ORDER BY p.created_at ASC, p.id ASC
              LIMIT 1`,
           )
-          .bind(...programIds)
+          .bind(accountId)
           .first<{ program_id: string }>();
         if (archHit?.program_id) clickedProgramId = archHit.program_id;
       } catch {

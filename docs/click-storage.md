@@ -1,6 +1,6 @@
 # Tiered Click Storage (WAE + R2 + D1)
 
-Capve stores raw clicks in a three-tier architecture designed to keep **60M+ clicks/month affordable**, **last-90-day queries fast**, and **all historical data (>90 days) lossless**.
+Capve stores raw clicks in a three-tier architecture designed to keep **60M+ clicks/month affordable**, **last-90-day queries fast**, and **all historical data (>90 days) preserved in R2** (100% unsampled in `d1`/`hybrid` modes, and WAE-retained clicks with `_sample_interval` weights in `wae` mode).
 
 ## Architecture
 
@@ -21,14 +21,15 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
    - In WAE mode, Capve mints compact HMAC-SHA256-authenticated click IDs (`clk_w_...`, ~54–65 chars) embedding `(program_id, affiliate_id, offer_id, created_at, is_bot)` and signs `/lp/:clickId?t=...` offer redirect URLs.
    - Conversion postbacks (`/click?cnv_id=...` and `POST /api/v1/convert`) verify the HMAC signature, best-effort enrich full click context from WAE or R2, and materialize the single converted click row into D1 `clicks` (`INSERT OR IGNORE`). Even if WAE sampled out the click or a conversion arrives >90 days later, attribution never drops.
 2. **Archive-first, verify-before-prune**:
-   - The resumable archive cron (`5,15,25,35,45,55 * * * *`, every 10 minutes in its own Worker invocation, `worker/cron/archive-clicks.ts`) archives completed UTC days from D1 (> `CLICK_HOT_DAYS`, default `90`) and WAE into R2 (rollup + raw NDJSON, up to 25 campaign-days per batch = 3,600 campaign-days/day), verifies every object via `R2.head()`, and records each partition in `click_archive_days`.
-   - `pruneArchivedD1Clicks` only deletes **non-converted** D1 rows on days already verified in R2. Converted clicks remain in D1 forever.
+   - The resumable archive cron (`5,15,25,35,45,55 * * * *`, every 10 minutes in its own Worker invocation, `worker/cron/archive-clicks.ts`) archives completed UTC days from D1 (> `CLICK_HOT_DAYS`, default `90`) and WAE into R2 (rollup + raw NDJSON, up to 25 campaign-days per batch = 3,600 campaign-days/day), verifies every raw part and rollup object via `R2.head()`, and records each partition in `click_archive_days`.
+   - For WAE days, the daily rollup is derived directly from the same cost-reconciled raw click stream written to R2, so raw parts and rollups always publish consistent spend.
+   - `pruneArchivedD1Clicks` only deletes **non-converted** D1 rows on days whose rollup and every raw part are verified in R2 and past a short grace window so in-flight D1 report scans finish cleanly. Converted clicks remain in D1 forever.
    - When `CLICKS_ARCHIVE` is bound, `runRetention` never deletes unarchived raw clicks.
 3. **Zero double-counting**:
-   - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began.
-   - Reports partition every `[from, to]` query into strictly disjoint intervals: R2 archived days (`source = 'd1'` and older `source = 'wae'`), unpruned pre-cutover D1 sub-ranges, and the hot post-cutover WAE window.
+   - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began (persisted before writing the first WAE-only click).
+   - Reports partition every `[from, to]` query into strictly disjoint intervals: verified R2 archived days (`source = 'd1'` and older `source = 'wae'` once archived and fresh), unpruned pre-cutover D1 sub-ranges, and live WAE intervals (preferring R2 once archived beyond `CLICK_HOT_DAYS - 2`, while continuing to read unarchived or `needs_refresh` days from WAE up to WAE's full 90-day retention).
    - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0048_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
-   - Every WAE aggregate query weights metrics by `_sample_interval`, and WAE raw exports to R2 preserve `_sample_interval` as `sample_weight` so multidimensional, partial-day, creative, and cost-update raw-fallback reads stay statistically consistent with rollups even under burst sampling. For workloads requiring 100% unsampled individual click logs above WAE's burst sampling threshold (>100 writes/sec/campaign), run `CLICK_STORAGE_MODE = "hybrid"` so unsampled D1 rows are archived to R2 before pruning.
+   - Every WAE aggregate query weights metrics by `_sample_interval`, and WAE raw exports to R2 preserve `_sample_interval` as `sample_weight` so multidimensional, partial-day, creative, and cost-update raw-fallback reads stay statistically consistent with rollups even under burst sampling (note: `sample_weight` preserves aggregate estimates, not the individual click IDs omitted by WAE sampling). For workloads requiring 100% unsampled individual click logs above WAE's burst sampling threshold (>100 writes/sec/campaign), run `CLICK_STORAGE_MODE = "hybrid"` so unsampled D1 rows are archived to R2 before pruning.
 
 ## Storage Modes (`CLICK_STORAGE_MODE`)
 
