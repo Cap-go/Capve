@@ -36,15 +36,23 @@ The same admin authorization applies to `GET /api/admin/stripe` and MCP `get_str
 
 Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance (`migrations/0046_billing_exclude_bots.sql`), while still visible in reports and click logs for zone blocking. LP clicks, postbacks, and conversions are free. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions.
 
-### Founding 25 offer & Stripe price update (action required by Martin before production deploy)
+### Live Stripe price update & Founding 25 offer (configured December 11, 2026)
 
-1. In Stripe (`acct_1UUFFLPth1byRSsb`), create new recurring USD Prices on existing Products `capve_starter` (**`$29/mo`** AND **`$276/yr`**) and `capve_pro` (**`$79/mo`** AND **`$756/yr`**), both with `statement_descriptor = CAPVE`. Both monthly and annual Prices are required before advertising the Annual toggle in production.
-2. Update `STRIPE_PRICE_STARTER`, `STRIPE_PRICE_PRO`, `STRIPE_PRICE_STARTER_ANNUAL`, and `STRIPE_PRICE_PRO_ANNUAL` in `wrangler.toml` `[env.production].vars`.
-3. **Preserve existing Price IDs while any subscriber uses them:** set `STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf"` and `STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS"` in `wrangler.toml` so webhooks for any grandfathered subscription never resolve to `unrecognized_price`.
-4. Update Customer Portal configuration `bpc_1UUFeHPth1byRSsb0svtijZb` (`features.subscription_update.products`) to include all four new monthly and annual Price IDs.
-5. Create a Stripe Coupon (`50% off`, `duration = forever`, `max_redemptions = 25`) and attach Promotion Code **`FOUNDING50`** — Checkout already enables `allow_promotion_codes: true`.
-6. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified.
-7. Verify `/app/admin` shows green checks for both new plan Prices, portal configuration, statement descriptor (`CAPVE`), and support URL (`https://capve.app/imprint`).
+Configured in live Stripe account `acct_1UUFFLPth1byRSsb` and wired into `wrangler.toml` `[env.production].vars`:
+
+| Resource | ID |
+| --- | --- |
+| Starter monthly ($29/mo) | `price_1UlSbgPth1byRSsbuyKd1V3E` (`STRIPE_PRICE_STARTER`) |
+| Starter annual ($276/yr) | `price_1UlSbhPth1byRSsbRTeL48dw` (`STRIPE_PRICE_STARTER_ANNUAL`) |
+| Pro monthly ($79/mo) | `price_1UlSbiPth1byRSsblnLlteth` (`STRIPE_PRICE_PRO`) |
+| Pro annual ($756/yr) | `price_1UlSbjPth1byRSsbFkWSVtLg` (`STRIPE_PRICE_PRO_ANNUAL`) |
+| Legacy Starter ($74.50/mo) | `price_1UUFc0Pth1byRSsbw73wF7yf` (`STRIPE_PRICE_STARTER_LEGACY`) |
+| Legacy Pro ($149.50/mo) | `price_1UUFcCPth1byRSsbOwrw6lvS` (`STRIPE_PRICE_PRO_LEGACY`) |
+| Founding 25 Coupon (50% off forever, max 25) | `lrLWsHq5` |
+| Founding 25 Promotion Code (`FOUNDING50`, max 25) | `promo_1UlSbmPth1byRSsbep8uctYs` |
+| Customer Portal configuration | `bpc_1UUFeHPth1byRSsb0svtijZb` (updated with all 4 new Price IDs, adjustable quantity disabled) |
+
+Keep `STRIPE_PRICE_STARTER_LEGACY` and `STRIPE_PRICE_PRO_LEGACY` in `wrangler.toml` while any existing subscriber remains on an earlier Price so webhooks never resolve to `unrecognized_price`. Optionally set `ONBOARDING_EMAILS_ENABLED = "true"` in `wrangler.toml` once the Bento onboarding flows are verified, and confirm `/app/admin` shows green checks after deploy.
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Pro at signup starts the trial on Pro's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 
