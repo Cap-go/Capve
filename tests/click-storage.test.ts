@@ -19,9 +19,11 @@ import {
   pruneArchivedD1Clicks,
   readGzipNdjson,
   syncWaeBillingUsage,
+  utcDayString,
   type ArchivedRawClick,
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
+import { queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
@@ -1291,5 +1293,400 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     });
     expect(byDateIst.map((r) => r.key)).toEqual(["2026-08-13"]);
     expect(byDateIst[0]?.metrics.clicks).toBe(1);
+  });
+
+  it("supports external_id WAE cost updates idempotently, invalidates archived days on late LP clicks, and reconciles archived D1 cost updates in R2", async () => {
+    const seeded = await seedOwnerAndCampaign("5501");
+    const now = Date.now();
+    const yesterdayMs = now - 26 * 3_600_000;
+    const yesterdayDay = utcDayString(yesterdayMs);
+    const cutoverAt = now - 5 * 86_400_000;
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    )
+      .bind(cutoverAt)
+      .run();
+
+    const writtenPoints: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
+    const mockAe: AnalyticsEngineDataset = {
+      writeDataPoint(dp) {
+        if (!dp) return;
+        writtenPoints.push({
+          indexes: dp.indexes?.map(String),
+          blobs: dp.blobs?.map((b) => (typeof b === "string" ? b : "")),
+          doubles: dp.doubles,
+        });
+      },
+    };
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICK_STORAGE_MODE: "wae",
+      CLICK_HOT_DAYS: "90",
+      CF_ACCOUNT_ID: "acct-r5",
+      CF_ANALYTICS_API_TOKEN: "tok-r5",
+      CLICKS_AE: mockAe,
+      CLICKS_AE_DATASET: "capve_clicks",
+    };
+
+    // 1. external_id-filtered WAE cost update + idempotency + raw archive reconciliation.
+    const hourMid = Math.floor(yesterdayMs / 3_600_000) * 3_600_000 + 1_800_000;
+    let appliedFirstAdj = false;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      if (sql.includes("ex_adj_rows")) {
+        return new Response(
+          JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("blob1, blob2") && sql.includes("blob20")) {
+        // queryWaeReconciledCostPerClick with external_id adjustment
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                hour_mid_ms: hourMid,
+                blob1: "click",
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ip: "1.2.3.4", ex: "ext-A" }),
+                clicks: 1,
+                bots: 0,
+                cost_cents: 100,
+              },
+              {
+                hour_mid_ms: hourMid,
+                blob1: "cost_adj",
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ex: "ext-A" }),
+                clicks: 0,
+                bots: 0,
+                cost_cents: 650,
+              },
+              {
+                hour_mid_ms: hourMid,
+                blob1: "click",
+                blob2: seeded.affId,
+                blob3: seeded.offerId,
+                blob4: "",
+                blob5: "",
+                blob6: "",
+                blob7: "",
+                blob8: "US",
+                blob9: "desktop",
+                blob10: "",
+                blob11: "",
+                blob12: "",
+                blob13: "",
+                blob14: "",
+                blob15: "",
+                blob16: "",
+                blob18: "",
+                blob19: "",
+                blob20: JSON.stringify({ ip: "5.6.7.8", ex: "ext-B" }),
+                clicks: 1,
+                bots: 0,
+                cost_cents: 200,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("blob20")) {
+        const rows: Array<Record<string, unknown>> = [
+          {
+            hour_mid_ms: hourMid,
+            blob2: seeded.affId,
+            blob3: seeded.offerId,
+            blob4: "",
+            blob5: "",
+            blob6: "",
+            blob7: "",
+            blob8: "US",
+            blob9: "desktop",
+            blob10: "",
+            blob11: "",
+            blob12: "",
+            blob13: "",
+            blob14: "",
+            blob15: "",
+            blob16: "",
+            blob18: "",
+            blob19: "",
+            blob20: JSON.stringify({ ip: "1.2.3.4", ex: "ext-A" }),
+            clicks: 1,
+            bots: 0,
+            cost_cents: 100,
+            unknown_costs: 0,
+          },
+          {
+            hour_mid_ms: hourMid,
+            blob2: seeded.affId,
+            blob3: seeded.offerId,
+            blob4: "",
+            blob5: "",
+            blob6: "",
+            blob7: "",
+            blob8: "US",
+            blob9: "desktop",
+            blob10: "",
+            blob11: "",
+            blob12: "",
+            blob13: "",
+            blob14: "",
+            blob15: "",
+            blob16: "",
+            blob18: "",
+            blob19: "",
+            blob20: JSON.stringify({ ip: "5.6.7.8", ex: "ext-B" }),
+            clicks: 1,
+            bots: 0,
+            cost_cents: 200,
+            unknown_costs: 0,
+          },
+        ];
+        if (appliedFirstAdj) {
+          rows.push({
+            hour_mid_ms: hourMid,
+            blob2: seeded.affId,
+            blob3: seeded.offerId,
+            blob4: "",
+            blob5: "",
+            blob6: "",
+            blob7: "",
+            blob8: "US",
+            blob9: "desktop",
+            blob10: "",
+            blob11: "",
+            blob12: "",
+            blob13: "",
+            blob14: "",
+            blob15: "",
+            blob16: "",
+            blob18: "",
+            blob19: "",
+            blob20: JSON.stringify({ ex: "ext-A" }),
+            clicks: 0,
+            bots: 0,
+            cost_cents: 650,
+            unknown_costs: 0,
+          });
+        }
+        return new Response(JSON.stringify({ data: rows }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const first = await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: yesterdayMs - 3_600_000,
+          to: now,
+          filters: [{ dim: "external_id", value: "ext-A" }],
+          totalCents: 750,
+        },
+        waeEnv,
+      );
+      expect(first.clicks_updated).toBe(1);
+      expect(writtenPoints.length).toBe(1);
+      expect(writtenPoints[0]?.blobs?.[0]).toBe("cost_adj");
+      expect(writtenPoints[0]?.blobs?.[19]).toBe(JSON.stringify({ ex: "ext-A" }));
+      expect(writtenPoints[0]?.doubles?.[5]).toBe(650);
+
+      // Repeat the exact same external_id update: must merge click + cost_adj and emit 0 new points!
+      appliedFirstAdj = true;
+      const second = await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: yesterdayMs - 3_600_000,
+          to: now,
+          filters: [{ dim: "external_id", value: "ext-A" }],
+          totalCents: 750,
+        },
+        waeEnv,
+      );
+      expect(second.clicks_updated).toBe(1);
+      expect(writtenPoints.length).toBe(1);
+
+      // Reconciled raw-archive costs keep ext-A at 750c and ext-B at 200c separately.
+      const dayStart = Date.parse(`${yesterdayDay}T00:00:00.000Z`);
+      const reconciled = await queryWaeReconciledCostPerClick(
+        waeEnv,
+        seeded.programId,
+        dayStart,
+        dayStart + 86_400_000,
+      );
+      expect(reconciled?.byGroupWithEx).toBeDefined();
+      const exValues = [...(reconciled?.byGroupWithEx?.entries() ?? [])];
+      expect(exValues.find(([k]) => k.endsWith("\u001fext-A"))?.[1]).toBe(750);
+      expect(exValues.find(([k]) => k.endsWith("\u001fext-B"))?.[1]).toBe(200);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 2. Late LP click arriving after yesterday's WAE day was already archived invalidates that watermark.
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days
+       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+       VALUES (?, ?, 'wae', 1, 1, ?, '[]', ?, ?)`,
+    )
+      .bind(seeded.programId, yesterdayDay, `clicks/rollup/${seeded.programId}/${yesterdayDay}.json.gz`, now - 3600_000, now - 3600_000)
+      .run();
+
+    const lateClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: yesterdayMs,
+      is_bot: false,
+    });
+    const lateLpToken = await signLpToken(AUTH_SECRET, {
+      id: lateClickId,
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      affiliate_code: "aff-5501",
+      campaign_key: seeded.campaignKey,
+      path_id: null,
+      lander_id: seeded.landerId,
+      offer_id: seeded.offerId,
+      offer_url: "https://merchant.example.com/offer",
+      country: "US",
+      external_id: "ext-late",
+      subs: {},
+      is_bot: false,
+      created_at: yesterdayMs,
+    });
+
+    const lpRes = await fetchWorker(
+      new Request(`https://capve.app/lp/${encodeURIComponent(lateClickId)}?t=${encodeURIComponent(lateLpToken)}`),
+      waeEnv,
+    );
+    expect(lpRes.status).toBe(302);
+    const remainingWatermark = await env.DB.prepare(
+      "SELECT day FROM click_archive_days WHERE program_id = ? AND day = ?",
+    )
+      .bind(seeded.programId, yesterdayDay)
+      .first<{ day: string }>();
+    expect(remainingWatermark).toBeNull();
+
+    // 3. Retroactive cost update on an already-archived & pruned D1 day reconciles R2 rollups + raw NDJSON.
+    await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    const oldDayStart = Date.UTC(2026, 4, 10, 0, 0, 0); // 2026-05-10 (>90d ago)
+    const oldConvertedId = id("clk");
+    const oldUnconverted1 = id("clk");
+    const oldUnconverted2 = id("clk");
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, external_id, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'DE', 'old-1', 10, 1, 0, ?)`,
+      ).bind(oldConvertedId, seeded.programId, seeded.affId, seeded.offerId, oldDayStart + 1_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, external_id, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'DE', 'old-2', 10, 1, 0, ?)`,
+      ).bind(oldUnconverted1, seeded.programId, seeded.affId, seeded.offerId, oldDayStart + 2_000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, external_id, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, ?, 'DE', 'old-3', 10, 1, 0, ?)`,
+      ).bind(oldUnconverted2, seeded.programId, seeded.affId, seeded.offerId, oldDayStart + 3_000),
+      env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, currency, created_at)
+         VALUES (?, ?, ?, ?, 'ord-old-1', 5000, 'approved', 'USD', ?)`,
+      ).bind(id("cnv"), seeded.programId, seeded.affId, oldConvertedId, oldDayStart + 4_000),
+    ]);
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    await archiveD1ClicksToR2(r2Env, { now: fixedNow });
+    await pruneArchivedD1Clicks(r2Env, { now: fixedNow });
+
+    // Only the converted click remains in D1; unconverted clicks are pruned.
+    const d1Left = await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?")
+      .bind(seeded.programId)
+      .first<{ n: number }>();
+    expect(d1Left?.n).toBe(1);
+
+    // Apply $9.00 (900 cents) cost update over that archived day.
+    const archivedUpdate = await applyCostUpdate(
+      env.DB,
+      {
+        userId: seeded.userId,
+        programId: seeded.programId,
+        from: oldDayStart,
+        to: oldDayStart + 86_400_000 - 1,
+        totalCents: 900,
+      },
+      r2Env,
+    );
+    expect(archivedUpdate.clicks_updated).toBe(3);
+
+    // Both rollup report (by country) and raw-NDJSON fallback (by external_id) reflect the updated 900c spend.
+    const byCountry = await getGroupedReport(env.DB, seeded.userId, "country", {
+      campaign_id: seeded.programId,
+      from: oldDayStart,
+      to: oldDayStart + 86_400_000 - 1,
+      storage_env: r2Env,
+    });
+    expect(byCountry.find((r) => r.key === "DE")?.metrics.cost_cents).toBe(900);
+
+    const byExternalId = await getGroupedReport(env.DB, seeded.userId, "external_id", {
+      campaign_id: seeded.programId,
+      from: oldDayStart,
+      to: oldDayStart + 86_400_000 - 1,
+      storage_env: r2Env,
+    });
+    expect(byExternalId.find((r) => r.key === "old-1")?.metrics.cost_cents).toBe(300);
+    expect(byExternalId.find((r) => r.key === "old-2")?.metrics.cost_cents).toBe(300);
+    expect(byExternalId.find((r) => r.key === "old-3")?.metrics.cost_cents).toBe(300);
   });
 });

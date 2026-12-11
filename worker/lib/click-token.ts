@@ -219,7 +219,12 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
   if (payload.campaign_key) compact.ck = payload.campaign_key;
   if (payload.path_id) compact.pa = payload.path_id;
   if (payload.lander_id) compact.l = payload.lander_id;
+  if (payload.traffic_source_id) compact.ts_id = payload.traffic_source_id;
+  if (payload.creative_id) compact.cr = payload.creative_id;
   if (payload.country) compact.c = payload.country;
+  if (payload.device_type) compact.dt = payload.device_type;
+  if (payload.os) compact.os = payload.os;
+  if (payload.browser) compact.br = payload.browser;
   if (payload.external_id) compact.x = payload.external_id;
   if (payload.is_bot) compact.b = 1;
   const nonEmptySubs: Record<string, string> = {};
@@ -258,7 +263,12 @@ export async function verifyLpToken(
       l?: string;
       o?: string;
       ou?: string;
+      ts_id?: string;
+      cr?: string;
       c?: string;
+      dt?: string;
+      os?: string;
+      br?: string;
       x?: string;
       s?: Record<string, string>;
       b?: number;
@@ -277,7 +287,12 @@ export async function verifyLpToken(
       lander_id: parsed.l ?? null,
       offer_id: parsed.o,
       offer_url: parsed.ou,
+      traffic_source_id: parsed.ts_id ?? null,
+      creative_id: parsed.cr ?? null,
       country: parsed.c ?? null,
+      device_type: parsed.dt ?? null,
+      os: parsed.os ?? null,
+      browser: parsed.br ?? null,
       external_id: parsed.x ?? null,
       subs: parsed.s ?? {},
       is_bot: parsed.b === 1,

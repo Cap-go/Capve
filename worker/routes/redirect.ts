@@ -42,7 +42,7 @@ import {
   writeClickDataPoint,
   writeLpClickDataPoint,
 } from "../lib/wae-clicks";
-import { ensureWaeCutoverAt } from "../lib/click-archive";
+import { ensureWaeCutoverAt, invalidateArchivedDayForLateLp, utcDayString } from "../lib/click-archive";
 
 import type { Context } from "hono";
 
@@ -516,9 +516,23 @@ lp.get("/:clickId", async (c) => {
         // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
         created_at: payload.created_at,
       });
+      if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
+        backgroundTasks(c)(
+          invalidateArchivedDayForLateLp(c.env.DB, payload.program_id, payload.created_at, c.env, now),
+        );
+      }
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
       backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
+      if (
+        !c.env.CLICKS_AE &&
+        payload.created_at > 0 &&
+        utcDayString(payload.created_at) < utcDayString(now)
+      ) {
+        backgroundTasks(c)(
+          invalidateArchivedDayForLateLp(c.env.DB, payload.program_id, payload.created_at, c.env, now),
+        );
+      }
     }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
     url = withQueryParam(url, "click_id", payload.id);
@@ -586,6 +600,11 @@ lp.get("/:clickId", async (c) => {
         is_bot: false,
         created_at: click.created_at,
       });
+    }
+    if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
+      backgroundTasks(c)(
+        invalidateArchivedDayForLateLp(c.env.DB, click.program_id, click.created_at, c.env, now),
+      );
     }
   }
 
