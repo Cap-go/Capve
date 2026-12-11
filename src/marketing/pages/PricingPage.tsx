@@ -1,4 +1,5 @@
 import { Link } from "react-router-dom";
+import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
 import { Pricing } from "../../components/Pricing";
 import { Breadcrumbs, Container, CtaBand, FaqSection, SectionHeading } from "../blocks";
 import { COMPETITORS } from "../content/competitors";
@@ -11,7 +12,7 @@ export function PricingPage() {
       <Container className="pt-8">
         <Breadcrumbs items={[{ label: "Home", href: "/" }, { label: "Pricing" }]} />
       </Container>
-      <Pricing heading="h1" showFoundingOffer />
+      <Pricing heading="h1" />
 
       <section className="border-y border-[var(--velo-border)] bg-white py-16 sm:py-20">
         <Container className="grid gap-10 lg:grid-cols-[0.8fr_1.2fr]">
@@ -53,7 +54,7 @@ export function PricingPage() {
                     <th className="font-semibold" scope="row">
                       Capve
                     </th>
-                    <td>$29/month, 2M real clicks</td>
+                    <td>{ENTRY_PRICE_SUMMARY}</td>
                     <td>Managed cloud (zero VPS)</td>
                     <td>14 days, no card</td>
                   </tr>

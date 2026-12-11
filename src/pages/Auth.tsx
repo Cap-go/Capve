@@ -1,5 +1,5 @@
 import { oauthReturnTo } from "../lib/oauth";
-import { isBillingInterval, isPlanId } from "../../shared/billing";
+import { PLANS, isPlanId } from "../../shared/billing";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useNavigate } from "react-router-dom";
 import { ErrorBox, Field, Shell } from "../components/ui";
@@ -74,16 +74,8 @@ export function RegisterPage() {
   }, [user, returnTo]);
   const params = new URLSearchParams(window.location.search);
   const selectedPlan = params.get("plan");
-  const selectedInterval = params.get("interval");
   const plan = isPlanId(selectedPlan) ? selectedPlan : "starter";
-  useEffect(() => {
-    if (!isBillingInterval(selectedInterval)) return;
-    try {
-      window.sessionStorage.setItem("capve.preferred_interval", selectedInterval);
-    } catch {
-      // Ignore private-mode storage rejections.
-    }
-  }, [selectedInterval]);
+  const planName = PLANS.find((item) => item.id === plan)?.name ?? "Starter";
   const [name, setName] = useState("");
   const [emailTips, setEmailTips] = useState(false);
   const [email, setEmail] = useState("");
@@ -119,9 +111,7 @@ export function RegisterPage() {
     >
       <div className="mx-auto max-w-md px-6 py-16">
         <h1 className="text-3xl font-semibold">Create account</h1>
-        <p className="mt-2 text-[var(--velo-muted)]">
-          Try {plan === "pro" ? "Pro ($79/mo · 60M real clicks)" : "Starter ($29/mo · 2M real clicks)"} free for 14 days. No card required.
-        </p>
+        <p className="mt-2 text-[var(--velo-muted)]">Try {planName} free for 14 days. No card required.</p>
         <form className="card mt-8 space-y-4 p-6" onSubmit={onSubmit}>
           <Field label="Name" autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
           <Field label="Email" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />

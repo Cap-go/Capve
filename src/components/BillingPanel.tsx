@@ -1,19 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { type BillingInterval, type BillingStatus, type PlanId } from "../../shared/billing";
+import { type BillingStatus, type PlanId } from "../../shared/billing";
 import { trackGoal } from "../lib/analytics";
 import { api } from "../lib/api";
 import { ErrorBox } from "./ui";
 import { Pricing } from "./Pricing";
-
-function readPreferredInterval(): BillingInterval {
-  if (typeof window === "undefined") return "month";
-  try {
-    return window.sessionStorage.getItem("capve.preferred_interval") === "year" ? "year" : "month";
-  } catch {
-    return "month";
-  }
-}
 
 export function ReportingLock({
   showLink = true,
@@ -145,11 +136,11 @@ export function BillingPanel({
     };
   }, [verifyingCheckout]);
 
-  async function openStripe(plan?: PlanId, interval: BillingInterval = "month") {
+  async function openStripe(plan?: PlanId) {
     setBusy(true);
     setError("");
     try {
-      const result = plan ? await api.billingCheckout(plan, interval) : await api.billingPortal();
+      const result = plan ? await api.billingCheckout(plan) : await api.billingPortal();
       if (!result.url) throw new Error("Stripe did not return a checkout URL");
       window.location.assign(result.url);
     } catch (err) {
@@ -246,10 +237,9 @@ export function BillingPanel({
         <p>Change plans, update your payment method, or cancel in Manage subscription.</p>
       ) : (
         <Pricing
-          busy={busy || !emailVerified}
-          annualAvailable={billing.annualReady ?? false}
-          defaultInterval={readPreferredInterval()}
-          onChoose={(plan, interval) => openStripe(plan, interval)}
+          busy={busy}
+          disabled={!emailVerified}
+          onChoose={(plan) => openStripe(plan)}
         />
       )}
     </div>

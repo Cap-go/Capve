@@ -27,7 +27,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
 3. **Zero double-counting**:
    - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began.
    - Reports partition every `[from, to]` query into strictly disjoint intervals: R2 archived days (`source = 'd1'` and older `source = 'wae'`), unpruned pre-cutover D1 sub-ranges, and the hot post-cutover WAE window.
-   - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0047_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
+   - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0048_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
    - Every WAE aggregate query weights metrics by `_sample_interval`.
 
 ## Storage Modes (`CLICK_STORAGE_MODE`)
@@ -40,7 +40,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
 
 ## Production Activation Steps (capve.app)
 
-`wrangler.toml` `[env.production]` already binds `CLICKS_AE` (`capve_clicks`), `CLICKS_ARCHIVE` (`capve-clicks-archive`), and sets `CLICK_STORAGE_MODE = "wae"`, `CF_ACCOUNT_ID`, `CLICKS_AE_DATASET`, and `CLICK_HOT_DAYS = "90"`. The deploy workflow creates `capve-clicks-archive` if it does not exist yet and runs migration `0047`.
+`wrangler.toml` `[env.production]` already binds `CLICKS_AE` (`capve_clicks`), `CLICKS_ARCHIVE` (`capve-clicks-archive`), and sets `CLICK_STORAGE_MODE = "wae"`, `CF_ACCOUNT_ID`, `CLICKS_AE_DATASET`, and `CLICK_HOT_DAYS = "90"`. The deploy workflow creates `capve-clicks-archive` if it does not exist yet and runs migration `0048`.
 
 Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `hybrid` mode** (dual-writing to D1 + WAE, reading D1 + R2). To activate zero-D1-write **full `wae` mode**:
 

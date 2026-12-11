@@ -19,7 +19,7 @@ export type PageMeta = {
 
 export const DEFAULT_TITLE = "Capve — Affiliate tracking with built-in AI & ad-network control";
 export const DEFAULT_DESCRIPTION =
-  "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, unlimited seats, from $29/month.";
+  "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, unlimited seats, from $19/month.";
 
 const BRAND_SUFFIX = " | Capve";
 
@@ -90,15 +90,15 @@ export const PAGES: PageMeta[] = [
     section: "Home",
     title: "Capve — Affiliate tracking with built-in AI & ad-network control",
     description:
-      "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct ad-network controls, unlimited team seats, from $29/month.",
+      "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct ad-network controls, unlimited team seats, from $19/month.",
     jsonLd: [ORGANIZATION_LD, SOFTWARE_LD, faqLd(HOME_FAQS)],
   }),
   page({
     path: "/pricing",
     section: "Home",
-    title: "Pricing: $29/month for 2M real clicks, unlimited seats",
+    title: "Pricing: from $19/month for 1M clicks",
     description:
-      "Simple, predictable tracker pricing: Starter $29/month for 2M real clicks, Pro $79/month for 60M real clicks. Bots excluded, unlimited seats, every feature included, 14-day free trial.",
+      "Test $19/month for 1M clicks, Starter $49/month for 5M clicks, Pro $149.50/month for 60M clicks. Every feature on every plan, no overage fees, 14-day trial without a card.",
     jsonLd: [SOFTWARE_LD, faqLd(PRICING_FAQS), breadcrumbLd([["Home", "/"], ["Pricing", "/pricing"]])],
   }),
   page({

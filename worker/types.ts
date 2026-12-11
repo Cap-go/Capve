@@ -16,6 +16,7 @@ export type Env = {
   ONBOARDING_EMAILS_ENABLED?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PRICE_TEST?: string;
   STRIPE_PRICE_STARTER?: string;
   STRIPE_PRICE_PRO?: string;
   STRIPE_PRICE_STARTER_ANNUAL?: string;

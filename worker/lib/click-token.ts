@@ -52,6 +52,8 @@ function base64UrlToBytes(input: string): Uint8Array | null {
     const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
     const out = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    // Reject non-canonical trailing padding bits so no two distinct strings decode identically.
+    if (bytesToBase64Url(out) !== input) return null;
     return out;
   } catch {
     return null;

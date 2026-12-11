@@ -1,9 +1,9 @@
 import { Hono } from "hono";
 import Stripe from "stripe";
-import { isBillingInterval, isPlanId, type BillingInterval, type PlanId } from "../../shared/billing";
+import { isPlanId } from "../../shared/billing";
 import type { Env } from "../types";
 import { requireUser, resolveIdentity } from "../lib/access";
-import { billingRow, billingStatus } from "../lib/billing";
+import { billingRow, billingStatus, planForStripePrice, stripePriceId } from "../lib/billing";
 import { ensureStripeCustomer, stripeClient } from "../lib/stripe-customer";
 
 export { stripeClient };
@@ -67,24 +67,6 @@ function parseCheckoutMetadata(raw: string | null | undefined, fallbackAccountId
   return { capve_account_id: fallbackAccountId };
 }
 
-function resolvePriceId(env: Env, plan: PlanId, interval: BillingInterval): string | undefined {
-  if (interval === "year") {
-    return plan === "starter" ? env.STRIPE_PRICE_STARTER_ANNUAL : env.STRIPE_PRICE_PRO_ANNUAL;
-  }
-  return plan === "starter" ? env.STRIPE_PRICE_STARTER : env.STRIPE_PRICE_PRO;
-}
-
-function planForStripePrice(env: Env, priceId: string | undefined): PlanId | null {
-  if (!priceId) return null;
-  if ([env.STRIPE_PRICE_STARTER, env.STRIPE_PRICE_STARTER_ANNUAL, env.STRIPE_PRICE_STARTER_LEGACY].includes(priceId)) {
-    return "starter";
-  }
-  if ([env.STRIPE_PRICE_PRO, env.STRIPE_PRICE_PRO_ANNUAL, env.STRIPE_PRICE_PRO_LEGACY].includes(priceId)) {
-    return "pro";
-  }
-  return null;
-}
-
 billing.post("/checkout", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
@@ -92,10 +74,11 @@ billing.post("/checkout", async (c) => {
   if (!body || typeof body !== "object" || !("plan" in body) || !isPlanId(body.plan))
     return c.json({ error: "Choose a valid plan" }, 400);
   const rawInterval = "interval" in body ? (body as { interval?: unknown }).interval : undefined;
-  if (rawInterval !== undefined && !isBillingInterval(rawInterval))
+  if (rawInterval === "year") return c.json({ error: "Annual billing is not available" }, 400);
+  if (rawInterval !== undefined && rawInterval !== "month")
     return c.json({ error: "Choose a valid billing interval" }, 400);
-  const interval: BillingInterval = rawInterval ?? "month";
-  const priceId = resolvePriceId(c.env, body.plan, interval);
+  const interval = "month";
+  const priceId = stripePriceId(c.env, body.plan);
   if (!priceId) return c.json({ error: "This plan is not configured yet" }, 503);
   const planKey = `${body.plan}:${interval}:${priceId}`;
   const row = await billingRow(c.env, session.account_id);
