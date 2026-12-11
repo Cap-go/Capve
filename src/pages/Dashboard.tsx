@@ -187,8 +187,10 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [billing, setBilling] = useState<BillingStatus | null>(
     () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
   );
+  const billingSeqRef = useRef(0);
   const handleBillingUpdated = useCallback(
     (next: BillingStatus) => {
+      billingSeqRef.current += 1;
       writeCached(accountId, "/api/billing", next);
       setBilling(next);
     },
@@ -198,10 +200,25 @@ function DashboardContent({ page }: { page: DashboardView }) {
   useEffect(() => {
     if (!user || !accountId) return;
     let cancelled = false;
-    const refresh = (fresh = false) =>
-      cachedRequest<BillingStatus>("/api/billing", { fresh })
-        .then((value) => { if (!cancelled) setBilling(value); })
+    const refresh = (fresh = false) => {
+      const seq = ++billingSeqRef.current;
+      if (!fresh) {
+        const hit = readCached<BillingStatus>(accountId, "/api/billing");
+        if (hit?.fresh) {
+          setBilling(hit.data);
+          return Promise.resolve();
+        }
+      }
+      return api
+        .billing()
+        .then((value) => {
+          if (!cancelled && seq === billingSeqRef.current) {
+            writeCached(accountId, "/api/billing", value);
+            setBilling(value);
+          }
+        })
         .catch(() => {});
+    };
     void refresh(false);
     const interval = window.setInterval(() => void refresh(true), 60_000);
     const onFocus = () => void refresh(false);
@@ -827,14 +844,16 @@ function OverviewPanel({
 }) {
   const [affiliates, setAffiliates] = useState<Affiliate[] | null>(null);
   const [sourceLink, setSourceLink] = useState<SourceLink | null>(null);
+  const affiliateReqSeqRef = useRef(0);
   useEffect(() => {
     if (section !== "tracking") return;
     let cancelled = false;
+    const seq = ++affiliateReqSeqRef.current;
     setAffiliates(null);
     setSourceLink(null);
     api.affiliates(selectedId)
-      .then(({ affiliates: items }) => { if (!cancelled) setAffiliates(items); })
-      .catch((error) => { if (!cancelled) onError(error instanceof Error ? error.message : "Could not load affiliates"); });
+      .then(({ affiliates: items }) => { if (!cancelled && seq === affiliateReqSeqRef.current) setAffiliates(items); })
+      .catch((error) => { if (!cancelled && seq === affiliateReqSeqRef.current) onError(error instanceof Error ? error.message : "Could not load affiliates"); });
     sourcesApi.sourceLink(selectedId)
       .then((link) => { if (!cancelled) setSourceLink(link); })
       .catch(() => { if (!cancelled) setSourceLink(null); });
@@ -935,10 +954,11 @@ function OverviewPanel({
       setTestFunnelResult({ click_id: res.click_id, conversion_id: res.conversion_id });
       trackGoal("test_funnel_sent");
       onTestFunnelSent();
+      const seq = ++affiliateReqSeqRef.current;
       api
         .affiliates(selectedId)
         .then(({ affiliates: items }) => {
-          if (mountedRef.current) setAffiliates(items);
+          if (mountedRef.current && seq === affiliateReqSeqRef.current) setAffiliates(items);
         })
         .catch(() => undefined);
     } catch (err) {

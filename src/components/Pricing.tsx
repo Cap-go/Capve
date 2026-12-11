@@ -49,6 +49,12 @@ export function Pricing({
   const Heading = heading;
   const [interval, setInterval] = useState<BillingInterval>(defaultInterval);
   const effectiveInterval: BillingInterval = annualAvailable ? interval : "month";
+  const foundingMonthlyCents = (plan: (typeof PLANS)[number]) => {
+    const baseCents = effectiveInterval === "year" ? Math.round(plan.annualCents / 12) : plan.monthlyCents;
+    return Math.round((baseCents * (100 - FOUNDING_OFFER.discountPercent)) / 100);
+  };
+  const starterFoundingBanner = formatUsd(foundingMonthlyCents(PLANS[0]));
+  const proFoundingBanner = formatUsd(foundingMonthlyCents(PLANS[1]));
 
   return (
     <section id="pricing" className="mx-auto w-full max-w-6xl px-4 py-12 sm:px-6" aria-labelledby="pricing-heading">
@@ -104,7 +110,7 @@ export function Pricing({
           <p className="text-[var(--velo-ink)]">
             <strong className="font-semibold">Founding {FOUNDING_OFFER.spots} Offer:</strong>{" "}
             Use code <code className="rounded bg-white px-1.5 py-0.5 font-mono text-xs font-semibold">{FOUNDING_OFFER.code}</code>{" "}
-            at checkout for <strong>{FOUNDING_OFFER.discountPercent}% off for life</strong> ($14.50/mo Starter · $39.50/mo Pro)
+            at checkout for <strong>{FOUNDING_OFFER.discountPercent}% off for life</strong> ({starterFoundingBanner}/mo Starter · {proFoundingBanner}/mo Pro{effectiveInterval === "year" ? ", billed annually" : ""})
             + free 1-on-1 campaign migration &amp; 30-day money-back guarantee.
           </p>
           {!onChoose && (

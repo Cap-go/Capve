@@ -298,7 +298,12 @@ describe("hosted billing", () => {
       if (url.includes("/customers")) return Response.json({ id: "cus_checkout" });
       if (url.includes("/subscriptions")) return Response.json({ data: [] });
       if (init?.method === "POST") checkoutBodies.push(String(init.body));
-      return Response.json({ id: "cs_test", url: "https://checkout.stripe.com/test", status: "open" });
+      return Response.json({
+        id: "cs_test",
+        url: "https://checkout.stripe.com/test",
+        status: "open",
+        line_items: { data: [{ price: { id: "price_starter" } }] },
+      });
     });
     const first = await call("/api/billing/checkout", {
       method: "POST",
@@ -321,6 +326,49 @@ describe("hosted billing", () => {
     expect(params.get("subscription_data[billing_mode][type]")).toBe("flexible");
     expect(params.get("integration_identifier")).toMatch(/^capve_checkout_[a-z]{8}$/);
     expect(params.has("payment_method_types")).toBe(false);
+  });
+
+  it("expires and replaces an open Checkout session when the configured plan Price ID changes", async () => {
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
+    await env.DB.prepare("INSERT INTO billing_checkouts (account_id, request_id, plan, expires_at, session_id) VALUES (?, 'old_price_req', 'starter', ?, 'cs_old_price')")
+      .bind(accountId, Date.now() + 86400_000).run();
+    const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PRICE_STARTER: "price_starter_new" };
+    const expired: string[] = [];
+    const createdBodies: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/customers/search") || (url.includes("/customers") && (init?.method ?? "GET") === "GET")) {
+        return Response.json({ data: [] });
+      }
+      if (url.includes("/customers")) return Response.json({ id: "cus_price_change" });
+      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/cs_old_price/expire")) {
+        expired.push("cs_old_price");
+        return Response.json({ id: "cs_old_price", status: "expired" });
+      }
+      if (url.includes("/cs_old_price")) {
+        return Response.json({
+          id: "cs_old_price",
+          url: "https://checkout.stripe.com/old",
+          status: "open",
+          line_items: { data: [{ price: { id: "price_starter_old" } }] },
+        });
+      }
+      if (init?.method === "POST") createdBodies.push(String(init.body));
+      return Response.json({
+        id: "cs_new_price",
+        url: "https://checkout.stripe.com/new-price",
+        status: "open",
+        line_items: { data: [{ price: { id: "price_starter_new" } }] },
+      });
+    });
+    const res = await call("/api/billing/checkout", { method: "POST", body: JSON.stringify({ plan: "starter" }) }, configured);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/new-price" });
+    expect(expired).toEqual(["cs_old_price"]);
+    expect(createdBodies).toHaveLength(1);
+    expect(createdBodies[0]).toContain("price_starter_new");
+    await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
   });
 
   it("ignores malformed analytics cookies and keeps checkout metadata stable across idempotent retries", async () => {

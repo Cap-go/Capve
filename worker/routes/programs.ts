@@ -374,10 +374,11 @@ programs.post("/:id/test-funnel", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program || program.status === "archived") return c.json({ error: "Not found" }, 404);
 
-  const affiliate = program.campaign_key
-    ? await getOrCreateCampaignAffiliate(c.env.DB, program.id, program.campaign_key)
-    : ((await listAffiliates(c.env.DB, program.id)).find((a) => a.name === "Campaign traffic") ??
-      (await createAffiliateWithUniqueCode(c.env.DB, { program_id: program.id, name: "Campaign traffic" })));
+  const affiliate = await getOrCreateCampaignAffiliate(
+    c.env.DB,
+    program.id,
+    program.campaign_key ?? `sample_${program.id}`,
+  );
 
   const now = Date.now();
   const clickId = id("clk");

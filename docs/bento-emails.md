@@ -101,7 +101,7 @@ Your Capve trial ends within three days.
 If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan (Starter $29/mo for 2M real clicks, Pro $79/mo for 60M real clicks, unlimited seats) at:
 https://capve.app/app/billing
 
-Already set up a subscription during your trial? You're all set — your plan will continue automatically, and you can review or change it anytime under Manage subscription at https://capve.app/app/billing.
+Already started or updated a subscription during your trial? Check its current renewal or cancellation status anytime under Manage subscription at https://capve.app/app/billing.
 
 Questions or need a few extra days to finish a parallel test? Just reply to this email.
 

@@ -118,13 +118,15 @@ billing.post("/checkout", async (c) => {
   let attempt = await c.env.DB.prepare("SELECT * FROM billing_checkouts WHERE account_id = ?")
     .bind(session.account_id).first<CheckoutRow>();
   if (attempt?.session_id) {
-    const previous = await stripe.checkout.sessions.retrieve(attempt.session_id);
+    const previous = await stripe.checkout.sessions.retrieve(attempt.session_id, { expand: ["line_items"] });
     const previousSubscription = typeof previous.subscription === "string" ? previous.subscription : previous.subscription?.id;
     const ended = previousSubscription === row.stripe_subscription_id &&
       ["canceled", "incomplete_expired"].includes(row.subscription_status ?? "");
     if (previous.status === "complete" && !ended)
       return c.json({ error: "Payment received. Waiting for Stripe confirmation." }, 409);
-    if (previous.status === "open" && attempt.plan === planKey) return c.json({ url: previous.url });
+    const previousPriceId = previous.line_items?.data?.[0]?.price?.id;
+    if (previous.status === "open" && attempt.plan === planKey && previousPriceId === priceId)
+      return c.json({ url: previous.url });
     if (previous.status === "open") await stripe.checkout.sessions.expire(previous.id);
     await c.env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ? AND request_id = ?")
       .bind(session.account_id, attempt.request_id).run();

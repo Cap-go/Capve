@@ -247,9 +247,9 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
   }, fresh.authHeaders);
   expect(created.status).toBe(201);
   const { program } = await created.json<{ program: { id: string } }>();
-  // Simulate legacy null campaign_key with an existing partner affiliate.
+  // Simulate legacy null campaign_key with a real partner literally named "Campaign traffic".
   await env.DB.prepare("UPDATE programs SET campaign_key = NULL WHERE id = ?").bind(program.id).run();
-  const partnerRes = await call(`/api/programs/${program.id}/affiliates`, "POST", { name: "Real Partner" }, fresh.authHeaders);
+  const partnerRes = await call(`/api/programs/${program.id}/affiliates`, "POST", { name: "Campaign traffic" }, fresh.authHeaders);
   expect(partnerRes.status).toBe(201);
   const { affiliate: partner } = await partnerRes.json<{ affiliate: { id: string } }>();
 
