@@ -141,14 +141,24 @@ billing.post("/checkout", async (c) => {
   // the reservation so the existing 409 idempotency guard stays intact.
   if (attempt && !attempt.session_id && attempt.plan !== planKey) {
     try {
+      const endedSubs = new Set(
+        subscriptions.data
+          .filter((sub) => ["canceled", "incomplete_expired"].includes(sub.status))
+          .map((sub) => sub.id),
+      );
+      if (row.stripe_subscription_id && ["canceled", "incomplete_expired"].includes(row.subscription_status ?? "")) {
+        endedSubs.add(row.stripe_subscription_id);
+      }
       const existingSessions = await stripe.checkout.sessions.list({ customer, limit: 10 });
-      let expiredOpen = false;
+      // Check for any unconfirmed completed checkout before expiring open sessions.
       for (const prev of existingSessions.data) {
         const prevSub = typeof prev.subscription === "string" ? prev.subscription : prev.subscription?.id;
-        const ended = prevSub === row.stripe_subscription_id &&
-          ["canceled", "incomplete_expired"].includes(row.subscription_status ?? "");
+        const ended = prevSub ? endedSubs.has(prevSub) : false;
         if (prev.status === "complete" && !ended)
           return c.json({ error: "Payment received. Waiting for Stripe confirmation." }, 409);
+      }
+      let expiredOpen = false;
+      for (const prev of existingSessions.data) {
         if (prev.status === "open") {
           await stripe.checkout.sessions.expire(prev.id);
           expiredOpen = true;

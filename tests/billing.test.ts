@@ -387,9 +387,21 @@ describe("hosted billing", () => {
         return Response.json({ data: [] });
       }
       if (url.includes("/customers")) return Response.json({ id: "cus_switch_interval" });
-      if (url.includes("/subscriptions")) return Response.json({ data: [] });
+      if (url.includes("/subscriptions")) {
+        return Response.json({
+          data: [
+            { id: "sub_hist_1", status: "canceled" },
+            { id: "sub_hist_2", status: "canceled" },
+          ],
+        });
+      }
       if (url.includes("/checkout/sessions") && (init?.method ?? "GET") === "GET") {
-        return Response.json({ data: [{ id: "cs_orphan_open", status: "open", subscription: null }] });
+        return Response.json({
+          data: [
+            { id: "cs_hist_1", status: "complete", subscription: "sub_hist_1" },
+            { id: "cs_orphan_open", status: "open", subscription: null },
+          ],
+        });
       }
       if (url.includes("/cs_orphan_open/expire")) {
         expired.push("cs_orphan_open");
