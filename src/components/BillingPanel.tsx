@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { FOUNDING_OFFER, type BillingInterval, type BillingStatus, type PlanId } from "../../shared/billing";
 import { trackGoal } from "../lib/analytics";
@@ -80,6 +80,8 @@ export function BillingPanel({
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("checkout") === "success",
   );
   const [confirmedCheckout, setConfirmedCheckout] = useState(false);
+  const onBillingUpdatedRef = useRef(onBillingUpdated);
+  onBillingUpdatedRef.current = onBillingUpdated;
 
   useEffect(() => {
     const reset = (event: PageTransitionEvent) => {
@@ -101,7 +103,7 @@ export function BillingPanel({
         try {
           const latest = await api.billing();
           if (cancelled) return;
-          onBillingUpdated?.(latest);
+          onBillingUpdatedRef.current?.(latest);
           if (["active", "trialing"].includes(latest.subscriptionStatus ?? "")) {
             trackGoal("subscription_confirmed", { plan: latest.plan });
             setConfirmedCheckout(true);
@@ -123,7 +125,7 @@ export function BillingPanel({
     return () => {
       cancelled = true;
     };
-  }, [verifyingCheckout, onBillingUpdated]);
+  }, [verifyingCheckout]);
 
   async function openStripe(plan?: PlanId, interval: BillingInterval = "month") {
     setBusy(true);

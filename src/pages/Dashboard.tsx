@@ -187,6 +187,13 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [billing, setBilling] = useState<BillingStatus | null>(
     () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
   );
+  const handleBillingUpdated = useCallback(
+    (next: BillingStatus) => {
+      writeCached(accountId, "/api/billing", next);
+      setBilling(next);
+    },
+    [accountId],
+  );
   const reportsLocked = billing?.reportsAllowed === false;
   useEffect(() => {
     if (!user || !accountId) return;
@@ -641,10 +648,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
             billing={billing}
             owner={user.role === "owner" && !user.impersonating}
             emailVerified={user.email_verified !== false}
-            onBillingUpdated={(next) => {
-              writeCached(accountId, "/api/billing", next);
-              setBilling(next);
-            }}
+            onBillingUpdated={handleBillingUpdated}
           />
         ) : page === "admin" ? (
           <AdminPanel />
