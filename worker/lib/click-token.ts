@@ -93,6 +93,7 @@ export type SignedLpPayload = {
   creative_id?: string | null;
   country: string | null;
   region?: string | null;
+  asn?: number | null;
   device_type?: string | null;
   os?: string | null;
   browser?: string | null;
@@ -295,6 +296,9 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
     if (payload.creative_id) compact.cr = payload.creative_id;
     if (payload.country) compact.c = payload.country;
     if (payload.region) compact.rg = payload.region;
+    if (typeof payload.asn === "number" && Number.isFinite(payload.asn) && payload.asn > 0) {
+      compact.as = Math.trunc(payload.asn);
+    }
     if (payload.device_type) compact.dt = payload.device_type;
     if (payload.os) compact.os = payload.os;
     if (payload.browser) compact.br = payload.browser;
@@ -361,6 +365,7 @@ export async function verifyLpToken(
       cr?: string;
       c?: string;
       rg?: string;
+      as?: number;
       dt?: string;
       os?: string;
       br?: string;
@@ -389,6 +394,10 @@ export async function verifyLpToken(
       creative_id: parsed.cr ?? null,
       country: parsed.c ?? null,
       region: parsed.rg ?? null,
+      asn:
+        typeof parsed.as === "number" && Number.isFinite(parsed.as) && parsed.as > 0
+          ? Math.trunc(parsed.as)
+          : null,
       device_type: parsed.dt ?? null,
       os: parsed.os ?? null,
       browser: parsed.br ?? null,

@@ -122,6 +122,8 @@ export type ArchiveDayRow = {
 export type StorageState = {
   cutover_at: number | null;
   wae_billing_synced_at: number | null;
+  wae_billing_cursor_period?: string | null;
+  wae_billing_cursor_account_id?: string | null;
 };
 
 export function utcDayString(ms: number): string {
@@ -243,12 +245,27 @@ async function mapConcurrent<T, R>(
 export async function getClickStorageState(db: D1Database): Promise<StorageState> {
   try {
     const row = await db
-      .prepare("SELECT cutover_at, wae_billing_synced_at FROM click_storage_state WHERE id = 1")
+      .prepare(
+        `SELECT cutover_at, wae_billing_synced_at, wae_billing_cursor_period, wae_billing_cursor_account_id
+         FROM click_storage_state WHERE id = 1`,
+      )
       .first<StorageState>();
-    return row ?? { cutover_at: null, wae_billing_synced_at: null };
+    return (
+      row ?? {
+        cutover_at: null,
+        wae_billing_synced_at: null,
+        wae_billing_cursor_period: null,
+        wae_billing_cursor_account_id: null,
+      }
+    );
   } catch {
-    // Table not yet created on older test schemas that don't run migration 0047.
-    return { cutover_at: null, wae_billing_synced_at: null };
+    // Table not yet created on older test schemas that don't run migration 0048.
+    return {
+      cutover_at: null,
+      wae_billing_synced_at: null,
+      wae_billing_cursor_period: null,
+      wae_billing_cursor_account_id: null,
+    };
   }
 }
 
@@ -985,6 +1002,7 @@ export async function archiveWaeDaysToR2(
               sub5: c.sub5,
               packed_subs: packSubs6To10(c),
               packed_geo: packGeoNet(c),
+              asn: c.asn,
               is_unique: c.is_unique,
             });
             const groupKeyWithEx = clickCostGroupKeyWithExternalId(groupKey, c.external_id ?? "");
@@ -1146,24 +1164,41 @@ export async function syncWaeBillingUsage(
 
   let accountsUpdated = 0;
   let allCompleted = true;
+  // Reserve 1 query for persisting either the continuation cursor or the completion watermark.
+  const workQueryLimit = Number.isFinite(maxQueries) ? maxQueries - 1 : Number.POSITIVE_INFINITY;
+  let cursorPeriod = state.wae_billing_cursor_period ?? null;
+  let cursorAccountId = state.wae_billing_cursor_account_id ?? null;
+  let nextCursorPeriod: string | null = null;
+  let nextCursorAccountId: string | null = null;
 
-  for (const { period, monthStartMs, nextMonthStartMs } of periodsToSync) {
+  for (let pIdx = 0; pIdx < periodsToSync.length; pIdx++) {
+    const { period, monthStartMs, nextMonthStartMs } = periodsToSync[pIdx]!;
+    if (cursorPeriod && period < cursorPeriod) continue;
+
     const queryFrom =
       state.cutover_at && state.cutover_at > monthStartMs ? state.cutover_at : monthStartMs;
     if (queryFrom >= nextMonthStartMs) continue;
 
     const waeByProgram = await queryWaeMonthlyBillingClicks(env, queryFrom, nextMonthStartMs);
-    if (waeByProgram.size === 0) continue;
+    if (waeByProgram.size === 0) {
+      if (cursorPeriod === period) {
+        cursorPeriod = null;
+        cursorAccountId = null;
+      }
+      continue;
+    }
 
     const programIds = [...waeByProgram.keys()];
     const accountWaeTotals = new Map<string, number>();
 
-    for (let i = 0; i < programIds.length; i += 50) {
-      if (queriesUsed >= maxQueries) {
+    for (let i = 0; i < programIds.length; i += 90) {
+      if (queriesUsed >= workQueryLimit) {
+        nextCursorPeriod = period;
+        nextCursorAccountId = cursorPeriod === period ? (cursorAccountId ?? "") : "";
         allCompleted = false;
         break;
       }
-      const chunk = programIds.slice(i, i + 50);
+      const chunk = programIds.slice(i, i + 90);
       queriesUsed++;
       const res = await env.DB.prepare(
         `SELECT id, user_id FROM programs WHERE id IN (${chunk.map(() => "?").join(",")})`,
@@ -1184,12 +1219,18 @@ export async function syncWaeBillingUsage(
     );
     const perAccountQueries = needsPreCutover ? 2 : 1;
 
-    for (const [accountId, waeClicks] of accountWaeTotals) {
-      // Reserve 1 query for the final wae_billing_synced_at update if we finish all accounts.
-      if (queriesUsed + perAccountQueries > maxQueries) {
+    const sortedAccountIds = [...accountWaeTotals.keys()].sort();
+    let lastSyncedAccountId = cursorPeriod === period ? (cursorAccountId ?? "") : "";
+
+    for (const accountId of sortedAccountIds) {
+      if (cursorPeriod === period && cursorAccountId && accountId <= cursorAccountId) continue;
+      if (queriesUsed + perAccountQueries > workQueryLimit) {
+        nextCursorPeriod = period;
+        nextCursorAccountId = lastSyncedAccountId;
         allCompleted = false;
         break;
       }
+      const waeClicks = accountWaeTotals.get(accountId) ?? 0;
       // Preserve any pre-cutover D1 clicks recorded earlier in this same UTC month.
       let preCutoverClicks = 0;
       if (needsPreCutover) {
@@ -1212,14 +1253,36 @@ export async function syncWaeBillingUsage(
         .bind(accountId, period, totalMonthClicks)
         .run();
       accountsUpdated++;
+      lastSyncedAccountId = accountId;
     }
     if (!allCompleted) break;
+
+    // Finished this period cleanly; advance cursor past it if another period remains.
+    cursorPeriod = null;
+    cursorAccountId = null;
+    if (pIdx + 1 < periodsToSync.length) {
+      nextCursorPeriod = periodsToSync[pIdx + 1]!.period;
+      nextCursorAccountId = "";
+    }
   }
 
   if (allCompleted && queriesUsed < maxQueries) {
     queriesUsed++;
-    await env.DB.prepare("UPDATE click_storage_state SET wae_billing_synced_at = ? WHERE id = 1")
+    await env.DB.prepare(
+      `UPDATE click_storage_state
+       SET wae_billing_synced_at = ?, wae_billing_cursor_period = NULL, wae_billing_cursor_account_id = NULL
+       WHERE id = 1`,
+    )
       .bind(now)
+      .run();
+  } else if (!allCompleted && nextCursorPeriod !== null && queriesUsed < maxQueries) {
+    queriesUsed++;
+    await env.DB.prepare(
+      `UPDATE click_storage_state
+       SET wae_billing_cursor_period = ?, wae_billing_cursor_account_id = ?
+       WHERE id = 1`,
+    )
+      .bind(nextCursorPeriod, nextCursorAccountId)
       .run();
   }
 

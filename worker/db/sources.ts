@@ -412,6 +412,7 @@ export async function applyCostUpdate(
             sub5: string;
             packed_subs: string;
             packed_geo: string;
+            asn: number;
             external_id: string | null;
             is_unique: boolean;
           }> = [];
@@ -442,6 +443,7 @@ export async function applyCostUpdate(
                   sub5: group.sub5,
                   packed_subs: group.packed_subs,
                   packed_geo: group.packed_geo,
+                  asn: group.asn ?? 0,
                   external_id: group.external_id ?? null,
                   is_unique: group.is_unique,
                 });

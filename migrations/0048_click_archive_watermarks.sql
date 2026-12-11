@@ -24,7 +24,9 @@ CREATE INDEX IF NOT EXISTS idx_click_archive_days_program_pruned
 CREATE TABLE IF NOT EXISTS click_storage_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   cutover_at INTEGER,
-  wae_billing_synced_at INTEGER
+  wae_billing_synced_at INTEGER,
+  wae_billing_cursor_period TEXT,
+  wae_billing_cursor_account_id TEXT
 );
 INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
 
