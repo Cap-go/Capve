@@ -1,5 +1,15 @@
 import { HTTPException } from "hono/http-exception";
-import type { Program } from "../types";
+import type { Env, Program } from "../types";
+import {
+  exportTieredClickLogCsvPages,
+  hasTieredClickStorage,
+  loadTieredClickPlan,
+  queryTieredExtraGroupedClicks,
+  queryTieredImportedDayClickCosts,
+  subtractIntervals,
+  type TieredClickPlan,
+} from "../lib/click-query";
+import { utcDayEndMs, utcDayStartMs } from "../lib/click-archive";
 import {
   euroProfit,
   finalizeCost,
@@ -435,6 +445,10 @@ export type GroupedReportOptions = ReportFilters & {
   preloaded_cost_currencies?: Map<string, string>;
   /** Optional preloaded click time bounds per program ID (shared across drilldown levels). */
   preloaded_click_bounds?: ProgramClickBound[];
+  /** Optional preloaded tiered click storage plan (shared across drilldown / campaign list). */
+  preloaded_click_plan?: TieredClickPlan;
+  /** Optional Worker Env for tiered WAE (hot 90d) + R2 (>90d archive) click reads. */
+  storage_env?: Env;
   /** Shared per-invocation D1 query budget (keeps total calls strictly below D1's 1,000-query limit). */
   query_budget?: D1QueryBudget;
   /**
@@ -642,6 +656,7 @@ export function groupedClickQuery(
   by: GroupDimension,
   options: GroupedReportOptions,
   programId: string,
+  excludeMaterializedWae = false,
 ): { sql: string; binds: Array<string | number> } {
   const dim = reportDimension(by, options);
   const where = programWhere(userId, options, "p", Boolean(options.campaign_id));
@@ -649,6 +664,7 @@ export function groupedClickQuery(
   const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
   const clickTime = clickTimeClause(options, "c");
   const label = dim.label ?? "NULL";
+  const waeExcludeSql = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   const sql = `SELECT ${dim.click} AS k, MAX(${label}) AS label,
           COUNT(*) AS clicks,
@@ -659,7 +675,7 @@ export function groupedClickQuery(
          FROM clicks c
          JOIN programs p ON p.id = c.program_id
          ${dim.clickJoin ?? ""}
-         WHERE ${where.sql}${campaignSql} AND c.program_id = ?${clickTime.sql}
+         WHERE ${where.sql}${campaignSql} AND c.program_id = ?${clickTime.sql}${waeExcludeSql}
          GROUP BY k`;
 
   return {
@@ -1077,6 +1093,7 @@ export async function prepareGroupedReportContext(
 ): Promise<{
   programIds: string[];
   bounds: ProgramClickBound[];
+  clickPlan?: TieredClickPlan;
   costCurrencies: Map<string, string>;
   perLevelCalls: number;
 }> {
@@ -1097,13 +1114,29 @@ export async function prepareGroupedReportContext(
       ? Promise.resolve(options.preloaded_cost_currencies)
       : programCostCurrencies(db, programIds),
   ]);
-  const clickWindowCount = bounds.reduce(
-    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
-    0,
-  );
+  const storageEnv = options.storage_env ? { ...options.storage_env, DB: db } : undefined;
+  let clickPlan = options.preloaded_click_plan;
+  if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
+    budget.reserve(1);
+    const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
+      from: options.from,
+      to: options.to,
+    });
+  }
+  const clickWindowCount = clickPlan
+    ? [...clickPlan.byProgram.values()].reduce(
+        (sum, part) =>
+          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+        0,
+      )
+    : bounds.reduce(
+        (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+        0,
+      );
   const perLevelCalls =
     clickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
-  return { programIds, bounds, costCurrencies, perLevelCalls };
+  return { programIds, bounds, clickPlan, costCurrencies, perLevelCalls };
 }
 
 export async function getGroupedReport(
@@ -1128,18 +1161,47 @@ export async function getGroupedReport(
   if (programIds.length === 0) return [];
   const bounds =
     options.preloaded_click_bounds ?? (await programsClickBounds(db, programIds, options, budget));
-  const windows = bounds.flatMap((item) =>
-    item.bounds
-      ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
-          programId: item.programId,
-          from: window.from,
-          to: window.to,
-        }))
-      : [],
-  );
 
+  const storageEnv = options.storage_env ? { ...options.storage_env, DB: db } : undefined;
+  let clickPlan = options.preloaded_click_plan;
+  if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
+    budget.reserve(1);
+    const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
+      from: options.from,
+      to: options.to,
+    });
+  }
+
+  const windows = clickPlan
+    ? [...clickPlan.byProgram.values()].flatMap((part) =>
+        part.d1Ranges.flatMap((range) =>
+          chunkWindows(range.from, range.to).map((window) => ({
+            programId: part.programId,
+            from: window.from,
+            to: window.to,
+          })),
+        ),
+      )
+    : bounds.flatMap((item) =>
+        item.bounds
+          ? chunkWindows(item.bounds.from, item.bounds.to).map((window) => ({
+              programId: item.programId,
+              from: window.from,
+              to: window.to,
+            }))
+          : [],
+      );
+
+  const excludeWae = Boolean(clickPlan?.excludeMaterializedWae);
   const clickQueries = windows.map((window) =>
-    groupedClickQuery(userId, by, { ...options, from: window.from, to: window.to }, window.programId),
+    groupedClickQuery(
+      userId,
+      by,
+      { ...options, from: window.from, to: window.to },
+      window.programId,
+      excludeWae,
+    ),
   );
 
   // Reserve the entire grouped-report phase up front before launching parallel D1 calls so an
@@ -1154,7 +1216,7 @@ export async function getGroupedReport(
       costCurrencyCalls,
   );
 
-  const [clickRowSets, convRows, costCurrencies] = await Promise.all([
+  const [clickRowSets, extraClickParts, convRows, costCurrencies] = await Promise.all([
     runClickScanQueries<{
       k: string | null;
       label: string | null;
@@ -1164,6 +1226,12 @@ export async function getGroupedReport(
       lp_clicks: number;
       cost: number;
     }>(db, clickQueries),
+    storageEnv && clickPlan?.hasNonD1Data
+      ? queryTieredExtraGroupedClicks(storageEnv, userId, clickPlan, by, {
+          then_by: options.then_by,
+          tz_offset_minutes: options.tz_offset_minutes,
+        })
+      : Promise.resolve([]),
     db
       .prepare(
         `SELECT ${dim.conv} AS k, cv.event AS ev, ${effectiveRevenueCurrencySql(options.tz_offset_minutes, "cv", joinedBrandIdSql())} AS cur,
@@ -1199,10 +1267,13 @@ export async function getGroupedReport(
       : programCostCurrencies(db, programIds),
   ]);
 
-  const clickParts = windows.map((window, index) => ({
-    programId: window.programId,
-    rows: clickRowSets[index] ?? [],
-  }));
+  const clickParts = [
+    ...windows.map((window, index) => ({
+      programId: window.programId,
+      rows: clickRowSets[index] ?? [],
+    })),
+    ...extraClickParts,
+  ];
   const clicksByProgram = new Map<string, number>();
   for (const part of clickParts) {
     let total = clicksByProgram.get(part.programId) ?? 0;
@@ -1440,6 +1511,7 @@ type DailyDateFilters = ReportFilters & {
   timezone?: string;
   tz_offset_minutes?: number;
   query_budget?: D1QueryBudget;
+  storage_env?: Env;
 };
 
 /**
@@ -1496,13 +1568,15 @@ export function importedDayClickCostQuery(
   from: number,
   to: number,
   tzOffsetMinutes?: number,
+  excludeMaterializedWae = false,
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
+  const waeExcludeSql = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
          FROM clicks c
-         WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?
+         WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${waeExcludeSql}
          GROUP BY day`,
     binds: [programId, from, to],
   };
@@ -1615,11 +1689,12 @@ type ImportedClickCostPlan = {
 function planImportedClickCost(
   stats: Map<string, DailyStats>,
   filters: ReportFilters & { tz_offset_minutes?: number },
+  clickPlan?: TieredClickPlan,
 ): ImportedClickCostPlan {
-  const windows = importedClickWindows(stats, filters);
-  if (windows.length === 0) {
+  const rawWindows = importedClickWindows(stats, filters);
+  if (rawWindows.length === 0) {
     return {
-      windows,
+      windows: rawWindows,
       clickQueries: [],
       cpaEntries: [],
       tzOffsetMinutes: filters.tz_offset_minutes,
@@ -1627,12 +1702,39 @@ function planImportedClickCost(
     };
   }
 
+  // Exclude archived R2 days and post-cutover WAE ranges from D1 click-cost scans so they are not double-counted.
+  const windows = clickPlan?.hasNonD1Data
+    ? rawWindows.flatMap((window) => {
+        const part = clickPlan.byProgram.get(window.programId);
+        if (!part) return [window];
+        const excluded = part.r2Days.map((d) => ({
+          from: utcDayStartMs(d.day),
+          to: utcDayEndMs(d.day),
+        }));
+        if (part.waeRange) excluded.push(part.waeRange);
+        return subtractIntervals({ from: window.from, to: window.to }, excluded).map((sub) => ({
+          programId: window.programId,
+          from: sub.from,
+          to: sub.to,
+          dates: window.dates,
+        }));
+      })
+    : rawWindows;
+
+  const excludeWae = Boolean(clickPlan?.excludeMaterializedWae);
   const clickQueries = windows.map((window) =>
-    importedDayClickCostQuery(window.programId, window.from, window.to, filters.tz_offset_minutes),
+    importedDayClickCostQuery(
+      window.programId,
+      window.from,
+      window.to,
+      filters.tz_offset_minutes,
+      excludeWae,
+    ),
   );
   // Run at most one CPA query per program over its imported span instead of per 7-day click chunk.
+  // Use rawWindows so CPA on converted clicks (always materialized in D1) covers archived & WAE days too.
   const cpaSpans = new Map<string, { from: number; to: number; dates: Set<string> }>();
-  for (const window of windows) {
+  for (const window of rawWindows) {
     const cur = cpaSpans.get(window.programId);
     if (!cur) {
       cpaSpans.set(window.programId, { from: window.from, to: window.to, dates: window.dates });
@@ -1650,9 +1752,12 @@ async function runImportedClickCost(
   db: D1Database,
   plan: ImportedClickCostPlan,
   clicksByProgram: Map<string, number>,
+  storageEnv?: Env,
+  clickPlan?: TieredClickPlan,
+  datesByProgram?: Map<string, Set<string>>,
 ): Promise<Map<string, number>> {
   const replaced = new Map<string, number>();
-  if (plan.windows.length === 0) return replaced;
+  if (plan.windows.length === 0 && plan.cpaEntries.length === 0) return replaced;
 
   const activeCpaEntries = plan.cpaEntries.filter(
     ([programId]) => (clicksByProgram.get(programId) ?? 0) > 0,
@@ -1665,9 +1770,12 @@ async function runImportedClickCost(
     return importedDayCpaQuery(programId, span.from, span.to, plan.tzOffsetMinutes, strategy);
   });
 
-  const [clickRowSets, cpaRowSets] = await Promise.all([
+  const [clickRowSets, cpaRowSets, tieredCosts] = await Promise.all([
     runClickScanQueries<{ day: string | null; cost: number }>(db, plan.clickQueries),
     batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
+    storageEnv && clickPlan?.hasNonD1Data && datesByProgram
+      ? queryTieredImportedDayClickCosts(storageEnv, clickPlan, datesByProgram, plan.tzOffsetMinutes)
+      : Promise.resolve(new Map<string, number>()),
   ]);
 
   plan.windows.forEach((window, index) => {
@@ -1676,6 +1784,9 @@ async function runImportedClickCost(
       replaced.set(window.programId, (replaced.get(window.programId) ?? 0) + row.cost);
     }
   });
+  for (const [programId, cost] of tieredCosts) {
+    replaced.set(programId, (replaced.get(programId) ?? 0) + cost);
+  }
   activeCpaEntries.forEach(([programId, span], index) => {
     for (const row of cpaRowSets[index] ?? []) {
       if (!row.day || !span.dates.has(row.day)) continue;
@@ -1727,25 +1838,41 @@ export async function listCampaignReports(
 
   // Load lightweight click bounds and daily-spend metadata first so the complete campaign plan
   // (grouped scans + imported-day scans + FX) is validated before launching either heavy scan pool.
+  const storageEnv = filters.storage_env ? { ...filters.storage_env, DB: db } : undefined;
+  const needsTieredPlan = Boolean(storageEnv && hasTieredClickStorage(storageEnv));
   const dailyStatsCalls = Math.ceil(programIds.length / D1_BIND_CHUNK);
   const boundsCalls =
     filters.from != null && filters.to != null
       ? 0
       : Math.ceil(programIds.length / D1_META_BATCH_SIZE);
-  budget.assertAvailable(dailyStatsCalls + boundsCalls);
-  budget.reserve(dailyStatsCalls);
+  budget.assertAvailable(dailyStatsCalls + boundsCalls + (needsTieredPlan ? 1 : 0));
+  budget.reserve(dailyStatsCalls + (needsTieredPlan ? 1 : 0));
   const [bounds, dailyStatsMap] = await Promise.all([
     programsClickBounds(db, programIds, filters, budget),
     loadDailyStats(db, programIds, filters),
   ]);
+  const clickPlan = needsTieredPlan
+    ? await loadTieredClickPlan(
+        storageEnv!,
+        programIds,
+        new Map(bounds.map((b) => [b.programId, b.bounds])),
+        { from: filters.from, to: filters.to },
+      )
+    : undefined;
 
-  const groupedClickWindowCount = bounds.reduce(
-    (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
-    0,
-  );
+  const groupedClickWindowCount = clickPlan
+    ? [...clickPlan.byProgram.values()].reduce(
+        (sum, part) =>
+          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+        0,
+      )
+    : bounds.reduce(
+        (sum, item) => sum + (item.bounds ? chunkWindows(item.bounds.from, item.bounds.to).length : 0),
+        0,
+      );
   const groupedCalls =
     groupedClickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
-  const importedPlan = planImportedClickCost(dailyStatsMap, filters);
+  const importedPlan = planImportedClickCost(dailyStatsMap, filters, clickPlan);
   const rateDates = new Set<string>();
   for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.add(date);
   const fxCalls = maxFxRateD1Calls(rateDates.size);
@@ -1759,6 +1886,7 @@ export async function listCampaignReports(
     preloaded_program_ids: programIds,
     preloaded_cost_currencies: costCurrencies,
     preloaded_click_bounds: bounds,
+    preloaded_click_plan: clickPlan,
     query_budget: budget,
     defer_cross_currency_profit: true,
   });
@@ -1767,9 +1895,13 @@ export async function listCampaignReports(
   for (const row of grouped) {
     if (row.key != null) clicksByProgram.set(row.key, row.metrics.clicks);
   }
+  const datesByProgram = new Map<string, Set<string>>();
+  for (const [programId, stats] of dailyStatsMap) {
+    if (stats.dates.size > 0) datesByProgram.set(programId, stats.dates);
+  }
   budget.reserve(importedPlan.d1Calls + fxCalls);
   const [replacedClickCost, fxRates] = await Promise.all([
-    runImportedClickCost(db, importedPlan, clicksByProgram),
+    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, clickPlan, datesByProgram),
     rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
   ]);
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
@@ -1961,10 +2093,30 @@ export async function getCampaignTrendsWithCurrency(
     dailyStatsMap.set(row.date, stats);
   }
 
+  const storageEnv = filters.storage_env ? { ...filters.storage_env, DB: db } : undefined;
+  const clickPlan =
+    storageEnv && hasTieredClickStorage(storageEnv)
+      ? await (async () => {
+          budget.reserve(1);
+          return loadTieredClickPlan(
+            storageEnv,
+            [programId],
+            new Map([[programId, bounds[0]?.bounds ?? null]]),
+            { from: filters.from, to: filters.to },
+          );
+        })()
+      : undefined;
+
   const costCurrency = source.currency || "USD";
-  const clickWindowCount = bounds[0]?.bounds
-    ? chunkWindows(bounds[0].bounds.from, bounds[0].bounds.to).length
-    : 0;
+  const clickWindowCount = clickPlan
+    ? [...clickPlan.byProgram.values()].reduce(
+        (sum, part) =>
+          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+        0,
+      )
+    : bounds[0]?.bounds
+      ? chunkWindows(bounds[0].bounds.from, bounds[0].bounds.to).length
+      : 0;
   // Exact grouped cost (preloaded programIds, bounds, costCurrencies) + FX + worst-case historical currency lookup.
   const groupedCalls = clickWindowCount + 1 + 1;
   const fxCalls = maxFxRateD1Calls(dailyStatsMap.size);
@@ -1978,6 +2130,8 @@ export async function getCampaignTrendsWithCurrency(
     preloaded_program_ids: [programId],
     preloaded_cost_currencies: new Map([[programId, costCurrency]]),
     preloaded_click_bounds: bounds,
+    preloaded_click_plan: clickPlan,
+    storage_env: filters.storage_env,
     query_budget: budget,
     defer_cross_currency_profit: true,
   });
@@ -2146,10 +2300,23 @@ export async function* exportClickLogCsv(
   db: D1Database,
   programId: string,
   userId: string,
-  filters: ReportFilters,
+  filters: ReportFilters & { storage_env?: Env },
   options: ExportOptions = {},
 ): AsyncGenerator<CsvRow[]> {
   if (!(await ownsProgram(db, programId, userId))) return;
+
+  if (filters.storage_env && hasTieredClickStorage(filters.storage_env)) {
+    const tiered = await exportTieredClickLogCsvPages(
+      { ...filters.storage_env, DB: db },
+      programId,
+      filters,
+      options,
+    );
+    if (tiered) {
+      yield* tiered;
+      return;
+    }
+  }
 
   const clickTime = clickTimeClause(filters, "c");
   const pages = keysetPages(async (after, limit) => {

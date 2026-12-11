@@ -9,6 +9,10 @@ database_name = "velo-db"
 database_id = "eb916c67-6e45-4798-a6d9-c0e47f99cb8d"
 migrations_dir = "migrations"
 
+[[r2_buckets]]
+binding = "CLICKS_ARCHIVE"
+bucket_name = "capve-clicks-archive"
+
 [vars]
 APP_URL = "http://localhost:5173"
 AUTH_SECRET = "test-auth-secret-at-least-32-characters-long"

@@ -1,0 +1,645 @@
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import worker from "../worker/index";
+import type { Env } from "../worker/types";
+import { initSql } from "./schema";
+import {
+  isSignedClickId,
+  makeSignedClickId,
+  signLpToken,
+  uniqueCookieName,
+  verifyLpToken,
+  verifySignedClickId,
+} from "../worker/lib/click-token";
+import {
+  archiveD1ClicksToR2,
+  ensureWaeCutoverAt,
+  pruneArchivedD1Clicks,
+  syncWaeBillingUsage,
+} from "../worker/lib/click-archive";
+import { runClickArchiveCron } from "../worker/cron/archive-clicks";
+import { runRetention } from "../worker/lib/retention";
+import {
+  exportClickLogCsv,
+  getCampaignTrendsWithCurrency,
+  getGroupedReport,
+  listCampaignReports,
+} from "../worker/db/reports";
+import { getProgramStats, listClickLog } from "../worker/db/queries";
+import { creativeClickStats } from "../worker/db/creatives";
+import { id } from "../worker/lib/utils";
+
+async function fetchWorker(req: Request, customEnv: Env): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(req, customEnv, ctx);
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+const AUTH_SECRET = "test-secret-for-signed-click-ids-at-least-32-chars";
+
+async function execSql(sql: string) {
+  for (const stmt of sql
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    await env.DB.prepare(stmt).run();
+  }
+}
+
+async function seedOwnerAndCampaign(suffix: string) {
+  const userId = `usr_${suffix.padEnd(16, "a").slice(0, 16)}`;
+  const programId = `prg_${suffix.padEnd(16, "b").slice(0, 16)}`;
+  const affId = `aff_${suffix.padEnd(16, "c").slice(0, 16)}`;
+  const offerId = `off_${suffix.padEnd(16, "d").slice(0, 16)}`;
+  const landerId = `lnd_${suffix.padEnd(16, "e").slice(0, 16)}`;
+  const sourceId = `src_${suffix.padEnd(16, "f").slice(0, 16)}`;
+  const rotId = `rot_${suffix.padEnd(16, "0").slice(0, 16)}`;
+  const pathId = `pth_${suffix.padEnd(16, "1").slice(0, 16)}`;
+  const now = Date.now();
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO users (id, email, name, password_hash, email_verified, created_at)
+       VALUES (?, ?, ?, 'hash', 1, ?)`,
+    ).bind(userId, `${suffix}@example.com`, `User ${suffix}`, now),
+    env.DB.prepare(
+      `INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at)
+       VALUES (?, ?, 'Test Source', 'cpc', 5, 'USD', ?)`,
+    ).bind(sourceId, userId, now),
+    env.DB.prepare(
+      `INSERT INTO offers (id, user_id, name, url, payout_cents, created_at)
+       VALUES (?, ?, 'Test Offer', 'https://offer.example.com/go?cid={click_id}&s1={sub1}', 1500, ?)`,
+    ).bind(offerId, userId, now),
+    env.DB.prepare(
+      `INSERT INTO landers (id, user_id, name, url, created_at)
+       VALUES (?, ?, 'Test Lander', 'https://lander.example.com/lp?next={lp_click_url}&cid={click_id}', ?)`,
+    ).bind(landerId, userId, now),
+    env.DB.prepare(
+      `INSERT INTO programs (id, user_id, name, slug, api_key, convert_secret, destination_url, campaign_key, traffic_source_id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'https://merchant.example.com/landing', ?, ?, 'active', ?)`,
+    ).bind(
+      programId,
+      userId,
+      `Campaign ${suffix}`,
+      `camp-${suffix}`,
+      `pk_${suffix}`,
+      `sk_${suffix}`,
+      `key_${suffix}`,
+      sourceId,
+      now,
+    ),
+    env.DB.prepare(
+      `INSERT INTO affiliates (id, program_id, name, code, created_at)
+       VALUES (?, ?, 'Default Traffic', ?, ?)`,
+    ).bind(affId, programId, `c_key_${suffix}`, now),
+    env.DB.prepare(
+      `INSERT INTO rotations (id, program_id, mode, created_at) VALUES (?, ?, 'normal', ?)`,
+    ).bind(rotId, programId, now),
+    env.DB.prepare(
+      `INSERT INTO paths (id, rotation_id, name, flow_type, weight, sort_order, lander_id, offer_id, enabled, created_at)
+       VALUES (?, ?, 'Main Path', 'lander_offer', 100, 0, ?, ?, 1, ?)`,
+    ).bind(pathId, rotId, landerId, offerId, now),
+  ]);
+
+  return { userId, programId, affId, offerId, landerId, sourceId, pathId, campaignKey: `key_${suffix}` };
+}
+
+beforeAll(async () => {
+  await execSql(initSql);
+  // Install the migration 0047 billing_count_click trigger so we verify clk_w_ exclusion too.
+  await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
+  await env.DB.prepare(
+    `CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
+     WHEN NEW.is_bot = 0
+       AND substr(NEW.id, 1, 9) != 'clk_test_'
+       AND substr(NEW.id, 1, 6) != 'clk_w_'
+       AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test' BEGIN
+       INSERT INTO billing_usage (account_id, period, clicks)
+       SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
+       FROM programs WHERE id = NEW.program_id
+       ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
+     END`,
+  ).run();
+});
+
+describe("signed stateless click IDs and LP tokens", () => {
+  it("encodes and verifies compact clk_w_ IDs and rejects tampering", async () => {
+    const created = Date.UTC(2026, 5, 15, 12, 30, 45, 123);
+    const clickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: "prg_0123456789abcdef",
+      affiliate_id: "aff_fedcba9876543210",
+      offer_id: "off_0011223344556677",
+      created_at: created,
+      is_bot: false,
+    });
+    expect(clickId.startsWith("clk_w_")).toBe(true);
+    expect(isSignedClickId(clickId)).toBe(true);
+    expect(clickId.length).toBeLessThanOrEqual(66);
+
+    // Random id("clk") uses hex only so it can never collide with clk_w_.
+    for (let i = 0; i < 50; i++) {
+      expect(isSignedClickId(id("clk"))).toBe(false);
+    }
+
+    const decoded = await verifySignedClickId(AUTH_SECRET, clickId);
+    expect(decoded).toEqual({
+      program_id: "prg_0123456789abcdef",
+      affiliate_id: "aff_fedcba9876543210",
+      offer_id: "off_0011223344556677",
+      created_at: Math.floor(created / 1000) * 1000,
+      is_bot: false,
+    });
+
+    // Tampered last char or wrong secret must be rejected.
+    const tampered = `${clickId.slice(0, -1)}${clickId.endsWith("A") ? "B" : "A"}`;
+    expect(await verifySignedClickId(AUTH_SECRET, tampered)).toBeNull();
+    expect(await verifySignedClickId("wrong-secret-00000000000000000000000000", clickId)).toBeNull();
+  });
+
+  it("supports non-hex fallback IDs and signs/verifies LP tokens", async () => {
+    const created = Date.now();
+    const clickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: "prg_custom_id",
+      affiliate_id: "aff_custom_id",
+      offer_id: null,
+      created_at: created,
+      is_bot: true,
+    });
+    const decoded = await verifySignedClickId(AUTH_SECRET, clickId);
+    expect(decoded).toEqual({
+      program_id: "prg_custom_id",
+      affiliate_id: "aff_custom_id",
+      offer_id: null,
+      created_at: Math.floor(created / 1000) * 1000,
+      is_bot: true,
+    });
+
+    const token = await signLpToken(AUTH_SECRET, {
+      id: clickId,
+      program_id: "prg_custom_id",
+      affiliate_id: "aff_custom_id",
+      affiliate_code: "aff1",
+      campaign_key: "camp1",
+      path_id: "pth_1",
+      lander_id: "lnd_1",
+      offer_id: "off_1",
+      offer_url: "https://offer.example.com/?cid={click_id}",
+      country: "US",
+      external_id: "ext_99",
+      subs: { sub1: "zone1" },
+      is_bot: false,
+      created_at: created,
+    });
+    const lp = await verifyLpToken(AUTH_SECRET, token, clickId);
+    expect(lp?.offer_url).toBe("https://offer.example.com/?cid={click_id}");
+    expect(lp?.subs.sub1).toBe("zone1");
+    expect(await verifyLpToken(AUTH_SECRET, token, "clk_w_other")).toBeNull();
+  });
+});
+
+describe("WAE hot path, stateless LP click, and conversion materialization", () => {
+  it("records clicks to WAE with zero D1 writes, serves /lp?t=, and materializes converted clicks", async () => {
+    const seeded = await seedOwnerAndCampaign("wae1");
+    const points: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
+    const mockAe: AnalyticsEngineDataset = {
+      writeDataPoint(point) {
+        if (!point) return;
+        points.push({
+          indexes: point.indexes?.map(String),
+          blobs: point.blobs?.map((b) => (b == null ? "" : String(b))),
+          doubles: point.doubles,
+        });
+      },
+    };
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICKS_AE: mockAe,
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acc_test_123",
+      CF_ANALYTICS_API_TOKEN: "tok_test_123",
+    };
+
+    // 1. Click redirect on /c/:key -> 0 rows written to D1 clicks, 1 WAE datapoint written.
+    const clickRes = await fetchWorker(
+      new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA&sub6=deep6`, {
+        headers: { "user-agent": "Mozilla/5.0 Chrome/120.0" },
+      }),
+      waeEnv,
+    );
+    expect(clickRes.status).toBe(302);
+    const loc = new URL(clickRes.headers.get("location")!);
+    const clickId = loc.searchParams.get("click_id")!;
+    expect(clickId.startsWith("clk_w_")).toBe(true);
+
+    // Zero rows in D1 clicks table for this campaign!
+    const d1Count = await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?")
+      .bind(seeded.programId)
+      .first<{ n: number }>();
+    expect(d1Count?.n).toBe(0);
+
+    // WAE datapoint captured all fields + CPC cost (5 cents) + billing_count=1 + unique_count=1.
+    expect(points).toHaveLength(1);
+    expect(points[0]!.indexes).toEqual([seeded.programId]);
+    expect(points[0]!.blobs?.[0]).toBe("click");
+    expect(points[0]!.blobs?.[11]).toBe("zoneA");
+    expect(points[0]!.blobs?.[16]).toBe(clickId);
+    expect(points[0]!.doubles?.[1]).toBe(1); // click_count
+    expect(points[0]!.doubles?.[2]).toBe(1); // unique_count
+    expect(points[0]!.doubles?.[5]).toBe(5); // cost_cents (CPC)
+    expect(points[0]!.doubles?.[7]).toBe(1); // billing_count
+
+    // Unique cookie must be set; a repeat click with that cookie records unique_count=0.
+    const setCookies = clickRes.headers.getSetCookie?.() ?? [clickRes.headers.get("set-cookie") ?? ""];
+    const uniqueCookie = setCookies.find((c) => c.includes(`${uniqueCookieName(seeded.programId)}=`));
+    expect(uniqueCookie).toBeTruthy();
+
+    const repeatRes = await fetchWorker(
+      new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA`, {
+        headers: {
+          "user-agent": "Mozilla/5.0 Chrome/120.0",
+          cookie: uniqueCookie!.split(";")[0]!,
+        },
+      }),
+      waeEnv,
+    );
+    expect(repeatRes.status).toBe(302);
+    expect(points).toHaveLength(2);
+    expect(points[1]!.doubles?.[2]).toBe(0); // unique_count = 0 (repeat)
+
+    // 2. Follow the signed {lp_click_url} from the lander redirect (still 0 rows in D1 clicks!).
+    const lpUrl = loc.searchParams.get("next")!;
+    expect(lpUrl).toContain(`/lp/${clickId}?t=`);
+    const lpRes = await fetchWorker(new Request(lpUrl), waeEnv);
+    expect(lpRes.status).toBe(302);
+    const offerLoc = new URL(lpRes.headers.get("location")!);
+    expect(offerLoc.origin).toBe("https://offer.example.com");
+    expect(offerLoc.searchParams.get("cid")).toBe(clickId);
+    expect(offerLoc.searchParams.get("s1")).toBe("zoneA");
+    expect(points).toHaveLength(3);
+    expect(points[2]!.blobs?.[0]).toBe("lp");
+    expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
+
+    // 3. Fire conversion postback even when WAE returns no rows (simulating sampled-out burst click!).
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    try {
+      const pbRes = await fetchWorker(
+        new Request(`https://capve.app/click?cnv_id=${encodeURIComponent(clickId)}&payout=12.50&status=approved`),
+        waeEnv,
+      );
+      expect(pbRes.status).toBe(200);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Conversion materialized the single converted click row into D1 clicks so joins & FK work.
+    const materialized = await env.DB.prepare(
+      "SELECT id, program_id, affiliate_id, offer_id FROM clicks WHERE id = ?",
+    )
+      .bind(clickId)
+      .first<{ id: string; program_id: string; affiliate_id: string; offer_id: string | null }>();
+    expect(materialized).toEqual({
+      id: clickId,
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+    });
+
+    // Billing trigger MUST NOT increment D1 billing_usage for materialized clk_w_ rows!
+    const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ?")
+      .bind(seeded.userId)
+      .first<{ clicks: number }>();
+    expect(usage).toBeNull();
+  });
+});
+
+describe("WAE SQL aggregation with _sample_interval weighting and cutover_at separation", () => {
+  it("merges pre-cutover D1 clicks and post-cutover WAE clicks without double-counting materialized clk_w_ rows", async () => {
+    const seeded = await seedOwnerAndCampaign("wae2");
+    const now = Date.now();
+    const cutoverAt = now - 3_600_000; // 1 hour ago
+    await ensureWaeCutoverAt(env.DB, cutoverAt);
+    // Pin exact cutover_at for deterministic boundary test.
+    await env.DB.prepare("UPDATE click_storage_state SET cutover_at = ? WHERE id = 1")
+      .bind(cutoverAt)
+      .run();
+
+    // 2 pre-cutover clicks in D1 (country = DE, sub1 = z_pre, cost = 5 cents each).
+    for (let i = 0; i < 2; i++) {
+      await env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_unique, is_bot, created_at)
+         VALUES (?, ?, ?, 'DE', 'z_pre', 5, 1, 0, ?)`,
+      )
+        .bind(id("clk"), seeded.programId, seeded.affId, cutoverAt - 60_000 - i * 1000)
+        .run();
+    }
+
+    // 1 materialized converted WAE click in D1 (clk_w_..., post-cutover) with a conversion worth $20.
+    const waeClickId = await makeSignedClickId(AUTH_SECRET, {
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      offer_id: seeded.offerId,
+      created_at: cutoverAt + 60_000,
+      is_bot: false,
+    });
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, country, sub1, cost_cents, is_unique, is_bot, created_at)
+       VALUES (?, ?, ?, ?, 'US', 'z_wae', 5, 1, 0, ?)`,
+    )
+      .bind(waeClickId, seeded.programId, seeded.affId, seeded.offerId, cutoverAt + 60_000)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, currency, created_at)
+       VALUES (?, ?, ?, ?, 'ord_wae_1', 2000, 'approved', 'USD', ?)`,
+    )
+      .bind(id("cnv"), seeded.programId, seeded.affId, waeClickId, cutoverAt + 120_000)
+      .run();
+
+    const waeEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      AUTH_SECRET,
+      CLICKS_AE: { writeDataPoint: () => {} },
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acc_test_123",
+      CF_ANALYTICS_API_TOKEN: "tok_test_123",
+    };
+
+    // Mock WAE SQL API responses (representing 8 post-cutover US clicks weighted via _sample_interval).
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const sql = String(init?.body ?? "");
+      if (sql.includes("SUM(double8 * _sample_interval)")) {
+        return new Response(
+          JSON.stringify({ data: [{ program_id: seeded.programId, real_clicks: 8 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("blob8 AS k0")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { k0: "US", clicks: 8, unique_clicks: 6, bots: 0, lp_clicks: 4, click_cost_cents: 40 },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (sql.includes("blob2 AS affiliate_id")) {
+        return new Response(
+          JSON.stringify({ data: [{ affiliate_id: seeded.affId, clicks: 8, bots: 0 }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ clicks: 8, unique_clicks: 6, bots: 0, lp_clicks: 4, click_cost_cents: 40 }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      const byCountry = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: cutoverAt - 3_600_000,
+        to: now + 60_000,
+        storage_env: waeEnv,
+      });
+
+      const us = byCountry.find((r) => r.key === "US");
+      const de = byCountry.find((r) => r.key === "DE");
+      // Exactly 8 WAE US clicks (NOT 9 — materialized clk_w_ row was NOT double-counted!) + 1 conversion + $20 rev.
+      expect(us?.metrics.clicks).toBe(8);
+      expect(us?.metrics.lp_clicks).toBe(4);
+      expect(us?.metrics.cost_cents).toBe(40);
+      expect(us?.metrics.leads).toBe(1);
+      expect(us?.metrics.revenue_cents).toBe(2000);
+      // Pre-cutover D1 DE clicks preserved identically.
+      expect(de?.metrics.clicks).toBe(2);
+      expect(de?.metrics.cost_cents).toBe(10);
+
+      // Program stats merge D1 (2) + WAE (8) = 10 clicks for the affiliate.
+      const program = await env.DB.prepare("SELECT * FROM programs WHERE id = ?")
+        .bind(seeded.programId)
+        .first<any>();
+      const stats = await getProgramStats(env.DB, program, waeEnv);
+      expect(stats.totals.clicks).toBe(10);
+      expect(stats.totals.conversions).toBe(1);
+
+      // Billing usage sync combines pre-cutover D1 (2) + post-cutover WAE (8) = 10.
+      const syncRes = await syncWaeBillingUsage(waeEnv, now);
+      expect(syncRes.accountsUpdated).toBeGreaterThanOrEqual(1);
+      const period = new Date(now).toISOString().slice(0, 7);
+      const usage = await env.DB.prepare(
+        "SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?",
+      )
+        .bind(seeded.userId, period)
+        .first<{ clicks: number }>();
+      expect(usage?.clicks).toBe(10);
+    } finally {
+      fetchSpy.mockRestore();
+      // Reset cutover_at so subsequent R2-only tests start clean.
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+  });
+});
+
+describe("lossless D1 -> R2 archive and >90-day query parity", () => {
+  it("preserves 100% exact reports, trends, creatives, stats, click logs, and CSV after archiving & pruning >90d D1 rows", async () => {
+    const seeded = await seedOwnerAndCampaign("arch1");
+    const now = Date.UTC(2026, 11, 10, 12, 0, 0); // Dec 10, 2026
+    const DAY = 86_400_000;
+    const day120 = now - 120 * DAY; // Aug 12, 2026 (>90d)
+    const day105 = now - 105 * DAY; // Aug 27, 2026 (>90d)
+    const day5 = now - 5 * DAY;     // Dec 5, 2026 (<90d hot)
+
+    const creativeId = "cr_arch_test_1";
+    await env.DB.prepare(
+      `INSERT INTO campaign_creatives (id, program_id, name, destination_url, status, created_at, updated_at)
+       VALUES (?, ?, 'Creative A', 'https://merchant.example.com/cr1', 'active', ?, ?)`,
+    )
+      .bind(creativeId, seeded.programId, day120 - DAY, day120 - DAY)
+      .run();
+
+    // Seed diverse historical clicks (>90d) + recent clicks (<90d) including bots, repeats, LP clicks, creatives, and conversions.
+    const seededClicks = [
+      { id: id("clk"), at: day120 + 1000, country: "US", sub1: "zone_a", ip: "1.2.3.4", offer: seeded.offerId, creative: creativeId, unique: 1, bot: 0, lp: day120 + 5000, cost: 10, convert: true, rev: 1500 },
+      { id: id("clk"), at: day120 + 2000, country: "US", sub1: "zone_a", ip: "1.2.3.5", offer: seeded.offerId, creative: creativeId, unique: 0, bot: 0, lp: null, cost: 10, convert: false, rev: 0 },
+      { id: id("clk"), at: day120 + 3000, country: "DE", sub1: "zone_b", ip: "5.6.7.8", offer: seeded.offerId, creative: null, unique: 1, bot: 1, lp: null, cost: 10, convert: false, rev: 0 },
+      { id: id("clk"), at: day105 + 1000, country: "FR", sub1: "zone_a", ip: "9.8.7.6", offer: seeded.offerId, creative: creativeId, unique: 1, bot: 0, lp: day105 + 9000, cost: 15, convert: true, rev: 2500 },
+      { id: id("clk"), at: day105 + 2000, country: "FR", sub1: "zone_c", ip: "9.8.7.7", offer: null, creative: null, unique: 1, bot: 0, lp: null, cost: 15, convert: false, rev: 0 },
+      { id: id("clk"), at: day5 + 1000, country: "US", sub1: "zone_a", ip: "4.4.4.4", offer: seeded.offerId, creative: creativeId, unique: 1, bot: 0, lp: day5 + 3000, cost: 20, convert: false, rev: 0 },
+      { id: id("clk"), at: day5 + 2000, country: "GB", sub1: "zone_d", ip: "8.8.8.8", offer: seeded.offerId, creative: null, unique: 1, bot: 0, lp: null, cost: 20, convert: false, rev: 0 },
+    ];
+
+    for (const c of seededClicks) {
+      await env.DB.prepare(
+        `INSERT INTO clicks (
+          id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id, creative_id,
+          traffic_source_id, country, sub1, cost_cents, is_unique, is_bot, lp_clicked_at, created_at
+        ) VALUES (?, ?, ?, ?, 'Mozilla/5.0', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(
+          c.id,
+          seeded.programId,
+          seeded.affId,
+          c.ip,
+          seeded.pathId,
+          seeded.landerId,
+          c.offer,
+          c.creative,
+          seeded.sourceId,
+          c.country,
+          c.sub1,
+          c.cost,
+          c.unique,
+          c.bot,
+          c.lp,
+          c.at,
+        )
+        .run();
+
+      if (c.convert) {
+        await env.DB.prepare(
+          `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'approved', 'ftd', 'USD', ?)`,
+        )
+          .bind(id("cnv"), seeded.programId, seeded.affId, c.id, `ord_${c.id}`, c.rev, c.at + 60_000)
+          .run();
+      }
+    }
+
+    const r2Env: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+    };
+    const from = day120 - DAY;
+    const to = now;
+    const program = (await env.DB.prepare("SELECT * FROM programs WHERE id = ?")
+      .bind(seeded.programId)
+      .first<any>())!;
+
+    async function collectCsv(): Promise<string[][]> {
+      const rows: string[][] = [];
+      for await (const page of exportClickLogCsv(env.DB, seeded.programId, seeded.userId, {
+        from,
+        to,
+        storage_env: r2Env,
+      })) {
+        rows.push(...page.map((r) => r.map(String)));
+      }
+      return rows;
+    }
+
+    // Snapshot BEFORE archiving (pure D1).
+    const before = {
+      byDate: await getGroupedReport(env.DB, seeded.userId, "date", { campaign_id: seeded.programId, from, to }),
+      byCountry: await getGroupedReport(env.DB, seeded.userId, "country", { campaign_id: seeded.programId, from, to }),
+      bySub1: await getGroupedReport(env.DB, seeded.userId, "sub1", { campaign_id: seeded.programId, from, to }),
+      byOffer: await getGroupedReport(env.DB, seeded.userId, "offer", { campaign_id: seeded.programId, from, to }),
+      byIp: await getGroupedReport(env.DB, seeded.userId, "ip", { campaign_id: seeded.programId, from, to }),
+      drilldown: await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        then_by: ["sub1"],
+        from,
+        to,
+      }),
+      campaigns: await listCampaignReports(env.DB, seeded.userId, { from, to }),
+      trends: await getCampaignTrendsWithCurrency(env.DB, seeded.programId, seeded.userId, { from, to }),
+      stats: await getProgramStats(env.DB, program),
+      creatives: await creativeClickStats(env.DB, seeded.programId, null, { from, to }),
+      clickLog: await listClickLog(env.DB, seeded.programId, { from, to, limit: 50, offset: 0 }),
+      csv: await collectCsv(),
+    };
+
+    // Retention cron MUST NOT delete unarchived clicks when CLICKS_ARCHIVE is bound.
+    const ret = await runRetention({
+      DB: env.DB,
+      RAW_CLICK_RETENTION_DAYS: "30",
+      CLICKS_ARCHIVE: env.CLICKS_ARCHIVE,
+    });
+    expect(ret.clicks).toBe(0);
+
+    // Run daily archive + prune cron!
+    const cronRes = await runClickArchiveCron(r2Env, now);
+    expect(cronRes.archivedD1Days).toBe(2);
+    expect(cronRes.archivedD1Clicks).toBe(5);
+    expect(cronRes.prunedD1Clicks).toBe(3); // 3 unconverted >90d rows pruned!
+    expect(cronRes.finalizedD1Days).toBe(2);
+
+    // Confirm D1 now holds ONLY the 2 converted >90d clicks + 2 recent (<90d) clicks = 4 rows.
+    const remainingD1 = await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?")
+      .bind(seeded.programId)
+      .first<{ n: number }>();
+    expect(remainingD1?.n).toBe(4);
+
+    // Confirm R2 actually stores the rollup and raw objects.
+    const archiveRows = await env.DB.prepare(
+      "SELECT rollup_key, raw_keys_json, pruned_at FROM click_archive_days WHERE program_id = ? ORDER BY day ASC",
+    )
+      .bind(seeded.programId)
+      .all<{ rollup_key: string; raw_keys_json: string; pruned_at: number | null }>();
+    expect(archiveRows.results).toHaveLength(2);
+    for (const row of archiveRows.results) {
+      expect(row.pruned_at).not.toBeNull();
+      expect(await env.CLICKS_ARCHIVE.head(row.rollup_key)).not.toBeNull();
+      const rawKeys = JSON.parse(row.raw_keys_json) as string[];
+      expect(rawKeys.length).toBeGreaterThan(0);
+      expect(await env.CLICKS_ARCHIVE.head(rawKeys[0]!)).not.toBeNull();
+    }
+
+    // Re-run EVERY report, trend, stats, creative, click log, and CSV export AFTER pruning!
+    const after = {
+      byDate: await getGroupedReport(env.DB, seeded.userId, "date", { campaign_id: seeded.programId, from, to, storage_env: r2Env }),
+      byCountry: await getGroupedReport(env.DB, seeded.userId, "country", { campaign_id: seeded.programId, from, to, storage_env: r2Env }),
+      bySub1: await getGroupedReport(env.DB, seeded.userId, "sub1", { campaign_id: seeded.programId, from, to, storage_env: r2Env }),
+      byOffer: await getGroupedReport(env.DB, seeded.userId, "offer", { campaign_id: seeded.programId, from, to, storage_env: r2Env }),
+      byIp: await getGroupedReport(env.DB, seeded.userId, "ip", { campaign_id: seeded.programId, from, to, storage_env: r2Env }),
+      drilldown: await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        then_by: ["sub1"],
+        from,
+        to,
+        storage_env: r2Env,
+      }),
+      campaigns: await listCampaignReports(env.DB, seeded.userId, { from, to, storage_env: r2Env }),
+      trends: await getCampaignTrendsWithCurrency(env.DB, seeded.programId, seeded.userId, { from, to, storage_env: r2Env }),
+      stats: await getProgramStats(env.DB, program, r2Env),
+      creatives: await creativeClickStats(env.DB, seeded.programId, null, { from, to, storage_env: r2Env }),
+      clickLog: await listClickLog(env.DB, seeded.programId, { from, to, limit: 50, offset: 0 }, r2Env),
+      csv: await collectCsv(),
+    };
+
+    const sortByKey = <T extends { key: string | null }>(rows: T[]) =>
+      [...rows].sort((a, b) => (a.key ?? "").localeCompare(b.key ?? ""));
+
+    expect(after.byDate).toEqual(before.byDate);
+    expect(sortByKey(after.byCountry)).toEqual(sortByKey(before.byCountry));
+    expect(sortByKey(after.bySub1)).toEqual(sortByKey(before.bySub1));
+    expect(sortByKey(after.byOffer)).toEqual(sortByKey(before.byOffer));
+    expect(sortByKey(after.byIp)).toEqual(sortByKey(before.byIp));
+    expect(sortByKey(after.drilldown)).toEqual(sortByKey(before.drilldown));
+    expect(after.campaigns).toEqual(before.campaigns);
+    expect(after.trends).toEqual(before.trends);
+    expect(after.stats).toEqual(before.stats);
+    expect(sortByKey(after.creatives.rows)).toEqual(sortByKey(before.creatives.rows));
+    expect(after.creatives.currency).toBe(before.creatives.currency);
+    expect(after.clickLog).toEqual(before.clickLog);
+    expect(after.csv).toEqual(before.csv);
+
+    // Idempotency: re-running archive + prune is a zero-work no-op.
+    const rerunArchive = await archiveD1ClicksToR2(r2Env, { now });
+    const rerunPrune = await pruneArchivedD1Clicks(r2Env, { now });
+    expect(rerunArchive).toEqual({ archivedDays: 0, archivedClicks: 0 });
+    expect(rerunPrune).toEqual({ prunedClicks: 0, finalizedDays: 0 });
+  });
+});

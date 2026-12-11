@@ -8,12 +8,14 @@ import type { Env } from "../types";
 import { affiliateCookie, isSecureRequest } from "../lib/auth";
 import {
   fallbackDestination,
+  finalizePathDestination,
   newVisitorKey,
+  pickPathDestination,
   readVisitorKey,
-  resolvePathDestination,
   selectPath,
   substituteMacros,
   visitorCookie,
+  type PickedPathDestination,
 } from "../lib/routing";
 import { backgroundTasks } from "../lib/background";
 import { fireTriggerWebhooks } from "../lib/triggers";
@@ -25,7 +27,20 @@ import { applySourceTokens } from "../lib/source-templates";
 import { parseTokenJson } from "../db/sources";
 import { evaluateTraffic } from "../lib/click-filter";
 import { selectRulePaths } from "../lib/rules";
-import type { RoutingContext } from "../types-routing";
+import type { ResolvedDestination, RoutingContext } from "../types-routing";
+import {
+  hasUniqueCookie,
+  makeSignedClickId,
+  signLpToken,
+  uniqueCookieHeader,
+  verifyLpToken,
+} from "../lib/click-token";
+import {
+  resolveClickStorageMode,
+  writeClickDataPoint,
+  writeLpClickDataPoint,
+} from "../lib/wae-clicks";
+import { ensureWaeCutoverAt } from "../lib/click-archive";
 
 import type { Context } from "hono";
 
@@ -33,17 +48,50 @@ type AppContext = { Bindings: Env };
 
 const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
+const cutoverRecorded = new WeakSet<D1Database>();
+
+async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<void> {
+  if (cutoverRecorded.has(db)) return;
+  try {
+    await ensureWaeCutoverAt(db, now);
+    cutoverRecorded.add(db);
+  } catch {
+    // Best-effort; next click will retry.
+  }
+}
+
+/** Snapshot source CPC/CPM/CPA cost with the exact same semantics as D1 `recordClick`. */
+function snapshotClickCosts(
+  explicitCost: number | null | undefined,
+  costType: string | null | undefined,
+  defaultCostCents: number | null | undefined,
+): { cost_cents: number | null; cpa_cost_cents: number | null } {
+  const explicit = explicitCost ?? null;
+  if (explicit !== null) {
+    return { cost_cents: explicit, cpa_cost_cents: null };
+  }
+  if (defaultCostCents == null) {
+    return { cost_cents: null, cpa_cost_cents: null };
+  }
+  if (costType === "cpc") return { cost_cents: defaultCostCents, cpa_cost_cents: null };
+  if (costType === "cpm") return { cost_cents: defaultCostCents / 1000, cpa_cost_cents: null };
+  if (costType === "cpa") return { cost_cents: null, cpa_cost_cents: defaultCostCents };
+  return { cost_cents: null, cpa_cost_cents: null };
+}
+
 /** LP click URL on the campaign's custom tracking domain when set, else APP_URL. */
 function lpClickUrl(
   appUrl: string | undefined,
   trackingHostname: string | null | undefined,
   requestUrl: string,
   clickId: string,
+  token?: string | null,
 ): string {
   const base = trackingHostname
     ? `https://${trackingHostname}`
     : (appUrl?.trim() || new URL(requestUrl).origin).replace(/\/$/, "");
-  return `${base}/lp/${clickId}`;
+  return token ? `${base}/lp/${clickId}?t=${token}` : `${base}/lp/${clickId}`;
 }
 
 async function handleClickRedirect(
@@ -54,6 +102,8 @@ async function handleClickRedirect(
     destination_url: string | null;
     campaign_key: string | null;
     traffic_source_id?: string | null;
+    source_cost_type?: string | null;
+    source_default_cost_cents?: number | null;
     /** Source token JSON, loaded with the campaign in the hot-path lookup. */
     source_tokens?: string | null;
     source_template?: string | null;
@@ -75,7 +125,6 @@ async function handleClickRedirect(
     baseDestination = resolved.url.toString();
   }
 
-  const clickId = id("clk");
   const secure = isSecureRequest(new URL(c.req.url));
   const cookieHeader = c.req.header("cookie") ?? null;
   let visitorKey = readVisitorKey(cookieHeader);
@@ -91,16 +140,7 @@ async function handleClickRedirect(
         rawContext,
       )
     : rawContext;
-  const ctx: RoutingContext = {
-    click_id: clickId,
-    velo_ref: affiliate.code,
-    campaign_key: program.campaign_key,
-    campaign_id: program.id,
-    country: clickContext.country,
-    external_id: clickContext.external_id,
-    lp_click_url: lpClickUrl(c.env.APP_URL, program.tracking_hostname, c.req.url, clickId),
-    subs: Object.fromEntries(SUB_KEYS.map((key) => [key, clickContext[key]])),
-  };
+  const subs = Object.fromEntries(SUB_KEYS.map((key) => [key, clickContext[key]]));
 
   // Anti-fraud, rotation and (only when cr= is present) the creative are independent lookups.
   // Without cr the creative query is skipped, so this path stays the same as before.
@@ -110,23 +150,22 @@ async function handleClickRedirect(
     evaluateTraffic(c.env.DB, program.id, c.req.raw, clickContext),
     requestedCreative ? getCreativeById(c.env.DB, requestedCreative) : Promise.resolve(null),
   ]);
-  let destination = fallbackDestination(baseDestination, ctx);
-  let pathId: string | null = null;
-  let landerId: string | null = null;
-  let offerId: string | null = null;
-  let skipPaths = false;
 
-  // Only an active creative on this campaign replaces the destination and skips paths.
-  // Off, archived, unknown or an unusable URL leave path rotation, rules, the safe page
-  // and the campaign destination exactly as a click without cr. The id is still stored.
+  let creativeUrl: string | null = null;
+  let skipPaths = false;
   if (requestedCreative) {
-    const creativeUrl = activeCreativeDestination(program.id, creativeHit);
-    if (creativeUrl) {
-      const resolved = fallbackDestination(creativeUrl, ctx);
-      if (!("error" in resolved)) {
-        destination = resolved;
-        skipPaths = true;
-      }
+    const hitUrl = activeCreativeDestination(program.id, creativeHit);
+    if (hitUrl && parseHttpUrl(substituteMacros(hitUrl, {
+      click_id: "chk",
+      velo_ref: affiliate.code,
+      campaign_key: program.campaign_key,
+      campaign_id: program.id,
+      country: clickContext.country,
+      external_id: clickContext.external_id,
+      subs,
+    }))) {
+      creativeUrl = hitUrl;
+      skipPaths = true;
     }
   }
 
@@ -134,51 +173,205 @@ async function handleClickRedirect(
   // safe page; otherwise the first matching rule's paths replace the default pool.
   const pool = selectRulePaths(config.rules, config.paths, traffic.rule_context).paths;
 
-  if (traffic.safe_page) {
-    destination = { url: traffic.safe_page, path_id: null, lander_id: null, offer_id: null };
-  } else if (!skipPaths && pool.length > 0) {
+  let pickedPath: PickedPathDestination | null = null;
+  if (!traffic.safe_page && !skipPaths && pool.length > 0) {
     const path = await selectPath(c.env.DB, config.rotation, pool, {
       programId: program.id,
       visitorKey,
       defer,
     });
     if (path) {
-      const pathDest = resolvePathDestination(path, baseDestination, ctx);
-      if ("url" in pathDest) {
-        destination = pathDest;
-        pathId = pathDest.path_id;
-        landerId = pathDest.lander_id;
-        offerId = pathDest.offer_id;
+      const picked = pickPathDestination(path, baseDestination);
+      if (!("error" in picked)) {
+        pickedPath = picked;
       }
     }
+  }
+
+  const now = Date.now();
+  const is_bot = traffic.is_bot;
+  const pathId = pickedPath?.path_id ?? null;
+  const landerId = pickedPath?.lander_id ?? null;
+  const offerId = pickedPath?.offer_id ?? null;
+  const offerUrl = pickedPath?.offer_url ?? null;
+
+  const storageMode = resolveClickStorageMode(c.env);
+  const authSecret = c.env.AUTH_SECRET?.trim() || "";
+  const useWaeOnly = storageMode === "wae" && Boolean(c.env.CLICKS_AE) && authSecret.length > 0;
+
+  const clickId = useWaeOnly
+    ? await makeSignedClickId(authSecret, {
+        program_id: program.id,
+        affiliate_id: affiliate.id,
+        offer_id: offerId,
+        created_at: now,
+        is_bot,
+      })
+    : id("clk");
+
+  let lpToken: string | null = null;
+  if (useWaeOnly && offerId && offerUrl) {
+    lpToken = await signLpToken(authSecret, {
+      id: clickId,
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      affiliate_code: affiliate.code,
+      campaign_key: program.campaign_key,
+      path_id: pathId,
+      lander_id: landerId,
+      offer_id: offerId,
+      offer_url: offerUrl,
+      country: clickContext.country,
+      external_id: clickContext.external_id,
+      subs,
+      is_bot,
+      created_at: now,
+    });
+  }
+
+  const ctx: RoutingContext = {
+    click_id: clickId,
+    velo_ref: affiliate.code,
+    campaign_key: program.campaign_key,
+    campaign_id: program.id,
+    country: clickContext.country,
+    external_id: clickContext.external_id,
+    lp_click_url: lpClickUrl(c.env.APP_URL, program.tracking_hostname, c.req.url, clickId, lpToken),
+    subs,
+  };
+
+  let destination: ResolvedDestination | { error: string };
+  if (traffic.safe_page) {
+    destination = { url: traffic.safe_page, path_id: null, lander_id: null, offer_id: null };
+  } else if (creativeUrl) {
+    destination = fallbackDestination(creativeUrl, ctx);
+  } else if (pickedPath) {
+    const finalized = finalizePathDestination(pickedPath, ctx);
+    destination = "url" in finalized ? finalized : fallbackDestination(baseDestination, ctx);
+  } else {
+    destination = fallbackDestination(baseDestination, ctx);
   }
 
   if ("error" in destination) {
     return c.text(destination.error, 503);
   }
 
-  const now = Date.now();
   const { is_bot: _uaBot, ...contextColumns } = clickContext;
-  const is_bot = traffic.is_bot;
-  // Awaited: /lp and conversions look this click up, so it must exist before the redirect.
-  // Uniqueness is computed inside the INSERT (one round trip).
-  await recordClick(c.env.DB, {
-    ...contextColumns,
-    // Same values rules matched on, so reports group exactly like rules route.
-    asn: traffic.rule_context.asn,
-    language: traffic.rule_context.language,
-    connection: traffic.rule_context.is_datacenter ? "datacenter" : "residential",
-    id: clickId,
-    program_id: program.id,
-    affiliate_id: affiliate.id,
-    path_id: pathId,
-    lander_id: landerId,
-    offer_id: offerId,
-    creative_id: requestedCreative,
-    unique_since: now - UNIQUE_WINDOW_MS,
-    is_bot,
-    created_at: now,
-  });
+  const connection = traffic.rule_context.is_datacenter ? "datacenter" : "residential";
+  const costs = snapshotClickCosts(
+    contextColumns.cost_cents,
+    program.source_cost_type,
+    program.source_default_cost_cents,
+  );
+  const isUniqueCookie = !hasUniqueCookie(cookieHeader, program.id);
+
+  if (useWaeOnly) {
+    // Zero D1 writes on the hot click path: write directly to Workers Analytics Engine.
+    writeClickDataPoint(c.env.CLICKS_AE!, {
+      id: clickId,
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      path_id: destination.path_id,
+      lander_id: destination.lander_id,
+      offer_id: destination.offer_id,
+      traffic_source_id: program.traffic_source_id ?? null,
+      creative_id: requestedCreative,
+      ip: contextColumns.ip ?? null,
+      user_agent: contextColumns.user_agent ?? null,
+      country: contextColumns.country ?? null,
+      continent: contextColumns.continent ?? null,
+      region: contextColumns.region ?? null,
+      city: contextColumns.city ?? null,
+      device_type: contextColumns.device_type ?? null,
+      os: contextColumns.os ?? null,
+      browser: contextColumns.browser ?? null,
+      isp: contextColumns.isp ?? null,
+      asn: traffic.rule_context.asn,
+      language: traffic.rule_context.language,
+      connection,
+      referrer_domain: contextColumns.referrer_domain ?? null,
+      external_id: contextColumns.external_id ?? null,
+      sub1: contextColumns.sub1 ?? null,
+      sub2: contextColumns.sub2 ?? null,
+      sub3: contextColumns.sub3 ?? null,
+      sub4: contextColumns.sub4 ?? null,
+      sub5: contextColumns.sub5 ?? null,
+      sub6: contextColumns.sub6 ?? null,
+      sub7: contextColumns.sub7 ?? null,
+      sub8: contextColumns.sub8 ?? null,
+      sub9: contextColumns.sub9 ?? null,
+      sub10: contextColumns.sub10 ?? null,
+      cost_cents: costs.cost_cents,
+      cpa_cost_cents: costs.cpa_cost_cents,
+      is_unique: isUniqueCookie,
+      is_bot,
+      created_at: now,
+    });
+    defer(ensureWaeCutoverOnce(c.env.DB, now));
+  } else {
+    // Awaited: /lp and conversions look this click up, so it must exist before the redirect.
+    // Uniqueness is computed inside the INSERT (one round trip).
+    await recordClick(c.env.DB, {
+      ...contextColumns,
+      // Same values rules matched on, so reports group exactly like rules route.
+      asn: traffic.rule_context.asn,
+      language: traffic.rule_context.language,
+      connection,
+      id: clickId,
+      program_id: program.id,
+      affiliate_id: affiliate.id,
+      path_id: destination.path_id,
+      lander_id: destination.lander_id,
+      offer_id: destination.offer_id,
+      creative_id: requestedCreative,
+      unique_since: now - UNIQUE_WINDOW_MS,
+      is_bot,
+      created_at: now,
+    });
+    // In hybrid mode (CLICKS_AE bound before full WAE cutover), dual-write to warm WAE.
+    if (storageMode === "hybrid" && c.env.CLICKS_AE) {
+      writeClickDataPoint(c.env.CLICKS_AE, {
+        id: clickId,
+        program_id: program.id,
+        affiliate_id: affiliate.id,
+        path_id: destination.path_id,
+        lander_id: destination.lander_id,
+        offer_id: destination.offer_id,
+        traffic_source_id: program.traffic_source_id ?? null,
+        creative_id: requestedCreative,
+        ip: contextColumns.ip ?? null,
+        user_agent: contextColumns.user_agent ?? null,
+        country: contextColumns.country ?? null,
+        continent: contextColumns.continent ?? null,
+        region: contextColumns.region ?? null,
+        city: contextColumns.city ?? null,
+        device_type: contextColumns.device_type ?? null,
+        os: contextColumns.os ?? null,
+        browser: contextColumns.browser ?? null,
+        isp: contextColumns.isp ?? null,
+        asn: traffic.rule_context.asn,
+        language: traffic.rule_context.language,
+        connection,
+        referrer_domain: contextColumns.referrer_domain ?? null,
+        external_id: contextColumns.external_id ?? null,
+        sub1: contextColumns.sub1 ?? null,
+        sub2: contextColumns.sub2 ?? null,
+        sub3: contextColumns.sub3 ?? null,
+        sub4: contextColumns.sub4 ?? null,
+        sub5: contextColumns.sub5 ?? null,
+        sub6: contextColumns.sub6 ?? null,
+        sub7: contextColumns.sub7 ?? null,
+        sub8: contextColumns.sub8 ?? null,
+        sub9: contextColumns.sub9 ?? null,
+        sub10: contextColumns.sub10 ?? null,
+        cost_cents: costs.cost_cents,
+        cpa_cost_cents: costs.cpa_cost_cents,
+        is_unique: isUniqueCookie,
+        is_bot,
+        created_at: now,
+      });
+    }
+  }
 
   // Click triggers are best-effort and never delay or fail the redirect.
   defer(
@@ -198,6 +391,9 @@ async function handleClickRedirect(
   headers.append("Set-Cookie", affiliateCookie(affiliate.code, secure));
   if (setVisitorCookie) {
     headers.append("Set-Cookie", visitorCookie(visitorKey, secure));
+  }
+  if (useWaeOnly && isUniqueCookie) {
+    headers.append("Set-Cookie", uniqueCookieHeader(program.id, secure));
   }
 
   return new Response(null, { status: 302, headers });
@@ -250,7 +446,59 @@ campaign.get("/:key", async (c) => {
 const lp = new Hono<AppContext>();
 
 lp.get("/:clickId", async (c) => {
-  const click = await getLpClickTarget(c.env.DB, c.req.param("clickId"));
+  const clickId = c.req.param("clickId");
+  const lpToken = c.req.query("t")?.trim();
+  const authSecret = c.env.AUTH_SECRET?.trim() || "";
+
+  // Stateless signed LP token path (WAE mode): zero D1 writes and works with no click row in D1.
+  if (lpToken && authSecret) {
+    const payload = await verifyLpToken(authSecret, lpToken, clickId);
+    if (!payload) {
+      return c.text("Offer not found", 404);
+    }
+    const program = await c.env.DB.prepare("SELECT status FROM programs WHERE id = ?")
+      .bind(payload.program_id)
+      .first<{ status: string }>();
+    if (!program || program.status !== "active") {
+      return c.text("Campaign not found", 404);
+    }
+    const ctx: RoutingContext = {
+      click_id: payload.id,
+      velo_ref: payload.affiliate_code,
+      campaign_key: payload.campaign_key,
+      campaign_id: payload.program_id,
+      offer_id: payload.offer_id,
+      lander_id: payload.lander_id,
+      country: payload.country,
+      external_id: payload.external_id,
+      subs: payload.subs,
+    };
+    const parsed = parseHttpUrl(substituteMacros(payload.offer_url, ctx));
+    if (!parsed) {
+      return c.text("Invalid offer URL", 503);
+    }
+    const now = Date.now();
+    if (c.env.CLICKS_AE) {
+      writeLpClickDataPoint(c.env.CLICKS_AE, {
+        program_id: payload.program_id,
+        affiliate_id: payload.affiliate_id,
+        offer_id: payload.offer_id,
+        lander_id: payload.lander_id,
+        path_id: payload.path_id,
+        click_id: payload.id,
+        is_bot: payload.is_bot,
+        created_at: now,
+      });
+    }
+    if (resolveClickStorageMode(c.env) !== "wae") {
+      backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
+    }
+    let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
+    url = withQueryParam(url, "click_id", payload.id);
+    return c.redirect(url.toString(), 302);
+  }
+
+  const click = await getLpClickTarget(c.env.DB, clickId);
   if (!click?.offer_id) {
     return c.text("Offer not found", 404);
   }
@@ -280,7 +528,20 @@ lp.get("/:clickId", async (c) => {
 
   // LP click stat is recorded after the response; it never blocks the offer redirect.
   if (click.lp_clicked_at == null) {
-    backgroundTasks(c)(markLpClick(c.env.DB, click.id, Date.now()));
+    const now = Date.now();
+    backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
+    if (c.env.CLICKS_AE) {
+      writeLpClickDataPoint(c.env.CLICKS_AE, {
+        program_id: click.program_id,
+        affiliate_id: click.affiliate_id,
+        offer_id: click.offer_id,
+        lander_id: click.lander_id,
+        path_id: click.path_id,
+        click_id: click.id,
+        is_bot: false,
+        created_at: now,
+      });
+    }
   }
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);

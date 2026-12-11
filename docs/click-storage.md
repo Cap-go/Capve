@@ -1,0 +1,55 @@
+# Tiered Click Storage (WAE + R2 + D1)
+
+Capve stores raw clicks in a three-tier architecture designed to keep **60M+ clicks/month affordable**, **last-90-day queries fast**, and **all historical data (>90 days) lossless**.
+
+## Architecture
+
+| Tier | Backing store | Retention & scope | Purpose |
+| --- | --- | --- | --- |
+| **Hot clicks (0–90 days)** | Cloudflare **Workers Analytics Engine** (`CLICKS_AE`, dataset `capve_clicks`) | 90 days | Zero-D1-write click ingestion (`/r/:code`, `/c/:key`, `/lp/:clickId`), fast grouped reports, trends, creatives, affiliate stats, click log, and billing usage sync |
+| **Cold archive (>90 days)** | Cloudflare **R2** (`CLICKS_ARCHIVE`, bucket `capve-clicks-archive`) | Forever | Lossless daily rollups (`rollups/v1/{program_id}/{YYYY-MM-DD}.json.gz`) for fast >90d grouped reports/trends + gzipped raw NDJSON (`raw/v1/{program_id}/{YYYY-MM-DD}/part-0000.ndjson.gz`) for >90d click logs, CSV exports, raw dimensions (`ip`, `user_agent`, `external_id`), and delayed conversion enrichment |
+| **Transactional & conversions** | Cloudflare **D1** (`DB`) | Forever | Accounts, campaigns, routing, offers, conversions, billing, archive watermarks (`click_archive_days`, `click_storage_state`), pre-cutover clicks (until archived & pruned), and **converted clicks** (materialized on conversion so all conversion joins and FKs stay exact forever) |
+
+### Why not D1 for all raw clicks?
+
+Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus the billing trigger (~9 D1 row writes per click). At 60M clicks/month, raw D1 writes alone cost ~$540/month and hit D1's 10 GB database limit. Workers Analytics Engine has no secondary-index write multiplier and costs a fraction of D1 at high click volume, while R2 stores historical rollups and compressed raw click logs for ~$0.0185/GB-month with free egress.
+
+## Zero-Data-Loss Guarantees
+
+1. **Signed stateless click IDs (`clk_w_...`) and LP tokens (`?t=...`)**:
+   - WAE applies equitable sampling under heavy bursts (>100 writes/sec per index) and expires data after 90 days.
+   - In WAE mode, Capve mints compact HMAC-SHA256-authenticated click IDs (`clk_w_...`, ~54–65 chars) embedding `(program_id, affiliate_id, offer_id, created_at, is_bot)` and signs `/lp/:clickId?t=...` offer redirect URLs.
+   - Conversion postbacks (`/click?cnv_id=...` and `POST /api/v1/convert`) verify the HMAC signature, best-effort enrich full click context from WAE or R2, and materialize the single converted click row into D1 `clicks` (`INSERT OR IGNORE`). Even if WAE sampled out the click or a conversion arrives >90 days later, attribution never drops.
+2. **Archive-first, verify-before-prune**:
+   - The daily cron (`17 3 * * *`, `worker/cron/archive-clicks.ts`) archives completed UTC days older than `CLICK_HOT_DAYS` (default `90`) from D1 to R2 (rollup + raw NDJSON), verifies every object via `R2.head()`, and records the partition in `click_archive_days`.
+   - `pruneArchivedD1Clicks` only deletes **non-converted** D1 rows on days already verified in R2. Converted clicks remain in D1 forever.
+   - When `CLICKS_ARCHIVE` is bound, `runRetention` never deletes unarchived raw clicks.
+3. **Zero double-counting**:
+   - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began.
+   - Reports partition every `[from, to]` query into strictly disjoint intervals: R2 archived days (`source = 'd1'` and older `source = 'wae'`), unpruned pre-cutover D1 sub-ranges, and the hot post-cutover WAE window.
+   - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0047_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
+   - Every WAE aggregate query weights metrics by `_sample_interval`.
+
+## Storage Modes (`CLICK_STORAGE_MODE`)
+
+| Mode | Behavior |
+| --- | --- |
+| `d1` (default when `CLICKS_AE` is unbound) | Writes & reads clicks from D1. If `CLICKS_ARCHIVE` is bound, days older than `CLICK_HOT_DAYS` are archived to R2 and read seamlessly from R2. |
+| `hybrid` | Dual-writes clicks to D1 and WAE (`CLICKS_AE`), reads from D1 + R2. Safe warm-up mode. |
+| `wae` | Zero-D1-write hot click path (writes to WAE, signs `clk_w_...` and `/lp?t=...`, reads WAE for last 90d + R2 for >90d + unpruned pre-cutover D1, syncs monthly `billing_usage` from WAE every 15 min). **Automatically degrades to `hybrid`** if `CF_ANALYTICS_API_TOKEN` or `CF_ACCOUNT_ID` is missing so deployments never break before secrets are set. |
+
+## Production Activation Steps (capve.app)
+
+`wrangler.toml` `[env.production]` already binds `CLICKS_AE` (`capve_clicks`), `CLICKS_ARCHIVE` (`capve-clicks-archive`), and sets `CLICK_STORAGE_MODE = "wae"`, `CF_ACCOUNT_ID`, `CLICKS_AE_DATASET`, and `CLICK_HOT_DAYS = "90"`. The deploy workflow creates `capve-clicks-archive` if it does not exist yet and runs migration `0047`.
+
+Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `hybrid` mode** (dual-writing to D1 + WAE, reading D1 + R2). To activate zero-D1-write **full `wae` mode**:
+
+1. Create a Cloudflare API token with **Account → Account Analytics → Read** permission on account `9ee3d7479a3c359681e3fab2c8cb22c0`.
+2. Store it as a Worker secret:
+   ```bash
+   bunx wrangler secret put CF_ANALYTICS_API_TOKEN --env production
+   ```
+3. Verify on `https://capve.app`:
+   - Click a tracking link (`/r/:code` or `/c/:key`) and confirm the generated `click_id` starts with `clk_w_`.
+   - Fire a test postback (`/click?cnv_id=clk_w_...`) and confirm the conversion appears in reports and logs.
+   - Run a last-7-day grouped report and a >90-day report and confirm both return accurate metrics.

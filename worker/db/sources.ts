@@ -1,6 +1,13 @@
 import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
 import { id } from "../lib/utils";
+import type { Env } from "../types";
+import {
+  isWaeReadReady,
+  queryWaeGroupedClicks,
+  resolveClickStorageMode,
+  writeCostAdjustmentDataPoint,
+} from "../lib/wae-clicks";
 
 export type SourceSettingsRow = {
   traffic_source_id: string;
@@ -215,6 +222,7 @@ export async function applyCostUpdate(
     totalCents: number;
     origin?: "manual" | "api";
   },
+  env?: Partial<Env>,
 ): Promise<CostUpdate> {
   const filters = input.filters ?? [];
   const now = Date.now();
@@ -257,6 +265,57 @@ export async function applyCostUpdate(
         )
         .bind(...binds, base, remainder)
         .run();
+    } else if (
+      env &&
+      resolveClickStorageMode(env as Env) === "wae" &&
+      env.CLICKS_AE &&
+      isWaeReadReady(env as Env) &&
+      filters.length === 0
+    ) {
+      // In WAE mode, clicks are append-only: compute existing WAE click cost in the window and
+      // emit a signed delta adjustment datapoint so reports reflect the exact updated spend.
+      let targetProgramIds: string[] = [];
+      if (input.programId) {
+        targetProgramIds = [input.programId];
+      } else if (input.trafficSourceId) {
+        const res = await db
+          .prepare("SELECT id FROM programs WHERE user_id = ? AND traffic_source_id = ?")
+          .bind(input.userId, input.trafficSourceId)
+          .all<{ id: string }>();
+        targetProgramIds = (res.results ?? []).map((r) => r.id);
+      }
+      if (targetProgramIds.length > 0) {
+        const byProgram = await Promise.all(
+          targetProgramIds.map(async (pid) => ({
+            pid,
+            bucket: (
+              await queryWaeGroupedClicks(env as Env, pid, "campaign", input.from, input.to, 0)
+            ).get(pid),
+          })),
+        );
+        const totalWaeHumans = byProgram.reduce(
+          (sum, r) => sum + (r.bucket ? Math.max(0, r.bucket.clicks - r.bucket.bots) : 0),
+          0,
+        );
+        if (totalWaeHumans > 0) {
+          updated = totalWaeHumans;
+          const anchorMs = Math.floor((input.from + input.to) / 2);
+          for (const { pid, bucket } of byProgram) {
+            if (!bucket) continue;
+            const humans = Math.max(0, bucket.clicks - bucket.bots);
+            if (humans === 0) continue;
+            const targetCents = (input.totalCents * humans) / totalWaeHumans;
+            const deltaCents = targetCents - bucket.click_cost_cents;
+            if (Math.abs(deltaCents) > 0.0001) {
+              writeCostAdjustmentDataPoint(env.CLICKS_AE, {
+                program_id: pid,
+                created_at: anchorMs,
+                delta_cost_cents: deltaCents,
+              });
+            }
+          }
+        }
+      }
     }
   }
 

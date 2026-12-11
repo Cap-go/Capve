@@ -201,15 +201,19 @@ export async function syncSourceCost(
 
   for (const group of groups.values()) {
     const from = Date.parse(`${group.date}T00:00:00Z`);
-    const update = await applyCostUpdate(env.DB, {
-      userId: settings.user_id,
-      trafficSourceId: settings.traffic_source_id,
-      from,
-      to: from + DAY_MS - 1,
-      filters: group.filters,
-      totalCents: group.cents,
-      origin: "api",
-    });
+    const update = await applyCostUpdate(
+      env.DB,
+      {
+        userId: settings.user_id,
+        trafficSourceId: settings.traffic_source_id,
+        from,
+        to: from + DAY_MS - 1,
+        filters: group.filters,
+        totalCents: group.cents,
+        origin: "api",
+      },
+      env,
+    );
     result.updates += 1;
     result.clicks_updated += update.clicks_updated;
   }

@@ -60,11 +60,17 @@ export async function purgePostbackDeliveries(db: D1Database, now = Date.now()):
   return result.meta.changes ?? 0;
 }
 
-/** Cron entry point: delivery log pruning always; raw click retention only when configured. */
-export async function runRetention(env: Pick<Env, "DB" | "RAW_CLICK_RETENTION_DAYS">) {
+/**
+ * Cron entry point: delivery log pruning always; raw click deletion only when configured
+ * AND no lossless R2 archive (`CLICKS_ARCHIVE`) is bound (when R2 archive is bound,
+ * `runClickArchiveCron` archives clicks to R2 and verifies persistence before pruning D1).
+ */
+export async function runRetention(
+  env: Pick<Env, "DB" | "RAW_CLICK_RETENTION_DAYS" | "CLICKS_ARCHIVE">,
+) {
   const deliveries = await purgePostbackDeliveries(env.DB);
   const days = rawClickRetentionDays(env.RAW_CLICK_RETENTION_DAYS);
-  const clicks = days ? await purgeRawClicks(env.DB, days) : 0;
+  const clicks = days && !env.CLICKS_ARCHIVE ? await purgeRawClicks(env.DB, days) : 0;
   console.log(`retention: deleted ${clicks} raw clicks, ${deliveries} postback deliveries`);
   return { clicks, deliveries };
 }

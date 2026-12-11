@@ -686,4 +686,27 @@ CREATE TABLE IF NOT EXISTS campaign_creative_history (
 );
 CREATE INDEX IF NOT EXISTS idx_campaign_creative_history_creative
   ON campaign_creative_history(creative_id, created_at);
+
+CREATE TABLE IF NOT EXISTS click_archive_days (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'd1' CHECK (source IN ('d1', 'wae')),
+  clicks_count INTEGER NOT NULL DEFAULT 0,
+  real_clicks_count INTEGER NOT NULL DEFAULT 0,
+  rollup_key TEXT NOT NULL,
+  raw_keys_json TEXT NOT NULL DEFAULT '[]',
+  archived_at INTEGER NOT NULL,
+  pruned_at INTEGER,
+  PRIMARY KEY (program_id, day)
+);
+
+CREATE INDEX IF NOT EXISTS idx_click_archive_days_program_pruned
+  ON click_archive_days(program_id, pruned_at, day);
+
+CREATE TABLE IF NOT EXISTS click_storage_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  cutover_at INTEGER,
+  wae_billing_synced_at INTEGER
+);
+INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
 `;

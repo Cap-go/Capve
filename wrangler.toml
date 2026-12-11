@@ -29,6 +29,14 @@ database_name = "velo-db"
 database_id = "eb916c67-6e45-4798-a6d9-c0e47f99cb8d"
 migrations_dir = "migrations"
 
+[[analytics_engine_datasets]]
+binding = "CLICKS_AE"
+dataset = "capve_clicks"
+
+[[r2_buckets]]
+binding = "CLICKS_ARCHIVE"
+bucket_name = "capve-clicks-archive"
+
 [[send_email]]
 name = "EMAIL"
 
@@ -70,7 +78,7 @@ name = "velo"
 # Automatic tracking domains (docs/tracking-domains.md): custom hostnames are created on the capve.app
 # zone and customers CNAME to TRACKING_DOMAIN_CNAME_TARGET. Off until the TRACKING_DOMAIN_API_TOKEN
 # secret is set: bunx wrangler secret put TRACKING_DOMAIN_API_TOKEN --env production
-vars = { APP_URL = "https://capve.app", EMAIL_FROM = "support@capve.app", PLATFORM_ADMIN_EMAILS = "martindonadieu@gmail.com", BILLING_ENABLED = "true", REPORT_CACHE_TTL_SECONDS = "60", STRIPE_AUTOMATIC_TAX = "false", STRIPE_PRICE_STARTER = "price_1UlSbgPth1byRSsbuyKd1V3E", STRIPE_PRICE_PRO = "price_1UlSbiPth1byRSsblnLlteth", STRIPE_PRICE_STARTER_ANNUAL = "price_1UlSbhPth1byRSsbRTeL48dw", STRIPE_PRICE_PRO_ANNUAL = "price_1UlSbjPth1byRSsbFkWSVtLg", STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf", STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS", STRIPE_PORTAL_CONFIGURATION = "bpc_1UUFeHPth1byRSsb0svtijZb", TRACKING_DOMAIN_ZONE_ID = "05d1d78a5f2325a1058c7c0ad370d0a1", TRACKING_DOMAIN_CNAME_TARGET = "domains.capve.app" }
+vars = { APP_URL = "https://capve.app", EMAIL_FROM = "support@capve.app", PLATFORM_ADMIN_EMAILS = "martindonadieu@gmail.com", BILLING_ENABLED = "true", REPORT_CACHE_TTL_SECONDS = "60", STRIPE_AUTOMATIC_TAX = "false", STRIPE_PRICE_STARTER = "price_1UlSbgPth1byRSsbuyKd1V3E", STRIPE_PRICE_PRO = "price_1UlSbiPth1byRSsblnLlteth", STRIPE_PRICE_STARTER_ANNUAL = "price_1UlSbhPth1byRSsbRTeL48dw", STRIPE_PRICE_PRO_ANNUAL = "price_1UlSbjPth1byRSsbFkWSVtLg", STRIPE_PRICE_STARTER_LEGACY = "price_1UUFc0Pth1byRSsbw73wF7yf", STRIPE_PRICE_PRO_LEGACY = "price_1UUFcCPth1byRSsbOwrw6lvS", STRIPE_PORTAL_CONFIGURATION = "bpc_1UUFeHPth1byRSsb0svtijZb", TRACKING_DOMAIN_ZONE_ID = "05d1d78a5f2325a1058c7c0ad370d0a1", TRACKING_DOMAIN_CNAME_TARGET = "domains.capve.app", CF_ACCOUNT_ID = "9ee3d7479a3c359681e3fab2c8cb22c0", CLICK_STORAGE_MODE = "wae", CLICKS_AE_DATASET = "capve_clicks", CLICK_HOT_DAYS = "90" }
 
 [[env.production.send_email]]
 name = "EMAIL"
@@ -113,6 +121,14 @@ binding = "DB"
 database_name = "velo-db"
 database_id = "eb916c67-6e45-4798-a6d9-c0e47f99cb8d"
 migrations_dir = "migrations"
+
+[[env.production.analytics_engine_datasets]]
+binding = "CLICKS_AE"
+dataset = "capve_clicks"
+
+[[env.production.r2_buckets]]
+binding = "CLICKS_ARCHIVE"
+bucket_name = "capve-clicks-archive"
 
 # Binding alone does not enable the beta. Each campaign must explicitly opt in.
 [env.production.ai]

@@ -172,14 +172,27 @@ export function substituteMacros(url: string, ctx: RoutingContext): string {
   });
 }
 
-export function resolvePathDestination(
+export type PickedPathDestination = {
+  raw: string;
+  path_id: string;
+  lander_id: string | null;
+  offer_id: string | null;
+  offer_url: string | null;
+};
+
+/**
+ * Picks the concrete lander/offer for a path once (preserving weighted random draws)
+ * without yet substituting macros, so callers can mint signed click/LP tokens that
+ * embed the chosen `offer_id` and `offer_url` before substituting `{click_id}` and `{lp_click_url}`.
+ */
+export function pickPathDestination(
   path: PathWithEntities,
   fallbackDestination: string | null,
-  ctx: RoutingContext,
-): ResolvedDestination | { error: string } {
+): PickedPathDestination | { error: string } {
   let raw: string | null = null;
   let landerId: string | null = null;
   let offerId: string | null = null;
+  let offerUrl: string | null = null;
 
   const lander = () => pickItem(path.landers ?? [], path.lander_id, path.lander_url);
   const offer = () => pickItem(path.offers ?? [], path.offer_id, path.offer_url);
@@ -198,13 +211,16 @@ export function resolvePathDestination(
       const o = offer();
       raw = o?.url ?? null;
       offerId = o?.id ?? null;
+      offerUrl = o?.url ?? null;
       break;
     }
     case "lander_offer": {
       const l = lander();
+      const o = offer();
       raw = l?.url ?? null;
       landerId = l?.id ?? null;
-      offerId = offer()?.id ?? null;
+      offerId = o?.id ?? null;
+      offerUrl = o?.url ?? null;
       break;
     }
   }
@@ -213,7 +229,24 @@ export function resolvePathDestination(
     return { error: "Path destination not configured" };
   }
 
-  const substituted = substituteMacros(raw, { ...ctx, lander_id: landerId, offer_id: offerId });
+  return {
+    raw,
+    path_id: path.id,
+    lander_id: landerId,
+    offer_id: offerId,
+    offer_url: offerUrl,
+  };
+}
+
+export function finalizePathDestination(
+  picked: PickedPathDestination,
+  ctx: RoutingContext,
+): ResolvedDestination | { error: string } {
+  const substituted = substituteMacros(picked.raw, {
+    ...ctx,
+    lander_id: picked.lander_id,
+    offer_id: picked.offer_id,
+  });
   const parsed = parseHttpUrl(substituted);
   if (!parsed) {
     return { error: "Invalid path destination URL" };
@@ -224,10 +257,21 @@ export function resolvePathDestination(
 
   return {
     url,
-    path_id: path.id,
-    lander_id: landerId,
-    offer_id: offerId,
+    path_id: picked.path_id,
+    lander_id: picked.lander_id,
+    offer_id: picked.offer_id,
+    offer_url: picked.offer_url,
   };
+}
+
+export function resolvePathDestination(
+  path: PathWithEntities,
+  fallbackDestination: string | null,
+  ctx: RoutingContext,
+): ResolvedDestination | { error: string } {
+  const picked = pickPathDestination(path, fallbackDestination);
+  if ("error" in picked) return picked;
+  return finalizePathDestination(picked, ctx);
 }
 
 export function fallbackDestination(

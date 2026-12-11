@@ -4,9 +4,15 @@ import type {
   Click,
   ClickLogRow,
   ConversionLogRow,
+  Env,
   Program,
   ProgramStats,
 } from "../types";
+import {
+  hasTieredClickStorage,
+  queryTieredAffiliateTotals,
+  queryTieredClickLog,
+} from "../lib/click-query";
 import { campaignKeyFromName } from "./entities";
 import { affiliateCode, id, isUniqueConstraintError } from "../lib/utils";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedBrandIdSql } from "../lib/deal-revenue";
@@ -586,7 +592,12 @@ export async function listClickLog(
   db: D1Database,
   programId: string,
   page: LogPage = {},
+  storageEnv?: Env,
 ): Promise<ClickLogRow[]> {
+  if (storageEnv && hasTieredClickStorage(storageEnv)) {
+    const tiered = await queryTieredClickLog({ ...storageEnv, DB: db }, programId, page);
+    if (tiered) return tiered;
+  }
   const { where, params } = logWindow("c", programId, page);
   const { results } = await db
     .prepare(
@@ -661,7 +672,11 @@ export async function listConversionLog(
   return results ?? [];
 }
 
-export async function getProgramStats(db: D1Database, program: Program): Promise<ProgramStats> {
+export async function getProgramStats(
+  db: D1Database,
+  program: Program,
+  storageEnv?: Env,
+): Promise<ProgramStats> {
   // Batch the independent reads (affiliates, account timezone, click totals, converted counts) into 1 D1 round trip.
   const [affiliatesRes, tzRes, clickRes, convertedRes] = await db.batch([
     db
@@ -687,8 +702,59 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
   ]);
   const affiliates = (affiliatesRes.results ?? []) as Affiliate[];
   const tzRow = (tzRes.results?.[0] as { timezone?: string } | undefined) ?? null;
-  const clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
+  let clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
   const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
+
+  // Merge WAE hot clicks + R2 archived days when tiered storage has data for this campaign.
+  if (storageEnv && hasTieredClickStorage(storageEnv)) {
+    const tiered = await queryTieredAffiliateTotals({ ...storageEnv, DB: db }, program.id);
+    if (tiered.d1Ranges !== "all" || tiered.excludeMaterializedWae || tiered.extraByAffiliate.size > 0) {
+      const merged = new Map<string, { count: number; bots: number }>();
+      const addAff = (affId: string, count: number, bots: number) => {
+        const cur = merged.get(affId) ?? { count: 0, bots: 0 };
+        cur.count += count;
+        cur.bots += bots;
+        merged.set(affId, cur);
+      };
+      const waeFilter = tiered.excludeMaterializedWae ? " AND substr(id, 1, 6) != 'clk_w_'" : "";
+      if (tiered.d1Ranges === "all") {
+        if (tiered.excludeMaterializedWae) {
+          const filtered = await db
+            .prepare(
+              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+               FROM clicks WHERE program_id = ?${waeFilter} GROUP BY affiliate_id`,
+            )
+            .bind(program.id)
+            .all<{ affiliate_id: string; count: number; bots: number }>();
+          for (const r of filtered.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
+        } else {
+          for (const r of clickRows.results) addAff(r.affiliate_id, r.count, r.bots);
+        }
+      } else {
+        for (const range of tiered.d1Ranges) {
+          const res = await db
+            .prepare(
+              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+               FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at <= ?${waeFilter}
+               GROUP BY affiliate_id`,
+            )
+            .bind(program.id, range.from, range.to)
+            .all<{ affiliate_id: string; count: number; bots: number }>();
+          for (const r of res.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
+        }
+      }
+      for (const [affId, extra] of tiered.extraByAffiliate) {
+        addAff(affId, extra.clicks, extra.bots);
+      }
+      clickRows = {
+        results: [...merged.entries()].map(([affiliate_id, v]) => ({
+          affiliate_id,
+          count: v.count,
+          bots: v.bots,
+        })),
+      };
+    }
+  }
   const offset = timeZoneOffsetMinutes(tzRow?.timezone || "UTC", Date.now());
   const revenueCents = effectiveRevenueCentsSql(offset, "cv", joinedBrandIdSql("c", "p"));
   const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", joinedBrandIdSql("c", "p"));

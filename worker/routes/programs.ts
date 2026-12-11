@@ -246,7 +246,7 @@ programs.get("/:id/stats", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
 
-  const stats = await getProgramStats(c.env.DB, program);
+  const stats = await getProgramStats(c.env.DB, program, c.env);
   return c.json(stats);
 });
 
@@ -352,7 +352,7 @@ programs.get("/:id/clicks", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
 
-  const clicks = await listClickLog(c.env.DB, program.id, logPage(c.req.query()));
+  const clicks = await listClickLog(c.env.DB, program.id, logPage(c.req.query()), c.env);
   return c.json({ clicks });
 });
 

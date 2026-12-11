@@ -12,6 +12,9 @@ import { automationJob } from "./alerts";
 import { syncAllSourceCosts } from "./cost-sync";
 import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
+import { runClickArchiveCron } from "./archive-clicks";
+import { syncWaeBillingUsage } from "../lib/click-archive";
+import { resolveClickStorageMode } from "../lib/wae-clicks";
 
 /** One unit of scheduled work. */
 export type ScheduledJob = {
@@ -42,6 +45,14 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
     console.error("[cron] stripe-customers failed", err);
     queriesUsed = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET;
   }
+  if (resolveClickStorageMode(env) === "wae") {
+    try {
+      const wae = await syncWaeBillingUsage(env, now);
+      queriesUsed += Math.min(10, 2 + wae.accountsUpdated * 2);
+    } catch (err) {
+      console.error("[cron] wae-billing-usage failed", err);
+    }
+  }
   await billingEmails(env, now, Math.max(0, BILLING_EMAIL_QUERY_BUDGET - queriesUsed));
 }
 
@@ -57,8 +68,10 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "cost-sync", run: (env) => syncAllSourceCosts(env) },
     { name: "tracking-domain-cleanup", run: (env) => retryHostnameCleanup(env) },
   ],
-  // Daily: postback delivery log pruning and optional raw click retention.
+  // Daily: archive >90d clicks to R2 (and prune verified archived D1 rows), postback delivery log
+  // pruning, and OAuth token cleanup.
   "17 3 * * *": [
+    { name: "archive-clicks", run: (env) => runClickArchiveCron(env) },
     { name: "retention", run: (env) => runRetention(env) },
     { name: "oauth-retention", run: (env) => purgeOAuth(env.DB) },
   ],

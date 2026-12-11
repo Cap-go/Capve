@@ -11,6 +11,10 @@ export type AffiliateLinkTarget = {
   campaign_key: string | null;
   status: string;
   traffic_source_id: string | null;
+  /** traffic_sources.cost_type ('cpc' | 'cpm' | 'cpa' | null), for zero-D1-write click cost snapshotting. */
+  source_cost_type: string | null;
+  /** traffic_sources.default_cost_cents (null when no source). */
+  source_default_cost_cents: number | null;
   /** traffic_source_settings.tokens JSON of the campaign's source (null = none). */
   source_tokens: string | null;
   /** traffic_source_settings.template, so only PropellerAds tokens are rewritten. */
@@ -25,10 +29,13 @@ export async function getAffiliateLinkTarget(db: D1Database, code: string) {
     .prepare(
       `SELECT a.id AS affiliate_id, a.code AS affiliate_code,
         p.id, p.user_id, p.destination_url, p.campaign_key, p.status,
-        p.traffic_source_id, tss.tokens AS source_tokens, tss.template AS source_template,
+        p.traffic_source_id,
+        ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
+        tss.tokens AS source_tokens, tss.template AS source_template,
         td.hostname AS tracking_hostname
        FROM affiliates a
        JOIN programs p ON p.id = a.program_id
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
        WHERE a.code = ?`,
@@ -42,10 +49,13 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
   return db
     .prepare(
       `SELECT p.id, p.user_id, p.destination_url, p.campaign_key, p.status,
-        p.traffic_source_id, tss.tokens AS source_tokens, tss.template AS source_template,
+        p.traffic_source_id,
+        ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
+        tss.tokens AS source_tokens, tss.template AS source_template,
         td.hostname AS tracking_hostname,
         a.id AS affiliate_id, a.code AS affiliate_code
        FROM programs p
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
        LEFT JOIN affiliates a ON a.program_id = p.id AND a.code = 'c_' || ?
@@ -59,6 +69,8 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
       campaign_key: string | null;
       status: string;
       traffic_source_id: string | null;
+      source_cost_type: string | null;
+      source_default_cost_cents: number | null;
       source_tokens: string | null;
       source_template: string | null;
       tracking_hostname: string | null;

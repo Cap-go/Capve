@@ -1,0 +1,857 @@
+/**
+ * Workers Analytics Engine (WAE) click ingestion and SQL query adapter.
+ *
+ * Schema layout per datapoint (20 blobs max, 20 doubles max, 1 index max):
+ * - index1: program_id (partitions equitable sampling & speeds per-campaign queries)
+ * - blob1:  event_kind ('click' | 'lp' | 'cost_adj')
+ * - blob2:  affiliate_id
+ * - blob3:  offer_id
+ * - blob4:  lander_id
+ * - blob5:  path_id
+ * - blob6:  traffic_source_id
+ * - blob7:  creative_id
+ * - blob8:  country
+ * - blob9:  device_type
+ * - blob10: os
+ * - blob11: browser
+ * - blob12: sub1
+ * - blob13: sub2
+ * - blob14: sub3
+ * - blob15: sub4
+ * - blob16: sub5
+ * - blob17: click_id
+ * - blob18: packed sub6..sub10 (JSON array of 5 strings, empty string if all empty)
+ * - blob19: packed geo/net JSON ({ co, rg, ci, is, lg, cn, rf })
+ * - blob20: packed raw JSON ({ ip, ua, ex, cpa })
+ *
+ * Doubles:
+ * - double1: created_at (Unix ms)
+ * - double2: click_count (1 for 'click', 0 for 'lp'/'cost_adj')
+ * - double3: unique_count (1 if unique click, 0 otherwise)
+ * - double4: bot_count (1 if bot click, 0 otherwise)
+ * - double5: lp_count (1 for non-bot 'lp' event, 0 otherwise)
+ * - double6: cost_cents (non-bot click cost, or signed delta on 'cost_adj')
+ * - double7: asn (integer or 0)
+ * - double8: billing_count (1 for real non-bot non-sample click, 0 otherwise)
+ */
+
+import type { ClickLogRow, Env } from "../types";
+
+export type ClickStorageMode = "d1" | "hybrid" | "wae";
+
+export const DEFAULT_WAE_DATASET = "capve_clicks";
+export const DEFAULT_HOT_DAYS = 90;
+
+export type WaeClickRecord = {
+  id: string;
+  program_id: string;
+  affiliate_id: string;
+  path_id?: string | null;
+  lander_id?: string | null;
+  offer_id?: string | null;
+  traffic_source_id?: string | null;
+  creative_id?: string | null;
+  ip?: string | null;
+  user_agent?: string | null;
+  country?: string | null;
+  continent?: string | null;
+  region?: string | null;
+  city?: string | null;
+  device_type?: string | null;
+  os?: string | null;
+  browser?: string | null;
+  isp?: string | null;
+  asn?: number | null;
+  language?: string | null;
+  connection?: string | null;
+  referrer_domain?: string | null;
+  external_id?: string | null;
+  sub1?: string | null;
+  sub2?: string | null;
+  sub3?: string | null;
+  sub4?: string | null;
+  sub5?: string | null;
+  sub6?: string | null;
+  sub7?: string | null;
+  sub8?: string | null;
+  sub9?: string | null;
+  sub10?: string | null;
+  cost_cents?: number | null;
+  cpa_cost_cents?: number | null;
+  is_unique?: boolean;
+  is_bot?: boolean;
+  created_at: number;
+};
+
+export type ClickAggregateBucket = {
+  clicks: number;
+  unique_clicks: number;
+  bots: number;
+  lp_clicks: number;
+  click_cost_cents: number;
+};
+
+export function emptyBucket(): ClickAggregateBucket {
+  return { clicks: 0, unique_clicks: 0, bots: 0, lp_clicks: 0, click_cost_cents: 0 };
+}
+
+export function addBucket(target: ClickAggregateBucket, delta: Partial<ClickAggregateBucket>): void {
+  target.clicks += Number(delta.clicks ?? 0);
+  target.unique_clicks += Number(delta.unique_clicks ?? 0);
+  target.bots += Number(delta.bots ?? 0);
+  target.lp_clicks += Number(delta.lp_clicks ?? 0);
+  target.click_cost_cents += Number(delta.click_cost_cents ?? 0);
+}
+
+/** True when WAE SQL API can be queried (requires dataset binding or explicit mode + account ID + API token). */
+export function isWaeReadReady(env: Env): boolean {
+  return Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_ANALYTICS_API_TOKEN?.trim());
+}
+
+/**
+ * Resolves the effective storage mode safely:
+ * - 'wae' requires CLICKS_AE + CF_ACCOUNT_ID + CF_ANALYTICS_API_TOKEN. If CLICK_STORAGE_MODE='wae'
+ *   is configured in wrangler.toml before CF_ANALYTICS_API_TOKEN is set as a secret, it gracefully
+ *   degrades to 'hybrid' (dual-writing to WAE while keeping D1 writes so reports never break).
+ * - 'hybrid' requires CLICKS_AE (dual-writes to D1 + WAE, reads from D1 + R2).
+ * - 'd1' is the default for self-hosters and tests without WAE credentials.
+ */
+export function resolveClickStorageMode(env: Env): ClickStorageMode {
+  const configured = (env.CLICK_STORAGE_MODE ?? "").trim().toLowerCase();
+  if (configured === "wae") {
+    if (env.CLICKS_AE && isWaeReadReady(env)) return "wae";
+    if (env.CLICKS_AE) return "hybrid";
+    return "d1";
+  }
+  if (configured === "hybrid") {
+    return env.CLICKS_AE ? "hybrid" : "d1";
+  }
+  return "d1";
+}
+
+export function hotRetentionDays(env: Env): number {
+  const raw = Number(env.CLICK_HOT_DAYS ?? DEFAULT_HOT_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return DEFAULT_HOT_DAYS;
+  return Math.min(90, Math.floor(raw));
+}
+
+export function waeDatasetName(env: Env): string {
+  const name = (env.CLICKS_AE_DATASET ?? DEFAULT_WAE_DATASET).trim();
+  return /^[A-Za-z0-9_]+$/.test(name) ? name : DEFAULT_WAE_DATASET;
+}
+
+function packSubs6To10(c: WaeClickRecord): string {
+  const arr = [c.sub6 ?? "", c.sub7 ?? "", c.sub8 ?? "", c.sub9 ?? "", c.sub10 ?? ""];
+  return arr.some(Boolean) ? JSON.stringify(arr) : "";
+}
+
+function packGeoNet(c: WaeClickRecord): string {
+  const obj: Record<string, string> = {};
+  if (c.continent) obj.co = c.continent;
+  if (c.region) obj.rg = c.region;
+  if (c.city) obj.ci = c.city;
+  if (c.isp) obj.is = c.isp;
+  if (c.language) obj.lg = c.language;
+  if (c.connection) obj.cn = c.connection;
+  if (c.referrer_domain) obj.rf = c.referrer_domain;
+  return Object.keys(obj).length > 0 ? JSON.stringify(obj) : "";
+}
+
+function packRawMeta(c: WaeClickRecord): string {
+  const obj: Record<string, unknown> = {};
+  if (c.ip) obj.ip = c.ip;
+  if (c.user_agent) obj.ua = c.user_agent.slice(0, 512);
+  if (c.external_id) obj.ex = c.external_id;
+  if (c.cpa_cost_cents != null) obj.cpa = c.cpa_cost_cents;
+  return Object.keys(obj).length > 0 ? JSON.stringify(obj) : "";
+}
+
+export function unpackSubs6To10(raw: string | null | undefined): [string, string, string, string, string] {
+  if (!raw) return ["", "", "", "", ""];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return [
+        String(parsed[0] ?? ""),
+        String(parsed[1] ?? ""),
+        String(parsed[2] ?? ""),
+        String(parsed[3] ?? ""),
+        String(parsed[4] ?? ""),
+      ];
+    }
+  } catch {
+    // ignore malformed packed string
+  }
+  return ["", "", "", "", ""];
+}
+
+export function unpackGeoNet(raw: string | null | undefined): {
+  continent: string | null;
+  region: string | null;
+  city: string | null;
+  isp: string | null;
+  language: string | null;
+  connection: string | null;
+  referrer_domain: string | null;
+} {
+  if (!raw) {
+    return { continent: null, region: null, city: null, isp: null, language: null, connection: null, referrer_domain: null };
+  }
+  try {
+    const o = JSON.parse(raw) as Record<string, string | undefined>;
+    return {
+      continent: o.co ?? null,
+      region: o.rg ?? null,
+      city: o.ci ?? null,
+      isp: o.is ?? null,
+      language: o.lg ?? null,
+      connection: o.cn ?? null,
+      referrer_domain: o.rf ?? null,
+    };
+  } catch {
+    return { continent: null, region: null, city: null, isp: null, language: null, connection: null, referrer_domain: null };
+  }
+}
+
+export function unpackRawMeta(raw: string | null | undefined): {
+  ip: string | null;
+  user_agent: string | null;
+  external_id: string | null;
+  cpa_cost_cents: number | null;
+} {
+  if (!raw) return { ip: null, user_agent: null, external_id: null, cpa_cost_cents: null };
+  try {
+    const o = JSON.parse(raw) as { ip?: string; ua?: string; ex?: string; cpa?: number };
+    return {
+      ip: o.ip ?? null,
+      user_agent: o.ua ?? null,
+      external_id: o.ex ?? null,
+      cpa_cost_cents: typeof o.cpa === "number" ? o.cpa : null,
+    };
+  } catch {
+    return { ip: null, user_agent: null, external_id: null, cpa_cost_cents: null };
+  }
+}
+
+/** Fire-and-forget click write to Workers Analytics Engine (0ms blocking, zero D1 writes). */
+export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickRecord): void {
+  const isBot = click.is_bot ? 1 : 0;
+  const isUnique = click.is_unique === false ? 0 : 1;
+  const isSample = click.id.startsWith("clk_test_") || click.user_agent === "Capve Funnel Test";
+  const billingCount = isBot === 0 && !isSample ? 1 : 0;
+  const costCents = isBot === 0 && typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents)
+    ? click.cost_cents
+    : 0;
+
+  ae.writeDataPoint({
+    indexes: [click.program_id],
+    blobs: [
+      "click",
+      click.affiliate_id,
+      click.offer_id ?? "",
+      click.lander_id ?? "",
+      click.path_id ?? "",
+      click.traffic_source_id ?? "",
+      click.creative_id ?? "",
+      click.country ?? "",
+      click.device_type ?? "",
+      click.os ?? "",
+      click.browser ?? "",
+      click.sub1 ?? "",
+      click.sub2 ?? "",
+      click.sub3 ?? "",
+      click.sub4 ?? "",
+      click.sub5 ?? "",
+      click.id,
+      packSubs6To10(click),
+      packGeoNet(click),
+      packRawMeta(click),
+    ],
+    doubles: [
+      click.created_at,
+      1, // click_count
+      isUnique,
+      isBot,
+      0, // lp_count
+      costCents,
+      click.asn ?? 0,
+      billingCount,
+    ],
+  });
+}
+
+/** Fire-and-forget LP click event to Workers Analytics Engine (append-only, zero D1 writes). */
+export function writeLpClickDataPoint(
+  ae: AnalyticsEngineDataset,
+  lp: {
+    click_id: string;
+    program_id: string;
+    affiliate_id: string;
+    offer_id?: string | null;
+    lander_id?: string | null;
+    path_id?: string | null;
+    traffic_source_id?: string | null;
+    creative_id?: string | null;
+    country?: string | null;
+    sub1?: string | null;
+    sub2?: string | null;
+    sub3?: string | null;
+    sub4?: string | null;
+    sub5?: string | null;
+    sub6?: string | null;
+    sub7?: string | null;
+    sub8?: string | null;
+    sub9?: string | null;
+    sub10?: string | null;
+    is_bot?: boolean;
+    created_at: number;
+  },
+): void {
+  const isBot = lp.is_bot ? 1 : 0;
+  ae.writeDataPoint({
+    indexes: [lp.program_id],
+    blobs: [
+      "lp",
+      lp.affiliate_id,
+      lp.offer_id ?? "",
+      lp.lander_id ?? "",
+      lp.path_id ?? "",
+      lp.traffic_source_id ?? "",
+      lp.creative_id ?? "",
+      lp.country ?? "",
+      "",
+      "",
+      "",
+      lp.sub1 ?? "",
+      lp.sub2 ?? "",
+      lp.sub3 ?? "",
+      lp.sub4 ?? "",
+      lp.sub5 ?? "",
+      lp.click_id,
+      packSubs6To10({ ...lp, id: lp.click_id }),
+      "",
+      "",
+    ],
+    doubles: [
+      lp.created_at,
+      0, // click_count
+      0, // unique_count
+      0, // bot_count
+      isBot === 0 ? 1 : 0, // lp_count
+      0, // cost_cents
+      0, // asn
+      0, // billing_count
+    ],
+  });
+}
+
+/** Append-only cost adjustment datapoint for retroactive cost updates in WAE mode. */
+export function writeCostAdjustmentDataPoint(
+  ae: AnalyticsEngineDataset,
+  adj: {
+    program_id: string;
+    delta_cost_cents: number;
+    created_at: number;
+    country?: string | null;
+    sub1?: string | null;
+    sub2?: string | null;
+    sub3?: string | null;
+    sub4?: string | null;
+    sub5?: string | null;
+  },
+): void {
+  ae.writeDataPoint({
+    indexes: [adj.program_id],
+    blobs: [
+      "cost_adj",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      adj.country ?? "",
+      "",
+      "",
+      "",
+      adj.sub1 ?? "",
+      adj.sub2 ?? "",
+      adj.sub3 ?? "",
+      adj.sub4 ?? "",
+      adj.sub5 ?? "",
+      "",
+      "",
+      "",
+      "",
+    ],
+    doubles: [adj.created_at, 0, 0, 0, 0, adj.delta_cost_cents, 0, 0],
+  });
+}
+
+function sqlLiteral(value: string): string {
+  return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
+
+/** Executes a read-only SQL query against Cloudflare Workers Analytics Engine SQL API. */
+export async function queryWaeSql<T extends Record<string, unknown>>(
+  env: Env,
+  sql: string,
+): Promise<T[]> {
+  if (!isWaeReadReady(env)) return [];
+  const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CF_ACCOUNT_ID!.trim())}/analytics_engine/sql`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.CF_ANALYTICS_API_TOKEN!.trim()}`,
+      "Content-Type": "text/plain; charset=utf-8",
+    },
+    body: `${sql.trim()} FORMAT JSON`,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`WAE SQL query failed (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const payload = (await res.json()) as { data?: T[]; errors?: Array<{ message?: string }> };
+  if (!Array.isArray(payload.data)) {
+    throw new Error(`WAE SQL returned invalid response: ${JSON.stringify(payload.errors ?? payload).slice(0, 200)}`);
+  }
+  return payload.data;
+}
+
+const DIRECT_BLOB_DIM: Record<string, string> = {
+  affiliate: "blob2",
+  offer: "blob3",
+  lander: "blob4",
+  path: "blob5",
+  traffic_source: "blob6",
+  creative_id: "blob7",
+  country: "blob8",
+  device_type: "blob9",
+  os: "blob10",
+  browser: "blob11",
+  sub1: "blob12",
+  sub2: "blob13",
+  sub3: "blob14",
+  sub4: "blob15",
+  sub5: "blob16",
+};
+
+const PACKED_SUB_INDEX: Record<string, number> = {
+  sub6: 0,
+  sub7: 1,
+  sub8: 2,
+  sub9: 3,
+  sub10: 4,
+};
+
+const PACKED_GEO_KEY = new Set(["continent", "region", "city", "isp", "language", "connection", "referrer_domain"]);
+const PACKED_RAW_KEY = new Set(["ip", "ip_range", "user_agent", "external_id"]);
+
+function ipv4Range24(ip: string | null): string | null {
+  if (!ip) return null;
+  const parts = ip.split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p))) {
+    return `${parts[0]}.${parts[1]}.${parts[2]}.xxx`;
+  }
+  return ip;
+}
+
+function waeTimeExpr(dimension: string, tzOffsetMinutes: number): string | null {
+  const shifted = `toDateTime(intDiv(double1, 1000) + (${Math.trunc(tzOffsetMinutes) * 60}))`;
+  switch (dimension) {
+    case "date":
+      return `formatDateTime(${shifted}, '%Y-%m-%d')`;
+    case "hour":
+      return `formatDateTime(${shifted}, '%H')`;
+    case "weekday":
+      return `formatDateTime(${shifted}, '%u %W')`;
+    case "week":
+      return `formatDateTime(${shifted}, '%Y-W%V')`;
+    case "month":
+      return `formatDateTime(${shifted}, '%Y-%m')`;
+    default:
+      return null;
+  }
+}
+
+const WEEKDAY_LABELS: Record<string, string> = {
+  "1": "1 Monday",
+  "2": "2 Tuesday",
+  "3": "3 Wednesday",
+  "4": "4 Thursday",
+  "5": "5 Friday",
+  "6": "6 Saturday",
+  "7": "7 Sunday",
+};
+
+function normalizeTimeKey(dimension: string, rawKey: string): string {
+  if (dimension === "weekday") {
+    const num = rawKey.split(" ")[0];
+    return WEEKDAY_LABELS[num] ?? rawKey;
+  }
+  return rawKey;
+}
+
+function waeDimSpec(
+  dimension: string,
+  programId: string,
+  tzOffsetMinutes: number,
+): { expr: string; decode: (raw: string) => string | null } | null {
+  if (dimension === "campaign") {
+    return { expr: sqlLiteral(programId), decode: () => programId };
+  }
+  const timeExpr = waeTimeExpr(dimension, tzOffsetMinutes);
+  if (timeExpr) {
+    return {
+      expr: timeExpr,
+      decode: (raw) => (raw ? normalizeTimeKey(dimension, raw) : null),
+    };
+  }
+  if (dimension === "network") {
+    return { expr: "blob3", decode: (raw) => raw || null };
+  }
+  if (DIRECT_BLOB_DIM[dimension]) {
+    return { expr: DIRECT_BLOB_DIM[dimension], decode: (raw) => raw || null };
+  }
+  if (dimension === "asn") {
+    return {
+      expr: "toString(toInt64(double7))",
+      decode: (raw) => (raw === "0" || !raw ? null : raw),
+    };
+  }
+  if (dimension === "uniqueness") {
+    return { expr: "if(double3 > 0, 'unique', 'repeat')", decode: (raw) => raw || null };
+  }
+  if (dimension === "bot") {
+    return { expr: "if(double4 > 0, 'bot', 'human')", decode: (raw) => raw || null };
+  }
+  if (dimension in PACKED_SUB_INDEX) {
+    const idx = PACKED_SUB_INDEX[dimension];
+    return { expr: "blob18", decode: (raw) => unpackSubs6To10(raw)[idx] || null };
+  }
+  if (PACKED_GEO_KEY.has(dimension)) {
+    return {
+      expr: "blob19",
+      decode: (raw) => (unpackGeoNet(raw) as Record<string, string | null>)[dimension] ?? null,
+    };
+  }
+  if (PACKED_RAW_KEY.has(dimension)) {
+    return {
+      expr: "blob20",
+      decode: (raw) => {
+        const meta = unpackRawMeta(raw);
+        if (dimension === "ip_range") return ipv4Range24(meta.ip);
+        return (meta as Record<string, string | null>)[dimension] ?? null;
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Queries Workers Analytics Engine for grouped click aggregates over [fromMs, toMs]
+ * for one campaign (`programId`). Always applies `_sample_interval` weighting.
+ */
+export async function queryWaeGroupedClicks(
+  env: Env,
+  programId: string,
+  dimension: string,
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+  thenBy?: string[],
+): Promise<Map<string | null, ClickAggregateBucket>> {
+  const dataset = waeDatasetName(env);
+  const where = `index1 = ${sqlLiteral(programId)} AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
+
+  const aggSelect = `
+    SUM(double2 * _sample_interval) AS clicks,
+    SUM(double3 * _sample_interval) AS unique_clicks,
+    SUM(double4 * _sample_interval) AS bots,
+    SUM(double5 * _sample_interval) AS lp_clicks,
+    SUM(double6 * _sample_interval) AS click_cost_cents
+  `;
+
+  const extraDims = thenBy?.length ? thenBy : [];
+  if (dimension === "campaign" && extraDims.length === 0) {
+    const rows = await queryWaeSql<Record<string, unknown>>(
+      env,
+      `SELECT ${aggSelect} FROM ${dataset} WHERE ${where}`,
+    );
+    const out = new Map<string | null, ClickAggregateBucket>();
+    const r = rows[0];
+    if (r && (Number(r.clicks ?? 0) > 0 || Number(r.lp_clicks ?? 0) > 0 || Number(r.click_cost_cents ?? 0) !== 0)) {
+      out.set(programId, {
+        clicks: Math.round(Number(r.clicks ?? 0)),
+        unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
+        bots: Math.round(Number(r.bots ?? 0)),
+        lp_clicks: Math.round(Number(r.lp_clicks ?? 0)),
+        click_cost_cents: Number(r.click_cost_cents ?? 0),
+      });
+    }
+    return out;
+  }
+
+  const allDims = [dimension, ...extraDims];
+  const specs = allDims.map((d) => waeDimSpec(d, programId, tzOffsetMinutes));
+  if (specs.some((s) => !s)) return new Map();
+  const validSpecs = specs as Array<{ expr: string; decode: (raw: string) => string | null }>;
+
+  const selectCols = validSpecs.map((s, i) => `${s.expr} AS k${i}`).join(", ");
+  const groupCols = validSpecs.map((_, i) => `k${i}`).join(", ");
+
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT ${selectCols}, ${aggSelect} FROM ${dataset} WHERE ${where} GROUP BY ${groupCols}`,
+  );
+
+  const out = new Map<string | null, ClickAggregateBucket>();
+  for (const r of rows) {
+    const decoded = validSpecs.map((s, i) => {
+      const raw = r[`k${i}`] == null ? "" : String(r[`k${i}`]);
+      return s.decode(raw);
+    });
+    const key = decoded.length === 1 ? decoded[0]! : JSON.stringify(decoded);
+    const existing = out.get(key) ?? emptyBucket();
+    addBucket(existing, {
+      clicks: Math.round(Number(r.clicks ?? 0)),
+      unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
+      bots: Math.round(Number(r.bots ?? 0)),
+      lp_clicks: Math.round(Number(r.lp_clicks ?? 0)),
+      click_cost_cents: Number(r.click_cost_cents ?? 0),
+    });
+    if (existing.clicks > 0 || existing.lp_clicks > 0 || existing.click_cost_cents !== 0) {
+      out.set(key, existing);
+    }
+  }
+  return out;
+}
+
+/** Queries WAE for per-affiliate all-time (last 90d) click and bot totals for one campaign. */
+export async function queryWaeAffiliateTotals(
+  env: Env,
+  programId: string,
+  fromMs?: number,
+): Promise<Map<string, { clicks: number; bots: number }>> {
+  const dataset = waeDatasetName(env);
+  const where = `index1 = ${sqlLiteral(programId)} AND blob1 = 'click'${
+    fromMs != null ? ` AND double1 >= ${Math.floor(fromMs)}` : ""
+  }`;
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob2 AS affiliate_id, SUM(double2 * _sample_interval) AS clicks, SUM(double4 * _sample_interval) AS bots
+     FROM ${dataset} WHERE ${where} GROUP BY affiliate_id`,
+  );
+  const out = new Map<string, { clicks: number; bots: number }>();
+  for (const r of rows) {
+    const id = String(r.affiliate_id ?? "");
+    if (!id) continue;
+    out.set(id, {
+      clicks: Math.round(Number(r.clicks ?? 0)),
+      bots: Math.round(Number(r.bots ?? 0)),
+    });
+  }
+  return out;
+}
+
+/** Queries WAE for click cost per local day (used to avoid double-counting imported daily spend). */
+export async function queryWaeDayClickCosts(
+  env: Env,
+  programId: string,
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+): Promise<Map<string, number>> {
+  const dataset = waeDatasetName(env);
+  const shifted = `toDateTime(intDiv(double1, 1000) + (${Math.trunc(tzOffsetMinutes) * 60}))`;
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT formatDateTime(${shifted}, '%Y-%m-%d') AS day, SUM(double6 * _sample_interval) AS cost_cents
+     FROM ${dataset}
+     WHERE index1 = ${sqlLiteral(programId)} AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}
+     GROUP BY day`,
+  );
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const day = String(r.day ?? "");
+    if (day) out.set(day, Number(r.cost_cents ?? 0));
+  }
+  return out;
+}
+
+/** Queries WAE for creative clicks & cost (grouping by creative_id or fallback traffic-source creative sub slot). */
+export async function queryWaeCreativeClicks(
+  env: Env,
+  programId: string,
+  creativeSubSlot: string | null,
+  fromMs: number,
+  toMs: number,
+): Promise<Map<string, { clicks: number; bots: number; cost_cents: number }>> {
+  const dataset = waeDatasetName(env);
+  const where = `index1 = ${sqlLiteral(programId)} AND blob1 = 'click' AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
+  let slotExpr = "''";
+  let packedIdx: number | null = null;
+  if (creativeSubSlot && DIRECT_BLOB_DIM[creativeSubSlot]) {
+    slotExpr = DIRECT_BLOB_DIM[creativeSubSlot];
+  } else if (creativeSubSlot && creativeSubSlot in PACKED_SUB_INDEX) {
+    slotExpr = "blob18";
+    packedIdx = PACKED_SUB_INDEX[creativeSubSlot];
+  }
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob7 AS creative_id, ${slotExpr} AS slot_val,
+       SUM(double2 * _sample_interval) AS clicks,
+       SUM(double4 * _sample_interval) AS bots,
+       SUM(double6 * _sample_interval) AS cost_cents
+     FROM ${dataset} WHERE ${where} GROUP BY creative_id, slot_val`,
+  );
+  const out = new Map<string, { clicks: number; bots: number; cost_cents: number }>();
+  for (const r of rows) {
+    const explicit = String(r.creative_id ?? "").trim();
+    const fallbackRaw = String(r.slot_val ?? "");
+    const fallback = (packedIdx != null ? unpackSubs6To10(fallbackRaw)[packedIdx] : fallbackRaw).trim();
+    const key = explicit || fallback;
+    const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+    prev.clicks += Math.round(Number(r.clicks ?? 0));
+    prev.bots += Math.round(Number(r.bots ?? 0));
+    prev.cost_cents += Number(r.cost_cents ?? 0);
+    out.set(key, prev);
+  }
+  return out;
+}
+
+/** Best-effort WAE point lookup to enrich a signed `clk_w_...` conversion with full sub/geo/device context. */
+export async function queryWaeClickById(
+  env: Env,
+  programId: string,
+  clickId: string,
+  approxCreatedAtMs: number,
+): Promise<WaeClickRecord | null> {
+  if (!isWaeReadReady(env)) return null;
+  const dataset = waeDatasetName(env);
+  const lo = Math.floor(approxCreatedAtMs - 120_000);
+  const hi = Math.floor(approxCreatedAtMs + 120_000);
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+            blob12, blob13, blob14, blob15, blob16, blob17, blob18, blob19, blob20,
+            double1, double3, double4, double6, double7
+     FROM ${dataset}
+     WHERE index1 = ${sqlLiteral(programId)}
+       AND blob1 = 'click'
+       AND blob17 = ${sqlLiteral(clickId)}
+       AND double1 >= ${lo} AND double1 <= ${hi}
+     LIMIT 1`,
+  );
+  const r = rows[0];
+  if (!r) return null;
+  const subs = unpackSubs6To10(String(r.blob18 ?? ""));
+  const geo = unpackGeoNet(String(r.blob19 ?? ""));
+  const meta = unpackRawMeta(String(r.blob20 ?? ""));
+  return {
+    id: clickId,
+    program_id: programId,
+    affiliate_id: String(r.blob2 ?? ""),
+    offer_id: String(r.blob3 ?? "") || null,
+    lander_id: String(r.blob4 ?? "") || null,
+    path_id: String(r.blob5 ?? "") || null,
+    traffic_source_id: String(r.blob6 ?? "") || null,
+    creative_id: String(r.blob7 ?? "") || null,
+    country: String(r.blob8 ?? "") || null,
+    device_type: String(r.blob9 ?? "") || null,
+    os: String(r.blob10 ?? "") || null,
+    browser: String(r.blob11 ?? "") || null,
+    sub1: String(r.blob12 ?? "") || null,
+    sub2: String(r.blob13 ?? "") || null,
+    sub3: String(r.blob14 ?? "") || null,
+    sub4: String(r.blob15 ?? "") || null,
+    sub5: String(r.blob16 ?? "") || null,
+    sub6: subs[0] || null,
+    sub7: subs[1] || null,
+    sub8: subs[2] || null,
+    sub9: subs[3] || null,
+    sub10: subs[4] || null,
+    continent: geo.continent,
+    region: geo.region,
+    city: geo.city,
+    isp: geo.isp,
+    language: geo.language,
+    connection: geo.connection,
+    referrer_domain: geo.referrer_domain,
+    ip: meta.ip,
+    user_agent: meta.user_agent,
+    external_id: meta.external_id,
+    cpa_cost_cents: meta.cpa_cost_cents,
+    cost_cents: Number(r.double6 ?? 0),
+    asn: Number(r.double7 ?? 0) || null,
+    is_unique: Number(r.double3 ?? 1) > 0,
+    is_bot: Number(r.double4 ?? 0) > 0,
+    created_at: Math.round(Number(r.double1 ?? approxCreatedAtMs)),
+  };
+}
+
+/** Queries recent raw click log rows from WAE (last 90d) for one campaign. */
+export async function queryWaeClickLog(
+  env: Env,
+  programId: string,
+  opts: { from?: number; to?: number; limit: number; offset: number },
+): Promise<Array<Pick<ClickLogRow, "id" | "program_id" | "affiliate_id" | "ip" | "user_agent" | "created_at"> & {
+  lander_id: string | null;
+  offer_id: string | null;
+  path_id: string | null;
+}>> {
+  const dataset = waeDatasetName(env);
+  const conds = [`index1 = ${sqlLiteral(programId)}`, `blob1 = 'click'`];
+  if (opts.from != null) conds.push(`double1 >= ${Math.floor(opts.from)}`);
+  if (opts.to != null) conds.push(`double1 <= ${Math.floor(opts.to)}`);
+  const limit = Math.max(1, Math.min(2000, Math.floor(opts.limit)));
+  const offset = Math.max(0, Math.floor(opts.offset));
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT blob17 AS id, blob2 AS affiliate_id, blob3 AS offer_id, blob4 AS lander_id,
+            blob5 AS path_id, blob20 AS raw_meta, double1 AS created_at
+     FROM ${dataset}
+     WHERE ${conds.join(" AND ")}
+     ORDER BY double1 DESC
+     LIMIT ${limit} OFFSET ${offset}`,
+  );
+  return rows
+    .filter((r) => Boolean(r.id))
+    .map((r) => {
+      const meta = unpackRawMeta(String(r.raw_meta ?? ""));
+      return {
+        id: String(r.id),
+        program_id: programId,
+        affiliate_id: String(r.affiliate_id ?? ""),
+        offer_id: String(r.offer_id ?? "") || null,
+        lander_id: String(r.lander_id ?? "") || null,
+        path_id: String(r.path_id ?? "") || null,
+        ip: meta.ip,
+        user_agent: meta.user_agent,
+        created_at: Math.round(Number(r.created_at ?? 0)),
+      };
+    });
+}
+
+/** Queries WAE for monthly billable real-click counts per program (for periodic billing_usage sync). */
+export async function queryWaeMonthlyBillingClicks(
+  env: Env,
+  monthStartMs: number,
+  monthEndMs: number,
+): Promise<Map<string, number>> {
+  const dataset = waeDatasetName(env);
+  const rows = await queryWaeSql<Record<string, unknown>>(
+    env,
+    `SELECT index1 AS program_id, SUM(double8 * _sample_interval) AS real_clicks
+     FROM ${dataset}
+     WHERE double1 >= ${Math.floor(monthStartMs)} AND double1 < ${Math.floor(monthEndMs)}
+     GROUP BY program_id`,
+  );
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    const pid = String(r.program_id ?? "");
+    const count = Math.round(Number(r.real_clicks ?? 0));
+    if (pid && count > 0) out.set(pid, count);
+  }
+  return out;
+}

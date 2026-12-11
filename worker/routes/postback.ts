@@ -39,7 +39,7 @@ postback.get("/", async (c) => {
     return c.text("cnv_id required", 400);
   }
 
-  const resolved = await resolveAffiliateFromClick(c.env.DB, clickId);
+  const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, undefined, c.env);
   
   const warnings: string[] = [];
   let click: { id: string; program_id: string; affiliate_id: string } | null = null;

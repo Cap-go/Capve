@@ -397,15 +397,19 @@ campaignCosts.post("/:id/costs", async (c) => {
     filters.push({ dim, value });
   }
 
-  const update = await applyCostUpdate(c.env.DB, {
-    userId: session.account_id,
-    programId: program.id,
-    trafficSourceId: program.traffic_source_id,
-    from,
-    to,
-    filters,
-    totalCents,
-  });
+  const update = await applyCostUpdate(
+    c.env.DB,
+    {
+      userId: session.account_id,
+      programId: program.id,
+      trafficSourceId: program.traffic_source_id,
+      from,
+      to,
+      filters,
+      totalCents,
+    },
+    c.env,
+  );
   return c.json({ cost_update: update }, 201);
 });
 

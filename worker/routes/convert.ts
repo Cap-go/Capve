@@ -65,7 +65,7 @@ convert.post("/", async (c) => {
   let resolvedClickId: string | null = null;
 
   if (clickId) {
-    const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, program.id);
+    const resolved = await resolveAffiliateFromClick(c.env.DB, clickId, program.id, c.env);
     if (!resolved) {
       return c.json({ error: "Click not found for this campaign" }, 404);
     }

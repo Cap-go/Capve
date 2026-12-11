@@ -1,0 +1,44 @@
+-- Track which (program_id, UTC day) partitions have been durably archived to R2
+-- (both daily rollups for fast >90d queries and compressed raw NDJSON logs) and
+-- whether their non-converted raw rows have been pruned from D1 `clicks`.
+CREATE TABLE IF NOT EXISTS click_archive_days (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'd1' CHECK (source IN ('d1', 'wae')),
+  clicks_count INTEGER NOT NULL DEFAULT 0,
+  real_clicks_count INTEGER NOT NULL DEFAULT 0,
+  rollup_key TEXT NOT NULL,
+  raw_keys_json TEXT NOT NULL DEFAULT '[]',
+  archived_at INTEGER NOT NULL,
+  pruned_at INTEGER,
+  PRIMARY KEY (program_id, day)
+);
+
+CREATE INDEX IF NOT EXISTS idx_click_archive_days_program_pruned
+  ON click_archive_days(program_id, pruned_at, day);
+
+-- Singleton storage state: records the exact millisecond WAE-only click writes began
+-- (`cutover_at`) so reports never double-count pre-cutover D1 clicks vs post-cutover WAE clicks,
+-- plus WAE billing-usage sync watermark.
+CREATE TABLE IF NOT EXISTS click_storage_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  cutover_at INTEGER,
+  wae_billing_synced_at INTEGER
+);
+INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
+
+-- Exclude server-generated test-funnel clicks ('clk_test_...') and materialized WAE
+-- converted clicks ('clk_w_...') from the D1 billing_count_click trigger so WAE mode
+-- never double-counts clicks alongside WAE billing_usage sync, and sample clicks cannot
+-- be spoofed via User-Agent.
+DROP TRIGGER IF EXISTS billing_count_click;
+CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
+WHEN NEW.is_bot = 0
+  AND substr(NEW.id, 1, 9) != 'clk_test_'
+  AND substr(NEW.id, 1, 6) != 'clk_w_'
+  AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test' BEGIN
+  INSERT INTO billing_usage (account_id, period, clicks)
+  SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
+  FROM programs WHERE id = NEW.program_id
+  ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
+END;

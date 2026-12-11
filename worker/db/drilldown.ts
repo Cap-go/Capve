@@ -62,6 +62,7 @@ export async function getDrilldownReport(
         then_by: dimensions.slice(1, depth + 1),
         preloaded_program_ids: ctx.programIds,
         preloaded_click_bounds: ctx.bounds,
+        preloaded_click_plan: ctx.clickPlan,
         preloaded_cost_currencies: ctx.costCurrencies,
         query_budget: budget,
       }),
