@@ -418,4 +418,31 @@ programs.post("/:id/test-funnel", async (c) => {
   return c.json({ ok: true, click_id: clickId, conversion_id: stored?.id ?? orderId }, 201);
 });
 
+programs.delete("/:id/test-funnel", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+
+  const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
+  if (!program || program.status === "archived") return c.json({ error: "Not found" }, 404);
+
+  const deletedConversions = await c.env.DB.prepare(
+    `DELETE FROM conversions
+     WHERE program_id = ?
+       AND click_id IN (SELECT id FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test')`,
+  )
+    .bind(program.id, program.id)
+    .run();
+  const deletedClicks = await c.env.DB.prepare(
+    "DELETE FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test'",
+  )
+    .bind(program.id)
+    .run();
+
+  return c.json({
+    ok: true,
+    cleared_clicks: deletedClicks.meta?.changes ?? 0,
+    cleared_conversions: deletedConversions.meta?.changes ?? 0,
+  });
+});
+
 export { programs };

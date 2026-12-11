@@ -942,9 +942,11 @@ function OverviewPanel({
   }, []);
   const [testFunnelBusy, setTestFunnelBusy] = useState(false);
   const [testFunnelResult, setTestFunnelResult] = useState<{ click_id: string; conversion_id: string } | null>(null);
+  const [testFunnelCleared, setTestFunnelCleared] = useState<string | null>(null);
 
   async function runTestFunnel() {
     setTestFunnelBusy(true);
+    setTestFunnelCleared(null);
     onError("");
     try {
       const res = await api.sendTestFunnel(selectedId);
@@ -962,6 +964,28 @@ function OverviewPanel({
     } catch (err) {
       if (mountedRef.current) {
         onError(err instanceof Error ? err.message : "Could not send sample click & conversion");
+      }
+    } finally {
+      if (mountedRef.current) setTestFunnelBusy(false);
+    }
+  }
+
+  async function clearTestFunnel() {
+    setTestFunnelBusy(true);
+    onError("");
+    try {
+      const res = await api.clearTestFunnel(selectedId);
+      if (!mountedRef.current) return;
+      setTestFunnelResult(null);
+      setTestFunnelCleared(
+        res.cleared_clicks || res.cleared_conversions
+          ? `Removed ${res.cleared_clicks} sample click(s) and ${res.cleared_conversions} sample conversion(s).`
+          : "No sample records to remove.",
+      );
+      onTestFunnelSent();
+    } catch (err) {
+      if (mountedRef.current) {
+        onError(err instanceof Error ? err.message : "Could not clear sample data");
       }
     } finally {
       if (mountedRef.current) setTestFunnelBusy(false);
@@ -1159,14 +1183,24 @@ function OverviewPanel({
                       Records 1 $0 sample click and conversion (no spend or outgoing postbacks). Still test your live link and network postback before sending paid traffic.
                     </p>
                   </div>
-                  <button
-                    className="btn btn-secondary"
-                    disabled={testFunnelBusy}
-                    onClick={runTestFunnel}
-                    type="button"
-                  >
-                    {testFunnelBusy ? "Sending sample…" : "Send sample click & conversion"}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      className="btn btn-secondary"
+                      disabled={testFunnelBusy}
+                      onClick={runTestFunnel}
+                      type="button"
+                    >
+                      {testFunnelBusy ? "Working…" : "Send sample click & conversion"}
+                    </button>
+                    <button
+                      className="btn btn-ghost"
+                      disabled={testFunnelBusy}
+                      onClick={clearTestFunnel}
+                      type="button"
+                    >
+                      Clear sample data
+                    </button>
+                  </div>
                 </div>
                 {testFunnelResult && (
                   <p className="mt-2.5 text-xs text-[var(--velo-ink)]" role="status">
@@ -1175,6 +1209,11 @@ function OverviewPanel({
                     <Link className="underline font-medium" to={campaignHref(selectedId, "performance")}>
                       View performance →
                     </Link>
+                  </p>
+                )}
+                {testFunnelCleared && (
+                  <p className="mt-2.5 text-xs text-[var(--velo-muted)]" role="status">
+                    {testFunnelCleared}
                   </p>
                 )}
               </div>

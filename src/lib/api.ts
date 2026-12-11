@@ -721,6 +721,8 @@ export const api = {
   billingPortal: () => request<{ url: string }>("/api/billing/portal", { method: "POST" }),
   sendTestFunnel: (programId: string) =>
     request<{ ok: boolean; click_id: string; conversion_id: string }>(`/api/programs/${programId}/test-funnel`, { method: "POST" }),
+  clearTestFunnel: (programId: string) =>
+    request<{ ok: boolean; cleared_clicks: number; cleared_conversions: number }>(`/api/programs/${programId}/test-funnel`, { method: "DELETE" }),
   accounts: () => request<{ accounts: AccessibleAccount[] }>("/api/auth/accounts"),
   switchAccount: (account_id: string) => request<{ ok: boolean }>("/api/auth/switch-account", { method: "POST", body: JSON.stringify({ account_id }) }),
   impersonate: (account_id: string) => request<{ ok: boolean }>("/api/auth/impersonate", { method: "POST", body: JSON.stringify({ account_id }) }),

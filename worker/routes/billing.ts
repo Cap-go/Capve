@@ -97,7 +97,7 @@ billing.post("/checkout", async (c) => {
   const interval: BillingInterval = rawInterval ?? "month";
   const priceId = resolvePriceId(c.env, body.plan, interval);
   if (!priceId) return c.json({ error: "This plan is not configured yet" }, 503);
-  const planKey = interval === "year" ? `${body.plan}:year` : body.plan;
+  const planKey = `${body.plan}:${interval}:${priceId}`;
   const row = await billingRow(c.env, session.account_id);
   if (row.stripe_subscription_id && !["canceled", "incomplete_expired"].includes(row.subscription_status ?? ""))
     return c.json({ error: "Use Manage subscription to change your existing plan" }, 409);

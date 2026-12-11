@@ -297,4 +297,13 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
   }>();
   expect(completed.complete).toBe(true);
   expect(completed.steps).toEqual({ verify: true, campaign: true, click: true, conversion: true });
+
+  // Clearing sample data removes only synthetic records and preserves the real partner's click & conversion.
+  const clearRes = await call(`/api/programs/${program.id}/test-funnel`, "DELETE", undefined, fresh.authHeaders);
+  expect(clearRes.status).toBe(200);
+  expect(await clearRes.json()).toEqual({ ok: true, cleared_clicks: 1, cleared_conversions: 1 });
+  const remainingClicks = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(program.id).all<{ id: string }>();
+  expect(remainingClicks.results.map((r) => r.id)).toEqual(["clk_real_test_order"]);
+  const remainingConvs = await env.DB.prepare("SELECT id FROM conversions WHERE program_id = ?").bind(program.id).all<{ id: string }>();
+  expect(remainingConvs.results.map((r) => r.id)).toEqual(["cnv_real_test_order"]);
 });
