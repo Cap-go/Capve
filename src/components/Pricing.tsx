@@ -1,16 +1,17 @@
 import { Link } from "react-router-dom";
 import { PLANS, formatMonthlyDollars, type PlanId } from "../../shared/billing";
 
-const PLAN_COPY: Record<PlanId, string> = {
-  test: "Run a real campaign on Capve for $19. Track clicks, registrations and FTDs, and see your cost per result. Every feature is included.",
-  starter: "For affiliates running several campaigns. Bring your programs into one view, send registration and FTD postbacks, import spend from Adcash and PropellerAds every hour, and compare ROI by campaign, zone and creative.",
-  pro: "For high-volume media buying. 60 million clicks a month, with unlimited campaigns and team members, routing rules, zone blacklist rules, ROI and spend alerts, and the API and MCP server for AI assistants.",
+const PLAN_SUBTITLE: Record<PlanId, string> = {
+  test: "For testing new offers",
+  starter: "For active media buyers",
+  pro: "For high-volume teams",
 };
 
-const INCLUDED = [
-  "Every feature, routing to MCP",
-  "Unlimited campaigns and team members",
-  "No overage fees, tracking never stops",
+const TRACKING = [
+  "Unlimited campaigns & offers",
+  "Clicks, Reg & FTD tracking",
+  "Spend API sync",
+  "Profit & revenue calculation",
 ];
 
 export function Pricing({
@@ -32,9 +33,8 @@ export function Pricing({
       >
         Track clicks, registrations and FTDs.
       </Heading>
-      <p className="mt-3 max-w-2xl text-[var(--velo-muted)]">
-        14-day free trial, no card required. Every plan includes campaigns, routing, team access, the API and MCP.
-        Plans differ by how many clicks you can report each month.
+      <p className="mt-3 text-[var(--velo-muted)]">
+        14-day free trial, no card required.
       </p>
       <div className="mt-8 grid items-stretch gap-4 sm:gap-5 md:grid-cols-3">
         {PLANS.map((plan) => (
@@ -50,14 +50,14 @@ export function Pricing({
                 </span>
               )}
             </div>
-            <p className="mt-5">
+            <p className="mt-1 text-sm text-[var(--velo-muted)]">{PLAN_SUBTITLE[plan.id]}</p>
+            <p className="mt-4">
               <span className="text-3xl font-semibold tracking-tight lg:text-4xl">${formatMonthlyDollars(plan.monthlyCents)}</span>
               <span className="text-[var(--velo-muted)]"> / month</span>
             </p>
-            <p className="mt-3 font-medium">{plan.clicks.toLocaleString("en-US")} clicks per calendar month</p>
-            <p className="mt-3 text-sm text-[var(--velo-muted)]">{PLAN_COPY[plan.id]}</p>
+            <p className="mt-2 font-medium">{plan.clicks.toLocaleString("en-US")} clicks per calendar month</p>
             <ul className="mb-6 mt-4 space-y-2 text-sm">
-              {INCLUDED.map((item) => (
+              {TRACKING.map((item) => (
                 <li className="mk-check" key={item}>
                   {item}
                 </li>
@@ -73,14 +73,7 @@ export function Pricing({
           </article>
         ))}
       </div>
-      <p className="mt-5 text-sm text-[var(--velo-muted)]">
-        No card needed to try Capve. After your trial, or if you exceed your plan's click allowance,
-        reports are locked. Traffic keeps redirecting and clicks and conversions keep recording.
-        Upgrade or wait for the monthly allowance to reset to restore reports with an active subscription.
-      </p>
-      <p className="mt-3 text-xs text-[var(--velo-muted)]">
-        USD, billed monthly. The trial includes the click allowance of the plan you pick at signup.
-      </p>
+      <p className="mt-5 text-xs text-[var(--velo-muted)]">USD, billed monthly.</p>
     </section>
   );
 }
