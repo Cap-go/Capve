@@ -6,6 +6,15 @@ import { api } from "../lib/api";
 import { ErrorBox } from "./ui";
 import { Pricing } from "./Pricing";
 
+function readPreferredInterval(): BillingInterval {
+  if (typeof window === "undefined") return "month";
+  try {
+    return window.sessionStorage.getItem("capve.preferred_interval") === "year" ? "year" : "month";
+  } catch {
+    return "month";
+  }
+}
+
 export function ReportingLock({
   showLink = true,
   billing,
@@ -224,11 +233,7 @@ export function BillingPanel({
         <Pricing
           busy={busy || !emailVerified}
           annualAvailable={billing.annualReady ?? false}
-          defaultInterval={
-            typeof window !== "undefined" && window.sessionStorage.getItem("capve.preferred_interval") === "year"
-              ? "year"
-              : "month"
-          }
+          defaultInterval={readPreferredInterval()}
           onChoose={(plan, interval) => openStripe(plan, interval)}
         />
       )}

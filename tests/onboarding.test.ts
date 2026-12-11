@@ -279,4 +279,22 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
   }>();
   expect(after.complete).toBe(false);
   expect(after.steps).toEqual({ verify: true, campaign: true, click: false, conversion: false });
+
+  // A real click with a real conversion (even with NULL event and order_id "test_123") must still complete onboarding.
+  await env.DB.prepare(
+    "INSERT INTO clicks (id, affiliate_id, program_id, user_agent, is_bot, cost_cents, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)",
+  )
+    .bind("clk_real_test_order", partner.id, program.id, "Mozilla/5.0", Date.now())
+    .run();
+  await env.DB.prepare(
+    "INSERT INTO conversions (id, affiliate_id, program_id, click_id, order_id, amount_cents, status, event, created_at) VALUES (?, ?, ?, ?, ?, 1000, 'approved', NULL, ?)",
+  )
+    .bind("cnv_real_test_order", partner.id, program.id, "clk_real_test_order", "test_123", Date.now())
+    .run();
+  const completed = await (await call("/api/onboarding", "GET", undefined, fresh.authHeaders)).json<{
+    complete: boolean;
+    steps: { verify: boolean; campaign: boolean; click: boolean; conversion: boolean };
+  }>();
+  expect(completed.complete).toBe(true);
+  expect(completed.steps).toEqual({ verify: true, campaign: true, click: true, conversion: true });
 });
