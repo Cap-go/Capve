@@ -250,8 +250,8 @@ export function DocLinks({ links }: { links: Array<{ label: string; href: string
 }
 
 export function CtaBand({
-  title = "Fair-priced tracking built for real profit.",
-  body = "14-day free trial with every feature, unlimited seats, and code FOUNDING50 for 50% off for life. No card, no VPS, no sales call.",
+  title = "Track every click, FTD and dollar of profit.",
+  body = "Start a 14-day free trial with every feature and unlimited seats. No card, no VPS, no sales call.",
 }: {
   title?: string;
   body?: string;

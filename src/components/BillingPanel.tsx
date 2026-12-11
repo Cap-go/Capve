@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { FOUNDING_OFFER, type BillingInterval, type BillingStatus, type PlanId } from "../../shared/billing";
+import { type BillingInterval, type BillingStatus, type PlanId } from "../../shared/billing";
 import { trackGoal } from "../lib/analytics";
 import { api } from "../lib/api";
 import { ErrorBox } from "./ui";
@@ -26,9 +26,6 @@ export function ReportingLock({
           </>
         ) : null}
       </p>
-      <p className="mt-1 text-xs text-[var(--velo-muted)]">
-        Use code <span className="mono font-semibold">{FOUNDING_OFFER.code}</span> at checkout for {FOUNDING_OFFER.discountPercent}% off for life (Founding {FOUNDING_OFFER.spots}).
-      </p>
       {showLink && (
         <Link className="btn btn-primary mt-4" to="/app/billing">
           Unlock reports &amp; view plans
@@ -46,17 +43,14 @@ export function TrialBanner({ billing }: { billing: BillingStatus | null }) {
   return (
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#c9e87c] bg-[#f6fce6] px-4 py-2.5 text-sm">
       <p className="text-[var(--velo-ink)]">
-        <strong>{label}</strong> · {billing.clicks.toLocaleString("en-US")} / {billing.clickLimit.toLocaleString("en-US")} real clicks used this month.{" "}
-        <span className="text-[var(--velo-muted)]">
-          Code <span className="mono font-semibold text-[var(--velo-ink)]">{FOUNDING_OFFER.code}</span> locks 50% off for life.
-        </span>
+        <strong>{label}</strong> · {billing.clicks.toLocaleString("en-US")} / {billing.clickLimit.toLocaleString("en-US")} real clicks used this month.
       </p>
       <Link
         className="btn btn-primary"
         to="/app/billing"
         onClick={() => trackGoal("trial_banner_upgrade_click", { days_left: daysLeft })}
       >
-        Upgrade &amp; lock rate →
+        Choose a plan →
       </Link>
     </div>
   );

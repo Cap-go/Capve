@@ -71,7 +71,7 @@ export const COMPETITORS: Competitor[] = [
     slug: "binom",
     name: "Binom",
     menuSummary: "Same postbacks, no server, from $29/mo",
-    title: "Capve vs Binom: the fair-priced Binom alternative with no VPS",
+    title: "Capve vs Binom: modern Binom alternative with no VPS",
     description:
       "Compare Capve and Binom: price, hosting, click limits, postbacks, events and AI access. Capve uses Binom's postback parameters, needs no VPS, and starts at $29/month.",
     h1: "The Binom alternative without the server or $149 price tag.",
@@ -131,7 +131,7 @@ export const COMPETITORS: Competitor[] = [
       },
       {
         icon: "coin",
-        title: "Fair pricing at every volume",
+        title: "Predictable pricing at every volume",
         body: "Capve Starter is $29/month for 2M real clicks and Pro is $79/month for 60M — vs $149 + VPS or $299 on Binom Cloud.",
       },
       {

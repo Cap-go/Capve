@@ -13,7 +13,7 @@ import { MCP_TOOL_COUNT } from "../marketing/content/features";
 const PLAN_NOTES: Record<PlanId, { audience: string; highlight: string }> = {
   starter: {
     audience: "For solo media buyers and growing affiliate campaigns.",
-    highlight: "Unlimited seats, custom HTTPS domains, and full AI/MCP — at a fair indie price.",
+    highlight: "Unlimited seats, custom HTTPS domains, and full AI/MCP — zero VPS maintenance.",
   },
   pro: {
     audience: "For scaling buyers, iGaming teams and high-volume sources.",
@@ -34,6 +34,7 @@ export function Pricing({
   heading = "h2",
   annualAvailable = true,
   defaultInterval = "month",
+  showFoundingOffer = false,
 }: {
   onChoose?: (plan: PlanId, interval: BillingInterval) => void;
   busy?: boolean;
@@ -42,6 +43,8 @@ export function Pricing({
   /** Inside /app/billing, hide the annual toggle until annual Stripe prices are configured. */
   annualAvailable?: boolean;
   defaultInterval?: BillingInterval;
+  /** Show the Founding 25 offer banner and founding rate only on the dedicated /pricing page. */
+  showFoundingOffer?: boolean;
 }) {
   const Heading = heading;
   const [interval, setInterval] = useState<BillingInterval>(defaultInterval);
@@ -55,7 +58,7 @@ export function Pricing({
             id="pricing-heading"
             className={heading === "h1" ? "mk-h1" : "text-3xl font-semibold tracking-tight sm:text-4xl"}
           >
-            Fair pricing. Every feature. No seat tax.
+            Simple pricing. Every feature. No seat tax.
           </Heading>
           <p className="mt-3 text-[var(--velo-muted)]">
             Start with a 14-day free trial — no card required. Every plan includes unlimited seats,
@@ -96,23 +99,25 @@ export function Pricing({
         )}
       </div>
 
-      <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#c9e87c] bg-[#f6fce6] px-5 py-3.5 text-sm">
-        <p className="text-[var(--velo-ink)]">
-          <strong className="font-semibold">Founding {FOUNDING_OFFER.spots} Offer:</strong>{" "}
-          Use code <code className="rounded bg-white px-1.5 py-0.5 font-mono text-xs font-semibold">{FOUNDING_OFFER.code}</code>{" "}
-          at checkout for <strong>{FOUNDING_OFFER.discountPercent}% off for life</strong> ($14.50/mo Starter · $39.50/mo Pro)
-          + free 1-on-1 campaign migration &amp; 30-day money-back guarantee.
-        </p>
-        {!onChoose && (
-          <Link
-            className="font-semibold underline underline-offset-4 hover:opacity-80"
-            to="/register?plan=starter"
-            onClick={() => trackGoal("founding_offer_click")}
-          >
-            Claim founding rate →
-          </Link>
-        )}
-      </div>
+      {showFoundingOffer && (
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#c9e87c] bg-[#f6fce6] px-5 py-3.5 text-sm">
+          <p className="text-[var(--velo-ink)]">
+            <strong className="font-semibold">Founding {FOUNDING_OFFER.spots} Offer:</strong>{" "}
+            Use code <code className="rounded bg-white px-1.5 py-0.5 font-mono text-xs font-semibold">{FOUNDING_OFFER.code}</code>{" "}
+            at checkout for <strong>{FOUNDING_OFFER.discountPercent}% off for life</strong> ($14.50/mo Starter · $39.50/mo Pro)
+            + free 1-on-1 campaign migration &amp; 30-day money-back guarantee.
+          </p>
+          {!onChoose && (
+            <Link
+              className="font-semibold underline underline-offset-4 hover:opacity-80"
+              to={`/register?plan=starter&interval=${effectiveInterval}`}
+              onClick={() => trackGoal("founding_offer_click")}
+            >
+              Claim founding rate →
+            </Link>
+          )}
+        </div>
+      )}
 
       <div className="mt-8 grid gap-6 md:grid-cols-2">
         {PLANS.map((plan) => {
@@ -142,9 +147,11 @@ export function Pricing({
                   </span>
                 )}
               </p>
-              <p className="mt-1.5 text-xs font-medium text-[#4a660f]">
-                {formatUsd(foundingCents)}/mo locked for life with {FOUNDING_OFFER.code}
-              </p>
+              {showFoundingOffer && (
+                <p className="mt-1.5 text-xs font-medium text-[#4a660f]">
+                  {formatUsd(foundingCents)}/mo locked for life with {FOUNDING_OFFER.code}
+                </p>
+              )}
               <p className="mt-3 font-medium">
                 {plan.clicks.toLocaleString("en-US")} real clicks per calendar month
               </p>

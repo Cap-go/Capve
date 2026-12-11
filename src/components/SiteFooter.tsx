@@ -52,7 +52,7 @@ export function SiteFooter() {
             {BRAND_NAME}
           </Link>
           <p className="mt-3 text-[var(--velo-muted)]">
-            Fair-priced campaign tracking with a built-in AI copilot and direct ad-network control for casino and performance affiliates.
+            Affiliate campaign tracking with a built-in AI copilot and direct ad-network control for casino and performance affiliates.
           </p>
           <p className="mt-4 text-[var(--velo-muted)]">
             <a href={`mailto:${SUPPORT_EMAIL}`}>{SUPPORT_EMAIL}</a>

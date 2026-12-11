@@ -51,19 +51,19 @@ export function HomePage() {
         <div aria-hidden="true" className="mk-glow pointer-events-none absolute inset-0" />
         <Container className="relative grid items-center gap-12 pb-16 pt-10 sm:pt-16 lg:grid-cols-[1.05fr_1fr] lg:pb-24">
           <div className="min-w-0">
-            <Link className="mk-eyebrow" to="/pricing">
-              <b>Founding 25 offer</b> 50% off for life ($14.50/mo) + free migration
+            <Link className="mk-eyebrow" to="/features/ai-mcp">
+              <b>Built-in AI &amp; ad control</b> Ask Capve + {MCP_TOOL_COUNT} MCP tools
               <Icon name="arrow" size={14} />
             </Link>
-            <h1 className="mk-h1 mt-6">Fair-priced affiliate tracking with built-in AI &amp; ad control.</h1>
+            <h1 className="mk-h1 mt-6">Affiliate tracking with built-in AI &amp; ad control.</h1>
             <p className="mk-lead mt-6 max-w-xl">
               Track clicks, registrations, FTDs and true multi-currency profit across every casino and
               performance program you promote. Spot bleeding zones with Ask Capve, push bid or pause
-              changes straight to PropellerAds, Adcash, RichAds and TrafficStars — from $29/mo with
-              unlimited seats and zero VPS maintenance.
+              changes straight to PropellerAds, Adcash, RichAds and TrafficStars — with unlimited
+              seats and zero VPS maintenance.
             </p>
             <div className="mt-8">
-              <TrialButtons secondary={{ label: "See fair pricing", href: "/pricing" }} />
+              <TrialButtons secondary={{ label: "View pricing", href: "/pricing" }} />
             </div>
             <TrialNote className="mt-4" />
           </div>

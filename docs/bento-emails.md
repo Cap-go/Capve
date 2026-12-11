@@ -62,8 +62,6 @@ Fastest way to see Capve in action (takes 2 minutes):
 
 Moving from Binom, Keitaro, BeMob, RedTrack or Voluum? Just reply to this email with what you're using today and I'll help you mirror your first campaign in parallel in 15 minutes.
 
-Founding 25 offer: if you'd like to lock in 50% off for life ($14.50/mo Starter or $39.50/mo Pro, backed by a 30-day money-back guarantee), use code FOUNDING50 at https://capve.app/app/billing.
-
 — Martin
 Founder, Capve (support@capve.app)
 ```
@@ -82,7 +80,7 @@ https://capve.app/app
 
 If you're moving from Binom, Keitaro, BeMob or Voluum and want help mapping postbacks or traffic source macros, reply directly to this email and I'll set up your first campaign with you.
 
-When you're ready to keep full reporting access, Starter is $29/mo (2M real clicks, bots excluded) and Pro is $79/mo (60M real clicks) — and code FOUNDING50 locks 50% off for life for our first 25 teams:
+When you're ready to keep full reporting access, Starter is $29/mo (2M real clicks, bots excluded) and Pro is $79/mo (60M real clicks) with unlimited team seats:
 https://capve.app/app/billing
 
 — Martin
@@ -100,7 +98,7 @@ Hey — quick heads up from Martin.
 
 Your Capve trial ends within three days.
 
-If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan. You can lock in the Founding 25 rate (50% off for life with code FOUNDING50 — $14.50/mo Starter or $39.50/mo Pro, backed by a 30-day money-back guarantee) at:
+If you have not subscribed yet: redirects and conversion recording will keep running, while reports pause until you pick a plan (Starter $29/mo for 2M real clicks, Pro $79/mo for 60M real clicks, unlimited seats) at:
 https://capve.app/app/billing
 
 Already set up a subscription during your trial? You're all set — your plan will continue automatically, and you can review or change it anytime under Manage subscription at https://capve.app/app/billing.

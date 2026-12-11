@@ -20,13 +20,14 @@ describe("marketing site", () => {
     expect(res.headers.get("location")).toBe("https://capve.app/pricing?ref=test");
   });
 
-  it("keeps Cloudflare mentions out of marketing copy (legal privacy policy only)", async () => {
+  it("keeps Cloudflare mentions and fair-price slogans out of marketing copy", async () => {
     const { FEATURES } = await import("../src/marketing/content/features");
     const { COMPETITORS } = await import("../src/marketing/content/competitors");
     const { HOME_FAQS, PRICING_FAQS, PLAN_FEATURES } = await import("../src/marketing/content/pages");
     const { PAGES } = await import("../src/marketing/registry");
-    const blob = JSON.stringify({ FEATURES, COMPETITORS, HOME_FAQS, PRICING_FAQS, PLAN_FEATURES, PAGES });
-    expect(blob.toLowerCase()).not.toContain("cloudflare");
+    const blob = JSON.stringify({ FEATURES, COMPETITORS, HOME_FAQS, PRICING_FAQS, PLAN_FEATURES, PAGES }).toLowerCase();
+    expect(blob).not.toContain("cloudflare");
+    expect(blob).not.toMatch(/fair[- ]pric/);
   });
 
   it("keeps marketing, docs and dashboard pages off custom tracking domains", async () => {

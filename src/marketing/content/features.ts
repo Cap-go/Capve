@@ -518,7 +518,7 @@ export const FEATURES: Feature[] = [
       "Capve's source is public on GitHub under AGPL-3.0. Use the managed service at capve.app from $29/month, or self-host your own copy. No VPS ops, no license server, no lock-in.",
     eyebrow: "Open source",
     h1: "A tracker you can read, verify and leave anytime.",
-    lead: "Capve's source is public on GitHub. Use capve.app and we run the managed service for you at a fair price, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",
+    lead: "Capve's source is public on GitHub. Use capve.app for managed global tracking from $29/month, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",
     highlights: [
       {
         icon: "code",
