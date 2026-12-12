@@ -49,3 +49,38 @@ WHEN NEW.is_bot = 0
   FROM programs WHERE id = NEW.program_id
   ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
 END;
+
+CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
+  WHERE user_agent = 'Capve Funnel Test';
+
+CREATE TABLE IF NOT EXISTS legacy_click_parts (
+  click_id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  part_key TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS wae_snapshot_versions (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (program_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS wae_cost_leases (
+  account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  token TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wae_cost_batches (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  from_ms INTEGER NOT NULL,
+  to_ms INTEGER NOT NULL,
+  filters TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  sent_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);
+CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_pending ON wae_cost_batches(sent_at);

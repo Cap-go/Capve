@@ -33,6 +33,7 @@ import {
   type ArchivedRawClick,
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
+import { resumeCostBatches } from "../worker/lib/wae-cost-batches";
 import { queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
@@ -226,6 +227,10 @@ describe("signed stateless click IDs and LP tokens", () => {
     const lp = await verifyLpToken(AUTH_SECRET, token, clickId);
     expect(lp?.offer_url).toBe("https://offer.example.com/?cid={click_id}");
     expect(lp?.subs.sub1).toBe("zone1");
+    const subs = Object.fromEntries(Array.from({ length: 10 }, (_, i) =>
+      [`sub${i + 1}`, i < 5 ? "界".repeat(240) : '"'.repeat(255)]));
+    const large = await signLpToken(AUTH_SECRET, { ...lp!, subs });
+    expect((await verifyLpToken(AUTH_SECRET, large, clickId))?.subs).toEqual(subs);
     expect(await verifyLpToken(AUTH_SECRET, token, "clk_w_other")).toBeNull();
   });
 });
@@ -254,6 +259,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
       CF_ANALYTICS_API_TOKEN: "tok_test_123",
     };
 
+    const probe = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [{ ready: 1 }] }));
     // 1. Click redirect on /c/:key -> 0 rows written to D1 clicks, 1 WAE datapoint written.
     const clickRes = await fetchWorker(
       new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA&sub6=deep6`, {
@@ -261,6 +267,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
       }),
       waeEnv,
     );
+    probe.mockRestore();
     expect(clickRes.status).toBe(302);
     const loc = new URL(clickRes.headers.get("location")!);
     const clickId = loc.searchParams.get("click_id")!;
@@ -375,6 +382,7 @@ describe("WAE SQL aggregation with _sample_interval weighting and cutover_at sep
     const realNow = new Date();
     const minSameMonthTs = Date.UTC(realNow.getUTCFullYear(), realNow.getUTCMonth(), 1, 12, 0, 0);
     const now = Math.max(realNow.getTime(), minSameMonthTs);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const cutoverAt = now - 3_600_000; // 1 hour ago
     await ensureWaeCutoverAt(env.DB, cutoverAt);
     // Pin exact cutover_at for deterministic boundary test.
@@ -484,6 +492,15 @@ describe("WAE SQL aggregation with _sample_interval weighting and cutover_at sep
       expect(stats.totals.clicks).toBe(10);
       expect(stats.totals.conversions).toBe(1);
 
+      // A removable sample is visible after cutover, without a permanent WAE event.
+      const sampleId = id("clk");
+      await env.DB.prepare(`INSERT INTO clicks (id, program_id, affiliate_id, user_agent, created_at)
+        VALUES (?, ?, ?, 'Capve Funnel Test', ?)`)
+        .bind(sampleId, seeded.programId, seeded.affId, now - 100).run();
+      expect((await getProgramStats(env.DB, program, waeEnv)).totals.clicks).toBe(11);
+      await env.DB.prepare("DELETE FROM clicks WHERE id = ?").bind(sampleId).run();
+      expect((await getProgramStats(env.DB, program, waeEnv)).totals.clicks).toBe(10);
+
       // Billing usage sync combines pre-cutover D1 (2) + post-cutover WAE (8) = 10.
       const syncRes = await syncWaeBillingUsage(waeEnv, now);
       expect(syncRes.accountsUpdated).toBeGreaterThanOrEqual(1);
@@ -496,6 +513,7 @@ describe("WAE SQL aggregation with _sample_interval weighting and cutover_at sep
       expect(usage?.clicks).toBe(10);
     } finally {
       fetchSpy.mockRestore();
+      clock.mockRestore();
       // Reset cutover_at so subsequent R2-only tests start clean.
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
@@ -1364,6 +1382,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     let appliedFirstAdj = false;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
+      if (sql.includes("AS visible_points")) return Response.json({ data: [{ visible_points: Number(appliedFirstAdj) }] });
       if (sql.includes("AS ex_adj_rows")) {
         return new Response(
           JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
@@ -1581,6 +1600,12 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(writtenPoints[0]?.doubles?.[5]).toBe(650);
 
       // Repeat the exact same external_id update: must merge click + cost_adj and emit 0 new points!
+      // A stale SQL read must never authorize a duplicate delta.
+      await expect(applyCostUpdate(env.DB, {
+        userId: seeded.userId, programId: seeded.programId, from: yesterdayMs - 3_600_000,
+        to: now, filters: [{ dim: "external_id", value: "ext-A" }], totalCents: 750,
+      }, waeEnv)).rejects.toThrow("overlapping spend");
+      expect(writtenPoints).toHaveLength(1);
       appliedFirstAdj = true;
       const second = await applyCostUpdate(
         env.DB,
@@ -2597,21 +2622,42 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       CLICK_HOT_DAYS: "90",
     };
 
-    // Run two concurrent cost updates touching disjoint raw parts of the same archived day.
-    await Promise.all([
-      applyCostUpdate(
-        env.DB,
-        {
-          userId: seeded.userId,
-          programId: seeded.programId,
-          from: dayStart,
-          to: dayStart + 86_400_000 - 1,
-          filters: [{ dim: "country", value: "US" }],
-          totalCents: 500,
-        },
-        r2Env,
-      ),
-      applyCostUpdate(
+    // Pause the first publisher after it read both parts, before its conditional put.
+    let resume!: () => void;
+    let paused!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const stale = new Promise<void>(resolve => { paused = resolve; });
+    const bucket = env.CLICKS_ARCHIVE;
+    let intercepted = false;
+    const delayed = new Proxy(bucket, {
+      get(target, prop) {
+        if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
+          if (args[0] === rollupKey && !intercepted) {
+            intercepted = true;
+            paused();
+            await gate;
+          }
+          return target.put(...args);
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const first = applyCostUpdate(
+      env.DB,
+      {
+        userId: seeded.userId,
+        programId: seeded.programId,
+        from: dayStart,
+        to: dayStart + 86_400_000 - 1,
+        filters: [{ dim: "country", value: "US" }],
+        totalCents: 500,
+      },
+      { ...r2Env, CLICKS_ARCHIVE: delayed },
+    );
+    try {
+      await Promise.race([stale, first.then(() => { throw new Error("Missing rollup write"); })]);
+      await applyCostUpdate(
         env.DB,
         {
           userId: seeded.userId,
@@ -2622,8 +2668,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
           totalCents: 700,
         },
         r2Env,
-      ),
-    ]);
+      );
+    } finally {
+      resume();
+      await first;
+    }
 
     const byCountry = await getGroupedReport(env.DB, seeded.userId, "country", {
       campaign_id: seeded.programId,
@@ -2887,6 +2936,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const deletedId = remainingA.results.some((r) => r.id === clkOld1) ? clkOld2 : clkOld1;
     expect(remainingA.results.some((r) => r.id === deletedId)).toBe(false);
 
+    // The part locator remains usable even with a scan budget too small to reach this day.
+    expect((await lookupArchivedLegacyClickById(r2Env, deletedId, undefined, {
+      maxParts: 1, maxDays: 1,
+    }))?.id).toBe(deletedId);
+
     // Even with `pruned_at IS NULL` AND paging with `pageSize: 1` across multiple partitions
     // without a programId, `lookupArchivedLegacyClickById` finds the deleted click cleanly!
     const found = await lookupArchivedLegacyClickById(r2Env, deletedId, undefined, { pageSize: 1 });
@@ -2904,5 +2958,83 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       .bind(deletedId)
       .first<{ id: string }>();
     expect(restoredRow?.id).toBe(deletedId);
+  });
+});
+
+describe("bounded WAE cost imports", () => {
+  it("allocates once across 201 groups and resumes only the unsent remainder", async () => {
+    const seeded = await seedOwnerAndCampaign("costqueue");
+    const now = Date.now();
+    const from = now - 60_000;
+    await ensureWaeCutoverAt(env.DB, from);
+    const cents: number[] = [];
+    const storage: Env = {
+      ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae", CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t",
+      CLICKS_AE: { writeDataPoint(point) { cents.push(point!.doubles![5]!); } },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ data: Array.from({ length: 201 }, (_, i) => ({
+        blob2: seeded.affId, blob12: String(i), event_kind: "click",
+        in_range_clicks: 1, in_range_cost_cents: 0, min_click_ms: from + 1,
+      })) }));
+    try {
+      const budget = { remaining: 200 };
+      await applyCostUpdate(env.DB, {
+        userId: seeded.userId, programId: seeded.programId, origin: "api",
+        from, to: now, totalCents: 1005,
+      }, storage, budget);
+      expect(budget.remaining).toBe(0);
+      expect(cents).toHaveLength(200);
+      await resumeCostBatches(storage, { remaining: 200 });
+      await resumeCostBatches(storage, { remaining: 200 });
+      expect(cents).toHaveLength(201);
+      expect(cents.reduce((a, b) => a + b, 0)).toBe(1005);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});
+
+describe("cutover recovery", () => {
+  it("keeps a durable D1 copy and mirrors the click when SQL access is denied", async () => {
+    const seeded = await seedOwnerAndCampaign("probefail");
+    await ensureWaeCutoverAt(env.DB, Date.now() - 10_000);
+    const writeDataPoint = vi.fn();
+    const probe = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 403 }));
+    try {
+      const response = await fetchWorker(new Request(`https://capve.app/c/${seeded.campaignKey}`), {
+        ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+        CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "denied", CLICKS_AE: { writeDataPoint },
+      });
+      const click = new URL(response.headers.get("location")!).searchParams.get("click_id");
+      expect(click).not.toMatch(/^clk_w_/);
+      expect(await env.DB.prepare("SELECT id FROM clicks WHERE id = ?").bind(click).first("id")).toBe(click);
+      expect(writeDataPoint.mock.calls[0]?.[0].blobs[16]).toBe(click);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
+  it("restarts the closing pass and maps over 1080 programs within the cron budget", async () => {
+    const seeded = await seedOwnerAndCampaign("closing");
+    const now = Date.UTC(2026, 11, 1, 0, 5);
+    await env.DB.prepare(`UPDATE click_storage_state SET cutover_at = ?, wae_billing_synced_at = ?,
+      wae_billing_cursor_period = '2026-11', wae_billing_cursor_account_id = ? WHERE id = 1`)
+      .bind(Date.UTC(2026, 9, 1), now - 900_000, seeded.userId).run();
+    const probe = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      data: [{ program_id: seeded.programId, real_clicks: 42 },
+        ...Array.from({ length: 1081 }, (_, i) => ({ program_id: "missing_" + i, real_clicks: 1 }))],
+    }));
+    try {
+      const result = await syncWaeBillingUsage({
+        ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+        CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} },
+      }, now, { maxQueries: 15 });
+      expect(result.queriesUsed).toBeLessThanOrEqual(15);
+      expect(await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = '2026-11'")
+        .bind(seeded.userId).first("clicks")).toBe(42);
+    } finally {
+      probe.mockRestore();
+    }
   });
 });

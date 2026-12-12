@@ -171,7 +171,7 @@ postback.get("/", async (c) => {
       ? await getTrackedClick(c.env.DB, click.id)
       : null;
   const offerId = tracked?.offer_id ?? pendingOfferId;
-  const offer = offerId
+  const offer = needsOffer && offerId
     ? await getOfferForUser(c.env.DB, offerId, program.user_id)
     : null;
   let amount: number;

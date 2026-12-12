@@ -10,6 +10,8 @@
  *    before WAE's 90-day retention window expires.
  */
 
+import { resumeCostBatches } from "../lib/wae-cost-batches";
+import { MAX_WAE_COST_WRITES_PER_INVOCATION } from "../lib/wae-clicks";
 import type { Env } from "../types";
 import {
   archiveD1ClicksToR2,
@@ -42,6 +44,11 @@ export async function runClickArchiveCron(
     };
   }
 
+  try {
+    await resumeCostBatches(env, { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION });
+  } catch (err) {
+    console.error("[cron] cost batch continuation failed", err);
+  }
   let archivedD1 = { archivedDays: 0, archivedClicks: 0 };
   let prunedD1 = { prunedClicks: 0, finalizedDays: 0 };
   let archivedWae = { archivedDays: 0 };

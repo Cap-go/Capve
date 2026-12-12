@@ -143,6 +143,7 @@ export async function loadTieredClickPlan(
   }
 
   let state: StorageState = emptyState;
+  const samples = new Map<string, number[]>();
   const archivedByProgram = new Map<string, ArchiveDayRow[]>();
   try {
     const chunks: string[][] = [];
@@ -167,7 +168,21 @@ export async function loadTieredClickPlan(
         ),
       );
     }
+    if (mode === "wae") {
+      stmts.push(env.DB.prepare(
+        `SELECT program_id, created_at FROM clicks WHERE user_agent = 'Capve Funnel Test'
+         AND program_id IN (SELECT value FROM json_each(?))
+         AND created_at >= (SELECT cutover_at FROM click_storage_state WHERE id = 1)`,
+      ).bind(JSON.stringify(programIds)));
+    }
     const responses = await env.DB.batch(stmts);
+    if (mode === "wae") {
+      for (const row of responses.pop()!.results as { program_id: string; created_at: number }[]) {
+        const times = samples.get(row.program_id) ?? [];
+        times.push(row.created_at);
+        samples.set(row.program_id, times);
+      }
+    }
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
@@ -290,6 +305,12 @@ export async function loadTieredClickPlan(
       d1Ranges = subtractIntervals(baseD1Range, r2ExcludedIntervals);
     }
 
+    // Sample clicks are sparse and mutable. Include each millisecond only once.
+    for (const time of new Set(samples.get(programId))) {
+      if (waeReadActive && time >= effectiveRange.from && time <= effectiveRange.to) {
+        d1Ranges.push({ from: time, to: time });
+      }
+    }
     if (r2Days.length > 0 || waeRanges.length > 0) {
       hasNonD1Data = true;
     }
@@ -324,6 +345,14 @@ type LabelLookup = {
   traffic_source?: Map<string, string>;
   network?: Map<string, { networkId: string | null; networkName: string | null }>;
 };
+
+export function labelQueryCount(programCount: number, dimensions: string[]): number {
+  const needed = new Set(dimensions);
+  const chunks = Math.ceil(programCount / 80);
+  return ["campaign", "affiliate", "path"].filter(d => needed.has(d)).length * chunks
+    + Number(needed.has("offer") || needed.has("network"))
+    + Number(needed.has("lander")) + Number(needed.has("traffic_source"));
+}
 
 async function loadLabelLookups(
   db: D1Database,
@@ -850,7 +879,15 @@ type ClickLogSegment =
 function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
   for (const wr of part.waeRanges) {
-    segments.push({ kind: "wae", from: wr.from, to: wr.to });
+    let from = wr.from;
+    for (const sample of part.d1Ranges.filter(r => r.from === r.to && r.from >= wr.from && r.to <= wr.to)
+      .sort((a, b) => a.from - b.from)) {
+      if (sample.from < wr.to) {
+        segments.push({ kind: "wae", from, to: sample.from });
+        from = sample.from + 1;
+      }
+    }
+    segments.push({ kind: "wae", from, to: wr.to });
   }
   for (const r of part.d1Ranges) {
     segments.push({ kind: "d1", from: r.from, to: r.to });
@@ -1159,7 +1196,7 @@ export async function exportTieredClickLogCsvPages(
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) return null;
 
-  const pageSize = options.pageSize ?? 500;
+  const pageSize = options.pageSize ?? 2_000;
   const maxRows = options.maxRows ?? 100_000;
   const segments = buildOrderedClickLogSegments(part);
   const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";

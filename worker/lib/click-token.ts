@@ -279,7 +279,7 @@ export async function verifySignedClickId(
 
 /** Signs a compact `/lp/:clickId?t=...` token so LP clicks resolve with zero D1 writes. */
 export async function signLpToken(secret: string, payload: SignedLpPayload): Promise<string> {
-  const buildCompact = (includeOfferUrl: boolean, includeSubs: boolean): Record<string, unknown> => {
+  const buildCompact = (includeOfferUrl: boolean): Record<string, unknown> => {
     const compact: Record<string, unknown> = {
       id: payload.id,
       p: payload.program_id,
@@ -305,23 +305,24 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
     if (payload.external_id) compact.x = payload.external_id;
     if (payload.is_bot) compact.b = 1;
     if (payload.is_unique === false) compact.u = 0;
-    if (includeSubs) {
-      const nonEmptySubs: Record<string, string> = {};
-      for (const [k, v] of Object.entries(payload.subs)) {
-        if (v) nonEmptySubs[k] = v;
-      }
-      if (Object.keys(nonEmptySubs).length > 0) compact.s = nonEmptySubs;
+    const nonEmptySubs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(payload.subs)) {
+      if (v) nonEmptySubs[k] = v;
     }
+    if (Object.keys(nonEmptySubs).length > 0) compact.s = nonEmptySubs;
     return compact;
   };
 
-  let body = new TextEncoder().encode(JSON.stringify(buildCompact(true, true)));
+  let body = new TextEncoder().encode(JSON.stringify(buildCompact(true)));
   if (Math.ceil((body.length * 4) / 3) > MAX_LP_TOKEN_CHARS) {
     // Omit offer_url first (the LP handler resolves the current offer URL by offer_id from D1).
-    body = new TextEncoder().encode(JSON.stringify(buildCompact(false, true)));
+    body = new TextEncoder().encode(JSON.stringify(buildCompact(false)));
   }
   if (Math.ceil((body.length * 4) / 3) > MAX_LP_TOKEN_CHARS) {
-    body = new TextEncoder().encode(JSON.stringify(buildCompact(false, false)));
+    // Authenticate compressed bytes before decoding. Never discard routing macros.
+    const stream = new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"));
+    const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+    if (compressed.length < body.length) body = compressed;
   }
   const mac = (await hmacSha256(secret, "capve:lp-token:v1", body)).subarray(0, 16);
   return `${bytesToBase64Url(body)}.${bytesToBase64Url(mac)}`;
@@ -351,7 +352,10 @@ export async function verifyLpToken(
   if (!matched) return null;
 
   try {
-    const parsed = JSON.parse(new TextDecoder().decode(body)) as {
+    const json = body[0] === 0x1f
+      ? await new Response(new Blob([new Uint8Array(body)]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
+      : new TextDecoder().decode(body);
+    const parsed = JSON.parse(json) as {
       id?: string;
       p?: string;
       a?: string;

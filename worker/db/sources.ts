@@ -1,3 +1,4 @@
+import { enqueueAdjustments, serializeCostUpdate, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
 import { id } from "../lib/utils";
@@ -12,7 +13,7 @@ import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from ".
 import {
   MAX_WAE_COST_WRITES_PER_INVOCATION,
   queryWaeCostGroupsForAdjustment,
-  writeCostAdjustmentDataPoint,
+  resolveClickStorageMode,
   type WaeCostAdjustmentGroup,
 } from "../lib/wae-clicks";
 
@@ -230,6 +231,18 @@ export async function applyCostUpdate(
     origin?: "manual" | "api";
   },
   env?: Partial<Env>,
+  budget: CostWriteBudget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION },
+): Promise<CostUpdate> {
+  const run = () => applyCostUpdateLocked(db, input, env, budget);
+  const fullEnv = { ...env, DB: db } as Env;
+  return resolveClickStorageMode(fullEnv) === "wae" ? serializeCostUpdate(fullEnv, input, run) : run();
+}
+
+async function applyCostUpdateLocked(
+  db: D1Database,
+  input: Parameters<typeof applyCostUpdate>[1],
+  env: Partial<Env> | undefined,
+  budget: CostWriteBudget,
 ): Promise<CostUpdate> {
   const filters = input.filters ?? [];
   const now = Date.now();
@@ -388,8 +401,8 @@ export async function applyCostUpdate(
               : 0;
           const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
 
-          // Precompute WAE adjustment payloads BEFORE mutating any tier so we reject oversized
-          // updates (>200 WAE writes, below Cloudflare's 250/invocation limit) atomically.
+          // Allocate once across all matching groups. Manual requests must fit one invocation.
+          // Provider imports share a write budget and persist any remaining batches.
           const pendingWaeWrites: Array<{
             program_id: string;
             created_at: number;
@@ -449,7 +462,7 @@ export async function applyCostUpdate(
                 });
               }
             }
-            if (pendingWaeWrites.length > MAX_WAE_COST_WRITES_PER_INVOCATION) {
+            if (input.origin !== "api" && pendingWaeWrites.length > budget.remaining) {
               throw new Error(
                 `Cost update spans ${pendingWaeWrites.length} Analytics Engine groups (max ${MAX_WAE_COST_WRITES_PER_INVOCATION} per request). Narrow the date range or add filters and retry.`,
               );
@@ -457,9 +470,7 @@ export async function applyCostUpdate(
           }
 
           // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
-          // D1 (single atomic db.batch across all slices) -> WAE (in-memory fire-and-forget).
-          // Because every tier is overwritten or reconciled against existing_cost, retrying a
-          // failed call converges to the exact requested totalCents without double-applying.
+          // D1 (single atomic db.batch across all slices) -> durable WAE batches.
           if (r2Humans > 0) {
             await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
           }
@@ -508,9 +519,7 @@ export async function applyCostUpdate(
           }
 
           if (pendingWaeWrites.length > 0 && fullEnv.CLICKS_AE) {
-            for (const payload of pendingWaeWrites) {
-              writeCostAdjustmentDataPoint(fullEnv.CLICKS_AE, payload);
-            }
+            await enqueueAdjustments(fullEnv, input, pendingWaeWrites, budget);
           }
 
           // Mark any still-hot archived WAE day as needing refresh (keeping its last verified

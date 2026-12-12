@@ -283,13 +283,14 @@ export async function createAffiliateWithUniqueCode(
   throw new Error("Could not generate unique affiliate code");
 }
 
-export async function getClickById(db: D1Database, clickId: string): Promise<Click | null> {
+export async function getClickById(db: D1Database, clickId: string) {
   return db
     .prepare(
-      "SELECT id, program_id, affiliate_id, ip, user_agent, created_at FROM clicks WHERE id = ?",
+      "SELECT * FROM clicks WHERE id = ?",
     )
     .bind(clickId)
-    .first<Click>();
+    .first<Click & { is_bot: number; is_unique: number; offer_id: string | null; traffic_source_id: string | null;
+      lp_clicked_at: number | null; country: string | null; device_type: string | null }>();
 }
 
 const CLICK_CONTEXT_COLUMNS = [
@@ -682,8 +683,12 @@ export async function getProgramStats(
   program: Program,
   storageEnv?: Env,
 ): Promise<ProgramStats> {
+  const tiered = storageEnv && hasTieredClickStorage(storageEnv)
+    ? await queryTieredAffiliateTotals({ ...storageEnv, DB: db }, program.id)
+    : null;
+  const scanAll = !tiered || (tiered.d1Ranges === "all" && !tiered.excludeMaterializedWae);
   // Batch the independent reads (affiliates, account timezone, click totals, converted counts) into 1 D1 round trip.
-  const [affiliatesRes, tzRes, clickRes, convertedRes] = await db.batch([
+  const [affiliatesRes, tzRes, convertedRes, clickRes] = await db.batch([
     db
       .prepare(
         "SELECT id, program_id, name, code, created_at FROM affiliates WHERE program_id = ? ORDER BY created_at DESC",
@@ -692,27 +697,24 @@ export async function getProgramStats(
     db.prepare("SELECT timezone FROM account_settings WHERE user_id = ?").bind(program.user_id),
     db
       .prepare(
-        `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
-         FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
-      )
-      .bind(program.id),
-    db
-      .prepare(
         `SELECT cv.affiliate_id, COUNT(DISTINCT cv.click_id) AS count
          FROM conversions cv
          WHERE cv.program_id = ? AND cv.click_id IS NOT NULL AND ${approvedStatusSql("cv")}
          GROUP BY cv.affiliate_id`,
       )
       .bind(program.id),
+    ...(scanAll ? [db.prepare(
+      `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+       FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
+    ).bind(program.id)] : []),
   ]);
   const affiliates = (affiliatesRes.results ?? []) as Affiliate[];
   const tzRow = (tzRes.results?.[0] as { timezone?: string } | undefined) ?? null;
-  let clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
+  let clickRows = { results: (clickRes?.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
   const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
 
   // Merge WAE hot clicks + R2 archived days when tiered storage has data for this campaign.
-  if (storageEnv && hasTieredClickStorage(storageEnv)) {
-    const tiered = await queryTieredAffiliateTotals({ ...storageEnv, DB: db }, program.id);
+  if (tiered) {
     if (tiered.d1Ranges !== "all" || tiered.excludeMaterializedWae || tiered.extraByAffiliate.size > 0) {
       const merged = new Map<string, { count: number; bots: number }>();
       const addAff = (affId: string, count: number, bots: number) => {

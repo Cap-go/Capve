@@ -485,6 +485,16 @@ export function createEmptyRollup(programId: string, day: string, source: "d1" |
   };
 }
 
+async function indexLegacyPart(db: D1Database, programId: string, key: string, lines: string[]) {
+  const ids = lines.map(line => (JSON.parse(line) as ArchivedRawClick).id)
+    .filter(id => !id.startsWith("clk_w_"));
+  if (!ids.length) return;
+  await db.prepare(
+    `INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
+     SELECT value, ?, ? FROM json_each(?)`,
+  ).bind(programId, key, JSON.stringify(ids)).run();
+}
+
 /**
  * Archives completed UTC days in D1 `clicks` older than `hotDays` to R2 (both daily rollup and
  * lossless gzipped raw NDJSON), verifying R2 persistence before recording `click_archive_days`.
@@ -607,6 +617,7 @@ export async function archiveD1ClicksToR2(
         if (partLines.length >= RAW_PART_MAX_ROWS) {
           const partKey = rawPartKeyFor(programId, day, partIndex++);
           await putGzipNdjson(env.CLICKS_ARCHIVE, partKey, partLines);
+          await indexLegacyPart(env.DB, programId, partKey, partLines);
           rawKeys.push(partKey);
           partLines = [];
         }
@@ -620,6 +631,7 @@ export async function archiveD1ClicksToR2(
     if (partLines.length > 0) {
       const partKey = rawPartKeyFor(programId, day, partIndex++);
       await putGzipNdjson(env.CLICKS_ARCHIVE, partKey, partLines);
+      await indexLegacyPart(env.DB, programId, partKey, partLines);
       rawKeys.push(partKey);
     }
 
@@ -943,6 +955,11 @@ export async function archiveWaeDaysToR2(
       state.cutover_at != null && state.cutover_at > dayStart && state.cutover_at < dayEndExclusive;
     const waeStartMs = isCutoverSplitDay ? state.cutover_at! : dayStart;
 
+    const snapshot = await env.DB.prepare(
+      `INSERT INTO wae_snapshot_versions (program_id, day) VALUES (?, ?)
+       ON CONFLICT(program_id, day) DO UPDATE SET version = version RETURNING version`,
+    ).bind(programId, day).first<{ version: number }>();
+    if (!snapshot) continue;
     const rollup = createEmptyRollup(programId, day, "wae");
     const rawKeys: string[] = [];
     let partLines: string[] = [];
@@ -952,6 +969,7 @@ export async function archiveWaeDaysToR2(
       if (partLines.length === 0) return;
       const key = rawPartKeyFor(programId, day, partIndex++);
       await putGzipNdjson(env.CLICKS_ARCHIVE!, key, partLines);
+      if (isCutoverSplitDay) await indexLegacyPart(env.DB, programId, key, partLines);
       rawKeys.push(key);
       partLines = [];
     };
@@ -1020,10 +1038,11 @@ export async function archiveWaeDaysToR2(
               is_unique: c.is_unique,
             });
             const groupKeyWithEx = clickCostGroupKeyWithExternalId(groupKey, c.external_id ?? "");
-            effectiveCostCents =
-              reconciledCosts.byGroupWithEx?.get(groupKeyWithEx) ??
-              reconciledCosts.byGroup.get(groupKey) ??
-              reconciledCosts.fallbackPerHuman;
+            const key = reconciledCosts.byGroupWithEx ? groupKeyWithEx : groupKey;
+            if (!reconciledCosts.unknownGroups.has(key)) {
+              effectiveCostCents = (reconciledCosts.byGroupWithEx ?? reconciledCosts.byGroup).get(key)
+                ?? effectiveCostCents;
+            }
           }
           const archivedClick: ArchivedRawClick = {
             id: c.id,
@@ -1106,14 +1125,15 @@ export async function archiveWaeDaysToR2(
     await env.DB.prepare(
       `INSERT INTO click_archive_days
          (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-       VALUES (?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0)
+       VALUES (?, ?, 'wae', ?, ?, ?, ?, ?, ?,
+         (SELECT version != ? FROM wae_snapshot_versions WHERE program_id = ? AND day = ?))
        ON CONFLICT (program_id, day) DO UPDATE SET
          clicks_count = excluded.clicks_count,
          real_clicks_count = excluded.real_clicks_count,
          rollup_key = excluded.rollup_key,
          raw_keys_json = excluded.raw_keys_json,
          archived_at = excluded.archived_at,
-         needs_refresh = 0`,
+         needs_refresh = excluded.needs_refresh`,
     )
       .bind(
         programId,
@@ -1123,7 +1143,7 @@ export async function archiveWaeDaysToR2(
         rKey,
         JSON.stringify(rawKeys),
         now,
-        prunedAt,
+        prunedAt, snapshot.version, programId, day,
       )
       .run();
     archivedDays++;
@@ -1185,6 +1205,14 @@ export async function syncWaeBillingUsage(
   let nextCursorPeriod: string | null = null;
   let nextCursorAccountId: string | null = null;
 
+  // Closing a month is a new pass, independent of any unfinished live-month scan.
+  if (cursorPeriod?.startsWith("closed:")) {
+    cursorPeriod = cursorPeriod.slice(7);
+  } else if (cursorPeriod && cursorPeriod < currentPeriod) {
+    cursorPeriod = null;
+    cursorAccountId = null;
+  }
+
   for (let pIdx = 0; pIdx < periodsToSync.length; pIdx++) {
     const { period, monthStartMs, nextMonthStartMs } = periodsToSync[pIdx]!;
     if (cursorPeriod && period < cursorPeriod) continue;
@@ -1202,31 +1230,19 @@ export async function syncWaeBillingUsage(
       continue;
     }
 
-    const programIds = [...waeByProgram.keys()];
-    const accountWaeTotals = new Map<string, number>();
-
-    for (let i = 0; i < programIds.length; i += 90) {
-      if (queriesUsed >= workQueryLimit) {
-        nextCursorPeriod = period;
-        nextCursorAccountId = cursorPeriod === period ? (cursorAccountId ?? "") : "";
-        allCompleted = false;
-        break;
-      }
-      const chunk = programIds.slice(i, i + 90);
-      queriesUsed++;
-      const res = await env.DB.prepare(
-        `SELECT id, user_id FROM programs WHERE id IN (${chunk.map(() => "?").join(",")})`,
-      )
-        .bind(...chunk)
-        .all<{ id: string; user_id: string }>();
-      for (const row of res.results) {
-        accountWaeTotals.set(
-          row.user_id,
-          (accountWaeTotals.get(row.user_id) ?? 0) + (waeByProgram.get(row.id) ?? 0),
-        );
-      }
+    // A single JSON bind avoids spending the entire cron budget mapping large campaigns.
+    if (queriesUsed >= workQueryLimit) {
+      nextCursorPeriod = period;
+      nextCursorAccountId = cursorPeriod === period ? (cursorAccountId ?? "") : "";
+      allCompleted = false;
+      break;
     }
-    if (!allCompleted) break;
+    queriesUsed++;
+    const mapped = await env.DB.prepare(
+      `SELECT p.user_id, SUM(j.value) AS clicks
+       FROM json_each(?) j JOIN programs p ON p.id = j.key GROUP BY p.user_id`,
+    ).bind(JSON.stringify(Object.fromEntries(waeByProgram))).all<{ user_id: string; clicks: number }>();
+    const accountWaeTotals = new Map(mapped.results.map(row => [row.user_id, Number(row.clicks)]));
 
     const needsPreCutover = Boolean(
       state.cutover_at && state.cutover_at > monthStartMs && state.cutover_at < nextMonthStartMs,
@@ -1252,7 +1268,7 @@ export async function syncWaeBillingUsage(
         const pre = await env.DB.prepare(
           `SELECT COUNT(*) AS n FROM clicks c JOIN programs p ON p.id = c.program_id
            WHERE p.user_id = ? AND c.created_at >= ? AND c.created_at < ?
-             AND c.is_bot = 0 AND substr(c.id, 1, 9) != 'clk_test_' AND substr(c.id, 1, 6) != 'clk_w_'`,
+             AND c.is_bot = 0 AND COALESCE(c.user_agent, '') != 'Capve Funnel Test' AND substr(c.id, 1, 9) != 'clk_test_' AND substr(c.id, 1, 6) != 'clk_w_'`,
         )
           .bind(accountId, monthStartMs, state.cutover_at)
           .first<{ n: number }>();
@@ -1296,7 +1312,7 @@ export async function syncWaeBillingUsage(
        SET wae_billing_cursor_period = ?, wae_billing_cursor_account_id = ?
        WHERE id = 1`,
     )
-      .bind(nextCursorPeriod, nextCursorAccountId)
+      .bind(nextCursorPeriod < currentPeriod ? "closed:" + nextCursorPeriod : nextCursorPeriod, nextCursorAccountId)
       .run();
   }
 
@@ -1735,6 +1751,15 @@ export async function lookupArchivedLegacyClickById(
   opts: { pageSize?: number; maxParts?: number; maxDays?: number } = {},
 ): Promise<ArchivedRawClick | null> {
   if (!env.CLICKS_ARCHIVE) return null;
+  const locator = await env.DB.prepare(
+    "SELECT program_id, part_key FROM legacy_click_parts WHERE click_id = ?",
+  ).bind(clickId).first<{ program_id: string; part_key: string }>();
+  if (locator) {
+    if (programId && locator.program_id !== programId) return null;
+    const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, locator.part_key);
+    return rows.find(row => row.id === clickId && row.program_id === locator.program_id) ?? null;
+  }
+  // Compatibility scan for partitions written before the locator was introduced.
   const maxDays = Math.max(1, opts.maxDays ?? 60);
   const maxParts = Math.max(1, opts.maxParts ?? 48);
   const pageSize = Math.max(1, Math.min(opts.pageSize ?? 60, maxDays));
@@ -1851,19 +1876,22 @@ export async function invalidateArchivedWaeDays(
   try {
     for (let i = 0; i < programIds.length; i += 80) {
       const chunk = programIds.slice(i, i + 80);
-      await db
-        .prepare(
+      await db.batch([
+        db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+          WHERE program_id IN (${chunk.map(() => "?").join(",")}) AND day BETWEEN ? AND ?`)
+          .bind(...chunk, effectiveFromDay, toDay),
+        db.prepare(
           `UPDATE click_archive_days
            SET needs_refresh = 1
            WHERE source = 'wae'
              AND program_id IN (${chunk.map(() => "?").join(",")})
              AND day >= ? AND day <= ?`,
         )
-        .bind(...chunk, effectiveFromDay, toDay)
-        .run();
+        .bind(...chunk, effectiveFromDay, toDay),
+      ]);
     }
-  } catch {
-    // Table may not exist in older unit-test schemas.
+  } catch (error) {
+    if (!/no such table/i.test(String(error))) throw error;
   }
 }
 
@@ -1951,9 +1979,10 @@ export async function invalidateArchivedDayForLateLp(
     // Table may not exist in older unit-test schemas.
     return;
   }
-  if (!existing) return;
-
-  if (existing.source === "wae" && existing.day >= minRefreshableDay) {
+  if ((!existing || existing.source === "wae") && clickDay >= minRefreshableDay) {
+    await db.prepare("UPDATE wae_snapshot_versions SET version = version + 1 WHERE program_id = ? AND day = ?")
+      .bind(programId, clickDay).run();
+    if (!existing) return;
     try {
       await db
         .prepare(
@@ -1967,6 +1996,7 @@ export async function invalidateArchivedDayForLateLp(
     return;
   }
 
+  if (!existing) return;
   // Preserve watermark for archived D1 partitions (may be partially or fully pruned) and
   // aged-out WAE partitions; patch the archived click's `lp_clicked_at` in place in R2 with CAS.
   if (!clickId || !env?.CLICKS_ARCHIVE) return;

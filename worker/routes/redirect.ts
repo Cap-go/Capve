@@ -48,6 +48,8 @@ import {
 } from "../lib/click-token";
 import {
   queryWaeClickById,
+  queryWaeSql,
+  waeDatasetName,
   resolveClickStorageMode,
   writeClickDataPoint,
   writeLpClickDataPoint,
@@ -68,6 +70,21 @@ const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
 const cutoverRecorded = new WeakSet<D1Database>();
+const verifiedSql = new WeakMap<AnalyticsEngineDataset, { account: string; token: string; until: number }>();
+
+async function canReadAnalytics(env: Env, now: number): Promise<boolean> {
+  const account = env.CF_ACCOUNT_ID! + "/" + waeDatasetName(env);
+  const token = env.CF_ANALYTICS_API_TOKEN!;
+  const cached = verifiedSql.get(env.CLICKS_AE!);
+  if (cached && cached.account === account && cached.token === token && cached.until > now) return true;
+  try {
+    await queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)} LIMIT 1`, AbortSignal.timeout(2000));
+    verifiedSql.set(env.CLICKS_AE!, { account, token, until: now + 300_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<boolean> {
   if (cutoverRecorded.has(db)) return true;
@@ -221,7 +238,7 @@ async function handleClickRedirect(
   if (useWaeOnly) {
     // Persist the WAE cutover boundary before accepting the first WAE-only click in this isolate
     // so the click is never invisible to WAE reads if deferred D1 initialization fails.
-    useWaeOnly = await ensureWaeCutoverOnce(c.env.DB, now);
+    useWaeOnly = await canReadAnalytics(c.env, now) && await ensureWaeCutoverOnce(c.env.DB, now);
   }
 
   let clickId = useWaeOnly
@@ -381,8 +398,8 @@ async function handleClickRedirect(
       is_bot,
       created_at: now,
     });
-    // In hybrid mode (CLICKS_AE bound before full WAE cutover), dual-write to warm WAE.
-    if (storageMode === "hybrid" && c.env.CLICKS_AE) {
+    // Mirror hybrid and fallback clicks so an existing cutover still sees them.
+    if (storageMode !== "d1" && c.env.CLICKS_AE) {
       writeClickDataPoint(c.env.CLICKS_AE, {
         id: clickId,
         program_id: program.id,
@@ -774,7 +791,7 @@ lp.get("/:clickId", async (c) => {
         const cookieHeader = c.req.header("cookie") ?? null;
         const alreadyLpClicked =
           archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
-        if (!alreadyLpClicked && archived.created_at > 0) {
+        if (archived.created_at > 0) {
           backgroundTasks(c)(
             invalidateArchivedDayForLateLp(
               c.env.DB,
@@ -838,7 +855,7 @@ lp.get("/:clickId", async (c) => {
         offer_id: click.offer_id,
         lander_id: click.lander_id,
         path_id: click.path_id,
-        traffic_source_id: (click as { traffic_source_id?: string | null }).traffic_source_id ?? null,
+        traffic_source_id: click.traffic_source_id,
         creative_id: (click as { creative_id?: string | null }).creative_id ?? null,
         country: click.country ?? null,
         region: (click as { region?: string | null }).region ?? null,
@@ -857,7 +874,7 @@ lp.get("/:clickId", async (c) => {
         sub9: click.sub9 ?? null,
         sub10: click.sub10 ?? null,
         click_id: click.id,
-        is_bot: false,
+        is_bot: Boolean(click.is_bot),
         is_unique: click.is_unique !== 0,
         created_at: click.created_at,
       });

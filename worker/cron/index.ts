@@ -1,5 +1,5 @@
 import { onboardingEmails } from "./onboarding-emails";
-import { billingEmails, BILLING_EMAIL_QUERY_BUDGET } from "./billing-emails";
+import { billingEmails, BILLING_EMAIL_MIN_QUERIES, BILLING_EMAIL_QUERY_BUDGET } from "./billing-emails";
 import {
   STRIPE_CUSTOMER_SYNC_BATCH_SIZE,
   STRIPE_CUSTOMER_SYNC_QUERY_BUDGET,
@@ -46,7 +46,7 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
     queriesUsed = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET;
   }
   if (resolveClickStorageMode(env) === "wae") {
-    const waeBudget = Math.max(0, Math.min(15, BILLING_EMAIL_QUERY_BUDGET - queriesUsed - 10));
+    const waeBudget = Math.max(0, Math.min(15, BILLING_EMAIL_QUERY_BUDGET - queriesUsed - BILLING_EMAIL_MIN_QUERIES));
     if (waeBudget > 0) {
       try {
         const wae = await syncWaeBillingUsage(env, now, { maxQueries: waeBudget });

@@ -413,6 +413,7 @@ export type WaeCostAdjustmentGroup = {
 export function writeCostAdjustmentDataPoint(
   ae: AnalyticsEngineDataset,
   adj: {
+    batch_id?: string;
     program_id: string;
     delta_cost_cents: number;
     created_at: number;
@@ -465,10 +466,10 @@ export function writeCostAdjustmentDataPoint(
       adj.sub3 ?? "",
       adj.sub4 ?? "",
       adj.sub5 ?? "",
-      "",
+      adj.batch_id ?? "",
       adj.packed_subs ?? packSubs6To10({ ...adj, id: "cost_adj", affiliate_id: "" }),
       adj.packed_geo ?? "",
-      adj.external_id ? JSON.stringify({ ex: adj.external_id }) : "",
+      adj.external_id != null ? JSON.stringify({ ex: adj.external_id }) : "",
     ],
     doubles: [
       adj.created_at,
@@ -502,10 +503,10 @@ export async function queryWaeCostGroupsForAdjustment(
   const floorFrom = Math.floor(fromMs);
   const floorTo = Math.floor(toMs);
   // Expand the SQL scan to the enclosing UTC hour boundaries so partial-hour updates still see
-  // prior hour-level `cost_adj` datapoints and reconcile them proportionally to the matched clicks.
+  // the external-ID denominator for unscoped adjustments. Only credit deltas anchored in range.
   const hourStartMs = Math.floor(floorFrom / 3_600_000) * 3_600_000;
   const hourEndMs = (Math.floor(floorTo / 3_600_000) + 1) * 3_600_000 - 1;
-  const isPartialHour = floorFrom > hourStartMs || floorTo < hourEndMs;
+
   const conds = [
     `index1 = ${sqlLiteral(programId)}`,
     `double1 >= ${hourStartMs}`,
@@ -667,8 +668,6 @@ export async function queryWaeCostGroupsForAdjustment(
     const inRangeUnknown = Number(r.in_range_unknown_costs ?? r.unknown_costs ?? 0);
     const hourClicks = Number(r.hour_clicks ?? inRangeClicks);
     const hourBots = Number(r.hour_bots ?? inRangeBots);
-    const hourCost = Number(r.hour_cost_cents ?? inRangeCost);
-    const hourUnknown = Number(r.hour_unknown_costs ?? inRangeUnknown);
     const isCostAdj = eventKind === "cost_adj" || (eventKind === "" && hourClicks === 0 && hourBots === 0);
 
     let scopedEx: string | undefined;
@@ -681,11 +680,11 @@ export async function queryWaeCostGroupsForAdjustment(
         unscopedAdjUnknown: 0,
       };
       if (!isCostAdj) {
-        base.hourClicks += hourClicks;
-        base.hourBots += hourBots;
+        base.hourClicks += inRangeClicks;
+        base.hourBots += inRangeBots;
       } else if (!rawMeta) {
-        base.unscopedAdjCost += hourCost;
-        base.unscopedAdjUnknown += hourUnknown;
+        base.unscopedAdjCost += inRangeCost;
+        base.unscopedAdjUnknown += inRangeUnknown;
       }
       baseTotals.set(baseKey, base);
 
@@ -705,8 +704,8 @@ export async function queryWaeCostGroupsForAdjustment(
     const prev = merged.get(key);
     const clickCost = isCostAdj ? 0 : inRangeCost;
     const clickUnknown = isCostAdj ? 0 : inRangeUnknown;
-    const adjCost = isCostAdj ? hourCost : 0;
-    const adjUnknown = isCostAdj ? hourUnknown : 0;
+    const adjCost = isCostAdj ? inRangeCost : 0;
+    const adjUnknown = isCostAdj ? inRangeUnknown : 0;
     if (prev) {
       if (hasMinClick && anchorMs < prev.target_ms) prev.target_ms = anchorMs;
       prev.in_range_clicks += inRangeClicks;
@@ -739,7 +738,7 @@ export async function queryWaeCostGroupsForAdjustment(
         packed_subs: fields.packed_subs,
         packed_geo: fields.packed_geo,
         asn: fields.asn,
-        ...(includeMeta && scopedEx ? { external_id: scopedEx } : {}),
+        ...(includeMeta && scopedEx !== undefined ? { external_id: scopedEx } : {}),
         is_unique: isUnique,
         in_range_clicks: inRangeClicks,
         in_range_bots: inRangeBots,
@@ -757,10 +756,8 @@ export async function queryWaeCostGroupsForAdjustment(
   for (const g of merged.values()) {
     const humans = Math.max(0, Math.round(g.in_range_clicks) - Math.round(g.in_range_bots));
     if (humans <= 0) continue;
-    const hourHumans = Math.max(humans, Math.round(g.hour_clicks) - Math.round(g.hour_bots));
-    const adjShare = isPartialHour && hourHumans > 0 ? humans / hourHumans : 1;
-    let existingCost = g.in_range_click_cost + g.hour_adj_cost * adjShare;
-    let unknownCosts = g.in_range_click_unknown + g.hour_adj_unknown * adjShare;
+    let existingCost = g.in_range_click_cost + g.hour_adj_cost;
+    let unknownCosts = g.in_range_click_unknown + g.hour_adj_unknown;
     if (includeMeta) {
       const base = baseTotals.get(g.baseKey);
       const baseHourHumans = base
@@ -872,6 +869,7 @@ export async function queryWaeReconciledCostPerClick(
 ): Promise<{
   byGroup: Map<string, number>;
   byGroupWithEx?: Map<string, number>;
+  unknownGroups: Set<string>;
   fallbackPerHuman: number;
 } | null> {
   if (!isWaeReadReady(env) || endMs <= startMs) return null;
@@ -900,7 +898,8 @@ export async function queryWaeReconciledCostPerClick(
               blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20,
               SUM(double2 * _sample_interval) AS clicks,
               SUM(double4 * _sample_interval) AS bots,
-              SUM(double6 * _sample_interval) AS cost_cents
+              SUM(double6 * _sample_interval) AS cost_cents,
+              SUM(double9 * _sample_interval) AS unknown_costs
        FROM ${dataset}
        WHERE index1 = ${sqlLiteral(programId)}
          AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
@@ -908,7 +907,9 @@ export async function queryWaeReconciledCostPerClick(
                 blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`,
     );
     const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number }>();
-    const exTotals = new Map<string, { baseKey: string; humans: number; cost: number }>();
+    const exTotals = new Map<string, { baseKey: string; humans: number; cost: number; unknown: number }>();
+    const unknownGroups = new Set<string>();
+    const resolved = new Set<string>();
     let totalHumans = 0;
     let totalCost = 0;
 
@@ -950,6 +951,7 @@ export async function queryWaeReconciledCostPerClick(
       base.humans += humans;
       base.cost += costCents;
       if (kind === "cost_adj" && !rawMeta) {
+        if (Number(r.unknown_costs) < 0) resolved.add(baseKey);
         base.unscopedAdj += costCents;
         baseTotals.set(baseKey, base);
         continue;
@@ -958,7 +960,8 @@ export async function queryWaeReconciledCostPerClick(
 
       const ex = unpackRawMeta(rawMeta).external_id ?? "";
       const exKey = clickCostGroupKeyWithExternalId(baseKey, ex);
-      const exEntry = exTotals.get(exKey) ?? { baseKey, humans: 0, cost: 0 };
+      const exEntry = exTotals.get(exKey) ?? { baseKey, humans: 0, cost: 0, unknown: 0 };
+      exEntry.unknown += Number(r.unknown_costs ?? 0);
       exEntry.humans += humans;
       exEntry.cost += costCents;
       exTotals.set(exKey, exEntry);
@@ -973,11 +976,13 @@ export async function queryWaeReconciledCostPerClick(
       if (entry.humans <= 0) continue;
       const base = baseTotals.get(entry.baseKey);
       const unscopedPerHuman = base && base.humans > 0 ? base.unscopedAdj / base.humans : 0;
+      if (entry.unknown > 0 && !resolved.has(entry.baseKey)) unknownGroups.add(exKey);
       byGroupWithEx.set(exKey, entry.cost / entry.humans + unscopedPerHuman);
     }
     return {
       byGroup,
       byGroupWithEx,
+      unknownGroups,
       fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
     };
   }
@@ -986,6 +991,7 @@ export async function queryWaeReconciledCostPerClick(
   const byGroup = new Map<string, number>();
   let totalHumans = 0;
   let totalCost = 0;
+  const unknownGroups = new Set<string>();
   for (const g of groups) {
     const k = clickCostGroupKey({
       created_at: g.hour_mid_ms,
@@ -1009,12 +1015,14 @@ export async function queryWaeReconciledCostPerClick(
       asn: g.asn,
       is_unique: g.is_unique,
     });
+    if (g.unknown_costs > 0) unknownGroups.add(k);
     byGroup.set(k, g.existing_cost / g.humans);
     totalHumans += g.humans;
     totalCost += g.existing_cost;
   }
   return {
     byGroup,
+    unknownGroups,
     fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
   };
 }
@@ -1155,6 +1163,7 @@ function sqlLiteral(value: string): string {
 export async function queryWaeSql<T extends Record<string, unknown>>(
   env: Env,
   sql: string,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   if (!isWaeReadReady(env)) return [];
   const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CF_ACCOUNT_ID!.trim())}/analytics_engine/sql`;
@@ -1164,6 +1173,7 @@ export async function queryWaeSql<T extends Record<string, unknown>>(
       Authorization: `Bearer ${env.CF_ANALYTICS_API_TOKEN!.trim()}`,
       "Content-Type": "text/plain; charset=utf-8",
     },
+    signal,
     body: `${sql.trim()} FORMAT JSON`,
   });
   if (!res.ok) {

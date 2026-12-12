@@ -27,7 +27,7 @@ export type PendingClickMaterialize = {
   is_bot: boolean;
   created_at: number;
   traffic_source_id: string | null;
-  enriched: Partial<WaeClickRecord> | null;
+  enriched: (Partial<WaeClickRecord> & { lp_clicked_at?: number | null }) | null;
   /** True when `enriched` came from a stored click snapshot (R2/WAE) whose `cpa_cost_cents` (even null) must be preserved. */
   has_cpa_snapshot?: boolean;
 };
@@ -285,7 +285,7 @@ export function buildMaterializeClickStatement(
         isp, asn, language, connection, referrer_domain, external_id,
         sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
         cost_cents, traffic_source_id, cpa_cost_cents,
-        is_unique, is_bot, created_at
+        is_unique, is_bot, created_at, lp_clicked_at
       ) VALUES (
         ?, ?, ?, ?, ?,
         (SELECT id FROM paths WHERE id = ?),
@@ -302,8 +302,43 @@ export function buildMaterializeClickStatement(
           FROM programs p JOIN traffic_sources ts ON ts.id = p.traffic_source_id
           WHERE p.id = ?
         ) END,
-        ?, ?, ?
-      )`,
+        ?, ?, ?, ?
+      ) ON CONFLICT(id) DO UPDATE SET
+        ip = excluded.ip,
+        user_agent = excluded.user_agent,
+        path_id = excluded.path_id,
+        lander_id = excluded.lander_id,
+        creative_id = excluded.creative_id,
+        country = excluded.country,
+        continent = excluded.continent,
+        region = excluded.region,
+        city = excluded.city,
+        device_type = excluded.device_type,
+        os = excluded.os,
+        browser = excluded.browser,
+        isp = excluded.isp,
+        asn = excluded.asn,
+        language = excluded.language,
+        connection = excluded.connection,
+        referrer_domain = excluded.referrer_domain,
+        external_id = excluded.external_id,
+        sub1 = excluded.sub1,
+        sub2 = excluded.sub2,
+        sub3 = excluded.sub3,
+        sub4 = excluded.sub4,
+        sub5 = excluded.sub5,
+        sub6 = excluded.sub6,
+        sub7 = excluded.sub7,
+        sub8 = excluded.sub8,
+        sub9 = excluded.sub9,
+        sub10 = excluded.sub10,
+        is_unique = excluded.is_unique,
+        traffic_source_id = excluded.traffic_source_id,
+        cpa_cost_cents = excluded.cpa_cost_cents,
+        cost_cents = COALESCE(clicks.cost_cents, excluded.cost_cents),
+        lp_clicked_at = COALESCE(clicks.lp_clicked_at, excluded.lp_clicked_at)
+      WHERE ? AND substr(clicks.id, 1, 6) = 'clk_w_' AND clicks.user_agent IS NULL
+        AND clicks.country IS NULL AND clicks.device_type IS NULL`,
     )
     .bind(
       click.id,
@@ -346,6 +381,8 @@ export function buildMaterializeClickStatement(
       e?.is_unique === false ? 0 : 1,
       click.is_bot ? 1 : 0,
       click.created_at,
+      e?.lp_clicked_at ?? null,
+      e ? 1 : 0,
     );
 }
 
@@ -366,10 +403,10 @@ export async function resolveAffiliateFromClick(
   const shouldMaterialize = options?.materialize !== false;
   let click = await getClickById(db, clickId);
 
-  if (!click && env && isSignedClickId(clickId)) {
-    const verifySecrets = getClickVerifySecrets(env);
-    if (verifySecrets.length === 0) return null;
-    const payload = await verifySignedClickId(verifySecrets, clickId);
+  const retryEnrichment = click && click.user_agent == null && click.country == null && click.device_type == null;
+  if ((!click || retryEnrichment) && env && isSignedClickId(clickId)) {
+    const payload = click ? { ...click, is_bot: Boolean(click.is_bot) }
+      : await verifySignedClickId(getClickVerifySecrets(env), clickId);
     if (!payload) return null;
     if (programId && payload.program_id !== programId) return null;
 
@@ -507,7 +544,15 @@ export async function resolveAffiliateFromClick(
 
   if (!affiliates) return null;
 
-  return { click, program, affiliate: affiliates, pendingMaterialize: null };
+  // Pruning may race the conversion batch after this read. Reinsert the snapshot
+  // if it disappeared, in the same transaction that takes the conversion FK.
+  const pendingMaterialize: PendingClickMaterialize | null =
+    !shouldMaterialize && env?.CLICKS_ARCHIVE && !isSignedClickId(clickId)
+      && click.user_agent !== "Capve Funnel Test" ? {
+        ...click, is_bot: Boolean(click.is_bot), has_cpa_snapshot: true,
+        enriched: { ...click, is_bot: Boolean(click.is_bot), is_unique: Boolean(click.is_unique) },
+      } : null;
+  return { click, program, affiliate: affiliates, pendingMaterialize };
 }
 
 export async function resolveAffiliateByCode(

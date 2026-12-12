@@ -3,6 +3,7 @@ import type { Env, Program } from "../types";
 import {
   exportTieredClickLogCsvPages,
   hasTieredClickStorage,
+  labelQueryCount,
   loadTieredClickPlan,
   queryTieredExtraGroupedClicks,
   queryTieredImportedDayClickCosts,
@@ -1210,7 +1211,7 @@ export async function getGroupedReport(
     ? 0
     : Math.ceil(programIds.length / D1_BIND_CHUNK);
   const tieredLabelCalls =
-    storageEnv && clickPlan?.hasNonD1Data ? (options.then_by ? 4 : 2) : 0;
+    storageEnv && clickPlan?.hasNonD1Data ? labelQueryCount(clickPlan.byProgram.size, [by, ...(options.then_by ?? [])]) : 0;
   budget.reserve(
     clickQueries.length +
       Math.ceil(programIds.length / D1_META_BATCH_SIZE) +

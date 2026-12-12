@@ -53,8 +53,11 @@ export async function onboardingSnapshot(
       const programIds = (programsRes.results ?? []).map((r) => r.id);
       if (programIds.length > 0) {
         try {
-          const waeHit = await queryWaeProgramsWithRealClicks(env, programIds);
-          clickedProgramId = programIds.find((pid) => waeHit.has(pid)) ?? null;
+          for (let i = 0; i < programIds.length && !clickedProgramId; i += 50) {
+            const chunk = programIds.slice(i, i + 50);
+            const waeHit = await queryWaeProgramsWithRealClicks(env, chunk);
+            clickedProgramId = chunk.find((pid) => waeHit.has(pid)) ?? null;
+          }
         } catch {
           // Treat WAE query errors/timeouts as unavailable and fall through to archive check.
         }

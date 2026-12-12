@@ -8,12 +8,13 @@ import { billingRow, billingStatus } from "../lib/billing";
 export const BILLING_EMAIL_BATCH_SIZE = 50;
 export const BILLING_EMAIL_QUERY_BUDGET = 50;
 const ACCOUNT_QUERY_RESERVATION = 5 + 2 * 4 + 1;
+export const BILLING_EMAIL_MIN_QUERIES = 3 + ACCOUNT_QUERY_RESERVATION;
 const RUN_BUDGET_MS = 20_000;
 
 /** Event scheduling uses the stored trial dates, including manual extensions. */
 export async function billingEmails(env: Env, now = Date.now(), queryBudget = BILLING_EMAIL_QUERY_BUDGET) {
   if (env.BILLING_ENABLED !== "true" || !bentoConfigured(env)) return;
-  if (queryBudget < 3 + ACCOUNT_QUERY_RESERVATION) return;
+  if (queryBudget < BILLING_EMAIL_MIN_QUERIES) return;
   const startedAt = Date.now();
   const lease = crypto.randomUUID();
   const progress = await env.DB.prepare(`UPDATE billing_email_progress SET lease_token = ?, lease_until = ?

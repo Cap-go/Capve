@@ -52,5 +52,13 @@ Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `
    ```
 3. Verify on `https://capve.app`:
    - Click a tracking link (`/r/:code` or `/c/:key`) and confirm the generated `click_id` starts with `clk_w_`.
-   - Fire a test postback (`/click?cnv_id=clk_w_...`) and confirm the conversion appears in reports and logs.
+   - Use a test campaign to fire a postback (`/click?cnv_id=clk_w_...`, adding `&key=<account-postback-key>` when the account requires it) and confirm the conversion appears in reports and logs.
    - Run a last-7-day grouped report and a >90-day report and confirm both return accurate metrics.
+
+## Recovery and cost imports
+
+Before an isolate switches to WAE-only redirects, it probes the configured dataset with a two-second timeout. Successful probes are cached for five minutes. A failed probe or cutover initialization keeps a D1 copy and mirrors the click to WAE. Previously stored WAE data still requires working SQL credentials. Funnel samples stay in D1 so clearing them removes them from reports.
+
+Legacy D1 archives retain a click ID to raw part lookup in D1 for delayed conversions. This uses additional D1 space proportional to archived legacy clicks. Signed WAE clicks do not need this index.
+
+Source imports allocate spend across the whole matched group. Each invocation emits at most 200 adjustments across sources. The archive cron continues unsent batches every ten minutes. Overlapping replacements wait for the earlier batch to appear in Analytics Engine SQL. If a batch was claimed but its full point count never becomes visible, inspect the corresponding record in `wae_cost_batches` and its WAE `blob17` receipt before retrying. Replaying a partially delivered batch can duplicate spend.

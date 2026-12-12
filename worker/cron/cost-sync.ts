@@ -11,6 +11,8 @@ import {
   listCampaignMappings,
   replaceSourceDailyStats,
 } from "../db/traffic-source-stats";
+import { MAX_WAE_COST_WRITES_PER_INVOCATION } from "../lib/wae-clicks";
+import { type CostWriteBudget } from "../lib/wae-cost-batches";
 import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
 import type { Env } from "../types";
@@ -54,7 +56,7 @@ function slotFor(tokens: SourceToken[], kind: "campaign" | "zone") {
 export async function syncSourceCost(
   env: Pick<Env, "DB" | "AUTH_SECRET">,
   settings: SourceSettingsRow,
-  options: { days?: string[]; fetchFn?: FetchFn; now?: number } = {},
+  options: { days?: string[]; fetchFn?: FetchFn; now?: number; budget?: CostWriteBudget } = {},
 ): Promise<CostSyncResult> {
   const provider = settings.api_provider ? COST_PROVIDERS[settings.api_provider] : undefined;
   if (!provider) throw new Error(`Unknown cost provider: ${settings.api_provider ?? "none"}`);
@@ -199,6 +201,7 @@ export async function syncSourceCost(
     groups.set(key, group);
   }
 
+  const budget = options.budget ?? { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   for (const group of groups.values()) {
     const from = Date.parse(`${group.date}T00:00:00Z`);
     const update = await applyCostUpdate(
@@ -213,6 +216,7 @@ export async function syncSourceCost(
         origin: "api",
       },
       env,
+      budget,
     );
     result.updates += 1;
     result.clicks_updated += update.clicks_updated;
@@ -231,11 +235,12 @@ export async function syncAllSourceCosts(
   env: Pick<Env, "DB" | "AUTH_SECRET">,
   options: { fetchFn?: FetchFn; now?: number } = {},
 ): Promise<CostSyncResult[]> {
+  const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   const results: CostSyncResult[] = [];
   for (const settings of await listCostApiSources(env.DB)) {
     let error: string | null = null;
     try {
-      const result = await syncSourceCost(env, settings, options);
+      const result = await syncSourceCost(env, settings, { ...options, budget });
       results.push(result);
       error = result.warning?.slice(0, 500) ?? null;
     } catch (err) {
