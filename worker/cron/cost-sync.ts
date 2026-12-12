@@ -2,6 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import {
   applyCostUpdate,
   resumeCostAllocation,
+  resumeArchivedAllocation,
   isCostFilterDim,
   listCostApiSources,
   recordSyncResult,
@@ -333,6 +334,7 @@ export async function runCostWork(env: Env) {
   const now = Date.now();
   const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   await resumeCostAllocation(env, budget);
+  await resumeArchivedAllocation(env);
   // An earlier overlapping job blocks successors even when it is already
   // claimed or waiting for retry. Jobs claimed together are therefore disjoint.
   const jobs = await env.DB.prepare(

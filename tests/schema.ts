@@ -812,6 +812,19 @@ CREATE TABLE IF NOT EXISTS wae_cost_fence (
   stale INTEGER NOT NULL CHECK (stale = 0)
 );
 
+-- Frozen signed-click shares that outlived the final WAE snapshot.
+CREATE TABLE IF NOT EXISTS wae_cost_archive_repairs (
+  update_id TEXT NOT NULL REFERENCES cost_updates(id) ON DELETE CASCADE,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  filters TEXT NOT NULL,
+  cents REAL NOT NULL,
+  retry_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (update_id, program_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_cost_repair_due ON wae_cost_archive_repairs(retry_at);
+CREATE INDEX IF NOT EXISTS idx_cost_repair_program ON wae_cost_archive_repairs(program_id, day);
+
 CREATE TABLE IF NOT EXISTS wae_cost_plans (
   account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   update_id TEXT NOT NULL UNIQUE,

@@ -26,6 +26,13 @@ export async function wakeCostWorkers(env: Env, invocations: number, delaySecond
 export async function serializeCostUpdate<T>(env: Env, scope: CostScope, run: (lease: string) => Promise<T>): Promise<T> {
   return withCostLease(env.DB, scope.userId, async lease => {
     if (await env.DB.prepare("SELECT 1 FROM wae_cost_plans WHERE account_id = ?").bind(scope.userId).first()) spendBusy();
+    // Do not let an older archive repair overwrite a newer replacement.
+    if (await env.DB.prepare(`SELECT 1 FROM wae_cost_archive_repairs r JOIN programs p ON p.id = r.program_id
+      WHERE p.user_id = ? AND r.day BETWEEN ? AND ? AND (? IS NULL OR p.id = ?)
+        AND (? IS NULL OR p.traffic_source_id = ?) LIMIT 1`)
+      .bind(scope.userId, utcDayString(scope.from), utcDayString(scope.to), scope.programId ?? null,
+        scope.programId ?? null, scope.programId ? null : scope.trafficSourceId ?? null,
+        scope.programId ? null : scope.trafficSourceId ?? null).first()) spendBusy();
     // Scheduled replacements include queued deltas in their baseline under this lease.
     if (scope.origin === "api") return run(lease);
     const queued = await env.DB.prepare(

@@ -12,6 +12,9 @@ import {
   fallbackSpendInvalidations,
   loadArchivedR2CostMatches,
   overlapsFinalSnapshot,
+  firstRefreshableWaeDay,
+  utcDayString,
+  utcDayStartMs,
   type ArchiveDayRow,
 } from "../lib/click-archive";
 import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from "../lib/click-query";
@@ -425,6 +428,7 @@ async function applyCostUpdateLocked(
         const pages: string[] = [];
         let buffer: Entry[] = [];
         let waeHumans = 0;
+        const shares = new Map<string, { pid: string; day: string; humans: number }>();
         const bucket = fullEnv.CLICKS_ARCHIVE!;
         const spill = async () => {
           const key = `work/cost/${updateId}/${pages.length}.json.gz`;
@@ -445,6 +449,11 @@ async function applyCostUpdateLocked(
                 for (const group of slice.value) {
                   if (group.humans <= 0) continue;
                   waeHumans += group.humans;
+                  const day = utcDayString(group.hour_mid_ms);
+                  const key = day + pid;
+                  const share = shares.get(key) ?? { pid, day, humans: 0 };
+                  share.humans += group.humans;
+                  shares.set(key, share);
                   buffer.push({ pid, group });
                   if (buffer.length === 2000) await spill();
                 }
@@ -504,7 +513,8 @@ async function applyCostUpdateLocked(
             // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
             // D1 (single atomic db.batch across all slices) -> durable WAE batches.
             if (r2Humans > 0) {
-              await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
+              await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents, undefined,
+                lease ? () => costFence(db, input.userId, lease, input.jobId).run() : undefined);
             }
 
             if (d1Count > 0) {
@@ -558,7 +568,7 @@ async function applyCostUpdateLocked(
               const scope = { ...input, updateId };
               if (pages.length) {
                 if (!lease) throw new Error("Missing spend lease");
-                const allocation = { scope, pages, waeTargetTotalCents, waeHumans };
+                const allocation = { scope, pages, waeTargetTotalCents, waeHumans, shares: [...shares.values()] };
                 // The journal owns all pages once this batch commits. A lost
                 // response must never cause finally to delete recoverable data.
                 journaled = true;
@@ -658,6 +668,7 @@ type Allocation = {
   pages: string[];
   waeTargetTotalCents: number;
   waeHumans: number;
+  shares: { pid: string; day: string; humans: number }[];
 };
 
 function allocatePage(page: Entry[], waeTargetTotalCents: number, waeHumans: number) {
@@ -702,19 +713,37 @@ function allocatePage(page: Entry[], waeTargetTotalCents: number, waeHumans: num
 async function finishAllocation(env: Env, plan: Allocation, lease: string, budget: CostWriteBudget, start: number) {
   const { pages, scope, waeTargetTotalCents, waeHumans } = plan;
   const bucket = env.CLICKS_ARCHIVE!;
+  const first = firstRefreshableWaeDay(Date.now());
+  const expired = plan.shares.filter(share => share.day < first);
+  const touchesOldest = plan.shares.some(share => share.day === first);
+  const oldest = utcDayStartMs(first);
+  // A snapshot can still publish on either side of midnight. Do not race it.
+  const checkWindow = () => {
+    const now = Date.now();
+    if (firstRefreshableWaeDay(now) !== first || (touchesOldest && overlapsFinalSnapshot(oldest, oldest, now))) spendBusy();
+  };
   let pending = 0;
-  for (let i = start; i < pages.length; i++) {
+  for (let i = expired.length === plan.shares.length ? pages.length : start; i < pages.length; i++) {
     const page = await getGzipJson<Entry[]>(bucket, pages[i]!);
     if (!page) throw new Error("Missing spend allocation page");
     // Advance in the same transaction as each ledger delta. After acceptance
     // the job may be superseded, but its frozen replacement must finish first.
+    checkWindow();
+    const live = expired.length ? page.filter(({ group }) => utcDayString(group.hour_mid_ms) >= first) : page;
     pending += await enqueueAdjustments(env, { ...scope, jobId: undefined, lease },
-      allocatePage(page, waeTargetTotalCents, waeHumans), budget, [
+      allocatePage(live, waeTargetTotalCents, waeHumans), budget, [
         env.DB.prepare("UPDATE wae_cost_plans SET next_page = ? WHERE update_id = ?").bind(i + 1, scope.updateId),
       ]);
   }
+  checkWindow();
+  // Transfer the whole day, including previously committed pages that the
+  // final snapshot might have missed. Replacing the total is idempotent.
+  const repairs = expired.map(({ pid, day, humans }) => [pid, day, waeTargetTotalCents * humans / waeHumans]);
   await env.DB.batch([
     costFence(env.DB, scope.userId, lease),
+    env.DB.prepare(`INSERT INTO wae_cost_archive_repairs(update_id, program_id, day, filters, cents)
+      SELECT ?, json_extract(value,'$[0]'), json_extract(value,'$[1]'), ?, json_extract(value,'$[2]')
+      FROM json_each(?)`).bind(scope.updateId, JSON.stringify(scope.filters ?? []), JSON.stringify(repairs)),
     env.DB.prepare("INSERT INTO wae_generation_cleanup VALUES (?, ?, ?)").bind(pages[0], JSON.stringify(pages.slice(1)), Date.now() + 86_400_000),
     env.DB.prepare("DELETE FROM wae_cost_plans WHERE update_id = ?").bind(scope.updateId),
   ]);
@@ -724,7 +753,43 @@ async function finishAllocation(env: Env, plan: Allocation, lease: string, budge
   } catch {
     console.warn("[cost] Staging cleanup deferred", scope.updateId);
   }
-  return pending;
+  return pending + repairs.length;
+}
+
+// An expired plan can no longer be reconciled by the live snapshot cron.
+// Retry one partition at a time without blocking unrelated campaigns or days.
+export async function resumeArchivedAllocation(env: Env) {
+  const repair = await env.DB.prepare(`SELECT r.*, u.user_id, u.from_ms, u.to_ms FROM wae_cost_archive_repairs r
+    JOIN cost_updates u ON u.id = r.update_id WHERE r.retry_at <= ?
+    AND NOT EXISTS (SELECT 1 FROM wae_cost_leases l WHERE l.account_id = u.user_id AND l.expires_at > ?)
+    ORDER BY r.retry_at LIMIT 1`).bind(Date.now(), Date.now()).first<{
+      user_id: string; program_id: string; day: string; update_id: string; from_ms: number; to_ms: number;
+      filters: string; cents: number;
+    }>();
+  if (!repair) return;
+  const key = [repair.update_id, repair.program_id, repair.day];
+  try {
+    await withCostLease(env.DB, repair.user_id, async lease => {
+      const row = await env.DB.prepare(`SELECT a.* FROM click_archive_days a
+        JOIN wae_cost_archive_repairs r ON a.program_id = r.program_id AND a.day = r.day
+        WHERE r.update_id = ? AND r.program_id = ? AND r.day = ? AND a.source = 'wae'`)
+        .bind(...key).first<ArchiveDayRow>();
+      if (!row) throw new Error("Missing expired spend archive");
+      const matches = await loadArchivedR2CostMatches(env, [row], repair.from_ms, repair.to_ms,
+        JSON.parse(repair.filters), true);
+      if (!matches.totalMatched) throw new Error("No matching archived signed clicks");
+      await applyArchivedR2CostUpdate(env, matches.days, repair.cents, undefined,
+        () => costFence(env.DB, repair.user_id, lease).run());
+      await env.DB.batch([
+        costFence(env.DB, repair.user_id, lease),
+        env.DB.prepare("DELETE FROM wae_cost_archive_repairs WHERE update_id = ? AND program_id = ? AND day = ?").bind(...key),
+      ]);
+    }, true);
+  } catch (error) {
+    await env.DB.prepare("UPDATE wae_cost_archive_repairs SET retry_at = ? WHERE update_id = ? AND program_id = ? AND day = ?")
+      .bind(Date.now() + 3_600_000, ...key).run();
+    console.error("[cost] Expired allocation repair deferred", key, error);
+  }
 }
 
 export async function resumeCostAllocation(env: Env, budget: CostWriteBudget) {
@@ -760,6 +825,7 @@ export async function listCostUpdates(
             AND NOT EXISTS (SELECT 1 FROM wae_cost_owners o WHERE o.batch_id = b.id)
           UNION ALL SELECT points FROM wae_cost_owners WHERE update_id = u.id
           UNION ALL SELECT 1 FROM wae_cost_plans WHERE update_id = u.id
+          UNION ALL SELECT 1 FROM wae_cost_archive_repairs WHERE update_id = u.id
         )) AS pending_adjustments FROM cost_updates u
        WHERE user_id = ? AND (program_id = ? OR (program_id IS NULL AND traffic_source_id = ?))
        ORDER BY created_at DESC LIMIT ?`,

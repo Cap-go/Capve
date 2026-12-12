@@ -285,7 +285,8 @@ export async function getClickStorageState(db: D1Database): Promise<StorageState
         wae_billing_cursor_account_id: null,
       }
     );
-  } catch {
+  } catch (error) {
+    if (!/no such table: (?:main\.)?click_storage_state/i.test(String(error))) throw error;
     // Table not yet created on older test schemas that don't run migration 0048.
     return {
       cutover_at: null,
@@ -2449,10 +2450,12 @@ export type LoadedR2CostDay = {
   fromMs: number;
   toMs: number;
   filters: Array<{ dim: string; value: string }>;
+  signedOnly?: boolean;
 };
 
 function matchesCost(click: ArchivedRawClick, day: LoadedR2CostDay): boolean {
-  return !click.lp_only && !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
+  return (!day.signedOnly || click.id.startsWith("clk_w_"))
+    && !click.lp_only && !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
     && day.filters.every(f => (click as Record<string, unknown>)[f.dim] === f.value);
 }
 
@@ -2488,6 +2491,7 @@ export async function loadArchivedR2CostMatches(
   fromMs: number,
   toMs: number,
   filters: Array<{ dim: string; value: string }>,
+  signedOnly = false,
 ): Promise<{ days: LoadedR2CostDay[]; totalMatched: number }> {
   const days: LoadedR2CostDay[] = [];
   if (!env.CLICKS_ARCHIVE) return { days, totalMatched: 0 };
@@ -2498,7 +2502,7 @@ export async function loadArchivedR2CostMatches(
       || keys.some(k => typeof k !== "string" || !k)) {
       throw new Error(`Invalid archive manifest for ${row.program_id} on ${row.day}`);
     }
-    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs, filters };
+    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs, filters, signedOnly };
     for (const key of keys) {
       const part = await countCostPart(env.CLICKS_ARCHIVE, key, day);
       day.parts.push(part);
@@ -2569,7 +2573,7 @@ async function remainderCutoff(bucket: R2Bucket, days: LoadedR2CostDay[], rank: 
 
 async function rewriteCostPart(
   bucket: R2Bucket, db: D1Database, day: LoadedR2CostDay, part: CostPart,
-  base: number, cutoff: string | null,
+  base: number, cutoff: string | null, checkOwner?: () => Promise<unknown>,
 ) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const { items, etag } = await costPart(bucket, part.key);
@@ -2585,6 +2589,7 @@ async function rewriteCostPart(
     if (count !== part.count || weight !== part.weight) {
       throw new Error(`Archived cost matches changed in ${part.key}`);
     }
+    await checkOwner?.();
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
     if (day.row.pruned_at == null) {
       // Each allocation has at most two prices (base and the extra cent).
@@ -2622,18 +2627,20 @@ export async function applyArchivedR2CostUpdate(
   days: LoadedR2CostDay[],
   targetCents: number,
   maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
+  checkOwner?: () => Promise<unknown>,
 ): Promise<void> {
   if (!env.CLICKS_ARCHIVE || !days.length) return;
   const parts = days.flatMap(day => day.parts);
   const weight = parts.reduce((sum, part) => sum + part.weight, 0);
   if (!weight) return;
-  const sampled = parts.some(part => part.weight !== part.count);
+  // Recovered WAE shares retain fractional cents even on unsampled days.
+  const sampled = days.some(day => day.signedOnly) || parts.some(part => part.weight !== part.count);
   const base = sampled ? targetCents / weight : Math.floor(targetCents / weight);
   const remainder = sampled ? 0 : targetCents - base * weight;
   const cutoff = remainder ? await remainderCutoff(env.CLICKS_ARCHIVE, days, remainder) : null;
   for (const day of days) {
     for (const part of day.parts) {
-      if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff);
+      if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff, checkOwner);
     }
     await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
   }

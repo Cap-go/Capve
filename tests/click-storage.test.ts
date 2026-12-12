@@ -18,6 +18,7 @@ import {
   createEmptyRollup,
   ensureWaeCutoverAt,
   getGzipJson,
+  getClickStorageState,
   invalidateArchivedDayForLateLp,
   recoverExpiredFallbackDay,
   repairLateLp,
@@ -2908,9 +2909,16 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
 });
 
 describe("bounded WAE cost imports", () => {
-  it("resumes from the first unread allocation page after an interrupted replacement", async () => {
+  it("does not mistake a cutover read failure for an unactivated installation", async () => {
+    const db = { prepare: () => ({ first: async () => { throw new Error("D1 unavailable"); } }) } as unknown as D1Database;
+    await expect(getClickStorageState(db)).rejects.toThrow("D1 unavailable");
+  });
+
+  it.each(["live", "expired", "missing"])("recovers interrupted spend with snapshot state %s", async state => {
+    const now = Date.UTC(2026, 11, 12, 22, 50);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const s = await seedOwnerAndCampaign("journal");
-    const at = utcDayStartMs(utcDayString(Date.now() - 86_400_000)) + 1000;
+    const at = utcDayStartMs(utcDayString(now - 89 * 86_400_000)) + 1000;
     await ensureWaeCutoverAt(env.DB, at);
     const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
       if (prop === "get") return (key: string) => key.endsWith("/1.json.gz") ? null : target.get(key);
@@ -2920,6 +2928,12 @@ describe("bounded WAE cost imports", () => {
     const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
       CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
     const fx = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const q = String(init?.body);
+      if (q.includes("GROUP BY program_id, day")) return Response.json({ data: [{ program_id: s.programId, day: utcDayString(at) }] });
+      if (q.includes("SELECT blob2, blob3, blob4")) return Response.json({ data: [{
+        blob17: "clk_w_archived", blob2: s.affId, double1: at, double3: 1, double6: 5, sample_interval: 2001,
+      }] });
+      if (!q.includes("AS hour_mid_ms")) return Response.json({ data: [] });
       const seek = String(init?.body).includes("AND (if(double10");
       return Response.json({ data: Array.from({ length: seek ? 1 : 2000 }, (_, i) => ({
         blob2: s.affId, blob12: String(seek ? 2000 : i), event_kind: "click", min_click_ms: at,
@@ -2927,18 +2941,44 @@ describe("bounded WAE cost imports", () => {
       })) });
     });
     try {
-      const input = { userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 4002 };
+      if (state === "expired") {
+        await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, cost_cents) VALUES ('fallback', ?, ?, ?, 17)")
+          .bind(s.programId, s.affId, at).run();
+        expect((await archiveWaeDaysToR2(storage, { now: at + 2 * 86_400_000 })).archivedDays).toBe(1);
+        await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?").bind(s.programId).run();
+      }
+      const input = { userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: state === "expired" ? 4004 : 4002 };
       await expect(applyCostUpdate(env.DB, input, { ...storage, CLICKS_ARCHIVE: bucket }))
         .rejects.toThrow("Missing spend allocation page");
       expect(await env.DB.prepare("SELECT next_page FROM wae_cost_plans").first("next_page")).toBe(1);
       expect(await listCostUpdates(env.DB, s.userId, s.programId, null)).toHaveLength(1);
       await expect(applyCostUpdate(env.DB, input, storage)).rejects.toMatchObject({ status: 409 });
+      if (state !== "live") {
+        clock.mockReturnValue(Date.UTC(2026, 11, 12, 23, 55));
+        await runCostWork(storage);
+        expect(await env.DB.prepare("SELECT next_page FROM wae_cost_plans").first("next_page")).toBe(1);
+        clock.mockReturnValue(Date.UTC(2026, 11, 13, 1, 6));
+      }
       await runCostWork(storage);
+      if (state === "expired") {
+        const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ?").bind(s.programId).first<ArchiveDayRow>();
+        const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!.rollup_key);
+        expect(rollup!.total.click_cost_cents).toBeCloseTo(4019);
+        await recoverExpiredFallbackDay(storage, Date.now());
+        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!.rollup_key))!.total.click_cost_cents).toBeCloseTo(4004);
+        expect(await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'fallback'").first("cost_cents")).toBe(2);
+      }
+      if (state === "missing") {
+        expect(await env.DB.prepare("SELECT * FROM wae_cost_archive_repairs").first()).toMatchObject({ cents: 4002 });
+        await expect(applyCostUpdate(env.DB, input, storage)).rejects.toMatchObject({ status: 409 });
+        await expect(serializeCostUpdate(storage, { ...input, from: now, to: now }, async () => "ready")).resolves.toBe("ready");
+        expect((await listCostUpdates(env.DB, s.userId, s.programId, null))[0]!.pending_adjustments).toBeGreaterThan(0);
+      }
       expect(await env.DB.prepare("SELECT * FROM wae_cost_plans").first()).toBeNull();
       expect(await env.DB.prepare("SELECT COUNT(*) AS n, SUM(cents) AS total FROM wae_cost_ledger").first())
-        .toEqual({ n: 2001, total: 4002 });
+        .toEqual(state === "live" ? { n: 2001, total: 4002 } : { n: 2000, total: 4000 });
       expect((await env.CLICKS_ARCHIVE.list({ prefix: "work/cost/" })).objects).toHaveLength(0);
-    } finally { fx.mockRestore(); }
+    } finally { fx.mockRestore(); clock.mockRestore(); }
   });
 
   it("rejects a stale lease inside the ledger transaction", async () => {
