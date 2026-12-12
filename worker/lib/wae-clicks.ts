@@ -299,6 +299,7 @@ export function writeLpClickDataPoint(
   ae: AnalyticsEngineDataset,
   lp: {
     click_id: string;
+    external_id?: string | null;
     program_id: string;
     affiliate_id: string;
     offer_id?: string | null;
@@ -360,7 +361,7 @@ export function writeLpClickDataPoint(
       lp.click_id,
       packSubs6To10({ ...lp, id: lp.click_id }),
       packedGeo,
-      "",
+      lp.external_id ? JSON.stringify({ ex: lp.external_id }) : "",
     ],
     doubles: [
       lp.created_at,
@@ -410,44 +411,47 @@ export type WaeCostAdjustmentGroup = {
  * Carries the full click grouping dimensions so grouped reports (by date, country, sub1..10,
  * offer, device, external_id, etc.) reflect the exact adjusted spend rather than leaking into a null group.
  */
-export function writeCostAdjustmentDataPoint(
-  ae: AnalyticsEngineDataset,
-  adj: {
-    batch_id?: string;
-    program_id: string;
-    delta_cost_cents: number;
-    created_at: number;
-    resolved_unknown_costs?: number;
-    affiliate_id?: string | null;
-    offer_id?: string | null;
-    lander_id?: string | null;
-    path_id?: string | null;
-    traffic_source_id?: string | null;
-    creative_id?: string | null;
-    country?: string | null;
-    device_type?: string | null;
-    os?: string | null;
-    browser?: string | null;
-    sub1?: string | null;
-    sub2?: string | null;
-    sub3?: string | null;
-    sub4?: string | null;
-    sub5?: string | null;
-    sub6?: string | null;
-    sub7?: string | null;
-    sub8?: string | null;
-    sub9?: string | null;
-    sub10?: string | null;
-    packed_subs?: string | null;
-    packed_geo?: string | null;
-    asn?: number | null;
-    external_id?: string | null;
-    is_unique?: boolean;
-  },
-): void {
+export function writeCostAdjustmentDataPoint(ae: AnalyticsEngineDataset, adj: CostAdjustment): void {
+  ae.writeDataPoint(costAdjustmentPoint(adj));
+}
+
+type CostAdjustment = {
+  batch_id?: string;
+  program_id: string;
+  delta_cost_cents: number;
+  created_at: number;
+  resolved_unknown_costs?: number;
+  affiliate_id?: string | null;
+  offer_id?: string | null;
+  lander_id?: string | null;
+  path_id?: string | null;
+  traffic_source_id?: string | null;
+  creative_id?: string | null;
+  country?: string | null;
+  device_type?: string | null;
+  os?: string | null;
+  browser?: string | null;
+  sub1?: string | null;
+  sub2?: string | null;
+  sub3?: string | null;
+  sub4?: string | null;
+  sub5?: string | null;
+  sub6?: string | null;
+  sub7?: string | null;
+  sub8?: string | null;
+  sub9?: string | null;
+  sub10?: string | null;
+  packed_subs?: string | null;
+  packed_geo?: string | null;
+  asn?: number | null;
+  external_id?: string | null;
+  is_unique?: boolean;
+};
+
+function costAdjustmentPoint(adj: CostAdjustment) {
   const isUniqueDim = adj.is_unique === false ? 0 : 1;
   const asn = typeof adj.asn === "number" && Number.isFinite(adj.asn) && adj.asn > 0 ? Math.trunc(adj.asn) : 0;
-  ae.writeDataPoint({
+  return {
     indexes: [adj.program_id],
     blobs: [
       "cost_adj",
@@ -483,7 +487,49 @@ export function writeCostAdjustmentDataPoint(
       -(adj.resolved_unknown_costs ?? 0),
       isUniqueDim, // double10: is_unique_dim
     ],
-  });
+  };
+}
+
+// Managed adjustments have a stable blob17 and a durable D1 payload. Ignore their
+// sampled WAE mirrors for replacement and archive calculations, retaining legacy deltas.
+const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
+
+async function publishedCosts(env: Env, programId: string, from: number, to: number) {
+  const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
+  const start = new Date(from).toISOString().slice(0, 10);
+  const end = new Date(to).toISOString().slice(0, 10);
+  let cursor = "";
+  for (;;) {
+    const page = await env.DB.prepare(
+      `SELECT b.id, b.payload FROM wae_cost_batches b
+       JOIN (SELECT DISTINCT batch_id FROM wae_cost_batch_days
+             WHERE program_id = ? AND day BETWEEN ? AND ? AND batch_id > ?) d ON d.batch_id = b.id
+       WHERE b.sent_at IS NOT NULL ORDER BY b.id LIMIT 8`,
+    ).bind(programId, start, end, cursor).all<{ id: string; payload: string }>();
+    for (const batch of page.results) {
+      cursor = batch.id;
+      for (const adj of JSON.parse(batch.payload) as CostAdjustment[]) {
+        if (adj.program_id !== programId || adj.created_at < from || adj.created_at > to) continue;
+        const { blobs } = costAdjustmentPoint(adj);
+        const hour = Math.floor(adj.created_at / 3_600_000);
+        const key = JSON.stringify([hour, adj.is_unique !== false, adj.asn ?? 0, blobs]);
+        const group = groups.get(key);
+        if (group) {
+          group.cost_cents += adj.delta_cost_cents;
+          group.unknown_costs -= adj.resolved_unknown_costs ?? 0;
+          continue;
+        }
+        groups.set(key, {
+          ...Object.fromEntries(blobs.map((value, i) => [`blob${i + 1}`, value])),
+          hour_mid_ms: hour * 3_600_000 + 1_800_000,
+          event_kind: "cost_adj", is_unique_dim: adj.is_unique === false ? 0 : 1,
+          asn: adj.asn ?? 0, cost_cents: adj.delta_cost_cents,
+          unknown_costs: -(adj.resolved_unknown_costs ?? 0),
+        });
+      }
+    }
+    if (page.results.length < 8) return Array.from(groups.values());
+  }
 }
 
 /**
@@ -497,6 +543,7 @@ export async function queryWaeCostGroupsForAdjustment(
   fromMs: number,
   toMs: number,
   filters: Array<{ dim: string; value: string }>,
+  published?: Awaited<ReturnType<typeof publishedCosts>>,
 ): Promise<WaeCostAdjustmentGroup[]> {
   if (!isWaeReadReady(env) || toMs < fromMs) return [];
   const dataset = waeDatasetName(env);
@@ -509,6 +556,7 @@ export async function queryWaeCostGroupsForAdjustment(
 
   const conds = [
     `index1 = ${sqlLiteral(programId)}`,
+    EXCLUDE_MANAGED_COSTS,
     `double1 >= ${hourStartMs}`,
     `double1 <= ${hourEndMs}`,
   ];
@@ -569,7 +617,9 @@ export async function queryWaeCostGroupsForAdjustment(
     );
   };
 
-  let includeMeta = targetExternalId !== null;
+  const ledger = (published ?? await publishedCosts(env, programId, floorFrom, floorTo)).filter(row =>
+    filters.every(f => !DIRECT_BLOB_DIM[f.dim] || row[DIRECT_BLOB_DIM[f.dim]!] === f.value));
+  let includeMeta = targetExternalId !== null || ledger.some(row => !!row.blob20);
   let rows = await runGroupQuery(includeMeta);
   // If an unfiltered update overlaps prior external_id-scoped cost_adj rows, re-query with
   // blob20 so each previously-scoped external_id receives its own exact replacement delta.
@@ -578,6 +628,7 @@ export async function queryWaeCostGroupsForAdjustment(
     rows = await runGroupQuery(true);
   }
 
+  for (const row of ledger) rows.push(row);
   const baseTotals = new Map<
     string,
     {
@@ -874,6 +925,7 @@ export async function queryWaeReconciledCostPerClick(
 } | null> {
   if (!isWaeReadReady(env) || endMs <= startMs) return null;
   const dataset = waeDatasetName(env);
+  const ledger = await publishedCosts(env, programId, startMs, endMs - 1);
   const check = await queryWaeSql<Record<string, unknown>>(
     env,
     `SELECT SUM(double6 * _sample_interval) AS adj_total,
@@ -881,14 +933,14 @@ export async function queryWaeReconciledCostPerClick(
             SUM(if(blob20 != '', 1, 0)) AS ex_adj_rows
      FROM ${dataset}
      WHERE index1 = ${sqlLiteral(programId)}
-       AND blob1 = 'cost_adj'
+       AND blob1 = 'cost_adj' AND blob17 = ''
        AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}`,
   );
   const adjRows = Number(check[0]?.adj_rows ?? 0);
-  if (adjRows <= 0) return null;
+  if (adjRows <= 0 && !ledger.length) return null;
 
   const exAdjRows = Number(check[0]?.ex_adj_rows ?? 0);
-  if (exAdjRows > 0) {
+  if (exAdjRows > 0 || ledger.some(row => !!row.blob20)) {
     const rows = await queryWaeSql<Record<string, unknown>>(
       env,
       `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
@@ -902,10 +954,12 @@ export async function queryWaeReconciledCostPerClick(
               SUM(double9 * _sample_interval) AS unknown_costs
        FROM ${dataset}
        WHERE index1 = ${sqlLiteral(programId)}
+         AND ${EXCLUDE_MANAGED_COSTS}
          AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
        GROUP BY hour_mid_ms, is_unique_dim, asn, blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9,
                 blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`,
     );
+    for (const row of ledger) rows.push(row);
     const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number }>();
     const exTotals = new Map<string, { baseKey: string; humans: number; cost: number; unknown: number }>();
     const unknownGroups = new Set<string>();
@@ -987,7 +1041,7 @@ export async function queryWaeReconciledCostPerClick(
     };
   }
 
-  const groups = await queryWaeCostGroupsForAdjustment(env, programId, startMs, endMs - 1, []);
+  const groups = await queryWaeCostGroupsForAdjustment(env, programId, startMs, endMs - 1, [], ledger);
   const byGroup = new Map<string, number>();
   let totalHumans = 0;
   let totalCost = 0;

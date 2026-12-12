@@ -14,8 +14,8 @@ function busy(): never {
   throw new HTTPException(409, { message: "An overlapping spend update is still processing. Retry after it appears in reports." });
 }
 
-// Serialize planning and publication across isolates. After release the visibility check below
-// prevents a second replacement from calculating a delta against stale Analytics Engine data.
+// Serialize planning and publication across isolates. After release, overlapping replacements
+// wait for unsent batches and read completed adjustments from D1.
 async function withLease<T>(db: D1Database, account: string, run: () => Promise<T>): Promise<T> {
   const token = crypto.randomUUID();
   const now = Date.now();
@@ -35,15 +35,13 @@ async function withLease<T>(db: D1Database, account: string, run: () => Promise<
 export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => Promise<T>): Promise<T> {
   return withLease(env.DB, scope.userId, async () => {
     const prior = await env.DB.prepare(
-      `SELECT id, points, filters, sent_at FROM wae_cost_batches
-       WHERE account_id = ? AND from_ms <= ? AND to_ms >= ?`,
-    ).bind(scope.userId, scope.to, scope.from).all<Batch>();
+      `SELECT filters FROM wae_cost_batches
+       WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?`,
+    ).bind(scope.userId, scope.to, scope.from).all<Pick<Batch, "filters">>();
     for (const batch of prior.results) {
       const filters = JSON.parse(batch.filters) as Scope["filters"];
       if (filters?.some(a => scope.filters?.some(b => a.dim === b.dim && a.value !== b.value))) continue;
-      if (batch.sent_at == null) busy();
-      if ((await visiblePoints(env, batch)).size !== batch.points) busy();
-      await env.DB.prepare("DELETE FROM wae_cost_batches WHERE id = ?").bind(batch.id).run();
+      busy();
     }
     return run();
   });
@@ -77,7 +75,8 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
       .bind(JSON.stringify(writes), batch.id).run();
     throw error;
   }
-  await env.DB.prepare("UPDATE wae_cost_batches SET sent_at = ?, payload = '[]' WHERE id = ?")
+  // Retain the adjustment ledger throughout the hot window. WAE may sample individual writes.
+  await env.DB.prepare("UPDATE wae_cost_batches SET sent_at = ? WHERE id = ?")
     .bind(Date.now(), batch.id).run();
   return true;
 }

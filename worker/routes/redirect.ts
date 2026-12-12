@@ -562,6 +562,7 @@ lp.get("/:clickId", async (c) => {
     if (c.env.CLICKS_AE && !alreadyLpClicked) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: payload.program_id,
+        external_id: payload.external_id,
         affiliate_id: payload.affiliate_id,
         offer_id: payload.offer_id,
         lander_id: payload.lander_id,
@@ -698,6 +699,7 @@ lp.get("/:clickId", async (c) => {
         if (c.env.CLICKS_AE && !alreadyLpClicked) {
           writeLpClickDataPoint(c.env.CLICKS_AE, {
             program_id: signed.program_id,
+            external_id: enriched?.external_id ?? null,
             affiliate_id: signed.affiliate_id,
             offer_id: signed.offer_id,
             lander_id: enriched?.lander_id ?? null,
@@ -851,6 +853,7 @@ lp.get("/:clickId", async (c) => {
     if (c.env.CLICKS_AE) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: click.program_id,
+        external_id: click.external_id,
         affiliate_id: click.affiliate_id,
         offer_id: click.offer_id,
         lander_id: click.lander_id,

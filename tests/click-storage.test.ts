@@ -236,6 +236,22 @@ describe("signed stateless click IDs and LP tokens", () => {
 });
 
 describe("WAE hot path, stateless LP click, and conversion materialization", () => {
+  it("keeps the external ID on a D1-backed LP event", async () => {
+    const seeded = await seedOwnerAndCampaign("lp-d1-ex");
+    const clickId = id("clk");
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, external_id, created_at)
+       VALUES (?, ?, ?, ?, 'ext_d1', ?)`,
+    ).bind(clickId, seeded.programId, seeded.affId, seeded.offerId, Date.now()).run();
+    const meta: string[] = [];
+    const response = await fetchWorker(new Request(`https://capve.app/lp/${clickId}`), {
+      ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "hybrid",
+      CLICKS_AE: { writeDataPoint(point) { meta.push(String(point?.blobs?.[19])); } },
+    });
+    expect(response.status).toBe(302);
+    expect(meta).toEqual([JSON.stringify({ ex: "ext_d1" })]);
+  });
+
   it("records clicks to WAE with zero D1 writes, serves /lp?t=, and materializes converted clicks", async () => {
     const seeded = await seedOwnerAndCampaign("wae1");
     const points: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
@@ -262,7 +278,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     const probe = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [{ ready: 1 }] }));
     // 1. Click redirect on /c/:key -> 0 rows written to D1 clicks, 1 WAE datapoint written.
     const clickRes = await fetchWorker(
-      new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA&sub6=deep6`, {
+      new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA&sub6=deep6&clickid=ext_lp`, {
         headers: { "user-agent": "Mozilla/5.0 Chrome/120.0" },
       }),
       waeEnv,
@@ -321,6 +337,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points[2]!.blobs?.[0]).toBe("lp");
     expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
     expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
+    expect(points[2]!.blobs?.[19]).toBe(JSON.stringify({ ex: "ext_lp" }));
     expect(points[2]!.doubles?.[0]).toBe(points[0]!.doubles![0]); // anchored to original click timestamp
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
 
@@ -782,7 +799,6 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       .bind(waeClickId, seeded.programId, seeded.affId, seeded.offerId, cutoverAt + 3 * 3_600_000)
       .run();
 
-    let receiptsVisible = false;
     const adjustments: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
     const waeEnv: Env = {
       ...env,
@@ -806,7 +822,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
       if (sql.includes("AS point_id")) {
-        return Response.json({ data: receiptsVisible ? adjustments.map(a => ({ point_id: a.blobs?.[16] })) : [] });
+        return Response.json({ data: [] });
       }
       // Active program/day backlog query (returns 2 missed days: cutoverDay and dayAfter).
       if (sql.includes("GROUP BY program_id, day")) {
@@ -846,7 +862,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                     blob10: "macOS",
                     blob11: "Chrome",
                     blob12: "zone_post",
-                    blob13: "",
+                    blob13: "ext_camp_9",
                     blob14: "",
                     blob15: "",
                     blob16: "",
@@ -896,7 +912,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       }
       // Cost groups query for distributed cost updates and raw archive reconciliation
       if (sql.includes("AS hour_mid_ms")) {
-        const isAdjCheck = sql.includes("blob12 = 'zone_post'");
+        const isAdjCheck = sql.includes("blob17 = ''");
         return new Response(
           JSON.stringify({
             data: isAdjCheck
@@ -940,7 +956,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                     blob10: "macOS",
                     blob11: "Chrome",
                     blob12: "zone_post",
-                    blob13: "",
+                    blob13: "ext_camp_9",
                     blob14: "",
                     blob15: "",
                     blob16: "",
@@ -1002,10 +1018,19 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
             { dim: "sub1", value: "zone_post" },
             { dim: "sub2", value: "ext_camp_9" },
           ],
+          origin: "api",
           totalCents: 100,
         },
         waeEnv,
+        { remaining: 0 },
       );
+      // Unsent batches block publication. Completed batches need no sampled SQL receipts.
+      expect(adjustments).toHaveLength(0);
+      expect((await archiveWaeDaysToR2(waeEnv, { now, maxPairsPerRun: 1 })).archivedDays).toBe(0);
+      await expect(serializeCostUpdate(waeEnv, {
+        userId: seeded.userId, from: cutoverAt, to: cutoverAt + 6 * 3_600_000,
+      }, async () => "ready")).rejects.toThrow("overlapping spend");
+      await resumeCostBatches(waeEnv, { remaining: 200 });
       expect(costRes.clicks_updated).toBe(4);
       expect(adjustments).toHaveLength(1);
       expect(adjustments[0]!.blobs?.[0]).toBe("cost_adj");
@@ -1014,10 +1039,6 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(adjustments[0]!.blobs?.[12]).toBe("ext_camp_9");
       expect(adjustments[0]!.doubles?.[0]).toBe(cutoverAt + 3 * 3_600_000); // distributed onto actual click hour!
       expect(adjustments[0]!.doubles?.[5]).toBe(80);
-
-      // An accepted but unindexed adjustment blocks the snapshot before any cost reads.
-      expect((await archiveWaeDaysToR2(waeEnv, { now, maxPairsPerRun: 1 })).archivedDays).toBe(0);
-      receiptsVisible = true;
 
       // B. Truncated WAE raw export (rawPageSize=1, maxRawPages=1 while 1 row returned = full page)
       //    must NOT finalize the archive watermark!
@@ -1072,9 +1093,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
           programId: seeded.programId,
           from: dayAfterStart,
           to: dayAfterStart + 6 * 3_600_000,
+          origin: "api",
           totalCents: 250,
         },
         waeEnv,
+        { remaining: 0 },
       );
       const invalidated = await env.DB.prepare(
         "SELECT day, needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
@@ -1082,13 +1105,12 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         .bind(seeded.programId, dayAfter)
         .first<{ day: string; needs_refresh: number }>();
       expect(invalidated?.needs_refresh).toBe(1);
-      receiptsVisible = false;
       expect((await archiveWaeDaysToR2(waeEnv, { now })).archivedDays).toBe(0);
       const refreshFlag = () => env.DB.prepare(
         "SELECT needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
       ).bind(seeded.programId, dayAfter).first("needs_refresh");
       expect(await refreshFlag()).toBe(1);
-      receiptsVisible = true;
+      await resumeCostBatches(waeEnv, { remaining: 200 });
       expect((await archiveWaeDaysToR2(waeEnv, { now })).archivedDays).toBe(1);
       expect(await refreshFlag()).toBe(0);
     } finally {
@@ -1401,6 +1423,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       const sql = String(init?.body ?? "");
       if (sql.includes("AS point_id")) return Response.json({ data: appliedFirstAdj ? [{ point_id: writtenPoints[0]?.blobs?.[16] }] : [] });
       if (sql.includes("AS ex_adj_rows")) {
+        if (sql.includes("blob17 = ''")) return Response.json({ data: [] });
         return new Response(
           JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -1436,7 +1459,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                 bots: 0,
                 cost_cents: 100,
               },
-              {
+              ...(sql.includes("blob17 = ''") ? [] : [{
                 hour_mid_ms: hourMid,
                 blob1: "cost_adj",
                 blob2: seeded.affId,
@@ -1460,7 +1483,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                 clicks: 0,
                 bots: 0,
                 cost_cents: 650,
-              },
+              }]),
               {
                 hour_mid_ms: hourMid,
                 blob1: "click",
@@ -1554,7 +1577,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
             anchor_ms: hourMid,
           },
         ];
-        if (appliedFirstAdj) {
+        if (appliedFirstAdj && !sql.includes("blob17 = ''")) {
           rows.push({
             hour_mid_ms: hourMid,
             blob2: seeded.affId,
@@ -1621,7 +1644,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       await expect(applyCostUpdate(env.DB, {
         userId: seeded.userId, programId: seeded.programId, from: yesterdayMs - 3_600_000,
         to: now, filters: [{ dim: "external_id", value: "ext-A" }], totalCents: 750,
-      }, waeEnv)).rejects.toThrow("overlapping spend");
+      }, waeEnv)).resolves.toMatchObject({ clicks_updated: 1 });
       expect(writtenPoints).toHaveLength(1);
       appliedFirstAdj = true;
       const second = await applyCostUpdate(
@@ -2509,6 +2532,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(writtenPoints.length).toBe(1);
       expect(writtenPoints[0]?.blobs?.[11]).toBe("pub_777");
       expect(writtenPoints[0]?.blobs?.[7]).toBe("FR");
+      expect(writtenPoints[0]?.blobs?.[19]).toBe(JSON.stringify({ ex: "ext_999" }));
 
       // 2. Archive sampled WAE day (_sample_interval=10) to R2, then query aged-out R2 raw fallback!
       await env.DB.prepare(
