@@ -45,7 +45,7 @@ const DAY_MS = 86_400_000;
 const WAE_INDEXING_GRACE_MS = 3_600_000;
 const RAW_PART_MAX_ROWS = 25_000;
 const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
-const R2_READ_CONCURRENCY = 12;
+export const R2_READ_CONCURRENCY = 12;
 
 export const ROLLUP_DIMENSIONS = [
   "affiliate",
@@ -249,7 +249,7 @@ export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLp
   return res ? (includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only)) : [];
 }
 
-async function mapConcurrent<T, R>(
+export async function mapConcurrent<T, R>(
   items: T[],
   limit: number,
   fn: (item: T) => Promise<R>,

@@ -29,6 +29,7 @@ import {
   rawPartKeyFor,
   readGzipNdjson,
   queryR2ArchivedGroupedClicks,
+  R2_READ_CONCURRENCY,
   rollupKeyFor,
   syncWaeBillingUsage,
   utcDayStartMs,
@@ -39,7 +40,7 @@ import {
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
-import { exportTieredClickLogCsvPages } from "../worker/lib/click-query";
+import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
 import { sealSecret } from "../worker/lib/secret-box";
@@ -3386,6 +3387,47 @@ describe("archive generations and supplemental clicks", () => {
       expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
         .toMatchObject({ clicks: 1, lp_clicks: change === "visit" ? 1 : 0, click_cost_cents: change === "spend" ? 70 : 5 });
     } finally { clock.mockRestore(); sql.mockRestore(); }
+  });
+
+  it("shares the raw archive read limit across campaigns and days", async () => {
+    const day = "2026-01-01";
+    const at = utcDayStartMs(day) + 1000;
+    const plan: TieredClickPlan = {
+      mode: "wae", active: true, hasNonD1Data: true, excludeMaterializedWae: true,
+      state: { cutover_at: at, wae_billing_synced_at: null }, waeHotStartMs: null, byProgram: new Map(),
+    };
+    const dates = new Map<string, Set<string>>();
+    const count = R2_READ_CONCURRENCY + 2;
+    for (let i = 0; i < count; i++) {
+      const programId = "p" + i;
+      const key = rawPartKeyFor(programId, day, 0);
+      await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+        id: "c" + i, program_id: programId, created_at: at, ip: "192.0.2.1", cost_cents: 5,
+      })]);
+      plan.byProgram.set(programId, { programId, d1Ranges: [], waeRanges: [], effectiveRange: { from: at, to: at + 1 },
+        r2Days: [{ program_id: programId, day, source: "wae", archived_at: at, pruned_at: at,
+          clicks_count: 1, real_clicks_count: 1, rollup_key: "unused", raw_keys_json: JSON.stringify([key]) }] });
+      dates.set(programId, new Set([day]));
+    }
+    let active = 0;
+    let peak = 0;
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop) {
+        if (prop === "get") return async (key: string) => {
+          peak = Math.max(peak, ++active);
+          try { return await target.get(key); } finally { active--; }
+        };
+        return Reflect.get(target, prop, target);
+      },
+    });
+    const storage = { ...env, APP_URL: "https://capve.app", CLICKS_ARCHIVE: bucket };
+    const groups = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
+    expect(groups).toHaveLength(count);
+    for (const group of groups) expect(group.rows).toMatchObject([{ k: "192.0.2.1", clicks: 1, cost: 5 }]);
+    const costs = await queryTieredImportedDayClickCosts(storage, plan, dates);
+    expect([...costs.values()]).toEqual(Array(count).fill(5));
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(R2_READ_CONCURRENCY);
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {

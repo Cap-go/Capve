@@ -7,6 +7,8 @@
 
 import type { ClickLogRow, Env } from "../types";
 import {
+  mapConcurrent,
+  R2_READ_CONCURRENCY,
   queryR2ArchivedAffiliateTotals,
   queryR2ArchivedCreativeClicks,
   queryR2ArchivedDayClickCosts,
@@ -619,28 +621,18 @@ export async function queryTieredExtraGroupedClicks(
     }
   }
 
-  // 2. R2 archived day queries (parallel per program, bounded internally by R2_READ_CONCURRENCY).
-  const r2Tasks: Promise<void>[] = [];
-  for (const part of plan.byProgram.values()) {
-    if (part.r2Days.length === 0 || !part.effectiveRange) continue;
-    r2Tasks.push(
-      queryR2ArchivedGroupedClicks(
-        env,
-        part.r2Days,
-        storageBy,
-        part.effectiveRange.from,
-        part.effectiveRange.to,
-        tzOffset,
-        storageThenBy,
-      ).then((map) => {
-        for (const [rawKey, bucket] of map) {
-          mergeProgramBucket(part.programId, rawKey, bucket);
-        }
-      }),
+  // Give each worker one campaign-day so the archive read limit applies to
+  // the entire report, including simultaneous raw scans across campaigns.
+  const days = [...plan.byProgram.values()].flatMap(part => part.r2Days);
+  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async day => {
+    const range = plan.byProgram.get(day.program_id)?.effectiveRange;
+    if (!range) return;
+    const map = await queryR2ArchivedGroupedClicks(
+      env, [day], storageBy, range.from, range.to, tzOffset, storageThenBy,
     );
-  }
-
-  await Promise.all([...waeTasks, ...r2Tasks]);
+    for (const [rawKey, bucket] of map) mergeProgramBucket(day.program_id, rawKey, bucket);
+  });
+  await Promise.all([...waeTasks, archived]);
 
   const out: Array<{ programId: string; rows: GroupedClickRow[] }> = [];
   for (const [programId, pMap] of perProgramBuckets) {
@@ -675,6 +667,7 @@ export async function queryTieredImportedDayClickCosts(
   if (!plan.hasNonD1Data) return out;
   const tz = tzOffsetMinutes ?? 0;
 
+  const days: ArchiveDayRow[] = [];
   const tasks: Promise<void>[] = [];
   for (const [programId, dates] of datesByProgram) {
     if (dates.size === 0) continue;
@@ -695,26 +688,19 @@ export async function queryTieredImportedDayClickCosts(
       );
     }
 
-    if (part.r2Days.length > 0) {
-      tasks.push(
-        queryR2ArchivedDayClickCosts(
-          env,
-          part.r2Days,
-          part.effectiveRange.from,
-          part.effectiveRange.to,
-          tz,
-        ).then((byDay) => {
-          let sum = 0;
-          for (const [day, cents] of byDay) {
-            if (dates.has(day)) sum += cents;
-          }
-          if (sum !== 0) out.set(programId, (out.get(programId) ?? 0) + sum);
-        }),
-      );
-    }
+    for (const day of part.r2Days) days.push(day);
   }
 
-  await Promise.all(tasks);
+  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async row => {
+    const programId = row.program_id;
+    const range = plan.byProgram.get(programId)!.effectiveRange!;
+    const dates = datesByProgram.get(programId)!;
+    const byDay = await queryR2ArchivedDayClickCosts(env, [row], range.from, range.to, tz);
+    for (const [day, cents] of byDay) {
+      if (cents && dates.has(day)) out.set(programId, (out.get(programId) ?? 0) + cents);
+    }
+  });
+  await Promise.all([...tasks, archived]);
   return out;
 }
 
