@@ -18,4 +18,21 @@ export type DirectoryBadge = {
   height?: number;
 };
 
-export const DIRECTORY_BADGES: DirectoryBadge[] = [];
+export const DIRECTORY_BADGES: DirectoryBadge[] = [
+  {
+    name: "Toolpilot",
+    href: "https://www.toolpilot.ai",
+    imgSrc: "https://www.toolpilot.ai/cdn/shop/files/f-w_690x151_crop_center.png",
+    alt: "Featured on Toolpilot",
+    width: 230,
+    height: 50,
+  },
+  {
+    name: "LLM Relevance",
+    href: "https://www.llmrelevance.com",
+    imgSrc: "https://www.llmrelevance.com/badges/llm-relevance-horizontal-light.svg",
+    alt: "LLM Relevance",
+    width: 154,
+    height: 44,
+  },
+];
