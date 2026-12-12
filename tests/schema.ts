@@ -787,7 +787,8 @@ CREATE INDEX IF NOT EXISTS idx_click_archive_guards_account ON click_archive_gua
 
 
 CREATE TABLE IF NOT EXISTS source_cost_jobs (
-  id TEXT PRIMARY KEY,
+  position INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
   account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   source_id TEXT NOT NULL REFERENCES traffic_sources(id) ON DELETE CASCADE,
   day TEXT NOT NULL,
@@ -796,6 +797,7 @@ CREATE TABLE IF NOT EXISTS source_cost_jobs (
   retry_at INTEGER NOT NULL DEFAULT 0,
   UNIQUE(source_id, day, filters)
 );
+CREATE INDEX IF NOT EXISTS idx_source_cost_order ON source_cost_jobs(source_id, day);
 CREATE INDEX IF NOT EXISTS idx_source_cost_due ON source_cost_jobs(retry_at);
 
 CREATE TABLE IF NOT EXISTS wae_cost_leases (

@@ -239,6 +239,13 @@ export async function syncSourceCost(
   for (let pass = 0; pass < 2 && pending.length; pass++) {
     const conflicts: typeof work = [];
     for (const group of pending) {
+      // A later replacement must not overtake an earlier one that can
+      // touch the same clicks. Include deferred groups for transitive overlap.
+      if (conflicts.some(prior => prior.date === group.date && !prior.filters.some(a =>
+        group.filters.some(b => a.dim === b.dim && a.value !== b.value)))) {
+        conflicts.push(group);
+        continue;
+      }
       try {
         await importGroup(group);
       } catch (error) {
@@ -292,12 +299,12 @@ export async function stageSourceCosts(env: Env, account: string, source: string
   const statements = [];
   for (let i = 0; i < groups.length; i += 100) {
     statements.push(env.DB.prepare(
-      `INSERT INTO source_cost_jobs (id, account_id, source_id, day, filters, cents)
+      // Reinsert superseded jobs so their queue position follows the new
+      // provider order, including groups already waiting for a retry.
+      `INSERT OR REPLACE INTO source_cost_jobs (id, account_id, source_id, day, filters, cents)
        SELECT lower(hex(randomblob(16))), ?, ?, json_extract(value, '$.date'),
               json_extract(value, '$.filters'), json_extract(value, '$.cents')
-       FROM json_each(?) WHERE true
-       ON CONFLICT(source_id, day, filters) DO UPDATE SET
-         id = excluded.id, cents = excluded.cents, retry_at = 0`,
+       FROM json_each(?) ORDER BY key`,
     ).bind(account, source, JSON.stringify(groups.slice(i, i + 100))));
   }
   if (!statements.length) return;
@@ -309,9 +316,21 @@ export async function runCostWork(env: Env) {
   if (resolveClickStorageMode(env) !== "wae") return;
   const now = Date.now();
   const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
+  // An earlier overlapping job blocks successors even when it is already
+  // claimed or waiting for retry. Jobs claimed together are therefore disjoint.
   const jobs = await env.DB.prepare(
     `UPDATE source_cost_jobs SET retry_at = ? WHERE id IN (
-       SELECT id FROM source_cost_jobs WHERE retry_at <= ? ORDER BY retry_at, rowid LIMIT ?
+       SELECT j.id FROM source_cost_jobs j WHERE j.retry_at <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM source_cost_jobs prior
+           WHERE prior.source_id = j.source_id AND prior.day = j.day AND prior.position < j.position
+             AND NOT EXISTS (
+               SELECT 1 FROM json_each(prior.filters) a JOIN json_each(j.filters) b
+                 ON json_extract(a.value, '$.dim') = json_extract(b.value, '$.dim')
+                AND json_extract(a.value, '$.value') != json_extract(b.value, '$.value')
+             )
+         )
+       ORDER BY j.retry_at, j.position LIMIT ?
      ) RETURNING id, account_id, source_id, day, filters, cents`,
   ).bind(now + 16 * 60_000, now, GROUPS_PER_INVOCATION).all<{
     id: string; account_id: string; source_id: string; day: string; filters: string; cents: number;

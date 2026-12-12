@@ -4380,6 +4380,63 @@ describe("spend attribution and deferred imports", () => {
     }
   });
 
+  it.each(["d1", "hybrid", "wae"] as const)("preserves broad-before-specific %s spend order after a conflict", async mode => {
+    const s = await seedOwnerAndCampaign("order");
+    const day = utcDayString(Date.now() - 86_400_000);
+    const at = utcDayStartMs(day) + 1000;
+    const settings = { traffic_source_id: s.sourceId, user_id: s.userId, template: null,
+      tokens: JSON.stringify([{ kind: "campaign", slot: "sub1" }]), api_provider: "adcash",
+      api_key_sealed: await sealSecret("test", AUTH_SECRET), status_api_key_sealed: null,
+      last_sync_at: null, last_sync_error: null, updated_at: at };
+    const campaigns = ["1", "2", "3", "4", "5", "6"];
+    for (const campaign of campaigns) {
+      await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, sub1, cost_cents) VALUES (?, ?, ?, ?, ?, 0)")
+        .bind("camp" + campaign, s.programId, s.affId, at, campaign).run();
+    }
+    await env.DB.prepare(`INSERT INTO click_archive_guards
+      (token, account_id, program_id, from_ms, to_ms, kind, filters, expires_at)
+      VALUES ('manual', ?, ?, ?, ?, 'cost', ?, ?)`)
+      .bind(s.userId, s.programId, at, at, JSON.stringify([{ dim: "sub1", value: "2" }]), Date.now() + 60_000).run();
+    let released = false;
+    const db = new Proxy(env.DB, { get(target, prop) {
+      if (prop === "batch") return async (statements: D1PreparedStatement[]) => {
+        const result = await target.batch(statements);
+        // Release the manual edit immediately after the broad group loses its guard.
+        if (!released && statements.length === 2 && result[0]?.meta.changes === 0 &&
+          await target.prepare("SELECT 1 FROM click_archive_guards WHERE token = 'manual'").first()) {
+          released = true;
+          await target.prepare("DELETE FROM click_archive_guards WHERE token = 'manual'").run();
+        }
+        return result;
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const storage: Env = { ...env, DB: db, AUTH_SECRET, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: mode,
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend").mockResolvedValue([
+      { date: day, spend_cents: 30 },
+      ...campaigns.map(campaign_id => ({ date: day, campaign_id, spend_cents: Number(campaign_id) * 100 })),
+    ]);
+    const fx = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
+    try {
+      const result = await syncSourceCost(storage, settings, { days: [day] });
+      if (mode === "wae") {
+        expect(result.queued_groups).toBe(7);
+        await runCostWork(storage);
+        await runCostWork(storage);
+        await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = 0").run();
+        for (let i = 0; i < 3; i++) await runCostWork(storage);
+        expect(await env.DB.prepare("SELECT COUNT(*) FROM source_cost_jobs").first("COUNT(*)")).toBe(0);
+      } else {
+        expect(result.updates).toBe(7);
+      }
+      expect(released).toBe(true);
+      expect((await env.DB.prepare("SELECT cost_cents FROM clicks WHERE program_id = ? ORDER BY sub1")
+        .bind(s.programId).all()).results).toEqual(campaigns.map(c => ({ cost_cents: Number(c) * 100 })));
+    } finally { provider.mockRestore(); fx.mockRestore(); }
+  });
+
   it("processes two 100-zone imports with bounded D1 calls per delivery and ignores duplicate wakeups", async () => {
     const s = await seedOwnerAndCampaign("manyzones");
     const day = utcDayString(Date.now() - 86_400_000);
