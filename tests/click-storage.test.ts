@@ -35,6 +35,7 @@ import {
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
+import { exportTieredClickLogCsvPages } from "../worker/lib/click-query";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
@@ -3156,6 +3157,43 @@ describe("publication recovery", () => {
       await expect(serializeCostUpdate(storage, scope, async () => "ready")).resolves.toBe("ready");
     } finally {
       probe.mockRestore();
+    }
+  });
+});
+
+describe("bounded archive log pagination", () => {
+  it("merges interleaved parts across a window boundary for deep offsets and capped CSV exports", async () => {
+    const seeded = await seedOwnerAndCampaign("log-parts");
+    const storage: Env = { ...env, APP_URL: "https://capve.app" };
+    const day = "2026-01-05";
+    const start = utcDayStartMs(day);
+    const keys = [0, 1, 2].map(i => rawPartKeyFor(seeded.programId, day, i));
+    const clickId = (n: number) => `clk_${String(n).padStart(5, "0")}`;
+    for (const [i, key] of keys.entries()) {
+      // The newest and oldest rows are outside the requested interval.
+      const lines = Array.from({ length: 1500 }, (_, j) => JSON.stringify({
+        id: clickId(j * 3 + i), program_id: seeded.programId, affiliate_id: seeded.affId,
+        created_at: start + (j === 0 ? 0 : j === 1499 ? 2 : 1),
+      }));
+      await putGzipNdjson(env.CLICKS_ARCHIVE, key, i === 1 ? lines.reverse() : lines);
+    }
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days
+       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+       VALUES (?, ?, 'd1', 4500, 4500, ?, ?, ?, ?)`,
+    ).bind(seeded.programId, day, rollupKeyFor(seeded.programId, day), JSON.stringify(keys), start, start).run();
+    const filters = { from: start + 1, to: start + 1 };
+    const expected = Array.from({ length: 4494 }, (_, i) => clickId(4496 - i));
+    const log = await listClickLog(env.DB, seeded.programId, { ...filters, offset: 4093, limit: 10 }, storage);
+    expect(log.map(row => row.id)).toEqual(expected.slice(4093, 4103));
+    for (const maxRows of [5, 4111, 5000]) {
+      const csv = await exportTieredClickLogCsvPages(storage, seeded.programId, filters, { pageSize: 97, maxRows });
+      const ids = [];
+      for await (const page of csv!) {
+        expect(page.length).toBeLessThanOrEqual(97);
+        ids.push(...page.map(row => row[0]));
+      }
+      expect(ids).toEqual(expected.slice(0, maxRows));
     }
   });
 });

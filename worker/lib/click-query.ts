@@ -916,30 +916,63 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
   return segments;
 }
 
-async function readR2DayClicksDesc(
+type LogKey = Pick<ArchivedRawClick, "created_at" | "id">;
+
+function newestFirst(a: LogKey, b: LogKey) {
+  return b.created_at - a.created_at || b.id.localeCompare(a.id);
+}
+
+// Archive parts may overlap, including at the same millisecond. Keep only the next
+// window across parts and use its final key to continue without retaining skipped rows.
+async function* readR2DayClicksDesc(
   env: Env,
   dayRow: ArchiveDayRow,
   from: number,
   to: number,
-): Promise<ArchivedRawClick[]> {
-  if (!env.CLICKS_ARCHIVE) return [];
+  requested: number,
+): AsyncGenerator<ArchivedRawClick[]> {
+  if (!env.CLICKS_ARCHIVE) return;
   let rawKeys: string[];
   try {
     rawKeys = JSON.parse(dayRow.raw_keys_json) as string[];
   } catch {
-    return [];
+    return;
   }
-  const dayClicks: ArchivedRawClick[] = [];
-  for (const key of rawKeys) {
-    const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
-    for (const c of rows) {
-      if (c.created_at >= from && c.created_at <= to) {
-        dayClicks.push(c);
+  type Part = { key: string; newest?: LogKey; oldest?: LogKey };
+  // Writers normally append parts oldest first. Bounds learned on the first pass
+  // let later windows skip exhausted parts and parts entirely below the cutoff.
+  let parts: Part[] = rawKeys.reverse().map(key => ({ key }));
+  let cursor: LogKey | undefined;
+  while (requested > 0 && parts.length) {
+    const take = Math.min(requested, 4096);
+    let window: ArchivedRawClick[] = [];
+    for (const part of parts) {
+      if (part.newest && window.length === take && newestFirst(part.newest, window[take - 1]!) >= 0) break;
+      const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, part.key);
+      const matches = rows.filter(c => c.created_at >= from && c.created_at <= to &&
+        (!cursor || newestFirst(c, cursor) > 0));
+      if (!matches.length) continue;
+      matches.sort(newestFirst);
+      const first = matches[0]!;
+      const last = matches[matches.length - 1]!;
+      part.newest = { created_at: first.created_at, id: first.id };
+      part.oldest = { created_at: last.created_at, id: last.id };
+      // Once bounds are known, a non-overlapping leading part can be drained
+      // directly. This avoids re-reading it for each CSV page or deep offset.
+      if (part === parts[0] && (!parts[1] || (parts[1].newest && newestFirst(last, parts[1].newest) < 0))) {
+        window = matches.slice(0, requested);
+        break;
       }
+      window = window.concat(matches.slice(0, take)).sort(newestFirst).slice(0, take);
     }
+    if (!window.length) return;
+    yield window;
+    requested -= window.length;
+    const last = window[window.length - 1]!;
+    cursor = { created_at: last.created_at, id: last.id };
+    parts = parts.filter(p => p.oldest && newestFirst(p.oldest, last) > 0)
+      .sort((a, b) => newestFirst(a.newest!, b.newest!));
   }
-  dayClicks.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
-  return dayClicks;
 }
 
 export async function queryTieredClickLog(
@@ -1119,28 +1152,26 @@ export async function queryTieredClickLog(
       remainingOffset -= seg.dayRow.clicks_count;
       continue;
     }
-    const dayClicks = await readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to);
-    if (dayClicks.length <= remainingOffset) {
-      remainingOffset -= dayClicks.length;
-      continue;
+    for await (const rows of readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, remainingOffset + remainingLimit)) {
+      const skip = Math.min(remainingOffset, rows.length);
+      remainingOffset -= skip;
+      const taken = rows.slice(skip);
+      for (const r of taken) {
+        const aff = affMap.get(r.affiliate_id);
+        pageRows.push({
+          id: r.id,
+          program_id: r.program_id,
+          affiliate_id: r.affiliate_id,
+          ip: r.ip ?? null,
+          user_agent: r.user_agent ?? null,
+          created_at: r.created_at,
+          affiliate_name: aff?.name ?? r.affiliate_id,
+          affiliate_code: aff?.code ?? "",
+          converted: false,
+        });
+      }
+      remainingLimit -= taken.length;
     }
-    const taken = dayClicks.slice(remainingOffset, remainingOffset + remainingLimit);
-    for (const r of taken) {
-      const aff = affMap.get(r.affiliate_id);
-      pageRows.push({
-        id: r.id,
-        program_id: r.program_id,
-        affiliate_id: r.affiliate_id,
-        ip: r.ip ?? null,
-        user_agent: r.user_agent ?? null,
-        created_at: r.created_at,
-        affiliate_name: aff?.name ?? r.affiliate_id,
-        affiliate_code: aff?.code ?? "",
-        converted: false,
-      });
-    }
-    remainingLimit -= taken.length;
-    remainingOffset = 0;
   }
 
   // Deduplicate defensively and preserve strict descending order.
@@ -1151,7 +1182,7 @@ export async function queryTieredClickLog(
     seen.add(row.id);
     slice.push(row);
   }
-  slice.sort((a, b) => b.created_at - a.created_at || b.id.localeCompare(a.id));
+  slice.sort(newestFirst);
 
   // Enrich `converted` flag for WAE / R2 rows in 1 D1 query.
   const toCheck = slice.filter((r) => !r.converted).map((r) => r.id);
@@ -1316,25 +1347,26 @@ export async function exportTieredClickLogCsvPages(
       }
 
       // seg.kind === "r2"
-      const dayClicks = await readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to);
-      for (let i = 0; i < dayClicks.length && emitted < maxRows; i += pageSize) {
-        const slice = dayClicks.slice(i, Math.min(dayClicks.length, i + Math.min(pageSize, maxRows - emitted)));
-        const convertedSet = await getConvertedSet(slice.map((c) => c.id));
-        yield slice.map((c) => {
-          const aff = affMap.get(c.affiliate_id);
-          return [
-            c.id,
-            new Date(c.created_at).toISOString(),
-            aff?.code ?? "",
-            aff?.name ?? c.affiliate_id,
-            c.ip ?? "",
-            c.lander_id ?? "",
-            c.offer_id ?? "",
-            c.path_id ?? "",
-            convertedSet.has(c.id) ? "yes" : "no",
-          ];
-        });
-        emitted += slice.length;
+      for await (const rows of readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, maxRows - emitted)) {
+        for (let i = 0; i < rows.length; i += pageSize) {
+          const slice = rows.slice(i, i + pageSize);
+          const convertedSet = await getConvertedSet(slice.map((c) => c.id));
+          yield slice.map((c) => {
+            const aff = affMap.get(c.affiliate_id);
+            return [
+              c.id,
+              new Date(c.created_at).toISOString(),
+              aff?.code ?? "",
+              aff?.name ?? c.affiliate_id,
+              c.ip ?? "",
+              c.lander_id ?? "",
+              c.offer_id ?? "",
+              c.path_id ?? "",
+              convertedSet.has(c.id) ? "yes" : "no",
+            ];
+          });
+          emitted += slice.length;
+        }
       }
     }
   }
