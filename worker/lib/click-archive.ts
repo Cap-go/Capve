@@ -2160,7 +2160,21 @@ function earliestSnapshotDay(now: number, days = DEFAULT_HOT_DAYS) {
 export async function retryLateLpRepairs(env: Env, now: number) {
   // Keep attribution if an old archive is missing, but don't spend one of
   // three repair slots until a manifest is restored for that campaign-day.
-  const floor = utcDayStartMs(earliestSnapshotDay(now));
+  const firstDay = earliestSnapshotDay(now);
+  const floor = utcDayStartMs(firstDay);
+  // A failed final refresh can no longer consume these markers. Fence off
+  // any in-flight snapshot before returning them to the raw-part repair path.
+  const expired = `FROM pending_lp_repairs r
+    WHERE r.snapshot_day < ? AND NOT EXISTS (
+      SELECT 1 FROM click_archive_days a WHERE a.program_id = r.program_id
+        AND a.day = r.snapshot_day AND a.source = 'wae' AND a.needs_refresh = 0
+    ) ORDER BY r.snapshot_day, r.program_id, r.click_id LIMIT 3`;
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+      WHERE (program_id, day) IN (SELECT r.program_id, r.snapshot_day ${expired})`).bind(firstDay),
+    env.DB.prepare(`UPDATE pending_lp_repairs SET snapshot_day = NULL
+      WHERE click_id IN (SELECT r.click_id ${expired})`).bind(firstDay),
+  ]);
   const jobs = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
     WHERE click_id IN (
       SELECT r.click_id FROM pending_lp_repairs r
@@ -2441,12 +2455,23 @@ async function rewriteCostPart(
     }
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
     if (day.row.source === "d1" && day.row.pruned_at == null) {
-      const updates: D1PreparedStatement[] = [];
+      // Each allocation has at most two prices (base and the extra cent).
+      // Bound JSON binds and update only IDs still present after partial pruning.
+      const byPrice = new Map<number, string[]>();
       for (const click of items) {
         if (!matchesCost(click, day)) continue;
-        updates.push(db.prepare("UPDATE clicks SET cost_cents = ? WHERE id = ?")
-          .bind(Math.round(click.cost_cents!), click.id));
-        if (updates.length === 80) await db.batch(updates.splice(0));
+        const price = Math.round(click.cost_cents!);
+        const ids = byPrice.get(price) ?? [];
+        ids.push(click.id);
+        byPrice.set(price, ids);
+      }
+      const updates: D1PreparedStatement[] = [];
+      for (const [price, ids] of byPrice) {
+        for (let i = 0; i < ids.length; i += 5000) {
+          updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
+            WHERE id IN (SELECT value FROM json_each(?)) AND program_id = ?`)
+            .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
+        }
       }
       if (updates.length) await db.batch(updates);
     }

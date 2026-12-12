@@ -15,6 +15,7 @@ import {
   applyArchivedR2CostUpdate,
   archiveD1ClicksToR2,
   archiveWaeDaysToR2,
+  createEmptyRollup,
   ensureWaeCutoverAt,
   getGzipJson,
   invalidateArchivedDayForLateLp,
@@ -3202,6 +3203,44 @@ describe("archive generations and supplemental clicks", () => {
       .bind(id).first("n")).toBe(0);
   });
 
+  it("repairs the published archive if the last eligible LP refresh fails", async () => {
+    const s = await seedOwnerAndCampaign("expired-lp");
+    const dayMs = 86_400_000;
+    const now = utcDayStartMs(utcDayString(Date.now())) + 3_600_000;
+    const at = now - 89 * dayMs;
+    const day = utcDayString(at);
+    const key = rawPartKeyFor(s.programId, day, 0);
+    const rollup = rollupKeyFor(s.programId, day);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+      id: "clk_w_day88", program_id: s.programId, affiliate_id: s.affId, created_at: at, cost_cents: 15,
+    })]);
+    const published = createEmptyRollup(s.programId, day, "wae");
+    Object.assign(published.total, { clicks: 1, unique_clicks: 1, click_cost_cents: 15 });
+    await putGzipJson(env.CLICKS_ARCHIVE, rollup, published);
+    await env.DB.prepare(`INSERT INTO click_archive_days
+      (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at)
+      VALUES (?, ?, 'wae', 1, 1, ?, ?, ?)`).bind(s.programId, day, rollup, JSON.stringify([key]), at + dayMs).run();
+    await repairLateLp(storage, s.programId, at, now - dayMs, "clk_w_day88", false, { affiliate_id: s.affId });
+    await repairLateLp(storage, s.programId, at, now, "clk_w_day89", false, { affiliate_id: s.affId });
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) =>
+      String(init?.body).includes("GROUP BY program_id, day")
+        ? Response.json({ data: [{ program_id: s.programId, day }] })
+        : new Response(null, { status: 503 }));
+    try {
+      expect((await archiveWaeDaysToR2(storage, { now })).failedDays).toBe(1);
+    } finally { sql.mockRestore(); }
+    await retryLateLpRepairs(storage, now + 60_000);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.lp_clicks).toBe(0);
+    await retryLateLpRepairs(storage, now + dayMs);
+    await retryLateLpRepairs(storage, now + 2 * dayMs);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total)
+      .toMatchObject({ clicks: 1, lp_clicks: 2, click_cost_cents: 15 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
+  });
+
   it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {
     const s = await seedOwnerAndCampaign("delayed-lp");
     const midnight = utcDayStartMs(utcDayString(Date.now()));
@@ -3610,6 +3649,43 @@ describe("bounded archive cost allocation", () => {
       }
     }
     expect(Object.fromEntries(costs)).toEqual({ a: 11, b: 11, c: 11, d: 10, e: 10, f: 10, g: 10, z: 50 });
+  });
+
+  it("synchronizes partially pruned D1 costs in sets and publishes the same total in R2", async () => {
+    const s = await seedOwnerAndCampaign("cost-sync-sets");
+    const day = "2026-01-05";
+    const start = utcDayStartMs(day);
+    const key = rawPartKeyFor(s.programId, day, 0);
+    const rollup = rollupKeyFor(s.programId, day);
+    const ids = Array.from({ length: 1101 }, (_, i) => "clk_" + String(i).padStart(4, "0"));
+    await putGzipNdjson(env.CLICKS_ARCHIVE, key, ids.map(id => JSON.stringify({
+      id, program_id: s.programId, affiliate_id: s.affId, created_at: start, is_bot: false, cost_cents: 0,
+    })));
+    await env.DB.prepare(`INSERT INTO clicks (id, program_id, affiliate_id, created_at, cost_cents)
+      SELECT value, ?, ?, ?, 0 FROM json_each(?)`).bind(s.programId, s.affId, start, JSON.stringify(ids.slice(1))).run();
+    let statements = 0;
+    const db = new Proxy(env.DB, { get(target, prop) {
+      if (prop === "batch") return (batch: D1PreparedStatement[]) => {
+        statements += batch.length;
+        if (statements > 1000) throw new Error("D1 query budget exceeded");
+        return target.batch(batch);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const storage: Env = { ...env, DB: db, APP_URL: "https://capve.app" };
+    const plan = await loadArchivedR2CostMatches(storage, [{
+      program_id: s.programId, day, source: "d1", clicks_count: ids.length, real_clicks_count: ids.length,
+      rollup_key: rollup, raw_keys_json: JSON.stringify([key]), archived_at: start, pruned_at: null,
+    }], start, start, []);
+    await applyArchivedR2CostUpdate(storage, plan.days, 1601);
+    expect(statements).toBeLessThanOrEqual(2);
+    // The first click was already pruned and gets two cents only in R2.
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n, SUM(cost_cents) AS total FROM clicks").first())
+      .toEqual({ n: 1100, total: 1599 });
+    const raw = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+    expect(raw.reduce((sum, row) => sum + row.cost_cents!, 0)).toBe(1601);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.click_cost_cents).toBe(1601);
   });
 
   it("finds the remainder boundary across more than one part of same-millisecond clicks", async () => {
