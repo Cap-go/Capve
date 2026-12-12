@@ -15,6 +15,10 @@ export type PageMeta = {
   description: string;
   section: "Home" | "Product" | "Solutions" | "Compare" | "Migrate" | "Company" | "Legal" | "Docs";
   jsonLd?: object[];
+  /** Value for <meta name="robots">, e.g. "noindex,follow". Omitted means indexable. */
+  robots?: string;
+  /** Unlisted pages are prerendered but left out of sitemap.xml and llms.txt. Never link them from nav or footer. */
+  unlisted?: boolean;
 };
 
 export const DEFAULT_TITLE = "Capve — Affiliate tracking with built-in AI & ad-network control";
@@ -210,6 +214,14 @@ export const PAGES: PageMeta[] = [
     description: "Operator and contact details for the hosted Capve service at capve.app.",
     jsonLd: [breadcrumbLd([["Home", "/"], ["Imprint", "/imprint"]])],
   }),
+  page({
+    path: "/featured",
+    section: "Company",
+    title: "Capve on the web",
+    description: "Directories and launch sites that list Capve, the affiliate tracker with built-in AI and ad-network control.",
+    robots: "noindex,follow",
+    unlisted: true,
+  }),
   ...DOC_PAGES.map((doc) => ({
     path: docHref(doc.slug),
     section: "Docs" as const,
@@ -222,6 +234,9 @@ export const PAGES: PageMeta[] = [
     ],
   })),
 ];
+
+/** Pages that belong in sitemap.xml and llms.txt. */
+export const LISTED_PAGES: PageMeta[] = PAGES.filter((meta) => !meta.unlisted);
 
 const BY_PATH = new Map(PAGES.map((meta) => [meta.path, meta]));
 

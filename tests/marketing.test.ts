@@ -30,6 +30,15 @@ describe("marketing site", () => {
     expect(blob).not.toMatch(/fair[- ]pric/);
   });
 
+  it("keeps /featured noindex,follow and out of the sitemap and llms.txt", async () => {
+    const { LISTED_PAGES, getPageMeta } = await import("../src/marketing/registry");
+    const featured = getPageMeta("/featured");
+    expect(featured?.robots).toBe("noindex,follow");
+    expect(featured?.unlisted).toBe(true);
+    expect(LISTED_PAGES.map((page) => page.path)).not.toContain("/featured");
+    expect(LISTED_PAGES.map((page) => page.path)).toContain("/pricing");
+  });
+
   it("keeps marketing, docs and dashboard pages off custom tracking domains", async () => {
     for (const path of ["/", "/pricing", "/compare/binom", "/docs", "/app/campaigns"]) {
       const res = await SELF.fetch(`https://track.unknown-domain.test${path}`);
