@@ -312,6 +312,18 @@ export async function stageSourceCosts(env: Env, account: string, source: string
   await wakeCostWorkers(env, Math.ceil(groups.length / GROUPS_PER_INVOCATION));
 }
 
+const CLAIMABLE_SOURCE_JOBS = `SELECT j.id FROM source_cost_jobs j WHERE j.retry_at <= ?
+  AND NOT EXISTS (
+    SELECT 1 FROM source_cost_jobs prior
+    WHERE prior.source_id = j.source_id AND prior.day = j.day AND prior.position < j.position
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(prior.filters) a JOIN json_each(j.filters) b
+          ON json_extract(a.value, '$.dim') = json_extract(b.value, '$.dim')
+         AND json_extract(a.value, '$.value') != json_extract(b.value, '$.value')
+      )
+  )
+ORDER BY j.retry_at, j.position`;
+
 export async function runCostWork(env: Env) {
   if (resolveClickStorageMode(env) !== "wae") return;
   const now = Date.now();
@@ -320,21 +332,13 @@ export async function runCostWork(env: Env) {
   // claimed or waiting for retry. Jobs claimed together are therefore disjoint.
   const jobs = await env.DB.prepare(
     `UPDATE source_cost_jobs SET retry_at = ? WHERE id IN (
-       SELECT j.id FROM source_cost_jobs j WHERE j.retry_at <= ?
-         AND NOT EXISTS (
-           SELECT 1 FROM source_cost_jobs prior
-           WHERE prior.source_id = j.source_id AND prior.day = j.day AND prior.position < j.position
-             AND NOT EXISTS (
-               SELECT 1 FROM json_each(prior.filters) a JOIN json_each(j.filters) b
-                 ON json_extract(a.value, '$.dim') = json_extract(b.value, '$.dim')
-                AND json_extract(a.value, '$.value') != json_extract(b.value, '$.value')
-             )
-         )
-       ORDER BY j.retry_at, j.position LIMIT ?
+       ${CLAIMABLE_SOURCE_JOBS} LIMIT ?
      ) RETURNING id, account_id, source_id, day, filters, cents`,
   ).bind(now + 16 * 60_000, now, GROUPS_PER_INVOCATION).all<{
     id: string; account_id: string; source_id: string; day: string; filters: string; cents: number;
   }>();
+  let progressed = false;
+  let deferred = false;
   for (const job of jobs.results) {
     const from = Date.parse(job.day + "T00:00:00Z");
     try {
@@ -342,21 +346,31 @@ export async function runCostWork(env: Env) {
         userId: job.account_id, trafficSourceId: job.source_id, from, to: from + DAY_MS - 1,
         filters: JSON.parse(job.filters), totalCents: job.cents, origin: "api", jobId: job.id,
       }, env, budget);
-      await env.DB.batch([
+      const [removed] = await env.DB.batch([
         env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id),
         env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = NULL
           WHERE traffic_source_id = ? AND last_sync_error = 'Spend processing delayed. Retrying automatically.'
             AND NOT EXISTS (SELECT 1 FROM source_cost_jobs WHERE source_id = ?)`).bind(job.source_id, job.source_id),
       ]);
+      if (removed!.meta.changes) progressed = true;
     } catch (error) {
       console.error("[cost-sync] Deferred group failed", job.id, error);
-      await env.DB.batch([
+      const [retry] = await env.DB.batch([
         env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ? WHERE id = ?").bind(now + 60_000, job.id),
         env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = 'Spend processing delayed. Retrying automatically.'
           WHERE traffic_source_id = ? AND last_sync_error IS NULL AND EXISTS
             (SELECT 1 FROM source_cost_jobs WHERE id = ?)`).bind(job.source_id, job.id),
       ]);
+      if (retry!.meta.changes) deferred = true;
     }
+  }
+  // Initial signals can all arrive while an earlier group blocks its successors.
+  // Restart after the retry delay, then continue only while deliveries make progress.
+  if (deferred) await wakeCostWorkers(env, 1, 60);
+  if (progressed && env.COST_WORK && await env.DB.prepare(
+    `${CLAIMABLE_SOURCE_JOBS} LIMIT 1`,
+  ).bind(Date.now()).first()) {
+    await wakeCostWorkers(env, 1);
   }
   if (budget.remaining) await resumeCostBatches(env, budget);
 }

@@ -4412,7 +4412,12 @@ describe("spend attribution and deferred imports", () => {
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const deliveries: number[] = [];
     const storage: Env = { ...env, DB: db, AUTH_SECRET, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: mode,
+      COST_WORK: { async sendBatch(messages: unknown[], options: { delaySeconds: number }) {
+        for (const _ of messages) deliveries.push(Date.now() + options.delaySeconds * 1000);
+      } } as unknown as Queue<"drain">,
       CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
     const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend").mockResolvedValue([
       { date: day, spend_cents: 30 },
@@ -4423,10 +4428,18 @@ describe("spend attribution and deferred imports", () => {
       const result = await syncSourceCost(storage, settings, { days: [day] });
       if (mode === "wae") {
         expect(result.queued_groups).toBe(7);
-        await runCostWork(storage);
-        await runCostWork(storage);
-        await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = 0").run();
-        for (let i = 0; i < 3; i++) await runCostWork(storage);
+        // Consume only actual queue signals. The first broad job fails and the
+        // second initial delivery finds all its successors blocked.
+        const start = Date.now();
+        let runs = 0;
+        while (deliveries.length && runs++ < 10) {
+          deliveries.sort((a, b) => a - b);
+          clock.mockReturnValue(deliveries.shift()!);
+          await runCostWork(storage);
+        }
+        expect(deliveries).toHaveLength(0);
+        expect(Date.now() - start).toBeGreaterThanOrEqual(60_000);
+        expect(Date.now() - start).toBeLessThan(120_000);
         expect(await env.DB.prepare("SELECT COUNT(*) FROM source_cost_jobs").first("COUNT(*)")).toBe(0);
       } else {
         expect(result.updates).toBe(7);
@@ -4434,7 +4447,7 @@ describe("spend attribution and deferred imports", () => {
       expect(released).toBe(true);
       expect((await env.DB.prepare("SELECT cost_cents FROM clicks WHERE program_id = ? ORDER BY sub1")
         .bind(s.programId).all()).results).toEqual(campaigns.map(c => ({ cost_cents: Number(c) * 100 })));
-    } finally { provider.mockRestore(); fx.mockRestore(); }
+    } finally { clock.mockRestore(); provider.mockRestore(); fx.mockRestore(); }
   });
 
   it("processes two 100-zone imports with bounded D1 calls per delivery and ignores duplicate wakeups", async () => {

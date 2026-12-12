@@ -11,12 +11,12 @@ type Batch = { id: string; payload: string; points: number; filters: string; att
 export type CostWriteBudget = { remaining: number };
 
 /** Send only wakeups. If delivery fails the next cron picks up the same D1 work. */
-export async function wakeCostWorkers(env: Env, invocations: number) {
+export async function wakeCostWorkers(env: Env, invocations: number, delaySeconds = 2) {
   if (!env.COST_WORK) return;
   try {
     for (let i = 0; i < invocations; i += 100) {
       await env.COST_WORK.sendBatch(Array.from({ length: Math.min(100, invocations - i) },
-        () => ({ body: "drain" as const })), { delaySeconds: 2 });
+        () => ({ body: "drain" as const })), { delaySeconds });
     }
   } catch {
     console.warn("[cost-sync] Queue unavailable, work retained in D1");
