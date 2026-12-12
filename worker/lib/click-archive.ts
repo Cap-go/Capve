@@ -2573,7 +2573,7 @@ async function remainderCutoff(bucket: R2Bucket, days: LoadedR2CostDay[], rank: 
 
 async function rewriteCostPart(
   bucket: R2Bucket, db: D1Database, day: LoadedR2CostDay, part: CostPart,
-  base: number, cutoff: string | null, checkOwner?: () => Promise<unknown>,
+  base: number, cutoff: string | null, beforeWrite: () => Promise<void>,
 ) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const { items, etag } = await costPart(bucket, part.key);
@@ -2589,7 +2589,7 @@ async function rewriteCostPart(
     if (count !== part.count || weight !== part.weight) {
       throw new Error(`Archived cost matches changed in ${part.key}`);
     }
-    await checkOwner?.();
+    await beforeWrite();
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
     if (day.row.pruned_at == null) {
       // Each allocation has at most two prices (base and the extra cent).
@@ -2639,10 +2639,22 @@ export async function applyArchivedR2CostUpdate(
   const remainder = sampled ? 0 : targetCents - base * weight;
   const cutoff = remainder ? await remainderCutoff(env.CLICKS_ARCHIVE, days, remainder) : null;
   for (const day of days) {
-    for (const part of day.parts) {
-      if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff, checkOwner);
+    // A superseded job has no retry. Stop changing prices immediately on
+    // ownership loss, but publish the actual committed parts before returning.
+    let attemptedWrite = false;
+    const beforeWrite = async () => {
+      await checkOwner?.();
+      attemptedWrite = true;
+    };
+    try {
+      for (const part of day.parts) {
+        if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff, beforeWrite);
+      }
+    } finally {
+      if (attemptedWrite) {
+        await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
+      }
     }
-    await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
   }
 }
 

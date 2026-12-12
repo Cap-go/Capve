@@ -4216,6 +4216,36 @@ describe("bounded archive cost allocation", () => {
     expect(Object.fromEntries(costs)).toEqual({ a: 11, b: 11, c: 11, d: 10, e: 10, f: 10, g: 10, z: 50 });
   });
 
+  it("rebuilds the daily rollup when a spend job loses ownership between raw parts", async () => {
+    const s = await seedOwnerAndCampaign("cost-superseded");
+    const storage: Env = { ...env, APP_URL: "https://capve.app" };
+    const day = "2026-01-05";
+    const start = utcDayStartMs(day);
+    const keys = [0, 1].map(i => rawPartKeyFor(s.programId, day, i));
+    const rollup = rollupKeyFor(s.programId, day);
+    for (const [i, key] of keys.entries()) {
+      await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+        id: "clk_" + i, program_id: s.programId, affiliate_id: s.affId, created_at: start,
+        is_bot: false, cost_cents: 5,
+      })]);
+    }
+    const plan = await loadArchivedR2CostMatches(storage, [{
+      program_id: s.programId, day, source: "d1", clicks_count: 2, real_clicks_count: 2,
+      rollup_key: rollup, raw_keys_json: JSON.stringify(keys), archived_at: start, pruned_at: start,
+    }], start, start, []);
+    await applyArchivedR2CostUpdate(storage, plan.days, 10);
+    let checks = 0;
+    await expect(applyArchivedR2CostUpdate(storage, plan.days, 200, undefined, async () => {
+      if (++checks === 2) throw new Error("Superseded");
+    })).rejects.toThrow("Superseded");
+    const costs = [];
+    for (const key of keys) {
+      costs.push((await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key))[0]!.cost_cents);
+    }
+    expect(costs).toEqual([100, 5]);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.click_cost_cents).toBe(105);
+  });
+
   it("synchronizes partially pruned D1 costs in sets and publishes the same total in R2", async () => {
     const s = await seedOwnerAndCampaign("cost-sync-sets");
     const day = "2026-01-05";
