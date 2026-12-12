@@ -2,7 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
 import { utcDayString } from "./click-archive";
-import { clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
+import { DEFAULT_HOT_DAYS, clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
@@ -265,7 +265,9 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
       await drainAccount(env, account_id, budget, retryBefore);
     }, true);
   }
-  await env.DB.prepare("DELETE FROM wae_cost_ledger WHERE anchor < ?").bind(Date.now() - 90 * 86_400_000).run();
+  // A final snapshot started before midnight may still be reading the previous UTC day.
+  const cutoff = Date.now() - (DEFAULT_HOT_DAYS + 1) * 86_400_000;
+  await env.DB.prepare("DELETE FROM wae_cost_ledger WHERE anchor < ?").bind(cutoff).run();
 }
 
 async function drainAccount(env: Env, account: string, budget: CostWriteBudget, retryBefore: number) {

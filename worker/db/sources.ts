@@ -1,3 +1,4 @@
+import { HTTPException } from "hono/http-exception";
 import { enqueueAdjustments, serializeCostUpdate, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
@@ -9,6 +10,7 @@ import {
   putGzipJson,
   invalidateArchivedWaeDays,
   loadArchivedR2CostMatches,
+  overlapsFinalSnapshot,
   type ArchiveDayRow,
 } from "../lib/click-archive";
 import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from "../lib/click-query";
@@ -310,6 +312,14 @@ async function applyCostUpdateLocked(
           to: input.to,
           now,
         });
+
+        // Reject the whole replacement before changing any tier. Invalidating the
+        // last eligible export would leave no later cron run to publish the edit.
+        if (fullEnv.CLICKS_ARCHIVE && targetProgramIds.some(pid =>
+          plan.byProgram.get(pid)?.waeRanges.some(range => overlapsFinalSnapshot(range.from, range.to, now))
+        )) {
+          throw new HTTPException(409, { message: "The final click archive is being published. Retry the spend update after 01:00 UTC." });
+        }
 
         // Fast path: when no R2-archived days or WAE slices overlap this range, run a single
         // scoped D1 update directly (avoids per-program round-trips and WAE invalidation).

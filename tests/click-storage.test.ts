@@ -3268,6 +3268,12 @@ describe("archive generations and supplemental clicks", () => {
     let repaired = false;
     const visit = async () => {
       repaired = true;
+      const clock = vi.spyOn(Date, "now").mockReturnValue(midnight + minute * 60_000);
+      try {
+        await expect(applyCostUpdate(env.DB, {
+          userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 200,
+        }, storage)).rejects.toMatchObject({ status: 409 });
+      } finally { clock.mockRestore(); }
       await repairLateLp(storage, s.programId, at, midnight + minute * 60_000, id, false, { affiliate_id: s.affId });
       await retryLateLpRepairs(storage, midnight + 5 * 60_000);
     };
@@ -3310,7 +3316,35 @@ describe("archive generations and supplemental clicks", () => {
         .bind(s.programId).first<string>("rollup_key");
       expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
         .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 100 });
+      // A published day is safe to edit directly, even during the guard window.
+      const clock = vi.spyOn(Date, "now").mockReturnValue(midnight + 600_000);
+      try {
+        await expect(applyCostUpdate(env.DB, {
+          userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 200,
+        }, storage)).resolves.toMatchObject({ clicks_updated: 1 });
+        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
+          .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 200 });
+      } finally { clock.mockRestore(); }
     } finally { sql.mockRestore(); }
+  });
+
+  it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
+    const s = await seedOwnerAndCampaign("midnight-spend");
+    const dayMs = 86_400_000;
+    const midnight = Date.UTC(2026, 11, 12);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await env.DB.prepare("INSERT INTO wae_cost_ledger(program_id, anchor, metadata, cents, resolved) VALUES (?, ?, '{}', 95, 0)")
+      .bind(s.programId, midnight - 90 * dayMs + 1000).run();
+    const cents = () => env.DB.prepare("SELECT cents FROM wae_cost_ledger WHERE program_id = ?").bind(s.programId).first("cents");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(midnight + 300_000);
+    try {
+      await resumeCostBatches(storage, { remaining: 0 });
+      expect(await cents()).toBe(95);
+      clock.mockReturnValue(midnight + dayMs + 300_000);
+      await resumeCostBatches(storage, { remaining: 0 });
+      expect(await cents()).toBeNull();
+    } finally { clock.mockRestore(); }
   });
 
   it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {

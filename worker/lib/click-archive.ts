@@ -2170,6 +2170,13 @@ function earliestSnapshotDay(now: number, days = DEFAULT_HOT_DAYS) {
   return utcDayString(now - Math.max(1, days - 1) * DAY_MS);
 }
 
+// Only live WAE intervals need this guard. Published days are edited directly in R2.
+export function overlapsFinalSnapshot(from: number, to: number, now: number) {
+  const first = earliestSnapshotDay(now - WAE_INDEXING_GRACE_MS);
+  return first !== earliestSnapshotDay(now + WAE_INDEXING_GRACE_MS)
+    && from < utcDayStartMs(first) + DAY_MS && to >= utcDayStartMs(first);
+}
+
 export async function retryLateLpRepairs(env: Env, now: number) {
   // Keep attribution if an old archive is missing, but don't spend one of
   // three repair slots until a manifest is restored for that campaign-day.
