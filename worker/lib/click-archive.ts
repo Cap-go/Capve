@@ -17,6 +17,7 @@
  *    outside the hot WAE window) is read exclusively from R2 rollups/raw, and excluded from D1 click scans.
  */
 
+import { archiveCostsVisible } from "./wae-cost-receipts";
 import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
@@ -969,7 +970,7 @@ export async function archiveWaeDaysToR2(
       `INSERT INTO wae_snapshot_versions (program_id, day) VALUES (?, ?)
        ON CONFLICT(program_id, day) DO UPDATE SET version = version RETURNING version`,
     ).bind(programId, day).first<{ version: number }>();
-    if (!snapshot) continue;
+    if (!snapshot || !(await archiveCostsVisible(env, programId, day))) continue;
     const rollup = createEmptyRollup(programId, day, "wae");
     const rawKeys: string[] = [];
     let partLines: string[] = [];
@@ -2072,29 +2073,46 @@ export async function invalidateArchivedDayForLateLp(
   throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${MAX_CAS_RETRIES} CAS retries`);
 }
 
+type CostPart = { key: string; count: number; weight: number; first: string; last: string };
 export type LoadedR2CostDay = {
   row: ArchiveDayRow;
-  parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }>;
-  matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }>;
+  parts: CostPart[];
+  fromMs: number;
+  toMs: number;
+  filters: Array<{ dim: string; value: string }>;
 };
 
-function matchesArchivedCostFilters(
-  click: ArchivedRawClick,
-  filters: Array<{ dim: string; value: string }>,
-): boolean {
-  for (const f of filters) {
-    const val = (click as Record<string, unknown>)[f.dim];
-    if (typeof val !== "string" || val !== f.value) return false;
-  }
-  return true;
+function matchesCost(click: ArchivedRawClick, day: LoadedR2CostDay): boolean {
+  return !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
+    && day.filters.every(f => (click as Record<string, unknown>)[f.dim] === f.value);
 }
 
-/**
- * Loads raw NDJSON parts for archived R2 days overlapping a cost update range and identifies
- * all matching human clicks so retroactive cost updates reconcile R2 rollups and raw archives
- * identically to D1. Throws if any recorded archive part is missing from R2 so cost allocation
- * never silently concentrates spend onto surviving parts.
- */
+// UTC timestamps are nonnegative integers. Fixed width preserves D1's (created_at, id) order.
+function costOrder(click: ArchivedRawClick): string {
+  return String(click.created_at).padStart(16, "0") + click.id;
+}
+
+async function costPart(bucket: R2Bucket, key: string) {
+  const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
+  if (!part) throw new Error(`Archived raw part missing in R2: ${key}`);
+  return part;
+}
+
+// Keep decoded objects inside this function. Only counts and ordering bounds survive the read.
+async function countCostPart(bucket: R2Bucket, key: string, day: LoadedR2CostDay): Promise<CostPart> {
+  const part = { key, count: 0, weight: 0, first: "", last: "" };
+  for (const click of (await costPart(bucket, key)).items) {
+    if (!matchesCost(click, day)) continue;
+    const order = costOrder(click);
+    if (!part.count || order < part.first) part.first = order;
+    if (!part.count || order > part.last) part.last = order;
+    part.count++;
+    part.weight += clickSampleWeight(click);
+  }
+  return part;
+}
+
+/** Validate every part before changing any tier, retaining only one summary per part. */
 export async function loadArchivedR2CostMatches(
   env: Env,
   r2Days: ArchiveDayRow[],
@@ -2102,169 +2120,137 @@ export async function loadArchivedR2CostMatches(
   toMs: number,
   filters: Array<{ dim: string; value: string }>,
 ): Promise<{ days: LoadedR2CostDay[]; totalMatched: number }> {
-  if (!env.CLICKS_ARCHIVE || r2Days.length === 0) return { days: [], totalMatched: 0 };
-
-  const loaded = await mapConcurrent(r2Days, R2_READ_CONCURRENCY, async (row): Promise<LoadedR2CostDay | null> => {
-    let partKeys: string[] = [];
-    try {
-      const parsed = JSON.parse(row.raw_keys_json);
-      if (Array.isArray(parsed)) {
-        partKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
-      }
-    } catch {
-      return null;
+  const days: LoadedR2CostDay[] = [];
+  if (!env.CLICKS_ARCHIVE) return { days, totalMatched: 0 };
+  let totalMatched = 0;
+  for (const row of r2Days) {
+    const keys: unknown = JSON.parse(row.raw_keys_json);
+    if (!Array.isArray(keys) || (!keys.length && row.clicks_count > 0)
+      || keys.some(k => typeof k !== "string" || !k)) {
+      throw new Error(`Invalid archive manifest for ${row.program_id} on ${row.day}`);
     }
-    if (partKeys.length === 0) return null;
-
-    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }> = [];
-    const matches: Array<{ partIdx: number; clickIdx: number; created_at: number; id: string; weight: number }> = [];
-
-    for (let partIdx = 0; partIdx < partKeys.length; partIdx++) {
-      const key = partKeys[partIdx]!;
-      const partObj = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-      if (!partObj) {
-        throw new Error(`Archived raw part missing in R2: ${key}`);
-      }
-      const clicks = partObj.items;
-      parts.push({ key, clicks, etag: partObj.etag, dirty: false });
-      for (let clickIdx = 0; clickIdx < clicks.length; clickIdx++) {
-        const c = clicks[clickIdx]!;
-        if (c.is_bot) continue;
-        if (c.created_at < fromMs || c.created_at > toMs) continue;
-        if (!matchesArchivedCostFilters(c, filters)) continue;
-        matches.push({
-          partIdx,
-          clickIdx,
-          created_at: c.created_at,
-          id: c.id,
-          weight: clickSampleWeight(c),
-        });
-      }
+    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs, filters };
+    for (const key of keys) {
+      const part = await countCostPart(env.CLICKS_ARCHIVE, key, day);
+      day.parts.push(part);
+      totalMatched += part.weight;
     }
-
-    if (matches.length === 0) return null;
-    return { row, parts, matches };
-  });
-
-  const days = loaded.filter((d): d is LoadedR2CostDay => d !== null);
-  const totalMatched = Math.round(
-    days.reduce((sum, d) => sum + d.matches.reduce((s, m) => s + m.weight, 0), 0),
-  );
-  return { days, totalMatched };
+    if (day.parts.some(part => part.count)) days.push(day);
+  }
+  return { days, totalMatched: Math.round(totalMatched) };
 }
 
-/**
- * Applies `targetCents` across all matched archived R2 clicks (ordered by `created_at, id`),
- * rewrites modified raw NDJSON parts with ETag compare-and-swap (re-reading and merging only the
- * targeted click IDs on conflict so concurrent cost updates or late LP clicks on unrelated clicks
- * are never overwritten), rebuilds `DailyClickRollup` objects in R2, and keeps any still-unpruned
- * D1 click rows for those archived D1 days in sync.
+/** Find the last click receiving an extra cent without sorting all clicks in memory.
+ * The kth smallest part minima/maxima (weighted by count) bracket the kth click.
+ * Normally only one part overlaps. For interleaved campaigns, narrow by one character
+ * at a time with a bounded histogram until the exact cutoff is known.
  */
+async function remainderCutoff(bucket: R2Bucket, days: LoadedR2CostDay[], rank: number): Promise<string> {
+  const entries = days.flatMap(day => day.parts.filter(p => p.count).map(part => ({ day, part })));
+  const bound = (field: "first" | "last") => {
+    let left = rank;
+    entries.sort((a, b) => a.part[field] < b.part[field] ? -1 : a.part[field] > b.part[field] ? 1 : 0);
+    for (const { part } of entries) {
+      left -= part.count;
+      if (left <= 0) return part[field];
+    }
+    throw new Error("Invalid archived cost rank");
+  };
+  const low = bound("first");
+  const high = bound("last");
+  if (low === high) return low;
+  let prefix = "";
+  while (prefix.length < low.length && low[prefix.length] === high[prefix.length]) prefix += low[prefix.length];
+  const overlapping = entries.filter(({ part }) => part.first <= high && part.last >= low);
+  for (const { part } of entries) if (part.last < low) rank -= part.count;
+  let firstPass = true;
+  for (;;) {
+    const counts = new Map<number, number>();
+    // Keep at most one part's worth of sort keys even if many campaigns overlap.
+    let keys: string[] | null = [];
+    for (const { day, part } of overlapping) {
+      if (part.last < prefix || part.first.slice(0, prefix.length) > prefix) continue;
+      for (const click of (await costPart(bucket, part.key)).items) {
+        if (!matchesCost(click, day)) continue;
+        const key = costOrder(click);
+        if (firstPass && key < low) rank--;
+        if (key < low || key > high || !key.startsWith(prefix)) continue;
+        if (keys && keys.length < RAW_PART_MAX_ROWS) keys.push(key);
+        else keys = null;
+        const code = key.length === prefix.length ? -1 : key.charCodeAt(prefix.length);
+        counts.set(code, (counts.get(code) ?? 0) + 1);
+      }
+    }
+    if (keys) {
+      const cutoff = keys.sort()[rank - 1];
+      if (!cutoff) throw new Error("Archived cost matches changed during allocation");
+      return cutoff;
+    }
+    firstPass = false;
+    const next = [...counts.keys()].sort((a, b) => a - b).find(code => {
+      if (rank <= counts.get(code)!) return true;
+      rank -= counts.get(code)!;
+      return false;
+    });
+    if (next == null) throw new Error("Archived cost matches changed during allocation");
+    if (next === -1) return prefix;
+    prefix += String.fromCharCode(next);
+  }
+}
+
+async function rewriteCostPart(
+  bucket: R2Bucket, db: D1Database, day: LoadedR2CostDay, part: CostPart,
+  base: number, cutoff: string | null,
+) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { items, etag } = await costPart(bucket, part.key);
+    let count = 0;
+    let weight = 0;
+    for (const click of items) {
+      if (!matchesCost(click, day)) continue;
+      count++;
+      weight += clickSampleWeight(click);
+      click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
+    }
+    if (count !== part.count || weight !== part.weight) {
+      throw new Error(`Archived cost matches changed in ${part.key}`);
+    }
+    if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
+    if (day.row.source === "d1" && day.row.pruned_at == null) {
+      const updates: D1PreparedStatement[] = [];
+      for (const click of items) {
+        if (!matchesCost(click, day)) continue;
+        updates.push(db.prepare("UPDATE clicks SET cost_cents = ? WHERE id = ?")
+          .bind(Math.round(click.cost_cents!), click.id));
+        if (updates.length === 80) await db.batch(updates.splice(0));
+      }
+      if (updates.length) await db.batch(updates);
+    }
+    return;
+  }
+  throw new Error(`Concurrent update conflict on archived part ${part.key} after 3 retries`);
+}
+
+/** Re-read one part per CAS attempt so unrelated concurrent edits are preserved. */
 export async function applyArchivedR2CostUpdate(
   env: Env,
   days: LoadedR2CostDay[],
   targetCents: number,
   maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
 ): Promise<void> {
-  if (!env.CLICKS_ARCHIVE || days.length === 0) return;
-
-  const allRefs: Array<{
-    dayIdx: number;
-    partIdx: number;
-    clickIdx: number;
-    created_at: number;
-    id: string;
-    weight: number;
-  }> = [];
-  for (let dayIdx = 0; dayIdx < days.length; dayIdx++) {
-    for (const m of days[dayIdx]!.matches) {
-      allRefs.push({ dayIdx, ...m });
+  if (!env.CLICKS_ARCHIVE || !days.length) return;
+  const parts = days.flatMap(day => day.parts);
+  const weight = parts.reduce((sum, part) => sum + part.weight, 0);
+  if (!weight) return;
+  const sampled = parts.some(part => part.weight !== part.count);
+  const base = sampled ? targetCents / weight : Math.floor(targetCents / weight);
+  const remainder = sampled ? 0 : targetCents - base * weight;
+  const cutoff = remainder ? await remainderCutoff(env.CLICKS_ARCHIVE, days, remainder) : null;
+  for (const day of days) {
+    for (const part of day.parts) {
+      if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff);
     }
-  }
-  const n = allRefs.length;
-  if (n === 0) return;
-
-  allRefs.sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const totalWeight = allRefs.reduce((sum, ref) => sum + ref.weight, 0);
-  const hasSampledWeight = allRefs.some((ref) => ref.weight !== 1);
-  const base = Math.floor(targetCents / n);
-  const remainder = targetCents - base * n;
-  const weightedPerClick = totalWeight > 0 ? targetCents / totalWeight : 0;
-
-  const unprunedD1Updates: Array<{ id: string; cost_cents: number }> = [];
-  const costByDayPart = new Map<string, Map<string, number>>();
-
-  for (let rank = 0; rank < n; rank++) {
-    const ref = allRefs[rank]!;
-    const day = days[ref.dayIdx]!;
-    const part = day.parts[ref.partIdx]!;
-    const click = part.clicks[ref.clickIdx]!;
-    const newCost = hasSampledWeight ? weightedPerClick : base + (rank < remainder ? 1 : 0);
-    click.cost_cents = newCost;
-    part.dirty = true;
-    const partMapKey = `${ref.dayIdx}:${ref.partIdx}`;
-    let idMap = costByDayPart.get(partMapKey);
-    if (!idMap) {
-      idMap = new Map<string, number>();
-      costByDayPart.set(partMapKey, idMap);
-    }
-    idMap.set(click.id, newCost);
-    if (day.row.source === "d1" && day.row.pruned_at == null) {
-      unprunedD1Updates.push({ id: click.id, cost_cents: Math.round(newCost) });
-    }
-  }
-
-  const MAX_CAS_RETRIES = 3;
-  await mapConcurrent(days, R2_READ_CONCURRENCY, async (day) => {
-    const dayIdx = days.indexOf(day);
-    for (let partIdx = 0; partIdx < day.parts.length; partIdx++) {
-      const part = day.parts[partIdx]!;
-      if (!part.dirty) continue;
-      const targetCosts = costByDayPart.get(`${dayIdx}:${partIdx}`) ?? new Map<string, number>();
-      let written = false;
-      for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
-        const ok = await putGzipNdjsonIfMatch(
-          env.CLICKS_ARCHIVE!,
-          part.key,
-          part.clicks.map((c) => JSON.stringify(c)),
-          part.etag,
-        );
-        if (ok) {
-          written = true;
-          break;
-        }
-        // ETag conflict: re-read the latest part and merge only our targeted click cost updates.
-        const fresh = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE!, part.key);
-        if (!fresh) throw new Error(`Archived raw part disappeared during cost update: ${part.key}`);
-        for (const c of fresh.items) {
-          const updated = targetCosts.get(c.id);
-          if (updated !== undefined) c.cost_cents = updated;
-        }
-        part.clicks = fresh.items;
-        part.etag = fresh.etag;
-      }
-      if (!written) {
-        throw new Error(`Concurrent update conflict on archived part ${part.key} after ${MAX_CAS_RETRIES} retries`);
-      }
-    }
-
-    await rebuildAndPublishRollupCas(
-      env.CLICKS_ARCHIVE!,
-      day.row,
-      day.parts.map((p) => p.key),
-      maxKeysPerDim,
-    );
-  });
-
-  if (unprunedD1Updates.length > 0) {
-    for (let i = 0; i < unprunedD1Updates.length; i += 80) {
-      const chunk = unprunedD1Updates.slice(i, i + 80);
-      await env.DB.batch(
-        chunk.map((u) =>
-          env.DB.prepare("UPDATE clicks SET cost_cents = ? WHERE id = ?").bind(u.cost_cents, u.id),
-        ),
-      );
-    }
+    await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
   }
 }
 

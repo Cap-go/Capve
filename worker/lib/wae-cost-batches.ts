@@ -1,7 +1,8 @@
 import { HTTPException } from "hono/http-exception";
 import type { Env } from "../types";
-import { invalidateArchivedWaeDays } from "./click-archive";
-import { queryWaeSql, resolveClickStorageMode, waeDatasetName, writeCostAdjustmentDataPoint } from "./wae-clicks";
+import { pointId, visiblePoints } from "./wae-cost-receipts";
+import { invalidateArchivedWaeDays, utcDayString } from "./click-archive";
+import { resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
@@ -48,17 +49,6 @@ export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => 
   });
 }
 
-const pointId = (batch: Batch, index: number) => `${batch.id}:${index}`;
-
-async function visiblePoints(env: Env, batch: Batch): Promise<Set<string>> {
-  const ids = Array.from({ length: batch.points }, (_, i) => pointId(batch, i));
-  const rows = await queryWaeSql(env,
-    `SELECT blob17 AS point_id FROM ${waeDatasetName(env)}
-     WHERE blob1 = 'cost_adj' AND blob17 IN (${ids.map(id => `'${id}'`).join(",")})
-     GROUP BY blob17`);
-  return new Set(rows.map(row => String(row.point_id)).filter(id => ids.includes(id)));
-}
-
 async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
   if (!env.CLICKS_AE) return false;
   const writes = JSON.parse(batch.payload) as PendingPoint[];
@@ -96,14 +86,37 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
 // to the remaining subset when the next scheduled invocation continues the import.
 export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustment[], budget: CostWriteBudget) {
   const batches: Batch[] = [];
+  const partitions: [string, string, string][] = [];
   for (let i = 0; i < writes.length; i += 100) {
     const chunk = writes.slice(i, i + 100);
-    batches.push({ id: crypto.randomUUID(), filters: JSON.stringify(scope.filters ?? []),
+    const id = crypto.randomUUID();
+    const seen = new Set<string>();
+    for (const point of chunk) {
+      const day = utcDayString(point.created_at);
+      const key = day + point.program_id;
+      if (!seen.has(key)) partitions.push([point.program_id, day, id]);
+      seen.add(key);
+    }
+    batches.push({ id, filters: JSON.stringify(scope.filters ?? []),
       payload: JSON.stringify(chunk), points: chunk.length, attempted_at: null, sent_at: null });
   }
-  await env.DB.batch(batches.map(batch => env.DB.prepare(
-    "INSERT INTO wae_cost_batches(id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?)",
-  ).bind(batch.id, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)));
+  if (!batches.length) return;
+  // Make the visibility barrier and invalidation atomic with queueing, even if the
+  // invocation stops before it can emit the first adjustment.
+  const days = JSON.stringify(partitions);
+  const affected = `SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)`;
+  await env.DB.batch([
+    ...batches.map(batch => env.DB.prepare(
+      "INSERT INTO wae_cost_batches(id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ).bind(batch.id, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)),
+    env.DB.prepare(`INSERT OR IGNORE INTO wae_cost_batch_days (program_id, day, batch_id)
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
+      FROM json_each(?)`).bind(days),
+    env.DB.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+      WHERE (program_id, day) IN (${affected})`).bind(days),
+    env.DB.prepare(`UPDATE click_archive_days SET needs_refresh = 1
+      WHERE source = 'wae' AND (program_id, day) IN (${affected})`).bind(days),
+  ]);
   for (const batch of batches) {
     if (!await publish(env, batch, budget)) break;
   }

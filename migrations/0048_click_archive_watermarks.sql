@@ -97,3 +97,11 @@ CREATE TABLE IF NOT EXISTS wae_cost_batches (
 );
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_pending ON wae_cost_batches(sent_at);
+
+CREATE TABLE IF NOT EXISTS wae_cost_batch_days (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  batch_id TEXT NOT NULL REFERENCES wae_cost_batches(id) ON DELETE CASCADE,
+  PRIMARY KEY (program_id, day, batch_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_wae_cost_batch_days_batch ON wae_cost_batch_days(batch_id);

@@ -782,6 +782,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       .bind(waeClickId, seeded.programId, seeded.affId, seeded.offerId, cutoverAt + 3 * 3_600_000)
       .run();
 
+    let receiptsVisible = false;
     const adjustments: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
     const waeEnv: Env = {
       ...env,
@@ -804,6 +805,9 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
 
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
+      if (sql.includes("AS point_id")) {
+        return Response.json({ data: receiptsVisible ? adjustments.map(a => ({ point_id: a.blobs?.[16] })) : [] });
+      }
       // Active program/day backlog query (returns 2 missed days: cutoverDay and dayAfter).
       if (sql.includes("GROUP BY program_id, day")) {
         return new Response(
@@ -1011,6 +1015,10 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(adjustments[0]!.doubles?.[0]).toBe(cutoverAt + 3 * 3_600_000); // distributed onto actual click hour!
       expect(adjustments[0]!.doubles?.[5]).toBe(80);
 
+      // An accepted but unindexed adjustment blocks the snapshot before any cost reads.
+      expect((await archiveWaeDaysToR2(waeEnv, { now, maxPairsPerRun: 1 })).archivedDays).toBe(0);
+      receiptsVisible = true;
+
       // B. Truncated WAE raw export (rawPageSize=1, maxRawPages=1 while 1 row returned = full page)
       //    must NOT finalize the archive watermark!
       const truncatedRes = await archiveWaeDaysToR2(waeEnv, {
@@ -1074,6 +1082,15 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         .bind(seeded.programId, dayAfter)
         .first<{ day: string; needs_refresh: number }>();
       expect(invalidated?.needs_refresh).toBe(1);
+      receiptsVisible = false;
+      expect((await archiveWaeDaysToR2(waeEnv, { now })).archivedDays).toBe(0);
+      const refreshFlag = () => env.DB.prepare(
+        "SELECT needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
+      ).bind(seeded.programId, dayAfter).first("needs_refresh");
+      expect(await refreshFlag()).toBe(1);
+      receiptsVisible = true;
+      expect((await archiveWaeDaysToR2(waeEnv, { now })).archivedDays).toBe(1);
+      expect(await refreshFlag()).toBe(0);
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -3115,6 +3132,72 @@ describe("publication recovery", () => {
       await expect(serializeCostUpdate(storage, scope, async () => "ready")).resolves.toBe("ready");
     } finally {
       probe.mockRestore();
+    }
+  });
+});
+
+describe("bounded archive cost allocation", () => {
+  it("retains part summaries and allocates extra cents by time and ID across interleaved parts", async () => {
+    const seeded = await seedOwnerAndCampaign("cost-parts");
+    const storage: Env = { ...env, APP_URL: "https://capve.app" };
+    const day = "2026-01-03";
+    const start = utcDayStartMs(day);
+    const keys = [0, 1, 2].map(i => rawPartKeyFor(seeded.programId, day, i));
+    const data = [
+      [["e", 900], ["a", 1], ["z", 2000]],
+      [["d", 900], ["b", 900], ["f", 1000]],
+      [["c", 900], ["g", 1010]],
+    ] as const;
+    for (const [i, rows] of data.entries()) {
+      await putGzipNdjson(env.CLICKS_ARCHIVE, keys[i]!, rows.map(([id, offset]) => JSON.stringify({
+        id, program_id: seeded.programId, affiliate_id: seeded.affId, is_bot: false,
+        created_at: start + offset, country: id === "z" ? "CA" : "US", cost_cents: 50,
+      })));
+    }
+    const row: ArchiveDayRow = {
+      program_id: seeded.programId, day, source: "d1", clicks_count: 8, real_clicks_count: 8,
+      rollup_key: rollupKeyFor(seeded.programId, day), raw_keys_json: JSON.stringify(keys),
+      archived_at: start, pruned_at: start,
+    };
+    const plan = await loadArchivedR2CostMatches(storage, [row], start, start + 3000, [{ dim: "country", value: "US" }]);
+    expect(plan.totalMatched).toBe(7);
+    expect(plan.days[0]?.parts.map(p => p.count)).toEqual([2, 3, 2]);
+    for (const part of plan.days[0]!.parts) expect(part).not.toHaveProperty("clicks");
+    expect(plan.days[0]).not.toHaveProperty("matches");
+    await applyArchivedR2CostUpdate(storage, plan.days, 73);
+    const costs = new Map<string, number | null>();
+    for (const key of keys) {
+      for (const click of await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key)) {
+        costs.set(click.id, click.cost_cents ?? null);
+      }
+    }
+    expect(Object.fromEntries(costs)).toEqual({ a: 11, b: 11, c: 11, d: 10, e: 10, f: 10, g: 10, z: 50 });
+  });
+
+  it("finds the remainder boundary across more than one part of same-millisecond clicks", async () => {
+    const seeded = await seedOwnerAndCampaign("cost-many");
+    const storage: Env = { ...env, APP_URL: "https://capve.app" };
+    const day = "2026-01-04";
+    const start = utcDayStartMs(day);
+    const keys = [0, 1].map(i => rawPartKeyFor(seeded.programId, day, i));
+    for (const [i, key] of keys.entries()) {
+      // Interleave even/odd IDs so neither part alone determines the boundary.
+      const lines = Array.from({ length: 12_510 }, (_, j) => JSON.stringify({
+        id: String(2 * j + i).padStart(5, "0"), program_id: seeded.programId,
+        affiliate_id: seeded.affId, created_at: start, is_bot: false, cost_cents: null,
+      }));
+      await putGzipNdjson(env.CLICKS_ARCHIVE, key, lines);
+    }
+    const plan = await loadArchivedR2CostMatches(storage, [{
+      program_id: seeded.programId, day, source: "d1", clicks_count: 25020, real_clicks_count: 25020,
+      rollup_key: rollupKeyFor(seeded.programId, day), raw_keys_json: JSON.stringify(keys),
+      archived_at: start, pruned_at: start,
+    }], start, start, []);
+    expect(plan.totalMatched).toBe(25_020);
+    await applyArchivedR2CostUpdate(storage, plan.days, 25_020 + 13_001);
+    for (const key of keys) {
+      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
+      expect(clicks.every(click => click.cost_cents === (Number(click.id) < 13_001 ? 2 : 1))).toBe(true);
     }
   });
 });

@@ -62,3 +62,7 @@ Before an isolate switches to WAE-only redirects, it probes the configured datas
 Legacy D1 archives retain a click ID to raw part lookup in D1 for delayed conversions. This uses additional D1 space proportional to archived legacy clicks. Signed WAE clicks do not need this index.
 
 Source imports allocate spend across the whole matched group. Each invocation emits at most 200 adjustments across sources. The archive cron continues unsent batches every ten minutes. Overlapping replacements wait for the earlier batch to appear in Analytics Engine SQL. Interrupted batches keep their payload and a stable ID for each adjustment in `blob17`. After a five-minute grace period the cron checks SQL receipts and resends only missing IDs. Analytics Engine is append-only. A missing receipt due to sampling or prolonged indexing delay can still cause a duplicate on recovery.
+
+Each queued adjustment batch records the campaigns and UTC days it affects. The archive job waits for all its point IDs to appear in SQL before reading spend for those days. An update that starts during export invalidates the snapshot so the job retries it.
+
+R2 cost updates count matches and sample weights before rewriting one raw part at a time. When cents do not divide evenly, the earliest clicks receive the extra cents, with click ID breaking ties. Overlapping parts can require additional reads to find that boundary. Large ranges still need enough execution time and R2 calls to complete the passes.
