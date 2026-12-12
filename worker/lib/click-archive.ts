@@ -23,7 +23,7 @@ import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
   clickCostGroupKey,
-  clickCostGroupKeyWithExternalId,
+  clickCostMetadataKey,
   DEFAULT_HOT_DAYS,
   emptyBucket,
   forEachWaeRawClicksPageForDay,
@@ -1138,9 +1138,8 @@ export async function archiveWaeDaysToR2(
               asn: c.asn,
               is_unique: c.is_unique,
             });
-            const groupKeyWithEx = clickCostGroupKeyWithExternalId(groupKey, c.external_id ?? "");
-            const key = reconciledCosts.byGroupWithEx ? groupKeyWithEx : groupKey;
-            const rate = (reconciledCosts.byGroupWithEx ?? reconciledCosts.byGroup).get(key);
+            const key = clickCostMetadataKey(groupKey, c);
+            const rate = reconciledCosts.byGroup.get(key);
             if (rate != null && effectiveCostCents != null) {
               effectiveCostCents = rate;
             } else if (rate != null) {

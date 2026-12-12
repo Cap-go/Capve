@@ -63,8 +63,14 @@ async function creativeReferences(env: Env, programId: string, ids: string[]) {
   ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
   const found = new Set(refs.results.map(r => r.entity_id));
   if (found.size < ids.length && resolveClickStorageMode(env) === "wae") {
-    const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
-    for (const id of ids) if (live.get(id)?.clicks) found.add(id);
+    try {
+      const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
+      for (const id of ids) if (live.get(id)?.clicks) found.add(id);
+    } catch {
+      // A missing hint must not fail a saved edit or imply that history can be discarded.
+      console.warn("[creatives] Live click history unavailable");
+      for (const id of ids) found.add(id);
+    }
   }
   return found;
 }

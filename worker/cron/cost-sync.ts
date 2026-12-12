@@ -7,12 +7,11 @@ import {
   type SourceSettingsRow,
 } from "../db/sources";
 import {
-  getCampaignMapping,
   listCampaignMappings,
   replaceSourceDailyStats,
 } from "../db/traffic-source-stats";
-import { MAX_WAE_COST_WRITES_PER_INVOCATION } from "../lib/wae-clicks";
-import { type CostWriteBudget } from "../lib/wae-cost-batches";
+import { MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode } from "../lib/wae-clicks";
+import { resumeCostBatches, wakeCostWorkers, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
 import type { Env } from "../types";
@@ -68,6 +67,7 @@ export async function syncSourceCost(
   const days = options.days ?? [utcDate(now - DAY_MS), utcDate(now)];
   const sorted = [...days].sort();
   const mappings = await listCampaignMappings(env.DB, settings.traffic_source_id);
+  const programByExternalId = new Map(mappings.map(m => [m.external_campaign_id, m.program_id]));
   const linkedIds = [...new Set(mappings.map((mapping) => mapping.external_campaign_id.trim()).filter((id) => /^\d+$/.test(id)))];
   if (mappings.length > 0 && linkedIds.length === 0) {
     return {
@@ -131,7 +131,7 @@ export async function syncSourceCost(
       missingCampaignId += 1;
       continue;
     }
-    const programId = await getCampaignMapping(env.DB, settings.traffic_source_id, row.campaign_id);
+    const programId = programByExternalId.get(row.campaign_id);
     if (!programId) {
       unmappedIds.add(row.campaign_id);
       continue;
@@ -202,7 +202,21 @@ export async function syncSourceCost(
   }
 
   const budget = options.budget ?? { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
-  for (const group of groups.values()) {
+  const storage = env as Env;
+  const work = [...groups.values()];
+  if (work.length && resolveClickStorageMode(storage) === "wae") {
+    // Bound work across all sources, including the first sync of a high-zone campaign.
+    budget.groupsRemaining ??= GROUPS_PER_INVOCATION;
+    const backlog = await env.DB.prepare("SELECT 1 FROM source_cost_jobs WHERE source_id = ? LIMIT 1")
+      .bind(settings.traffic_source_id).first();
+    if (backlog || work.length > budget.groupsRemaining) {
+      await stageSourceCosts(storage, settings.user_id, settings.traffic_source_id, work);
+      result.warning = [result.warning, `${work.length} spend groups queued for processing.`].filter(Boolean).join(" ");
+      work.length = 0;
+    }
+    budget.groupsRemaining -= work.length;
+  }
+  for (const group of work) {
     const from = Date.parse(`${group.date}T00:00:00Z`);
     const update = await applyCostUpdate(
       env.DB,
@@ -253,4 +267,51 @@ export async function syncAllSourceCosts(
     }
   }
   return results;
+}
+
+const GROUPS_PER_INVOCATION = 4;
+
+export async function stageSourceCosts(env: Env, account: string, source: string,
+  groups: { date: string; filters: CostFilter[]; cents: number }[]) {
+  const statements = [];
+  for (let i = 0; i < groups.length; i += 100) {
+    statements.push(env.DB.prepare(
+      `INSERT INTO source_cost_jobs (id, account_id, source_id, day, filters, cents)
+       SELECT lower(hex(randomblob(16))), ?, ?, json_extract(value, '$.date'),
+              json_extract(value, '$.filters'), json_extract(value, '$.cents')
+       FROM json_each(?) WHERE true
+       ON CONFLICT(source_id, day, filters) DO UPDATE SET
+         id = excluded.id, cents = excluded.cents, retry_at = 0`,
+    ).bind(account, source, JSON.stringify(groups.slice(i, i + 100))));
+  }
+  if (!statements.length) return;
+  await env.DB.batch(statements);
+  await wakeCostWorkers(env, Math.ceil(groups.length / GROUPS_PER_INVOCATION));
+}
+
+export async function runCostWork(env: Env) {
+  if (resolveClickStorageMode(env) !== "wae") return;
+  const now = Date.now();
+  const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
+  const jobs = await env.DB.prepare(
+    `UPDATE source_cost_jobs SET retry_at = ? WHERE id IN (
+       SELECT id FROM source_cost_jobs WHERE retry_at <= ? ORDER BY retry_at, rowid LIMIT ?
+     ) RETURNING id, account_id, source_id, day, filters, cents`,
+  ).bind(now + 16 * 60_000, now, GROUPS_PER_INVOCATION).all<{
+    id: string; account_id: string; source_id: string; day: string; filters: string; cents: number;
+  }>();
+  for (const job of jobs.results) {
+    const from = Date.parse(job.day + "T00:00:00Z");
+    try {
+      await applyCostUpdate(env.DB, {
+        userId: job.account_id, trafficSourceId: job.source_id, from, to: from + DAY_MS - 1,
+        filters: JSON.parse(job.filters), totalCents: job.cents, origin: "api", jobId: job.id,
+      }, env, budget);
+      await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id).run();
+    } catch (error) {
+      console.error("[cost-sync] Deferred group failed", job.id, error);
+      await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ? WHERE id = ?").bind(now + 60_000, job.id).run();
+    }
+  }
+  if (budget.remaining) await resumeCostBatches(env, budget);
 }

@@ -2,13 +2,26 @@ import { HTTPException } from "hono/http-exception";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
 import { utcDayString } from "./click-archive";
-import { clickCostGroupKey, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
+import { clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
 type Scope = { origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
-export type CostWriteBudget = { remaining: number };
+export type CostWriteBudget = { remaining: number; groupsRemaining?: number };
+
+/** Send only wakeups. If delivery fails the next cron picks up the same D1 work. */
+export async function wakeCostWorkers(env: Env, invocations: number) {
+  if (!env.COST_WORK) return;
+  try {
+    for (let i = 0; i < invocations; i += 100) {
+      await env.COST_WORK.sendBatch(Array.from({ length: Math.min(100, invocations - i) },
+        () => ({ body: "drain" as const })), { delaySeconds: 2 });
+    }
+  } catch {
+    console.warn("[cost-sync] Queue unavailable, work retained in D1");
+  }
+}
 
 function busy(): never {
   throw new HTTPException(409, { message: "An overlapping spend update is still processing. Retry after it appears in reports." });
@@ -38,6 +51,17 @@ export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => 
   return withLease(env.DB, scope.userId, async () => {
     // Scheduled replacements include queued deltas in their baseline under this lease.
     if (scope.origin === "api") return run();
+    const queued = await env.DB.prepare(
+      `SELECT 1 FROM source_cost_jobs j JOIN programs p ON p.traffic_source_id = j.source_id
+       WHERE j.account_id = ? AND j.day BETWEEN ? AND ? AND (? IS NULL OR p.id = ?)
+         AND (? IS NULL OR j.source_id = ?)
+         AND NOT EXISTS (SELECT 1 FROM json_each(j.filters) a JOIN json_each(?) b
+           ON json_extract(a.value, '$.dim') = json_extract(b.value, '$.dim')
+          AND json_extract(a.value, '$.value') != json_extract(b.value, '$.value'))
+       LIMIT 1`,
+    ).bind(scope.userId, utcDayString(scope.from), utcDayString(scope.to), scope.programId ?? null,
+      scope.programId ?? null, scope.trafficSourceId ?? null, scope.trafficSourceId ?? null, JSON.stringify(scope.filters ?? [])).first();
+    if (queued) busy();
     const prior = await env.DB.prepare(
       `SELECT filters FROM wae_cost_batches b
        WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?
@@ -100,15 +124,15 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   // Under the account lease, fold replacements into untouched points only.
   // An attempted batch retains immutable point IDs and amounts for receipt recovery.
   if (scope.origin === "api") {
-    const key = (w: Adjustment) => JSON.stringify([w.program_id, w.created_at, clickCostGroupKey(w), w.external_id ?? null]);
+    const key = (w: Adjustment) => JSON.stringify([w.program_id, w.created_at, clickCostMetadataKey(clickCostGroupKey(w), w)]);
     const incoming = new Map(writes.map(w => [key(w), w]));
     let cursor = 0;
     while (incoming.size) {
       const rows = await env.DB.prepare(
         `SELECT rowid AS seq, id, payload FROM wae_cost_batches
          WHERE account_id = ? AND sent_at IS NULL AND attempted_at IS NULL
-           AND from_ms <= ? AND to_ms >= ? AND rowid > ? ORDER BY rowid LIMIT 8`,
-      ).bind(scope.userId, scope.to, scope.from, cursor).all<{ seq: number; id: string; payload: string }>();
+           AND from_ms <= ? AND to_ms >= ? AND rowid > ? AND filters = ? ORDER BY rowid LIMIT 8`,
+      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? [])).all<{ seq: number; id: string; payload: string }>();
       for (const row of rows.results) {
         cursor = row.seq;
         const points = JSON.parse(row.payload) as Adjustment[];
@@ -166,7 +190,10 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   ]);
   if (scope.origin === "api") {
     // Use the import invocation's allowance on the oldest queued points, too.
+    const before = budget.remaining;
     await drainAccount(env, scope.userId, budget, Date.now() - 5 * 60_000);
+    const deferred = Math.max(0, writes.length - (before - budget.remaining));
+    if (deferred) await wakeCostWorkers(env, Math.ceil(deferred / MAX_WAE_COST_WRITES_PER_INVOCATION));
     return 0;
   }
   let remaining = writes.length;
@@ -174,6 +201,7 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
     if (!await publish(env, batch, budget)) break;
     remaining -= batch.points;
   }
+  if (remaining) await wakeCostWorkers(env, Math.ceil(remaining / MAX_WAE_COST_WRITES_PER_INVOCATION));
   return remaining;
 }
 

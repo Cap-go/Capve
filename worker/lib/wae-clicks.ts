@@ -227,6 +227,7 @@ export function unpackGeoNet(raw: string | null | undefined): {
 }
 
 export function unpackRawMeta(raw: string | null | undefined): {
+  scopedDevice?: boolean;
   ip: string | null;
   user_agent: string | null;
   external_id: string | null;
@@ -236,6 +237,7 @@ export function unpackRawMeta(raw: string | null | undefined): {
   try {
     const o = JSON.parse(raw) as { ip?: string; ua?: string; ex?: string; cpa?: number };
     return {
+      scopedDevice: Object.hasOwn(o, "ip") || Object.hasOwn(o, "ua"),
       ip: o.ip ?? null,
       user_agent: o.ua ?? null,
       external_id: o.ex ?? null,
@@ -405,6 +407,8 @@ export type WaeCostAdjustmentGroup = {
   packed_geo: string;
   asn: number;
   external_id?: string;
+  ip?: string | null;
+  user_agent?: string | null;
   is_unique: boolean;
   humans: number;
   existing_cost: number;
@@ -451,6 +455,8 @@ type CostAdjustment = {
   packed_geo?: string | null;
   asn?: number | null;
   external_id?: string | null;
+  ip?: string | null;
+  user_agent?: string | null;
   is_unique?: boolean;
 };
 
@@ -479,7 +485,10 @@ function costAdjustmentPoint(adj: CostAdjustment) {
       adj.batch_id ?? "",
       adj.packed_subs ?? packSubs6To10({ ...adj, id: "cost_adj", affiliate_id: "" }),
       adj.packed_geo ?? "",
-      adj.external_id != null ? JSON.stringify({ ex: adj.external_id }) : "",
+      // Explicit nulls distinguish new metadata-free groups from legacy, wider adjustments.
+      adj.ip !== undefined || adj.user_agent !== undefined
+        ? JSON.stringify({ ip: adj.ip ?? null, ua: adj.user_agent ?? null, ex: adj.external_id ?? null })
+        : adj.external_id != null ? JSON.stringify({ ex: adj.external_id }) : "",
     ],
     doubles: [
       adj.created_at,
@@ -500,7 +509,7 @@ function costAdjustmentPoint(adj: CostAdjustment) {
 // sampled WAE mirrors for replacement and archive calculations, retaining legacy deltas.
 const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
 
-async function ledgerCosts(env: Env, programId: string, from: number, to: number) {
+async function ledgerCosts(env: Env, programId: string, from: number, to: number, filters: { dim: string; value: string }[] = []) {
   const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
   const start = new Date(from).toISOString().slice(0, 10);
   const end = new Date(to).toISOString().slice(0, 10);
@@ -510,8 +519,12 @@ async function ledgerCosts(env: Env, programId: string, from: number, to: number
       `SELECT b.id, b.payload FROM wae_cost_batches b
        JOIN (SELECT DISTINCT batch_id FROM wae_cost_batch_days
              WHERE program_id = ? AND day BETWEEN ? AND ? AND batch_id > ?) d ON d.batch_id = b.id
+       WHERE NOT EXISTS (
+         SELECT 1 FROM json_each(?) f JOIN json_each(b.filters) prior
+           ON json_extract(f.value, '$.dim') = json_extract(prior.value, '$.dim')
+          AND json_extract(f.value, '$.value') != json_extract(prior.value, '$.value'))
        ORDER BY b.id LIMIT 8`,
-    ).bind(programId, start, end, cursor).all<{ id: string; payload: string }>();
+    ).bind(programId, start, end, cursor, JSON.stringify(filters)).all<{ id: string; payload: string }>();
     for (const batch of page.results) {
       cursor = batch.id;
       for (const adj of JSON.parse(batch.payload) as CostAdjustment[]) {
@@ -555,8 +568,7 @@ export async function queryWaeCostGroupsForAdjustment(
   const dataset = waeDatasetName(env);
   const floorFrom = Math.floor(fromMs);
   const floorTo = Math.floor(toMs);
-  // Expand the SQL scan to the enclosing UTC hour boundaries so partial-hour updates still see
-  // the external-ID denominator for unscoped adjustments. Only credit deltas anchored in range.
+  // Keep the original hourly grouping and credit only deltas anchored in range.
   const hourStartMs = Math.floor(floorFrom / 3_600_000) * 3_600_000;
   const hourEndMs = (Math.floor(floorTo / 3_600_000) + 1) * 3_600_000 - 1;
 
@@ -587,63 +599,36 @@ export async function queryWaeCostGroupsForAdjustment(
   }
 
   const inRangeCond = `double1 >= ${floorFrom} AND double1 <= ${floorTo}`;
-  const runGroupQuery = async (includeMeta: boolean) => {
-    const selectCols = includeMeta
-      ? `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
-            if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
-            double7 AS asn,
+  const rows = await queryWaeSql<Record<string, unknown>>(env,
+    `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+            if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim, double7 AS asn,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-            blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, blob1 AS event_kind`
-      : `intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
-            if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
-            double7 AS asn,
-            blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-            blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob1 AS event_kind`;
-    const groupCols = includeMeta
-      ? `hour_mid_ms, is_unique_dim, asn, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-              blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`
-      : `hour_mid_ms, is_unique_dim, asn, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-              blob12, blob13, blob14, blob15, blob16, blob18, blob19, event_kind`;
-    return queryWaeSql<Record<string, unknown>>(
-      env,
-      `SELECT ${selectCols},
-              SUM(if(${inRangeCond}, double2 * _sample_interval, 0)) AS in_range_clicks,
-              SUM(if(${inRangeCond}, double4 * _sample_interval, 0)) AS in_range_bots,
-              SUM(if(${inRangeCond}, double6 * _sample_interval, 0)) AS in_range_cost_cents,
-              SUM(if(${inRangeCond}, double9 * _sample_interval, 0)) AS in_range_unknown_costs,
-              MIN(if(blob1 = 'click' AND ${inRangeCond}, double1, 9007199254740991)) AS min_click_ms,
-              SUM(double2 * _sample_interval) AS hour_clicks,
-              SUM(double4 * _sample_interval) AS hour_bots,
-              SUM(double6 * _sample_interval) AS hour_cost_cents,
-              SUM(double9 * _sample_interval) AS hour_unknown_costs,
-              SUM(if(blob1 = 'cost_adj' AND blob20 != '', 1, 0)) AS scoped_ex_adj_rows
-       FROM ${dataset}
-       WHERE ${conds.join(" AND ")}
-       GROUP BY ${groupCols}`,
-    );
-  };
+            blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, blob1 AS event_kind,
+            SUM(if(${inRangeCond}, double2 * _sample_interval, 0)) AS in_range_clicks,
+            SUM(if(${inRangeCond}, double4 * _sample_interval, 0)) AS in_range_bots,
+            SUM(if(${inRangeCond}, double6 * _sample_interval, 0)) AS in_range_cost_cents,
+            SUM(if(${inRangeCond}, double9 * _sample_interval, 0)) AS in_range_unknown_costs,
+            MIN(if(blob1 = 'click' AND ${inRangeCond}, double1, 9007199254740991)) AS min_click_ms
+     FROM ${dataset}
+     WHERE ${conds.join(" AND ")} AND blob1 IN ('click', 'cost_adj')
+     GROUP BY hour_mid_ms, is_unique_dim, asn, blob2, blob3, blob4, blob5, blob6, blob7, blob8,
+              blob9, blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`,
+  );
 
-  const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo)).filter(row =>
+  const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo, filters)).filter(row =>
     filters.every(f => !DIRECT_BLOB_DIM[f.dim] || row[DIRECT_BLOB_DIM[f.dim]!] === f.value));
-  let includeMeta = targetExternalId !== null || ledger.some(row => !!row.blob20);
-  let rows = await runGroupQuery(includeMeta);
-  // If an unfiltered update overlaps prior external_id-scoped cost_adj rows, re-query with
-  // blob20 so each previously-scoped external_id receives its own exact replacement delta.
-  if (!includeMeta && rows.some((r) => Number(r.scoped_ex_adj_rows ?? 0) > 0)) {
-    includeMeta = true;
-    rows = await runGroupQuery(true);
-  }
-
   for (const row of ledger) rows.push(row);
-  const baseTotals = new Map<
-    string,
-    {
-      hourClicks: number;
-      hourBots: number;
-      unscopedAdjCost: number;
-      unscopedAdjUnknown: number;
+  // Older adjustments covered either a whole base group or one external ID.
+  // Split those amounts among the narrower IP/agent groups just once.
+  const legacy = new Map<string, { humans: number; cost: number; unknown: number }>();
+  function totals(key: string) {
+    let value = legacy.get(key);
+    if (!value) {
+      value = { humans: 0, cost: 0, unknown: 0 };
+      legacy.set(key, value);
     }
-  >();
+    return value;
+  }
   const merged = new Map<
     string,
     {
@@ -667,12 +652,12 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_subs: string;
       packed_geo: string;
       asn: number;
-      external_id?: string;
+      external_id: string;
+      ip: string | null;
+      user_agent: string | null;
       is_unique: boolean;
       in_range_clicks: number;
       in_range_bots: number;
-      hour_clicks: number;
-      hour_bots: number;
       in_range_click_cost: number;
       in_range_click_unknown: number;
       hour_adj_cost: number;
@@ -727,37 +712,22 @@ export async function queryWaeCostGroupsForAdjustment(
     const hourBots = Number(r.hour_bots ?? inRangeBots);
     const isCostAdj = eventKind === "cost_adj" || (eventKind === "" && hourClicks === 0 && hourBots === 0);
 
-    let scopedEx: string | undefined;
-    if (includeMeta) {
-      const rawMeta = String(r.blob20 ?? "");
-      const base = baseTotals.get(baseKey) ?? {
-        hourClicks: 0,
-        hourBots: 0,
-        unscopedAdjCost: 0,
-        unscopedAdjUnknown: 0,
-      };
-      if (!isCostAdj) {
-        base.hourClicks += inRangeClicks;
-        base.hourBots += inRangeBots;
-      } else if (!rawMeta) {
-        base.unscopedAdjCost += inRangeCost;
-        base.unscopedAdjUnknown += inRangeUnknown;
-      }
-      baseTotals.set(baseKey, base);
-
-      if (isCostAdj && !rawMeta) {
-        // Unscoped prior cost_adj is distributed proportionally via `baseTotals` below.
-        continue;
-      }
-      const metaEx = unpackRawMeta(rawMeta).external_id ?? "";
-      if (targetExternalId !== null && metaEx !== targetExternalId) continue;
-      scopedEx = metaEx;
+    const rawMeta = String(r.blob20 ?? "");
+    const meta = unpackRawMeta(rawMeta);
+    const ex = meta.external_id ?? "";
+    const exKey = JSON.stringify([baseKey, ex]);
+    if (isCostAdj && !meta.scopedDevice) {
+      const prior = totals(rawMeta ? exKey : baseKey);
+      prior.cost += inRangeCost;
+      prior.unknown += inRangeUnknown;
+      continue;
     }
-
-    const key =
-      includeMeta && scopedEx !== undefined
-        ? clickCostGroupKeyWithExternalId(baseKey, scopedEx)
-        : baseKey;
+    if (!isCostAdj) {
+      totals(baseKey).humans += inRangeClicks - inRangeBots;
+      totals(exKey).humans += inRangeClicks - inRangeBots;
+    }
+    if (targetExternalId !== null && ex !== targetExternalId) continue;
+    const key = clickCostMetadataKey(baseKey, meta);
     const prev = merged.get(key);
     const clickCost = isCostAdj ? 0 : inRangeCost;
     const clickUnknown = isCostAdj ? 0 : inRangeUnknown;
@@ -767,8 +737,6 @@ export async function queryWaeCostGroupsForAdjustment(
       if (hasMinClick && anchorMs < prev.target_ms) prev.target_ms = anchorMs;
       prev.in_range_clicks += inRangeClicks;
       prev.in_range_bots += inRangeBots;
-      prev.hour_clicks += hourClicks;
-      prev.hour_bots += hourBots;
       prev.in_range_click_cost += clickCost;
       prev.in_range_click_unknown += clickUnknown;
       prev.hour_adj_cost += adjCost;
@@ -795,12 +763,10 @@ export async function queryWaeCostGroupsForAdjustment(
         packed_subs: fields.packed_subs,
         packed_geo: fields.packed_geo,
         asn: fields.asn,
-        ...(includeMeta && scopedEx !== undefined ? { external_id: scopedEx } : {}),
+        external_id: ex, ip: meta.ip, user_agent: meta.user_agent,
         is_unique: isUnique,
         in_range_clicks: inRangeClicks,
         in_range_bots: inRangeBots,
-        hour_clicks: hourClicks,
-        hour_bots: hourBots,
         in_range_click_cost: clickCost,
         in_range_click_unknown: clickUnknown,
         hour_adj_cost: adjCost,
@@ -815,16 +781,11 @@ export async function queryWaeCostGroupsForAdjustment(
     if (humans <= 0) continue;
     let existingCost = g.in_range_click_cost + g.hour_adj_cost;
     let unknownCosts = g.in_range_click_unknown + g.hour_adj_unknown;
-    if (includeMeta) {
-      const base = baseTotals.get(g.baseKey);
-      const baseHourHumans = base
-        ? Math.max(0, Math.round(base.hourClicks) - Math.round(base.hourBots))
-        : 0;
-      if (base && baseHourHumans > 0 && (base.unscopedAdjCost !== 0 || base.unscopedAdjUnknown !== 0)) {
-        const share = humans / baseHourHumans;
-        existingCost += base.unscopedAdjCost * share;
-        unknownCosts += base.unscopedAdjUnknown * share;
-      }
+    for (const scope of [g.baseKey, JSON.stringify([g.baseKey, g.external_id])]) {
+      const prior = legacy.get(scope);
+      if (!prior?.humans) continue;
+      existingCost += prior.cost * humans / prior.humans;
+      unknownCosts += prior.unknown * humans / prior.humans;
     }
     out.push({
       hour_mid_ms: g.target_ms,
@@ -846,7 +807,7 @@ export async function queryWaeCostGroupsForAdjustment(
       packed_subs: g.packed_subs,
       packed_geo: g.packed_geo,
       asn: g.asn,
-      ...(g.external_id !== undefined ? { external_id: g.external_id } : {}),
+      external_id: g.external_id, ip: g.ip, user_agent: g.user_agent,
       is_unique: g.is_unique,
       humans,
       existing_cost: existingCost,
@@ -909,9 +870,10 @@ export function clickCostGroupKey(input: {
   ]);
 }
 
-/** Collision-free composite key combining a base `clickCostGroupKey` with an `external_id`. */
-export function clickCostGroupKeyWithExternalId(baseKey: string, externalId: string): string {
-  return JSON.stringify([baseKey, externalId]);
+export function clickCostMetadataKey(baseKey: string, meta: {
+  external_id?: string | null; ip?: string | null; user_agent?: string | null;
+}) {
+  return JSON.stringify([baseKey, meta.ip ?? null, meta.user_agent ?? null, meta.external_id ?? ""]);
 }
 
 /**
@@ -926,7 +888,6 @@ export async function queryWaeReconciledCostPerClick(
   endMs: number,
 ): Promise<{
   byGroup: Map<string, number>;
-  byGroupWithEx?: Map<string, number>;
   resolvedUnknown: Map<string, number>;
   fallbackPerHuman: number;
 } | null> {
@@ -936,8 +897,7 @@ export async function queryWaeReconciledCostPerClick(
   const check = await queryWaeSql<Record<string, unknown>>(
     env,
     `SELECT SUM(double6 * _sample_interval) AS adj_total,
-            COUNT() AS adj_rows,
-            SUM(if(blob20 != '', 1, 0)) AS ex_adj_rows
+            COUNT() AS adj_rows
      FROM ${dataset}
      WHERE index1 = ${sqlLiteral(programId)}
        AND blob1 = 'cost_adj' AND blob17 = ''
@@ -946,142 +906,13 @@ export async function queryWaeReconciledCostPerClick(
   const adjRows = Number(check[0]?.adj_rows ?? 0);
   if (adjRows <= 0 && !ledger.length) return null;
 
-  const exAdjRows = Number(check[0]?.ex_adj_rows ?? 0);
-  if (exAdjRows > 0 || ledger.some(row => !!row.blob20)) {
-    const rows = await queryWaeSql<Record<string, unknown>>(
-      env,
-      `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
-              if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim,
-              double7 AS asn,
-              blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
-              blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20,
-              SUM(double2 * _sample_interval) AS clicks,
-              SUM(double4 * _sample_interval) AS bots,
-              SUM(double6 * _sample_interval) AS cost_cents,
-              SUM(double9 * _sample_interval) AS unknown_costs
-       FROM ${dataset}
-       WHERE index1 = ${sqlLiteral(programId)}
-         AND ${EXCLUDE_MANAGED_COSTS}
-         AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}
-       GROUP BY hour_mid_ms, is_unique_dim, asn, blob1, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9,
-                blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`,
-    );
-    for (const row of ledger) rows.push(row);
-    const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number; unknown: number }>();
-    const exTotals = new Map<string, { baseKey: string; humans: number; cost: number; unknown: number; original: number }>();
-    const resolvedUnknown = new Map<string, number>();
-    const resolved = new Map<string, number>();
-    let totalHumans = 0;
-    let totalCost = 0;
-
-    for (const r of rows) {
-      const kind = String(r.blob1 ?? "");
-      const rawMeta = String(r.blob20 ?? "");
-      const rawAsn = Number(r.asn ?? r.double7 ?? 0);
-      const baseKey = clickCostGroupKey({
-        created_at: Math.round(Number(r.hour_mid_ms ?? startMs)),
-        affiliate_id: String(r.blob2 ?? ""),
-        offer_id: String(r.blob3 ?? ""),
-        lander_id: String(r.blob4 ?? ""),
-        path_id: String(r.blob5 ?? ""),
-        traffic_source_id: String(r.blob6 ?? ""),
-        creative_id: String(r.blob7 ?? ""),
-        country: String(r.blob8 ?? ""),
-        device_type: String(r.blob9 ?? ""),
-        os: String(r.blob10 ?? ""),
-        browser: String(r.blob11 ?? ""),
-        sub1: String(r.blob12 ?? ""),
-        sub2: String(r.blob13 ?? ""),
-        sub3: String(r.blob14 ?? ""),
-        sub4: String(r.blob15 ?? ""),
-        sub5: String(r.blob16 ?? ""),
-        packed_subs: String(r.blob18 ?? ""),
-        packed_geo: String(r.blob19 ?? ""),
-        asn: Number.isFinite(rawAsn) && rawAsn > 0 ? Math.trunc(rawAsn) : 0,
-        is_unique: r.is_unique_dim == null ? true : Number(r.is_unique_dim) > 0,
-      });
-      const humans =
-        kind === "click"
-          ? Math.max(0, Math.round(Number(r.clicks ?? 0)) - Math.round(Number(r.bots ?? 0)))
-          : 0;
-      const costCents = Number(r.cost_cents ?? 0);
-      totalHumans += humans;
-      totalCost += costCents;
-
-      const base = baseTotals.get(baseKey) ?? { humans: 0, cost: 0, unscopedAdj: 0, unknown: 0 };
-      base.humans += humans;
-      base.cost += costCents;
-      if (kind === "cost_adj" && !rawMeta) {
-        resolved.set(baseKey, (resolved.get(baseKey) ?? 0) - Number(r.unknown_costs ?? 0));
-        base.unscopedAdj += costCents;
-        baseTotals.set(baseKey, base);
-        continue;
-      }
-      base.unknown += Number(r.unknown_costs ?? 0);
-      baseTotals.set(baseKey, base);
-
-      const ex = unpackRawMeta(rawMeta).external_id ?? "";
-      const exKey = clickCostGroupKeyWithExternalId(baseKey, ex);
-      const exEntry = exTotals.get(exKey) ?? { baseKey, humans: 0, cost: 0, unknown: 0, original: 0 };
-      if (kind === "click") exEntry.original += Number(r.unknown_costs ?? 0);
-      exEntry.unknown += Number(r.unknown_costs ?? 0);
-      exEntry.humans += humans;
-      exEntry.cost += costCents;
-      exTotals.set(exKey, exEntry);
-    }
-
-    const byGroup = new Map<string, number>();
-    for (const [baseKey, base] of baseTotals) {
-      if (base.humans > 0) byGroup.set(baseKey, base.cost / base.humans);
-    }
-    const byGroupWithEx = new Map<string, number>();
-    for (const [exKey, entry] of exTotals) {
-      if (entry.humans <= 0) continue;
-      const base = baseTotals.get(entry.baseKey);
-      const unscoped = resolved.get(entry.baseKey) ?? 0;
-      const covered = base?.unknown ? Math.min(1, unscoped / base.unknown) : 0;
-      const unknown = Math.max(0, entry.unknown * (1 - covered));
-      resolvedUnknown.set(exKey, Math.max(0, entry.original - unknown));
-      const known = entry.humans - unknown;
-      const baseKnown = base ? base.humans - Math.max(0, base.unknown - unscoped) : 0;
-      if (known > 0) byGroupWithEx.set(exKey, entry.cost / known + (baseKnown > 0 ? base!.unscopedAdj / baseKnown : 0));
-    }
-    return {
-      byGroup,
-      byGroupWithEx,
-      resolvedUnknown,
-      fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
-    };
-  }
-
   const groups = await queryWaeCostGroupsForAdjustment(env, programId, startMs, endMs - 1, [], ledger);
   const byGroup = new Map<string, number>();
   let totalHumans = 0;
   let totalCost = 0;
   const resolvedUnknown = new Map<string, number>();
   for (const g of groups) {
-    const k = clickCostGroupKey({
-      created_at: g.hour_mid_ms,
-      affiliate_id: g.affiliate_id,
-      offer_id: g.offer_id,
-      lander_id: g.lander_id,
-      path_id: g.path_id,
-      traffic_source_id: g.traffic_source_id,
-      creative_id: g.creative_id,
-      country: g.country,
-      device_type: g.device_type,
-      os: g.os,
-      browser: g.browser,
-      sub1: g.sub1,
-      sub2: g.sub2,
-      sub3: g.sub3,
-      sub4: g.sub4,
-      sub5: g.sub5,
-      packed_subs: g.packed_subs,
-      packed_geo: g.packed_geo,
-      asn: g.asn,
-      is_unique: g.is_unique,
-    });
+    const k = clickCostMetadataKey(clickCostGroupKey({ ...g, created_at: g.hour_mid_ms }), g);
     const known = g.humans - g.unknown_costs;
     resolvedUnknown.set(k, Math.max(0, g.original_unknown - g.unknown_costs));
     if (known > 0) byGroup.set(k, g.existing_cost / known);
@@ -1402,7 +1233,7 @@ function waeDimSpec(
       decode: (raw) => {
         const meta = unpackRawMeta(raw);
         if (dimension === "ip_range") return ipv4Range24(meta.ip);
-        return (meta as Record<string, string | null>)[dimension] ?? null;
+        return dimension === "ip" ? meta.ip : dimension === "user_agent" ? meta.user_agent : meta.external_id;
       },
     };
   }

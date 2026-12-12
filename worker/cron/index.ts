@@ -9,7 +9,7 @@ import { purgeOAuth } from "../lib/oauth";
 import type { Env } from "../types";
 import { runRetention } from "../lib/retention";
 import { automationJob } from "./alerts";
-import { syncAllSourceCosts } from "./cost-sync";
+import { runCostWork, syncAllSourceCosts } from "./cost-sync";
 import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
 import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "./archive-clicks";
@@ -61,6 +61,7 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
 }
 
 export const CRON_JOBS: Record<string, ScheduledJob[]> = {
+  "* * * * *": [{ name: "cost-work-recovery", run: runCostWork }],
   // Every 15 minutes: automation rules (zone blacklist, ROI/spend alerts).
   "*/15 * * * *": [automationJob],
   "7,22,37,52 * * * *": [{ name: "onboarding-emails", run: (env) => onboardingEmails(env) }],

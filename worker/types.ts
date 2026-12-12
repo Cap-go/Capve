@@ -32,6 +32,7 @@ export type Env = {
   DB: D1Database;
   /** Optional Workers Analytics Engine dataset for hot 90-day click analytics. */
   CLICKS_AE?: AnalyticsEngineDataset;
+  COST_WORK?: Queue<"drain">;
   /** Optional R2 bucket for lossless >90-day daily rollups and compressed raw click archives. */
   CLICKS_ARCHIVE?: R2Bucket;
   /** Click storage mode: 'd1' (default), 'hybrid' (dual-write D1+WAE), or 'wae' (WAE hot + R2 archive). */

@@ -38,6 +38,9 @@ import {
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages } from "../worker/lib/click-query";
+import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
+import { COST_PROVIDERS } from "../worker/cron/cost-providers";
+import { sealSecret } from "../worker/lib/secret-box";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
@@ -956,7 +959,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         if (sql.includes(`double1 >= ${day2}`)) return Response.json({ data: [{
           hour_mid_ms: day2 + 8 * 3_600_000, min_click_ms: day2 + 8 * 3_600_000,
           blob2: seeded.affId, blob3: seeded.offerId, blob6: seeded.sourceId,
-          blob8: "FR", blob9: "mobile", blob10: "iOS", blob11: "Safari", blob12: "zone_day2",
+          blob8: "FR", blob9: "mobile", blob10: "iOS", blob11: "Safari", blob12: "zone_day2", blob20: JSON.stringify({ ip: "10.0.0.2" }),
           event_kind: "click", clicks: 1, cost_cents: 5, in_range_clicks: 1, in_range_cost_cents: 5,
         }] });
         const isAdjCheck = sql.includes("blob17 = ''");
@@ -983,6 +986,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                     blob16: "",
                     blob18: "",
                     blob19: "",
+                    blob20: JSON.stringify({ ip: "10.0.0.1", ua: "Chrome" }),
                     clicks: 4,
                     bots: 0,
                     cost_cents: 20,
@@ -1009,6 +1013,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                     blob16: "",
                     blob18: "",
                     blob19: "",
+                    blob20: JSON.stringify({ ip: "10.0.0.1", ua: "Chrome" }),
                     clicks: 4,
                     bots: 0,
                     cost_cents: 100,
@@ -1472,98 +1477,6 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
       if (sql.includes("AS point_id")) return Response.json({ data: appliedFirstAdj ? [{ point_id: writtenPoints[0]?.blobs?.[16] }] : [] });
-      if (sql.includes("AS ex_adj_rows")) {
-        if (sql.includes("blob17 = ''")) return Response.json({ data: [] });
-        return new Response(
-          JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (sql.includes("blob1, blob2") && sql.includes("blob20")) {
-        // queryWaeReconciledCostPerClick with external_id adjustment
-        return new Response(
-          JSON.stringify({
-            data: [
-              {
-                hour_mid_ms: hourMid,
-                blob1: "click",
-                blob2: seeded.affId,
-                blob3: seeded.offerId,
-                blob4: "",
-                blob5: "",
-                blob6: "",
-                blob7: "",
-                blob8: "US",
-                blob9: "desktop",
-                blob10: "",
-                blob11: "",
-                blob12: "",
-                blob13: "",
-                blob14: "",
-                blob15: "",
-                blob16: "",
-                blob18: "",
-                blob19: "",
-                blob20: JSON.stringify({ ip: "1.2.3.4", ex: "ext-A" }),
-                clicks: 1,
-                bots: 0,
-                cost_cents: 100,
-              },
-              ...(sql.includes("blob17 = ''") ? [] : [{
-                hour_mid_ms: hourMid,
-                blob1: "cost_adj",
-                blob2: seeded.affId,
-                blob3: seeded.offerId,
-                blob4: "",
-                blob5: "",
-                blob6: "",
-                blob7: "",
-                blob8: "US",
-                blob9: "desktop",
-                blob10: "",
-                blob11: "",
-                blob12: "",
-                blob13: "",
-                blob14: "",
-                blob15: "",
-                blob16: "",
-                blob18: "",
-                blob19: "",
-                blob20: JSON.stringify({ ex: "ext-A" }),
-                clicks: 0,
-                bots: 0,
-                cost_cents: 650,
-              }]),
-              {
-                hour_mid_ms: hourMid,
-                blob1: "click",
-                blob2: seeded.affId,
-                blob3: seeded.offerId,
-                blob4: "",
-                blob5: "",
-                blob6: "",
-                blob7: "",
-                blob8: "US",
-                blob9: "desktop",
-                blob10: "",
-                blob11: "",
-                blob12: "",
-                blob13: "",
-                blob14: "",
-                blob15: "",
-                blob16: "",
-                blob18: "",
-                blob19: "",
-                blob20: JSON.stringify({ ip: "5.6.7.8", ex: "ext-B" }),
-                clicks: 1,
-                bots: 0,
-                cost_cents: 200,
-              },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
       if (sql.includes("blob20")) {
         const rows: Array<Record<string, unknown>> = [
           {
@@ -1686,7 +1599,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(first.clicks_updated).toBe(1);
       expect(writtenPoints.length).toBe(1);
       expect(writtenPoints[0]?.blobs?.[0]).toBe("cost_adj");
-      expect(writtenPoints[0]?.blobs?.[19]).toBe(JSON.stringify({ ex: "ext-A" }));
+      expect(JSON.parse(writtenPoints[0]!.blobs![19]!)).toMatchObject({ ip: "1.2.3.4", ex: "ext-A" });
       expect(writtenPoints[0]?.doubles?.[5]).toBe(650);
 
       // Repeat the exact same external_id update: must merge click + cost_adj and emit 0 new points!
@@ -1720,8 +1633,8 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         dayStart,
         dayStart + 86_400_000,
       );
-      expect(reconciled?.byGroupWithEx).toBeDefined();
-      const exValues = [...(reconciled?.byGroupWithEx?.entries() ?? [])];
+      expect(reconciled?.byGroup).toBeDefined();
+      const exValues = [...(reconciled?.byGroup?.entries() ?? [])];
       expect(exValues.find(([k]) => k.endsWith('"ext-A"]'))?.[1]).toBe(750);
       expect(exValues.find(([k]) => k.endsWith('"ext-B"]'))?.[1]).toBe(200);
     } finally {
@@ -3735,5 +3648,144 @@ describe("bounded archive progress", () => {
     } finally {
       probe.mockRestore();
     }
+  });
+});
+
+describe("spend attribution and deferred imports", () => {
+  it("preserves distinct IPs and agents through queued writes, replacements and raw R2 reports", async () => {
+    const s = await seedOwnerAndCampaign("attribution");
+    const now = Date.now();
+    const day = utcDayString(now - 2 * 86_400_000);
+    const at = utcDayStartMs(day) + 1_800_000;
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    const written: { k0: string; click_cost_cents: number }[] = [];
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint(p) {
+        written.push({ k0: String(p!.blobs![19]), click_cost_cents: p!.doubles![5]! });
+      } } };
+    const meta = [{ ip: "192.0.2.1", ua: "A" }, { ip: "192.0.2.1", ua: "B" }, { ip: "198.51.100.2", ua: "A" }];
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const q = String(init?.body);
+      if (q.includes("GROUP BY program_id, day")) return Response.json({ data: [{ program_id: s.programId, day }] });
+      if (q.includes("AS hour_mid_ms")) {
+        expect(q).toContain("blob20, event_kind");
+        return Response.json({ data: meta.map((m, i) => ({
+          hour_mid_ms: at, event_kind: "click", blob2: s.affId, blob20: JSON.stringify(m),
+          in_range_clicks: 1, in_range_cost_cents: i * 10, min_click_ms: at,
+        })) });
+      }
+      if (q.includes("blob20 AS k0")) return Response.json({ data: [
+        ...meta.map((m, i) => ({ k0: JSON.stringify(m), clicks: 1, click_cost_cents: i * 10 })), ...written,
+      ] });
+      if (q.includes("SELECT blob2, blob3, blob4")) return Response.json({ data: meta.map((m, i) => ({
+        blob17: "clk_w_attr" + i, blob2: s.affId, blob20: JSON.stringify(m), double1: at, double3: 1, double6: i * 10,
+      })) });
+      return Response.json({ data: [] });
+    });
+    try {
+      const input = { userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 300 };
+      await applyCostUpdate(env.DB, input, storage, { remaining: 0 });
+      expect(written).toHaveLength(0);
+      await resumeCostBatches(storage, { remaining: 200 });
+      await applyCostUpdate(env.DB, input, storage);
+      expect(written.map(w => w.click_cost_cents)).toEqual([100, 90, 80]);
+      expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(1);
+      const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ?").bind(s.programId).first<ArchiveDayRow>();
+      for (const [dim, key] of [["ip", "192.0.2.1"], ["ip_range", "192.0.2.xxx"], ["user_agent", "A"]] as const) {
+        const live = await queryWaeGroupedClicks(storage, s.programId, dim, at, at + 1, 0);
+        const archived = await queryR2ArchivedGroupedClicks(storage, [row!], dim, undefined, undefined, 0);
+        expect(live.get(key)?.click_cost_cents).toBe(200);
+        expect(archived.get(key)?.click_cost_cents).toBe(200);
+        expect(live.has(null)).toBe(false);
+      }
+    } finally { sql.mockRestore(); }
+  });
+
+  it("dispatches additional invocations to publish high-cardinality spend", async () => {
+    const s = await seedOwnerAndCampaign("fanout");
+    const at = Date.now();
+    let signals = 0;
+    let emitted = 0;
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() { emitted++; } },
+      COST_WORK: { async sendBatch(messages: unknown[]) { signals += messages.length; } } as unknown as Queue<"drain"> };
+    await enqueueAdjustments(storage, { userId: s.userId, origin: "api", from: at, to: at },
+      Array.from({ length: 2000 }, (_, i) => ({
+        program_id: s.programId, created_at: at, ip: "192.0.2.1", user_agent: "agent" + i, delta_cost_cents: 1,
+      })), { remaining: 200 });
+    expect(emitted).toBe(200);
+    expect(signals).toBe(9);
+    for (let i = 0; i < 9; i++) {
+      await runCostWork(storage);
+      expect(emitted).toBe(200 * (i + 2));
+    }
+    await runCostWork(storage);
+    expect(emitted).toBe(2000);
+  });
+
+  it("processes two 100-zone imports with bounded D1 calls per delivery and ignores duplicate wakeups", async () => {
+    const s = await seedOwnerAndCampaign("manyzones");
+    const day = utcDayString(Date.now() - 86_400_000);
+    const at = utcDayStartMs(day) + 1_800_000;
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    let queries = 0;
+    const db = new Proxy(env.DB, { get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (prop === "prepare") return (sql: string) => { queries++; return target.prepare(sql); };
+      return typeof v === "function" ? v.bind(target) : v;
+    } });
+    let signals = 0;
+    const sendBatch = vi.fn(async (messages: unknown[]) => { signals += messages.length; });
+    const amounts = new Map<string, number>();
+    const storage: Env = { ...env, DB: db, AUTH_SECRET, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", COST_WORK: { sendBatch } as unknown as Queue<"drain">,
+      CLICKS_AE: { writeDataPoint(p) {
+        const zone = String(p!.blobs![11]);
+        amounts.set(zone, (amounts.get(zone) ?? 0) + p!.doubles![5]!);
+      } } };
+    const settings = { traffic_source_id: s.sourceId, user_id: s.userId, template: null,
+      tokens: JSON.stringify([{ kind: "zone", slot: "sub1" }]), api_provider: "adcash",
+      api_key_sealed: await sealSecret("test", AUTH_SECRET), status_api_key_sealed: null,
+      last_sync_at: null, last_sync_error: null, updated_at: at };
+    const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend");
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const q = String(init?.body);
+      const zone = q.match(/blob12 = '(\d+)'/)?.[1];
+      return Response.json({ data: zone ? [{ blob2: s.affId, blob12: zone, hour_mid_ms: at,
+        event_kind: "click", min_click_ms: at, in_range_clicks: 1, in_range_cost_cents: 0 }] : [] });
+    });
+    try {
+      for (const spend_cents of [50, 75]) {
+        provider.mockResolvedValue(Array.from({ length: 100 }, (_, i) => ({ date: day, zone_id: String(i), spend_cents })));
+        queries = 0;
+        const result = await syncSourceCost(storage, settings, { days: [day] });
+        expect(result.warning).toContain("100 spend groups queued");
+        expect(queries).toBeLessThan(50);
+        expect(signals).toBe(25);
+        while (signals > 0) {
+          signals--;
+          queries = 0;
+          await runCostWork(storage);
+          expect(queries).toBeLessThan(200);
+        }
+        await runCostWork(storage);
+        expect(amounts.size).toBe(100);
+        expect([...amounts.values()]).toEqual(Array(100).fill(spend_cents));
+      }
+    } finally { provider.mockRestore(); sql.mockRestore(); }
+  }, 30_000);
+
+  it("returns conservative creative history when WAE is unavailable", async () => {
+    const s = await seedOwnerAndCampaign("creative-outage");
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await env.DB.prepare(`INSERT INTO campaign_creatives
+      (id, program_id, name, destination_url, status, created_at, updated_at)
+      VALUES ('cr_out', ?, 'Saved', 'https://merchant.example.com', 'active', 1, 1)`).bind(s.programId).run();
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      expect((await listCampaignCreatives(env.DB, s.programId, storage)).clicks.get("cr_out")).toBe(1);
+      expect(await creativeHasClicks(env.DB, s.programId, "cr_out", storage)).toBe(true);
+    } finally { sql.mockRestore(); }
   });
 });

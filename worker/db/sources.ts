@@ -230,11 +230,14 @@ export async function applyCostUpdate(
     filters?: CostFilter[];
     totalCents: number;
     origin?: "manual" | "api";
+    jobId?: string;
   },
   env?: Partial<Env>,
   budget: CostWriteBudget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION },
 ): Promise<CostUpdate> {
   const run = async () => {
+    if (input.jobId && !await db.prepare("SELECT 1 FROM source_cost_jobs WHERE id = ?")
+      .bind(input.jobId).first()) throw new Error("Spend job superseded");
     if (!env?.CLICKS_ARCHIVE) return applyCostUpdateLocked(db, input, env, budget);
     // Register before planning. An archive that publishes first will be in the plan.
     // Otherwise invalidate its snapshot and block new snapshots until the write finishes.
@@ -450,6 +453,8 @@ async function applyCostUpdateLocked(
             packed_geo: string;
             asn: number;
             external_id: string | null;
+            ip: string | null;
+            user_agent: string | null;
             is_unique: boolean;
           }> = [];
           if (waeHumans > 0 && fullEnv.CLICKS_AE) {
@@ -480,7 +485,9 @@ async function applyCostUpdateLocked(
                   packed_subs: group.packed_subs,
                   packed_geo: group.packed_geo,
                   asn: group.asn ?? 0,
-                  external_id: group.external_id ?? null,
+                  external_id: group.external_id || null,
+                  ip: group.ip ?? null,
+                  user_agent: group.user_agent ?? null,
                   is_unique: group.is_unique,
                 });
               }
