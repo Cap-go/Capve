@@ -7,6 +7,7 @@
 
 import type { ClickLogRow, Env } from "../types";
 import {
+  firstRefreshableWaeDay,
   mapConcurrent,
   R2_READ_CONCURRENCY,
   queryR2ArchivedAffiliateTotals,
@@ -218,6 +219,7 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
+  const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
   // WAE's fixed retention boundary, independent of the preferred reporting window.
@@ -277,7 +279,7 @@ export async function loadTieredClickPlan(
     //    - Every archived 'd1' day overlapping effectiveRange (already verified in R2; avoids D1
     //      under/double-counting during or after pruning).
     //    - Every archived 'wae' day strictly older than waeHotStartMs (unless marked `needs_refresh`
-    //      while still inside WAE retention, in which case live WAE has the fresher data).
+    //      while a snapshot can still publish, in which case live WAE has the fresher data).
     const r2Days: ArchiveDayRow[] = [];
     const r2ExcludedIntervals: TimeInterval[] = [];
 
@@ -290,7 +292,8 @@ export async function loadTieredClickPlan(
         r2ExcludedIntervals.push({ from: ds, to: de });
       } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
         const staleButInWae =
-          waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs;
+          waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs
+          && dayRow.day >= firstRefreshableDay;
         if (waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
           r2ExcludedIntervals.push({ from: ds, to: de });

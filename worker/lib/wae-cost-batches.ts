@@ -1,4 +1,4 @@
-import { HTTPException } from "hono/http-exception";
+import { spendBusy, withCostLease } from "./wae-cost-lease";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
 import { utcDayString } from "./click-archive";
@@ -23,32 +23,8 @@ export async function wakeCostWorkers(env: Env, invocations: number) {
   }
 }
 
-function busy(): never {
-  throw new HTTPException(409, { message: "An overlapping spend update is still processing. Retry after it appears in reports." });
-}
-
-// Serialize planning and publication across isolates so each replacement sees the prior ledger.
-function withLease<T>(db: D1Database, account: string, run: () => Promise<T>): Promise<T>;
-function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy: true): Promise<T | undefined>;
-async function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy = false): Promise<T | undefined> {
-  const token = crypto.randomUUID();
-  const now = Date.now();
-  const lease = await db.prepare(
-    `INSERT INTO wae_cost_leases(account_id, token, expires_at) VALUES (?, ?, ?)
-     ON CONFLICT(account_id) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
-     WHERE expires_at <= ? RETURNING token`,
-  ).bind(account, token, now + 16 * 60_000, now).first();
-  if (!lease && skipBusy) return;
-  if (!lease) busy();
-  try {
-    return await run();
-  } finally {
-    await db.prepare("DELETE FROM wae_cost_leases WHERE account_id = ? AND token = ?").bind(account, token).run();
-  }
-}
-
 export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => Promise<T>): Promise<T> {
-  return withLease(env.DB, scope.userId, async () => {
+  return withCostLease(env.DB, scope.userId, async () => {
     // Scheduled replacements include queued deltas in their baseline under this lease.
     if (scope.origin === "api") return run();
     const queued = await env.DB.prepare(
@@ -61,7 +37,7 @@ export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => 
        LIMIT 1`,
     ).bind(scope.userId, utcDayString(scope.from), utcDayString(scope.to), scope.programId ?? null,
       scope.programId ?? null, scope.trafficSourceId ?? null, scope.trafficSourceId ?? null, JSON.stringify(scope.filters ?? [])).first();
-    if (queued) busy();
+    if (queued) spendBusy();
     const prior = await env.DB.prepare(
       `SELECT filters FROM wae_cost_batches b
        WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?
@@ -75,7 +51,7 @@ export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => 
     for (const batch of prior.results) {
       const filters = JSON.parse(batch.filters) as Scope["filters"];
       if (filters?.some(a => scope.filters?.some(b => a.dim === b.dim && a.value !== b.value))) continue;
-      busy();
+      spendBusy();
     }
     return run();
   });
@@ -261,7 +237,7 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
   ).bind(retryBefore).all<{ account_id: string }>();
   for (const { account_id } of pending.results) {
     if (!budget.remaining) break;
-    await withLease(env.DB, account_id, async () => {
+    await withCostLease(env.DB, account_id, async () => {
       await drainAccount(env, account_id, budget, retryBefore);
     }, true);
   }

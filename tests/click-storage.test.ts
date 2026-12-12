@@ -19,6 +19,7 @@ import {
   ensureWaeCutoverAt,
   getGzipJson,
   invalidateArchivedDayForLateLp,
+  recoverExpiredFallbackDay,
   repairLateLp,
   retryLateLpRepairs,
   loadArchivedR2CostMatches,
@@ -3497,6 +3498,60 @@ describe("archive generations and supplemental clicks", () => {
         .toMatchObject({ clicks: 2, click_cost_cents: 78, lp_clicks: 1 });
       expect((await runClickArchiveCron(storage, now + 600_000)).prunedD1Clicks).toBe(1);
     } finally { sql.mockRestore(); }
+  });
+
+  it.each([
+    { age: 90, sampled: false, concurrent: false },
+    { age: 92, sampled: false, concurrent: true },
+    { age: 92, sampled: true, concurrent: false },
+  ])("keeps expired day-$age spend (sampled $sampled, concurrent $concurrent)", async ({ age, sampled, concurrent }) => {
+    const s = await seedOwnerAndCampaign("expired-spend");
+    const now = Date.UTC(2026, 11, 12, 12);
+    const at = now - age * 86_400_000;
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, cost_cents) VALUES ('fallback', ?, ?, ?, 5)")
+      .bind(s.programId, s.affId, at).run();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const query = String(init?.body);
+      if (query.includes("AS hour_mid_ms")) return Response.json({ data: [{
+        hour_mid_ms: at, event_kind: "click", blob2: s.affId, in_range_clicks: 1, in_range_cost_cents: 5, min_click_ms: at,
+      }] });
+      return Response.json({ data: query.includes("SELECT blob2, blob3, blob4")
+        ? [{ blob17: "clk_w_signed", blob2: s.affId, double1: at, double3: 1, double6: 5, sample_interval: sampled ? 9 : 1 }] : [] });
+    });
+    try {
+      expect((await archiveWaeDaysToR2(storage, { now: at + 2 * 86_400_000 })).archivedDays).toBe(1);
+      await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?").bind(s.programId).run();
+      let raced = false;
+      const bucket = new Proxy(env.CLICKS_ARCHIVE, {
+        get(target, prop) {
+          if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
+            const result = await target.put(...args);
+            if (concurrent && !raced && args[0].endsWith(".ndjson.gz")) {
+              raced = true;
+              await recoverExpiredFallbackDay(storage, now);
+            }
+            return result;
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const totalCents = sampled ? 4 : 90;
+      await applyCostUpdate(env.DB, { userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents },
+        { ...storage, CLICKS_ARCHIVE: bucket });
+      expect(raced).toBe(concurrent);
+      await env.DB.prepare("UPDATE clicks SET lp_clicked_at = ? WHERE id = 'fallback'").bind(now).run();
+      await recoverExpiredFallbackDay(storage, now + 600_000);
+      const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ?").bind(s.programId).first<ArchiveDayRow>();
+      expect(row?.needs_refresh).toBe(0);
+      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!.rollup_key);
+      expect(rollup?.total.click_cost_cents).toBeCloseTo(totalCents);
+      expect(rollup?.total.lp_clicks).toBe(1);
+    } finally { clock.mockRestore(); sql.mockRestore(); }
   });
 
   it("rechecks the manifest when a refresh starts during prune verification", async () => {
