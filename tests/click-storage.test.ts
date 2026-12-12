@@ -33,7 +33,7 @@ import {
   type ArchivedRawClick,
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
-import { resumeCostBatches } from "../worker/lib/wae-cost-batches";
+import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { applyCostUpdate } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
@@ -1382,7 +1382,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     let appliedFirstAdj = false;
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const sql = String(init?.body ?? "");
-      if (sql.includes("AS visible_points")) return Response.json({ data: [{ visible_points: Number(appliedFirstAdj) }] });
+      if (sql.includes("AS point_id")) return Response.json({ data: appliedFirstAdj ? [{ point_id: writtenPoints[0]?.blobs?.[16] }] : [] });
       if (sql.includes("AS ex_adj_rows")) {
         return new Response(
           JSON.stringify({ data: [{ adj_total: 650, adj_rows: 1, ex_adj_rows: 1 }] }),
@@ -3033,6 +3033,86 @@ describe("cutover recovery", () => {
       expect(result.queriesUsed).toBeLessThanOrEqual(15);
       expect(await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = '2026-11'")
         .bind(seeded.userId).first("clicks")).toBe(42);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+});
+
+describe("publication recovery", () => {
+  it("discards a D1 snapshot if spend changes after the raw read and before publication", async () => {
+    const seeded = await seedOwnerAndCampaign("archive-race");
+    const now = Date.now();
+    const at = now - 100 * 86_400_000;
+    const day = utcDayString(at);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "d1" };
+    await env.DB.prepare(`INSERT INTO clicks (id, program_id, affiliate_id, cost_cents, created_at)
+      VALUES (?, ?, ?, 10, ?)`).bind(id("clk"), seeded.programId, seeded.affId, at).run();
+    let changed = false;
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop) {
+        if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
+          if (!changed && args[0] === rollupKeyFor(seeded.programId, day)) {
+            changed = true;
+            const update = await applyCostUpdate(env.DB, {
+              userId: seeded.userId, programId: seeded.programId, from: at, to: at, totalCents: 90,
+            }, storage);
+            expect(update.clicks_updated).toBe(1);
+          }
+          return target.put(...args);
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect((await archiveD1ClicksToR2({ ...storage, CLICKS_ARCHIVE: bucket }, { now })).archivedDays).toBe(0);
+    expect(changed).toBe(true);
+    expect((await pruneArchivedD1Clicks(storage, { now })).prunedClicks).toBe(0);
+    expect((await archiveD1ClicksToR2(storage, { now })).archivedDays).toBe(1);
+    expect((await pruneArchivedD1Clicks(storage, { now })).prunedClicks).toBe(1);
+    const raw = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawPartKeyFor(seeded.programId, day, 0));
+    expect(raw[0]?.cost_cents).toBe(90);
+    const report = await getGroupedReport(env.DB, seeded.userId, "date", {
+      campaign_id: seeded.programId, storage_env: storage,
+    });
+    expect(report[0]?.metrics.cost_cents).toBe(90);
+  });
+
+  it("recovers a partial WAE batch without replaying visible adjustments or blocking the next replacement", async () => {
+    const seeded = await seedOwnerAndCampaign("partial-batch");
+    const now = Date.now();
+    const scope = { userId: seeded.userId, from: now - 1000, to: now };
+    const accepted: string[] = [];
+    let interrupt = true;
+    const storage: Env = {
+      ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae", CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t",
+      CLICKS_AE: { writeDataPoint(point) {
+        if (interrupt && accepted.length === 1) throw new Error("interrupted");
+        accepted.push(String(point?.blobs?.[16]));
+      } },
+    };
+    const probe = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ data: accepted.map(point_id => ({ point_id })) }));
+    try {
+      const points = [1, 2, 3].map(delta_cost_cents => ({
+        program_id: seeded.programId, created_at: now, delta_cost_cents,
+      }));
+      await expect(enqueueAdjustments(storage, scope, points, { remaining: 200 })).rejects.toThrow("interrupted");
+      const batch = await env.DB.prepare("SELECT id, sent_at, payload FROM wae_cost_batches WHERE account_id = ?")
+        .bind(seeded.userId).first<{ id: string; sent_at: number | null; payload: string }>();
+      expect(batch?.sent_at).toBeNull();
+      expect(JSON.parse(batch!.payload)).toEqual([{ ...points[0], accepted: true }, ...points.slice(1)]);
+      interrupt = false;
+      await resumeCostBatches(storage, { remaining: 200 });
+      expect(accepted).toHaveLength(1);
+      // Simulate an abrupt exit before the catch block could save the prefix.
+      await env.DB.prepare("UPDATE wae_cost_batches SET attempted_at = 0, payload = ? WHERE id = ?")
+        .bind(JSON.stringify(points), batch!.id).run();
+      const budget = { remaining: 2 };
+      await resumeCostBatches(storage, budget);
+      expect(budget.remaining).toBe(0);
+      expect(accepted).toEqual([0, 1, 2].map(i => `${batch!.id}:${i}`));
+      await expect(serializeCostUpdate(storage, scope, async () => "ready")).resolves.toBe("ready");
     } finally {
       probe.mockRestore();
     }

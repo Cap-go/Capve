@@ -233,7 +233,27 @@ export async function applyCostUpdate(
   env?: Partial<Env>,
   budget: CostWriteBudget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION },
 ): Promise<CostUpdate> {
-  const run = () => applyCostUpdateLocked(db, input, env, budget);
+  const run = async () => {
+    if (!env?.CLICKS_ARCHIVE) return applyCostUpdateLocked(db, input, env, budget);
+    // Register before planning. An archive that publishes first will be in the plan.
+    // Otherwise invalidate its snapshot and block new snapshots until the write finishes.
+    const token = crypto.randomUUID();
+    await db.batch([
+      db.prepare(`INSERT INTO click_archive_guards
+        (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
+        VALUES (?, ?, ?, ?, ?, 'cost', ?)`)
+        .bind(token, input.userId, input.programId ?? null, input.from, input.to, Date.now() + 16 * 60_000),
+      db.prepare(`UPDATE click_archive_guards SET dirty = 1
+        WHERE kind = 'archive' AND account_id = ? AND (? IS NULL OR program_id = ?)
+          AND from_ms <= ? AND to_ms >= ?`)
+        .bind(input.userId, input.programId ?? null, input.programId ?? null, input.to, input.from),
+    ]);
+    try {
+      return await applyCostUpdateLocked(db, input, env, budget);
+    } finally {
+      await db.prepare("DELETE FROM click_archive_guards WHERE token = ?").bind(token).run();
+    }
+  };
   const fullEnv = { ...env, DB: db } as Env;
   return resolveClickStorageMode(fullEnv) === "wae" ? serializeCostUpdate(fullEnv, input, run) : run();
 }

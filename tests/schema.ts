@@ -728,6 +728,18 @@ CREATE TABLE IF NOT EXISTS wae_snapshot_versions (
   PRIMARY KEY (program_id, day)
 );
 
+CREATE TABLE IF NOT EXISTS click_archive_guards (
+  token TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  program_id TEXT,
+  from_ms INTEGER NOT NULL,
+  to_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('archive', 'cost')),
+  dirty INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_click_archive_guards_account ON click_archive_guards(account_id, expires_at);
+
 CREATE TABLE IF NOT EXISTS wae_cost_leases (
   account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   token TEXT NOT NULL,
@@ -742,6 +754,7 @@ CREATE TABLE IF NOT EXISTS wae_cost_batches (
   filters TEXT NOT NULL,
   payload TEXT NOT NULL,
   points INTEGER NOT NULL,
+  attempted_at INTEGER,
   sent_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);

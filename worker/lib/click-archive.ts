@@ -514,8 +514,8 @@ export async function archiveD1ClicksToR2(
 
   // Find distinct (program_id, UTC day) pairs in D1 older than cutoff that are not yet archived.
   const candidates = await env.DB.prepare(
-    `SELECT DISTINCT c.program_id, strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day
-     FROM clicks c
+    `SELECT DISTINCT p.user_id, c.program_id, strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day
+     FROM clicks c JOIN programs p ON p.id = c.program_id
      LEFT JOIN click_archive_days a ON a.program_id = c.program_id AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
      WHERE c.created_at < ?
        AND substr(c.id, 1, 9) != 'clk_test_'
@@ -526,163 +526,173 @@ export async function archiveD1ClicksToR2(
      LIMIT ?`,
   )
     .bind(cutoffMs, maxDays)
-    .all<{ program_id: string; day: string }>();
+    .all<{ user_id: string; program_id: string; day: string }>();
 
+  await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
   let archivedDays = 0;
   let archivedClicks = 0;
 
-  for (const { program_id: programId, day } of candidates.results) {
+  for (const { user_id: accountId, program_id: programId, day } of candidates.results) {
     const archiveStartedAt = Date.now();
     const startMs = utcDayStartMs(day);
     const endMs = startMs + DAY_MS;
-    const rollup = createEmptyRollup(programId, day, "d1");
-    const rawKeys: string[] = [];
-    let partLines: string[] = [];
-    let partIndex = 0;
-    let totalClicks = 0;
-    let realClicks = 0;
-
-    let cursorCreatedAt = -1;
-    let cursorId = "";
-    const PAGE = 2_000;
-
-    while (true) {
-      const rows = await env.DB.prepare(
-        `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
-                creative_id, traffic_source_id, country, continent, region, city, device_type,
-                os, browser, isp, asn, language, connection, referrer_domain, external_id,
-                sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
-                cost_cents, cpa_cost_cents, is_unique, is_bot, lp_clicked_at, created_at
-         FROM clicks
-         WHERE program_id = ?
-           AND created_at >= ? AND created_at < ?
-           AND substr(id, 1, 9) != 'clk_test_'
-           AND substr(id, 1, 6) != 'clk_w_'
-           AND COALESCE(user_agent, '') != 'Capve Funnel Test'
-           AND (created_at > ? OR (created_at = ? AND id > ?))
-         ORDER BY created_at ASC, id ASC
-         LIMIT ?`,
-      )
-        .bind(programId, startMs, endMs, cursorCreatedAt, cursorCreatedAt, cursorId, PAGE)
-        .all<Record<string, unknown>>();
-
-      if (rows.results.length === 0) break;
-
-      for (const r of rows.results) {
-        const click: ArchivedRawClick = {
-          id: String(r.id),
-          program_id: String(r.program_id),
-          affiliate_id: String(r.affiliate_id),
-          ip: (r.ip as string | null) ?? null,
-          user_agent: (r.user_agent as string | null) ?? null,
-          path_id: (r.path_id as string | null) ?? null,
-          lander_id: (r.lander_id as string | null) ?? null,
-          offer_id: (r.offer_id as string | null) ?? null,
-          creative_id: (r.creative_id as string | null) ?? null,
-          traffic_source_id: (r.traffic_source_id as string | null) ?? null,
-          country: (r.country as string | null) ?? null,
-          continent: (r.continent as string | null) ?? null,
-          region: (r.region as string | null) ?? null,
-          city: (r.city as string | null) ?? null,
-          device_type: (r.device_type as string | null) ?? null,
-          os: (r.os as string | null) ?? null,
-          browser: (r.browser as string | null) ?? null,
-          isp: (r.isp as string | null) ?? null,
-          asn: r.asn != null ? Number(r.asn) : null,
-          language: (r.language as string | null) ?? null,
-          connection: (r.connection as string | null) ?? null,
-          referrer_domain: (r.referrer_domain as string | null) ?? null,
-          external_id: (r.external_id as string | null) ?? null,
-          sub1: (r.sub1 as string | null) ?? null,
-          sub2: (r.sub2 as string | null) ?? null,
-          sub3: (r.sub3 as string | null) ?? null,
-          sub4: (r.sub4 as string | null) ?? null,
-          sub5: (r.sub5 as string | null) ?? null,
-          sub6: (r.sub6 as string | null) ?? null,
-          sub7: (r.sub7 as string | null) ?? null,
-          sub8: (r.sub8 as string | null) ?? null,
-          sub9: (r.sub9 as string | null) ?? null,
-          sub10: (r.sub10 as string | null) ?? null,
-          cost_cents: r.cost_cents != null ? Number(r.cost_cents) : null,
-          cpa_cost_cents: r.cpa_cost_cents != null ? Number(r.cpa_cost_cents) : null,
-          is_unique: Number(r.is_unique ?? 1) === 1,
-          is_bot: Number(r.is_bot ?? 0) === 1,
-          lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
-          created_at: Number(r.created_at),
-        };
-        addClickToRollup(rollup, click, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
-        partLines.push(JSON.stringify(click));
-        totalClicks++;
-        if (!click.is_bot) realClicks++;
-        if (partLines.length >= RAW_PART_MAX_ROWS) {
-          const partKey = rawPartKeyFor(programId, day, partIndex++);
-          await putGzipNdjson(env.CLICKS_ARCHIVE, partKey, partLines);
-          await indexLegacyPart(env.DB, programId, partKey, partLines);
-          rawKeys.push(partKey);
-          partLines = [];
-        }
-        cursorCreatedAt = click.created_at;
-        cursorId = click.id;
+    const token = crypto.randomUUID();
+    const guard = await env.DB.prepare(
+      `INSERT INTO click_archive_guards (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
+       SELECT ?, ?, ?, ?, ?, 'archive', ?
+       WHERE NOT EXISTS (SELECT 1 FROM click_archive_guards
+         WHERE account_id = ? AND (program_id IS NULL OR program_id = ?) AND from_ms < ? AND to_ms >= ?)
+       AND NOT EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?)
+       RETURNING token`,
+    ).bind(token, accountId, programId, startMs, endMs - 1, archiveStartedAt + 16 * 60_000,
+      accountId, programId, endMs, startMs, programId, day).first();
+    if (!guard) continue;
+    try {
+      const totalClicks = await archiveGuardedDay(env, env.CLICKS_ARCHIVE, programId, day,
+        startMs, endMs, archiveStartedAt, token, now, opts.maxKeysPerDim);
+      if (totalClicks != null) {
+        archivedDays++;
+        archivedClicks += totalClicks;
       }
-
-      if (rows.results.length < PAGE) break;
+    } finally {
+      await env.DB.prepare("DELETE FROM click_archive_guards WHERE token = ?").bind(token).run();
     }
+  }
+  return { archivedDays, archivedClicks };
+}
 
-    if (partLines.length > 0) {
-      const partKey = rawPartKeyFor(programId, day, partIndex++);
-      await putGzipNdjson(env.CLICKS_ARCHIVE, partKey, partLines);
-      await indexLegacyPart(env.DB, programId, partKey, partLines);
-      rawKeys.push(partKey);
-    }
+async function archiveGuardedDay(
+  env: Env, bucket: R2Bucket, programId: string, day: string, startMs: number, endMs: number,
+  archiveStartedAt: number, token: string, now: number, maxKeysPerDim?: number,
+): Promise<number | null> {
+  const rollup = createEmptyRollup(programId, day, "d1");
+  const rawKeys: string[] = [];
+  let partLines: string[] = [];
+  let partIndex = 0;
+  let totalClicks = 0;
+  let realClicks = 0;
 
-    const rKey = rollupKeyFor(programId, day);
-    await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
+  let cursorCreatedAt = -1;
+  let cursorId = "";
+  const PAGE = 2_000;
 
-    // Verify every R2 object exists before marking the day durably archived.
-    const verifiedRollup = await env.CLICKS_ARCHIVE.head(rKey);
-    if (!verifiedRollup) continue;
-    let allPartsOk = true;
-    for (const pk of rawKeys) {
-      if (!(await env.CLICKS_ARCHIVE.head(pk))) {
-        allPartsOk = false;
-        break;
+  while (true) {
+    const rows = await env.DB.prepare(
+      `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
+              creative_id, traffic_source_id, country, continent, region, city, device_type,
+              os, browser, isp, asn, language, connection, referrer_domain, external_id,
+              sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
+              cost_cents, cpa_cost_cents, is_unique, is_bot, lp_clicked_at, created_at
+       FROM clicks
+       WHERE program_id = ?
+         AND created_at >= ? AND created_at < ?
+         AND substr(id, 1, 9) != 'clk_test_'
+         AND substr(id, 1, 6) != 'clk_w_'
+         AND COALESCE(user_agent, '') != 'Capve Funnel Test'
+         AND (created_at > ? OR (created_at = ? AND id > ?))
+       ORDER BY created_at ASC, id ASC
+       LIMIT ?`,
+    )
+      .bind(programId, startMs, endMs, cursorCreatedAt, cursorCreatedAt, cursorId, PAGE)
+      .all<Record<string, unknown>>();
+
+    if (rows.results.length === 0) break;
+
+    for (const r of rows.results) {
+      const click: ArchivedRawClick = {
+        id: String(r.id),
+        program_id: String(r.program_id),
+        affiliate_id: String(r.affiliate_id),
+        ip: (r.ip as string | null) ?? null,
+        user_agent: (r.user_agent as string | null) ?? null,
+        path_id: (r.path_id as string | null) ?? null,
+        lander_id: (r.lander_id as string | null) ?? null,
+        offer_id: (r.offer_id as string | null) ?? null,
+        creative_id: (r.creative_id as string | null) ?? null,
+        traffic_source_id: (r.traffic_source_id as string | null) ?? null,
+        country: (r.country as string | null) ?? null,
+        continent: (r.continent as string | null) ?? null,
+        region: (r.region as string | null) ?? null,
+        city: (r.city as string | null) ?? null,
+        device_type: (r.device_type as string | null) ?? null,
+        os: (r.os as string | null) ?? null,
+        browser: (r.browser as string | null) ?? null,
+        isp: (r.isp as string | null) ?? null,
+        asn: r.asn != null ? Number(r.asn) : null,
+        language: (r.language as string | null) ?? null,
+        connection: (r.connection as string | null) ?? null,
+        referrer_domain: (r.referrer_domain as string | null) ?? null,
+        external_id: (r.external_id as string | null) ?? null,
+        sub1: (r.sub1 as string | null) ?? null,
+        sub2: (r.sub2 as string | null) ?? null,
+        sub3: (r.sub3 as string | null) ?? null,
+        sub4: (r.sub4 as string | null) ?? null,
+        sub5: (r.sub5 as string | null) ?? null,
+        sub6: (r.sub6 as string | null) ?? null,
+        sub7: (r.sub7 as string | null) ?? null,
+        sub8: (r.sub8 as string | null) ?? null,
+        sub9: (r.sub9 as string | null) ?? null,
+        sub10: (r.sub10 as string | null) ?? null,
+        cost_cents: r.cost_cents != null ? Number(r.cost_cents) : null,
+        cpa_cost_cents: r.cpa_cost_cents != null ? Number(r.cpa_cost_cents) : null,
+        is_unique: Number(r.is_unique ?? 1) === 1,
+        is_bot: Number(r.is_bot ?? 0) === 1,
+        lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
+        created_at: Number(r.created_at),
+      };
+      addClickToRollup(rollup, click, maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
+      partLines.push(JSON.stringify(click));
+      totalClicks++;
+      if (!click.is_bot) realClicks++;
+      if (partLines.length >= RAW_PART_MAX_ROWS) {
+        const partKey = rawPartKeyFor(programId, day, partIndex++);
+        await putGzipNdjson(bucket, partKey, partLines);
+        await indexLegacyPart(env.DB, programId, partKey, partLines);
+        rawKeys.push(partKey);
+        partLines = [];
       }
+      cursorCreatedAt = click.created_at;
+      cursorId = click.id;
     }
-    if (!allPartsOk) continue;
 
-    // Guard against a late LP click updating D1 while this day was mid-archive:
-    // if any click in this partition recorded `lp_clicked_at >= archiveStartedAt`, skip
-    // finalizing the watermark so the next run re-archives with the updated LP timestamp.
-    const lateLpCheck = await env.DB.prepare(
-      `SELECT 1 AS hit FROM clicks
-       WHERE program_id = ? AND created_at >= ? AND created_at < ?
-         AND lp_clicked_at IS NOT NULL AND lp_clicked_at >= ?
-       LIMIT 1`,
-    )
-      .bind(programId, startMs, endMs, archiveStartedAt)
-      .first<{ hit: number }>();
-    if (lateLpCheck) continue;
-
-    await env.DB.prepare(
-      `INSERT INTO click_archive_days
-         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-       VALUES (?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0)
-       ON CONFLICT (program_id, day) DO UPDATE SET
-         clicks_count = excluded.clicks_count,
-         real_clicks_count = excluded.real_clicks_count,
-         rollup_key = excluded.rollup_key,
-         raw_keys_json = excluded.raw_keys_json,
-         archived_at = excluded.archived_at,
-         needs_refresh = 0`,
-    )
-      .bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now)
-      .run();
-
-    archivedDays++;
-    archivedClicks += totalClicks;
+    if (rows.results.length < PAGE) break;
   }
 
-  return { archivedDays, archivedClicks };
+  if (partLines.length > 0) {
+    const partKey = rawPartKeyFor(programId, day, partIndex++);
+    await putGzipNdjson(bucket, partKey, partLines);
+    await indexLegacyPart(env.DB, programId, partKey, partLines);
+    rawKeys.push(partKey);
+  }
+
+  const rKey = rollupKeyFor(programId, day);
+  await putGzipJson(bucket, rKey, rollup);
+
+  // Verify every R2 object exists before marking the day durably archived.
+  const verifiedRollup = await bucket.head(rKey);
+  if (!verifiedRollup) return null;
+  let allPartsOk = true;
+  for (const pk of rawKeys) {
+    if (!(await bucket.head(pk))) {
+      allPartsOk = false;
+      break;
+    }
+  }
+  if (!allPartsOk) return null;
+
+  // Both checks must be atomic with publication. A racing writer either dirties this
+  // snapshot first or sees the published R2 day when it plans its update.
+  const published = await env.DB.prepare(
+    `INSERT INTO click_archive_days
+       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+     SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
+     WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
+       AND NOT EXISTS (SELECT 1 FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at < ?
+         AND lp_clicked_at >= ?)
+     ON CONFLICT (program_id, day) DO NOTHING`,
+  ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
+    token, Date.now(), programId, startMs, endMs, archiveStartedAt).run();
+  return published.meta.changes ? totalClicks : null;
 }
 
 /**
