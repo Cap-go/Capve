@@ -3236,6 +3236,12 @@ describe("archive generations and supplemental clicks", () => {
     } finally { sql.mockRestore(); }
     await retryLateLpRepairs(storage, now + 60_000);
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.lp_clicks).toBe(0);
+    const version = () => env.DB.prepare("SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first("version");
+    const before = await version();
+    // A visitor can lose the cookie while the original marker is still retained.
+    await repairLateLp(storage, s.programId, at, now + dayMs - 3_600_000, "clk_w_day88", false, { affiliate_id: s.affId });
+    expect(await version()).toBe(before);
     await retryLateLpRepairs(storage, now + dayMs);
     await retryLateLpRepairs(storage, now + 2 * dayMs);
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total)
@@ -3243,7 +3249,7 @@ describe("archive generations and supplemental clicks", () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
   });
 
-  it("keeps a midnight repair when the last snapshot is about to publish", async () => {
+  it.each(["discovery", "publication"])("keeps midnight visits and final spend during %s", async (phase) => {
     const s = await seedOwnerAndCampaign("midnight-lp");
     const dayMs = 86_400_000;
     const midnight = utcDayStartMs(utcDayString(Date.now()));
@@ -3253,25 +3259,34 @@ describe("archive generations and supplemental clicks", () => {
       CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
     await ensureWaeCutoverAt(env.DB, at - 1);
     const id = "clk_w_midnight";
+    let price = 5;
+    let repaired = false;
+    const visit = async () => {
+      repaired = true;
+      await repairLateLp(storage, s.programId, at, midnight, id, false, { affiliate_id: s.affId });
+      await retryLateLpRepairs(storage, midnight + 5 * 60_000);
+      expect(await env.DB.prepare("SELECT retry_at FROM pending_lp_repairs WHERE click_id = ?")
+        .bind(id).first("retry_at")).toBe(midnight + 3_600_000);
+    };
     const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
       const query = String(init?.body);
-      if (query.includes("GROUP BY program_id, day")) return Response.json({ data: [{ program_id: s.programId, day }] });
+      if (query.includes("GROUP BY program_id, day")) {
+        if (phase === "discovery" && price === 100 && !repaired) await visit();
+        return Response.json({ data: [{ program_id: s.programId, day }] });
+      }
       if (query.includes("SELECT blob2, blob3, blob4")) return Response.json({ data: [
-        { blob2: s.affId, blob17: id, double1: at, double3: 1 },
+        { blob2: s.affId, blob17: id, double1: at, double3: 1, double6: price },
       ] });
       return Response.json({ data: [] });
     });
     try {
       expect((await archiveWaeDaysToR2(storage, { now: midnight - 600_000 })).archivedDays).toBe(1);
       await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?").bind(s.programId).run();
-      let repaired = false;
+      price = 100;
       const bucket = new Proxy(env.CLICKS_ARCHIVE, {
         get(target, prop) {
           if (prop === "head") return async (key: string) => {
-            if (!repaired && key.endsWith(".json.gz")) {
-              repaired = true;
-              await repairLateLp(storage, s.programId, at, midnight, id, false, { affiliate_id: s.affId });
-            }
+            if (phase === "publication" && !repaired && key.endsWith(".json.gz")) await visit();
             return target.head(key);
           };
           const value = Reflect.get(target, prop, target);
@@ -3280,10 +3295,14 @@ describe("archive generations and supplemental clicks", () => {
       });
       const result = await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: bucket }, { now: midnight - 1 });
       expect(repaired).toBe(true);
-      expect(result).toEqual({ archivedDays: 0, failedDays: 0 });
+      expect(result).toEqual({ archivedDays: 1, failedDays: 0 });
+      await retryLateLpRepairs(storage, midnight + 3_600_000);
+      await retryLateLpRepairs(storage, midnight + 4_200_000);
+      expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
       const key = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
         .bind(s.programId).first<string>("rollup_key");
-      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total.lp_clicks).toBe(1);
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
+        .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 100 });
     } finally { sql.mockRestore(); }
   });
 

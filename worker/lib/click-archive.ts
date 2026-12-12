@@ -2149,6 +2149,18 @@ export async function repairLateLp(
           })
         : null).run();
   }
+  // A pre-midnight run may still be discovering or publishing its final day.
+  // Keep the visit durable until that run can finish, then patch its manifest.
+  const firstDay = earliestSnapshotDay(now);
+  const day = utcDayString(at);
+  if (day < firstDay && day >= earliestSnapshotDay(now - WAE_INDEXING_GRACE_MS)) {
+    const deferred = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
+      WHERE click_id = ? AND NOT EXISTS (
+        SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+          AND (source = 'd1' OR needs_refresh = 0)
+      )`).bind(utcDayStartMs(utcDayString(now)) + WAE_INDEXING_GRACE_MS, id, programId, day).run();
+    if (deferred.meta.changes) return;
+  }
   await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
   await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL").bind(id).run();
 }
@@ -2160,10 +2172,9 @@ function earliestSnapshotDay(now: number, days = DEFAULT_HOT_DAYS) {
 export async function retryLateLpRepairs(env: Env, now: number) {
   // Keep attribution if an old archive is missing, but don't spend one of
   // three repair slots until a manifest is restored for that campaign-day.
-  const firstDay = earliestSnapshotDay(now);
+  const firstDay = earliestSnapshotDay(now - WAE_INDEXING_GRACE_MS);
   const floor = utcDayStartMs(firstDay);
-  // A failed final refresh can no longer consume these markers. Fence off
-  // any in-flight snapshot before returning them to the raw-part repair path.
+  // Allow the final run to finish before retrying markers from failed snapshots.
   const expired = `FROM pending_lp_repairs r
     WHERE r.snapshot_day < ? AND NOT EXISTS (
       SELECT 1 FROM click_archive_days a WHERE a.program_id = r.program_id
@@ -2223,8 +2234,8 @@ export async function invalidateArchivedDayForLateLp(
   const hotDays = hotRetentionDays((env ?? {}) as Env);
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
 
-  // A run started before midnight can still be publishing yesterday's
-  // oldest eligible day. Fence it before reading the manifest to patch.
+  // Once the grace period has passed, invalidate stale work before reading
+  // the manifest to patch.
   if (clickDay < earliestSnapshotDay(now)) {
     await db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
       WHERE program_id = ?1 AND day = ?2 AND EXISTS (
