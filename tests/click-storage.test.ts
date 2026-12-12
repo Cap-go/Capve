@@ -3057,18 +3057,33 @@ describe("cutover recovery", () => {
     await env.DB.prepare(`UPDATE click_storage_state SET cutover_at = ?, wae_billing_synced_at = ?,
       wae_billing_cursor_period = '2026-11', wae_billing_cursor_account_id = ? WHERE id = 1`)
       .bind(Date.UTC(2026, 9, 1), now - 900_000, seeded.userId).run();
+    let clicks = 42;
     const probe = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
-      data: [{ program_id: seeded.programId, real_clicks: 42 },
+      data: [{ program_id: seeded.programId, real_clicks: clicks },
         ...Array.from({ length: 1081 }, (_, i) => ({ program_id: "missing_" + i, real_clicks: 1 }))],
     }));
     try {
-      const result = await syncWaeBillingUsage({
+      const storage: Env = {
         ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
         CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} },
-      }, now, { maxQueries: 15 });
+      };
+      const result = await syncWaeBillingUsage(storage, now, { maxQueries: 15 });
       expect(result.queriesUsed).toBeLessThanOrEqual(15);
       expect(await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = '2026-11'")
         .bind(seeded.userId).first("clicks")).toBe(42);
+      // The first pass finishes early. Another starts before the cutoff and
+      // exhausts its budget after November, before processing December.
+      clicks = 47;
+      await syncWaeBillingUsage(storage, Date.UTC(2026, 11, 1, 0, 50), { maxQueries: 4 });
+      const november = () => env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = '2026-11'")
+        .bind(seeded.userId).first("clicks");
+      expect(await november()).toBe(47);
+      clicks = 50;
+      await syncWaeBillingUsage(storage, Date.UTC(2026, 11, 1, 1, 0), { maxQueries: 15 });
+      expect(await november()).toBe(50);
+      clicks = 60;
+      await syncWaeBillingUsage(storage, Date.UTC(2026, 11, 1, 1, 15), { maxQueries: 15 });
+      expect(await november()).toBe(50);
     } finally {
       probe.mockRestore();
     }
@@ -3135,6 +3150,47 @@ describe("archive generations and supplemental clicks", () => {
     reads.length = 0;
     await repair(true);
     expect(reads).toEqual([]);
+  });
+
+  it("recovers a sampled-out signed visit after raw publication without inventing a click", async () => {
+    const s = await seedOwnerAndCampaign("cold-lp");
+    const now = Date.now();
+    const at = now - 100 * 86_400_000;
+    const day = utcDayString(at);
+    const key = rawPartKeyFor(s.programId, day, 0);
+    const rollup = rollupKeyFor(s.programId, day);
+    const id = "clk_w_cold_missing";
+    const storage: Env = { ...env, APP_URL: "https://capve.app" };
+    await expect(repairLateLp(storage, s.programId, at, now, id, false, {
+      affiliate_id: s.affId, country: "PT", sub1: "late", creative_id: "cr_cold",
+    })).rejects.toThrow("awaiting an archive manifest");
+    await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+      id: "clk_w_other", program_id: s.programId, affiliate_id: s.affId, created_at: at, cost_cents: 15,
+    })]);
+    await env.DB.prepare(`INSERT INTO click_archive_days
+      (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at)
+      VALUES (?, ?, 'wae', 1, 1, ?, ?, ?)`).bind(s.programId, day, rollup, JSON.stringify([key]), now).run();
+    const broken = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop) {
+        if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
+          if (args[0] === rollup) throw new Error("rollup unavailable");
+          return target.put(...args);
+        };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expect(repairLateLp({ ...storage, CLICKS_ARCHIVE: broken }, s.programId, at, now + 1, id, true))
+      .rejects.toThrow("rollup unavailable");
+    await repairLateLp(storage, s.programId, at, now + 2, id, true);
+    await repairLateLp(storage, s.programId, at, now + 3, id, true);
+    expect(await readGzipNdjson(env.CLICKS_ARCHIVE, key)).toHaveLength(1);
+    const all = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key, true);
+    expect(all).toHaveLength(2);
+    expect(all[1]).toMatchObject({ id, lp_only: true, lp_clicked_at: now, country: "PT", sub1: "late" });
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total)
+      .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 15 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
   });
 
   it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {

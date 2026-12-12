@@ -42,6 +42,7 @@ import {
 } from "./wae-clicks";
 
 const DAY_MS = 86_400_000;
+const WAE_INDEXING_GRACE_MS = 3_600_000;
 const RAW_PART_MAX_ROWS = 25_000;
 const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
 const R2_READ_CONCURRENCY = 12;
@@ -1014,7 +1015,7 @@ export async function archiveWaeDaysToR2(
   if (state.cutover_at == null) return { archivedDays: 0, failedDays: 0 };
   const hotDays = opts.lookbackDays ?? DEFAULT_HOT_DAYS;
   // Let the last hour of writes become SQL-visible before sealing a UTC day.
-  const endDay = utcDayString(now - 3_600_000);
+  const endDay = utcDayString(now - WAE_INDEXING_GRACE_MS);
   const endMs = utcDayStartMs(endDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
   const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
@@ -1361,9 +1362,10 @@ export async function syncWaeBillingUsage(
   const currentMonthStartMs = Date.parse(`${currentPeriod}-01T00:00:00.000Z`);
 
   const periodsToSync: Array<{ period: string; monthStartMs: number; nextMonthStartMs: number }> = [];
-  // After a UTC month rollover, reconcile the just-finished month once so clicks between the
-  // last run (~23:47 UTC) and 00:00 UTC are never omitted from that month's billing_usage.
-  if (state.wae_billing_synced_at == null || state.wae_billing_synced_at < currentMonthStartMs) {
+  // Keep reconciling the previous month until a full pass starts after the
+  // indexing grace period, including accounts processed before 01:00 UTC.
+  const closeAfter = currentMonthStartMs + WAE_INDEXING_GRACE_MS;
+  if (state.wae_billing_synced_at == null || state.wae_billing_synced_at < closeAfter) {
     const prevDate = new Date(currentMonthStartMs);
     prevDate.setUTCMonth(prevDate.getUTCMonth() - 1);
     const prevStartMs = prevDate.getTime();
@@ -1393,6 +1395,15 @@ export async function syncWaeBillingUsage(
   let nextCursorPeriod: string | null = null;
   let nextCursorAccountId: string | null = null;
 
+  // A provisional pass can span the cutoff while working within the D1 budget.
+  if (cursorPeriod?.startsWith("early:")) {
+    if (now >= closeAfter) {
+      cursorPeriod = null;
+      cursorAccountId = null;
+    } else {
+      cursorPeriod = cursorPeriod.slice(6);
+    }
+  }
   // Closing a month is a new pass, independent of any unfinished live-month scan.
   if (cursorPeriod?.startsWith("closed:")) {
     cursorPeriod = cursorPeriod.slice(7);
@@ -1477,12 +1488,13 @@ export async function syncWaeBillingUsage(
       .run();
   } else if (!allCompleted && nextCursorPeriod !== null && queriesUsed < maxQueries) {
     queriesUsed++;
+    const resume = nextCursorPeriod < currentPeriod ? "closed:" + nextCursorPeriod : nextCursorPeriod;
     await env.DB.prepare(
       `UPDATE click_storage_state
        SET wae_billing_cursor_period = ?, wae_billing_cursor_account_id = ?
        WHERE id = 1`,
     )
-      .bind(nextCursorPeriod < currentPeriod ? "closed:" + nextCursorPeriod : nextCursorPeriod, nextCursorAccountId)
+      .bind(now < closeAfter ? "early:" + resume : resume, nextCursorAccountId)
       .run();
   }
 
@@ -2201,25 +2213,21 @@ export async function invalidateArchivedDayForLateLp(
     return;
   }
 
-  if (!existing) return;
-  // Preserve watermark for archived D1 partitions (may be partially or fully pruned) and
-  // aged-out WAE partitions; patch the archived click's `lp_clicked_at` in place in R2 with CAS.
-  if (!clickId || !env?.CLICKS_ARCHIVE) return;
-  let partKeys: string[] = [];
-  try {
-    const parsed = JSON.parse(existing.raw_keys_json);
-    if (Array.isArray(parsed)) {
-      partKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
-    }
-  } catch {
+  const signed = clickId?.startsWith("clk_w_");
+  if (!existing) {
+    if (signed) throw new Error("Signed LP visit awaiting an archive manifest");
     return;
   }
-  if (partKeys.length === 0) return;
+  if (!clickId || !env?.CLICKS_ARCHIVE) return;
+  const partKeys: string[] = JSON.parse(existing.raw_keys_json);
+  if (!Array.isArray(partKeys) || !partKeys.length || partKeys.some(k => typeof k !== "string" || !k)) {
+    throw new Error("Invalid LP archive manifest");
+  }
 
   // Only trust a locator belonging to the manifest we just read. Older days and
   // signed clicks may have no locator, so scan one part at a time as a fallback.
   let candidates = partKeys;
-  if (!clickId.startsWith("clk_w_")) {
+  if (!signed) {
     const located = await db.prepare("SELECT part_key FROM legacy_click_parts WHERE click_id = ? AND program_id = ?")
       .bind(clickId, programId).first<string>("part_key");
     const index = located ? partKeys.indexOf(located) : -1;
@@ -2231,18 +2239,39 @@ export async function invalidateArchivedDayForLateLp(
     await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
     return;
   }
+  if (!signed) return;
+
+  // A signed click can be missing from a sampled archive. Re-read the same
+  // part on every CAS attempt so concurrent visits cannot append twice.
+  const pending = await db.prepare(`SELECT attribution, visited_at FROM pending_lp_repairs
+    WHERE click_id = ? AND program_id = ?`).bind(clickId, programId)
+    .first<{ attribution: string | null; visited_at: number }>();
+  if (!pending?.attribution) throw new Error("Missing attribution for archived LP visit");
+  const visit: ArchivedRawClick = {
+    ...JSON.parse(pending.attribution), id: clickId, program_id: programId, created_at: clickCreatedAtMs,
+    lp_clicked_at: pending.visited_at, lp_only: true, lp_weight: 1,
+  };
+  await indexArchiveRefs(db, programId, [JSON.stringify(visit)]);
+  await patchLpPart(env.CLICKS_ARCHIVE, partKeys[partKeys.length - 1]!, clickId, pending.visited_at, visit);
+  await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
 }
 
-async function patchLpPart(bucket: R2Bucket, key: string, clickId: string, now: number): Promise<boolean> {
+async function patchLpPart(
+  bucket: R2Bucket, key: string, clickId: string, now: number, supplemental?: ArchivedRawClick,
+): Promise<boolean> {
   const maxAttempts = 3;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
     if (!part) throw new Error(`Archived raw part missing: ${key}`);
     const click = part.items.find(c => c.id === clickId);
-    if (!click) return false;
-    if (click.lp_clicked_at != null) return true;
-    click.lp_clicked_at = now;
-    click.lp_weight = 1;
+    if (!click) {
+      if (!supplemental) return false;
+      part.items.push(supplemental);
+    } else {
+      if (click.lp_clicked_at != null) return true;
+      click.lp_clicked_at = now;
+      click.lp_weight = 1;
+    }
     if (await putGzipNdjsonIfMatch(bucket, key, part.items.map(c => JSON.stringify(c)), part.etag)) return true;
   }
   throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${maxAttempts} CAS retries`);
