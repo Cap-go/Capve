@@ -1,4 +1,5 @@
 import { HTTPException } from "hono/http-exception";
+import { spendBusy } from "../lib/wae-cost-lease";
 import { enqueueAdjustments, serializeCostUpdate, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
@@ -247,16 +248,32 @@ export async function applyCostUpdate(
     // Register before planning. An archive that publishes first will be in the plan.
     // Otherwise invalidate its snapshot and block new snapshots until the write finishes.
     const token = crypto.randomUUID();
-    await db.batch([
+    // Acquire the range in one statement. Exact filters on the same dimension
+    // with different values prove the replacements cannot touch the same click.
+    const now = Date.now();
+    const [guard] = await db.batch([
       db.prepare(`INSERT INTO click_archive_guards
-        (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
-        VALUES (?, ?, ?, ?, ?, 'cost', ?)`)
-        .bind(token, input.userId, input.programId ?? null, input.from, input.to, Date.now() + 16 * 60_000),
+        (token, account_id, program_id, from_ms, to_ms, kind, expires_at, source_id, filters)
+        SELECT ?1, ?2, ?3, ?4, ?5, 'cost', ?6, ?7, ?8
+        WHERE NOT EXISTS (
+          SELECT 1 FROM click_archive_guards g
+          WHERE g.kind = 'cost' AND g.account_id = ?2 AND g.expires_at > ?9
+            AND g.from_ms <= ?5 AND g.to_ms >= ?4
+            AND (g.program_id IS NULL OR ?3 IS NULL OR g.program_id = ?3)
+            AND (g.source_id IS NULL OR ?7 IS NULL OR g.source_id = ?7)
+            AND NOT EXISTS (SELECT 1 FROM json_each(g.filters) a JOIN json_each(?8) b
+              ON json_extract(a.value, '$.dim') = json_extract(b.value, '$.dim')
+              AND json_extract(a.value, '$.value') != json_extract(b.value, '$.value'))
+        )`)
+        .bind(token, input.userId, input.programId ?? null, input.from, input.to, now + 16 * 60_000,
+          input.programId ? null : input.trafficSourceId ?? null, JSON.stringify(input.filters ?? []), now),
       db.prepare(`UPDATE click_archive_guards SET dirty = 1
         WHERE kind = 'archive' AND account_id = ? AND (? IS NULL OR program_id = ?)
-          AND from_ms <= ? AND to_ms >= ?`)
-        .bind(input.userId, input.programId ?? null, input.programId ?? null, input.to, input.from),
+          AND from_ms <= ? AND to_ms >= ?
+          AND EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ?)`)
+        .bind(input.userId, input.programId ?? null, input.programId ?? null, input.to, input.from, token),
     ]);
+    if (!guard!.meta.changes) spendBusy();
     try {
       return await applyCostUpdateLocked(db, input, env, budget);
     } finally {

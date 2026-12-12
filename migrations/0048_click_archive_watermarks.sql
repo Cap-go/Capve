@@ -126,6 +126,8 @@ CREATE TABLE IF NOT EXISTS click_archive_guards (
   from_ms INTEGER NOT NULL,
   to_ms INTEGER NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('archive', 'cost')),
+  source_id TEXT,
+  filters TEXT NOT NULL DEFAULT '[]',
   dirty INTEGER NOT NULL DEFAULT 0,
   expires_at INTEGER NOT NULL
 );

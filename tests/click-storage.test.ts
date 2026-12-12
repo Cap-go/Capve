@@ -2482,7 +2482,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     }
   });
 
-  it("preserves both updates in the R2 daily rollup when concurrent cost updates target different raw parts", async () => {
+  it.each(["d1", "hybrid"] as const)("rejects overlapping $0 replacements and preserves concurrent disjoint R2 updates", async mode => {
     const seeded = await seedOwnerAndCampaign("cas-mp");
     const dayStart = Date.UTC(2026, 2, 10, 0, 0, 0); // 2026-03-10 (>90d ago)
     const dayStr = "2026-03-10";
@@ -2547,7 +2547,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     const r2Env: Env = {
       ...env,
       APP_URL: "https://capve.app",
-      CLICK_STORAGE_MODE: "d1",
+      CLICK_STORAGE_MODE: mode,
       CLICK_HOT_DAYS: "90",
     };
 
@@ -2586,6 +2586,11 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
     );
     try {
       await Promise.race([stale, first.then(() => { throw new Error("Missing rollup write"); })]);
+      // A source-wide replacement includes the first campaign and both parts.
+      await expect(applyCostUpdate(env.DB, {
+        userId: seeded.userId, trafficSourceId: seeded.sourceId, origin: "api",
+        from: dayStart, to: dayStart + 86_400_000 - 1, totalCents: 400,
+      }, r2Env)).rejects.toMatchObject({ status: 409 });
       await applyCostUpdate(
         env.DB,
         {
