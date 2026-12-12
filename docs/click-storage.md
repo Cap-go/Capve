@@ -38,7 +38,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
 | --- | --- |
 | `d1` (default when `CLICKS_AE` is unbound) | Writes & reads clicks from D1. If `CLICKS_ARCHIVE` is bound, days older than `CLICK_HOT_DAYS` are archived to R2 and read seamlessly from R2. |
 | `hybrid` | Dual-writes clicks to D1 and WAE (`CLICKS_AE`), reads from D1 + R2. Safe warm-up mode. |
-| `wae` | Zero-D1-write hot click path (writes to WAE, signs `clk_w_...` and `/lp?t=...`, reads WAE for last 90d + R2 for >90d + unpruned pre-cutover D1, syncs monthly `billing_usage` from WAE every 15 min). **Automatically degrades to `hybrid`** if `CF_ANALYTICS_API_TOKEN` or `CF_ACCOUNT_ID` is missing so deployments never break before secrets are set. |
+| `wae` | No routine D1 raw click inserts after cutover. First use persists campaign target references (writes to WAE, signs `clk_w_...` and `/lp?t=...`, reads WAE for last 90d + R2 for >90d + unpruned pre-cutover D1, syncs monthly `billing_usage` from WAE every 15 min). **Automatically degrades to `hybrid`** if `CF_ANALYTICS_API_TOKEN` or `CF_ACCOUNT_ID` is missing so deployments never break before secrets are set. |
 
 ## Production Activation Steps (capve.app)
 
@@ -47,11 +47,22 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
 Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `hybrid` mode** (dual-writing to D1 + WAE, reading D1 + R2). To activate **full `wae` mode**:
 
 1. Create a Cloudflare API token with **Account → Account Analytics → Read** permission on account `9ee3d7479a3c359681e3fab2c8cb22c0`.
-2. Store it as a Worker secret:
+2. Before enabling WAE-only capture, use the token with the Analytics Engine SQL API to check the grouped landing-page aggregate against the live dataset. The redirect readiness probe only checks basic SQL access. Keep hybrid capture active if the query fails.
+
+   ```sql
+   SELECT blob8 AS country,
+     COUNT(DISTINCT if(double5 > 0, blob17, NULL)) *
+       (SUM(double5 * _sample_interval) / if(SUM(double5) > 0, SUM(double5), 1)) AS lp_clicks
+   FROM capve_clicks
+   WHERE timestamp >= NOW() - INTERVAL '1' HOUR
+   GROUP BY blob8 LIMIT 10
+   ```
+
+3. Store the token as a Worker secret:
    ```bash
    bunx wrangler secret put CF_ANALYTICS_API_TOKEN --env production
    ```
-3. Verify on `https://capve.app`:
+4. Verify on `https://capve.app`:
    - Click a tracking link (`/r/:code` or `/c/:key`) and confirm the generated `click_id` starts with `clk_w_`.
    - Use a test campaign to fire a postback (`/click?cnv_id=clk_w_...`, adding `&key=<account-postback-key>` when the account requires it) and confirm the conversion appears in reports and logs.
    - Run a last-7-day grouped report and a >90-day report and confirm both return accurate metrics.
@@ -76,4 +87,4 @@ Manual updates and source imports allocate spend across the whole matched group.
 
 Each queued adjustment batch records the campaigns and UTC days it affects. D1 accumulates the deltas in one ledger entry per campaign, click timestamp and set of attribution fields for the 90-day hot window plus one day so cleanup cannot race the final snapshot. From 23:00 UTC on the last eligible day until 01:00 UTC the next morning, spend replacements that overlap a missing or refreshing WAE day return HTTP 409 before changing any tier. Published days remain editable in R2. Successful publication removes the queue payload. Replacements and archives use the cumulative amounts and exclude the corresponding Analytics Engine events, which may be sampled or delayed. Unsent adjustments are included in archive snapshots. Live reports still use sampled Analytics Engine estimates. An update that starts during export invalidates the snapshot so the job retries it.
 
-R2 cost updates count matches and sample weights before rewriting one raw part at a time. When cents do not divide evenly, the earliest clicks receive the extra cents, with click ID breaking ties. Overlapping parts can require additional reads to find that boundary. Large ranges still need enough execution time and R2 calls to complete the passes.
+R2 cost updates count matches and sample weights before rewriting one raw part at a time. When cents do not divide evenly, the earliest clicks receive the extra cents, with click ID breaking ties. Overlapping parts can require additional reads to find that boundary. A superseded job stops writing prices and rebuilds the rollup from the parts already saved. If publication also fails, the archive cron retries one affected rollup per run with hourly backoff. It never reapplies the superseded edit. Large ranges still need enough execution time and R2 calls to complete the passes.

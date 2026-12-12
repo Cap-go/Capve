@@ -4216,7 +4216,7 @@ describe("bounded archive cost allocation", () => {
     expect(Object.fromEntries(costs)).toEqual({ a: 11, b: 11, c: 11, d: 10, e: 10, f: 10, g: 10, z: 50 });
   });
 
-  it("rebuilds the daily rollup when a spend job loses ownership between raw parts", async () => {
+  it.each([false, true])("rebuilds the daily rollup when a spend job loses ownership between raw parts (R2 outage %s)", async outage => {
     const s = await seedOwnerAndCampaign("cost-superseded");
     const storage: Env = { ...env, APP_URL: "https://capve.app" };
     const day = "2026-01-05";
@@ -4234,15 +4234,31 @@ describe("bounded archive cost allocation", () => {
       rollup_key: rollup, raw_keys_json: JSON.stringify(keys), archived_at: start, pruned_at: start,
     }], start, start, []);
     await applyArchivedR2CostUpdate(storage, plan.days, 10);
+    await env.DB.prepare(`INSERT INTO click_archive_days
+      (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+      VALUES (?, ?, 'd1', 2, 2, ?, ?, ?, ?)`).bind(s.programId, day, rollup, JSON.stringify(keys), start, start).run();
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
+      if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
+        if (outage && args[0] === rollup) throw new Error("R2 outage");
+        return target.put(...args);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
     let checks = 0;
-    await expect(applyArchivedR2CostUpdate(storage, plan.days, 200, undefined, async () => {
+    await expect(applyArchivedR2CostUpdate({ ...storage, CLICKS_ARCHIVE: bucket }, plan.days, 200, undefined, async () => {
       if (++checks === 2) throw new Error("Superseded");
-    })).rejects.toThrow("Superseded");
+    })).rejects.toThrow(outage ? "R2 outage" : "Superseded");
+    if (outage) {
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.click_cost_cents).toBe(10);
+      await runClickArchiveCron(storage, Date.now() + 600_000);
+    }
     const costs = [];
     for (const key of keys) {
       costs.push((await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key))[0]!.cost_cents);
     }
     expect(costs).toEqual([100, 5]);
+    expect(await env.DB.prepare("SELECT * FROM click_rollup_repairs").first()).toBeNull();
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.click_cost_cents).toBe(105);
   });
 

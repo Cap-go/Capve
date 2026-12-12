@@ -701,6 +701,14 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
   PRIMARY KEY (program_id, day)
 );
 
+-- A superseded spend job may no longer exist when its rollup needs retrying.
+CREATE TABLE IF NOT EXISTS click_rollup_repairs (
+  rollup_key TEXT PRIMARY KEY,
+  token TEXT NOT NULL,
+  retry_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_click_rollup_due ON click_rollup_repairs(retry_at);
+
 CREATE INDEX IF NOT EXISTS idx_expired_wae_refresh ON click_archive_days(day, program_id)
   WHERE source = 'wae' AND needs_refresh = 1 AND pruned_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_click_archive_days_rollup ON click_archive_days(rollup_key);

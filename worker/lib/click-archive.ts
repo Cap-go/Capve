@@ -2652,10 +2652,33 @@ export async function applyArchivedR2CostUpdate(
       }
     } finally {
       if (attemptedWrite) {
-        await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
+        try {
+          await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
+        } catch (error) {
+          // Recovery must not depend on the lifetime of the originating job.
+          await env.DB.prepare("INSERT OR REPLACE INTO click_rollup_repairs (rollup_key, token, retry_at) VALUES (?, ?, ?)")
+            .bind(day.row.rollup_key, crypto.randomUUID(), Date.now()).run();
+          throw error;
+        }
       }
     }
   }
+}
+
+/** Rebuild one failed publication from raw data, without replaying the original spend edit. */
+export async function retryCostRollup(env: Env, now: number) {
+  if (!env.CLICKS_ARCHIVE) return;
+  const repair = await env.DB.prepare(`UPDATE click_rollup_repairs SET retry_at = ?
+    WHERE rollup_key = (SELECT rollup_key FROM click_rollup_repairs WHERE retry_at <= ? ORDER BY retry_at LIMIT 1)
+    RETURNING rollup_key, token`).bind(now + 3_600_000, now).first<{ rollup_key: string; token: string }>();
+  if (!repair) return;
+  // A new snapshot can retire this generation. Never reconstruct a retired key.
+  const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE rollup_key = ?")
+    .bind(repair.rollup_key).first<ArchiveDayRow>();
+  if (row) await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, row, JSON.parse(row.raw_keys_json));
+  // A concurrent failed publication has its own token and must stay queued.
+  await env.DB.prepare("DELETE FROM click_rollup_repairs WHERE rollup_key = ? AND token = ?")
+    .bind(repair.rollup_key, repair.token).run();
 }
 
 /** Returns earliest archived day start timestamp (ms) for open-ended "all time" report bounds. */
