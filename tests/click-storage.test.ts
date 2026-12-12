@@ -220,6 +220,7 @@ describe("signed stateless click IDs and LP tokens", () => {
       offer_id: "off_1",
       offer_url: "https://offer.example.com/?cid={click_id}",
       country: "US",
+      region: "IDF",
       external_id: "ext_99",
       subs: { sub1: "zone1" },
       is_bot: false,
@@ -228,6 +229,7 @@ describe("signed stateless click IDs and LP tokens", () => {
     const lp = await verifyLpToken(AUTH_SECRET, token, clickId);
     expect(lp?.offer_url).toBe("https://offer.example.com/?cid={click_id}");
     expect(lp?.subs.sub1).toBe("zone1");
+    expect(lp?.region).toBe("IDF"); // Legacy region-only format
     const subs = Object.fromEntries(Array.from({ length: 10 }, (_, i) =>
       [`sub${i + 1}`, i < 5 ? "界".repeat(240) : '"'.repeat(255)]));
     const large = await signLpToken(AUTH_SECRET, { ...lp!, subs });
@@ -236,21 +238,26 @@ describe("signed stateless click IDs and LP tokens", () => {
   });
 });
 
+const packedGeo = JSON.stringify({
+  co: "EU", rg: "IDF", ci: "Paris", is: "Orange", lg: "fr", cn: "residential", rf: "source.example",
+});
+
 describe("WAE hot path, stateless LP click, and conversion materialization", () => {
-  it("keeps the external ID on a D1-backed LP event", async () => {
+  it("keeps the external ID and geo dimensions on a D1-backed LP event", async () => {
     const seeded = await seedOwnerAndCampaign("lp-d1-ex");
     const clickId = id("clk");
     await env.DB.prepare(
-      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, external_id, created_at)
-       VALUES (?, ?, ?, ?, 'ext_d1', ?)`,
+      `INSERT INTO clicks (id, program_id, affiliate_id, offer_id, external_id, created_at,
+        continent, region, city, isp, language, connection, referrer_domain)
+       VALUES (?, ?, ?, ?, 'ext_d1', ?, 'EU', 'IDF', 'Paris', 'Orange', 'fr', 'residential', 'source.example')`,
     ).bind(clickId, seeded.programId, seeded.affId, seeded.offerId, Date.now()).run();
     const meta: string[] = [];
     const response = await fetchWorker(new Request(`https://capve.app/lp/${clickId}`), {
       ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "hybrid",
-      CLICKS_AE: { writeDataPoint(point) { meta.push(String(point?.blobs?.[19])); } },
+      CLICKS_AE: { writeDataPoint(point) { meta.push(String(point?.blobs?.[18]), String(point?.blobs?.[19])); } },
     });
     expect(response.status).toBe(302);
-    expect(meta).toEqual([JSON.stringify({ ex: "ext_d1" })]);
+    expect(meta).toEqual([packedGeo, JSON.stringify({ ex: "ext_d1" })]);
   });
 
   it("records clicks to WAE with zero D1 writes, serves /lp?t=, and materializes converted clicks", async () => {
@@ -280,8 +287,12 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     // 1. Click redirect on /c/:key -> 0 rows written to D1 clicks, 1 WAE datapoint written.
     const clickRes = await fetchWorker(
       new Request(`https://capve.app/c/${seeded.campaignKey}?sub1=zoneA&sub6=deep6&clickid=ext_lp`, {
-        headers: { "user-agent": "Mozilla/5.0 Chrome/120.0" },
-      }),
+        headers: {
+          "user-agent": "Mozilla/5.0 Chrome/120.0", "accept-language": "fr",
+          referer: "https://source.example/path",
+        },
+        cf: { continent: "EU", region: "IDF", city: "Paris", asOrganization: "Orange" },
+      } as RequestInit),
       waeEnv,
     );
     probe.mockRestore();
@@ -338,6 +349,8 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(points[2]!.blobs?.[0]).toBe("lp");
     expect(points[2]!.blobs?.[11]).toBe("zoneA"); // sub1 preserved on stateless LP event
     expect(points[2]!.blobs?.[17]).toContain("deep6"); // sub6 preserved on stateless LP event
+    expect(points[0]!.blobs?.[18]).toBe(packedGeo);
+    expect(points[2]!.blobs?.[18]).toBe(points[0]!.blobs?.[18]);
     expect(points[2]!.blobs?.[19]).toBe(JSON.stringify({ ex: "ext_lp" }));
     expect(points[2]!.doubles?.[0]).toBe(points[0]!.doubles![0]); // anchored to original click timestamp
     expect(points[2]!.doubles?.[4]).toBe(1); // lp_count
@@ -2450,7 +2463,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
                 blob16: "",
                 blob17: signedId,
                 blob18: "",
-                blob19: "",
+                blob19: packedGeo,
                 blob20: JSON.stringify({ ex: "ext_999" }),
                 double1: clickTs,
                 double3: 1,
@@ -2533,6 +2546,7 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       expect(writtenPoints.length).toBe(1);
       expect(writtenPoints[0]?.blobs?.[11]).toBe("pub_777");
       expect(writtenPoints[0]?.blobs?.[7]).toBe("FR");
+      expect(writtenPoints[0]?.blobs?.[18]).toBe(packedGeo);
       expect(writtenPoints[0]?.blobs?.[19]).toBe(JSON.stringify({ ex: "ext_999" }));
 
       // 2. Archive sampled WAE day (_sample_interval=10) to R2, then query aged-out R2 raw fallback!

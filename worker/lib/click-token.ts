@@ -92,6 +92,7 @@ export type SignedLpPayload = {
   traffic_source_id?: string | null;
   creative_id?: string | null;
   country: string | null;
+  packed_geo?: string | null;
   region?: string | null;
   asn?: number | null;
   device_type?: string | null;
@@ -295,7 +296,8 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
     if (payload.traffic_source_id) compact.ts_id = payload.traffic_source_id;
     if (payload.creative_id) compact.cr = payload.creative_id;
     if (payload.country) compact.c = payload.country;
-    if (payload.region) compact.rg = payload.region;
+    if (payload.packed_geo) compact.geo = payload.packed_geo;
+    else if (payload.region) compact.rg = payload.region;
     if (typeof payload.asn === "number" && Number.isFinite(payload.asn) && payload.asn > 0) {
       compact.as = Math.trunc(payload.asn);
     }
@@ -368,6 +370,7 @@ export async function verifyLpToken(
       ts_id?: string;
       cr?: string;
       c?: string;
+      geo?: string;
       rg?: string;
       as?: number;
       dt?: string;
@@ -397,7 +400,8 @@ export async function verifyLpToken(
       traffic_source_id: parsed.ts_id ?? null,
       creative_id: parsed.cr ?? null,
       country: parsed.c ?? null,
-      region: parsed.rg ?? null,
+      packed_geo: parsed.geo ?? null,
+      region: parsed.rg ?? null, // Legacy region-only tokens
       asn:
         typeof parsed.as === "number" && Number.isFinite(parsed.as) && parsed.as > 0
           ? Math.trunc(parsed.as)

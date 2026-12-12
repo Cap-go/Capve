@@ -47,6 +47,7 @@ import {
   verifySignedClickId,
 } from "../lib/click-token";
 import {
+  packGeoNet,
   queryWaeClickById,
   queryWaeSql,
   waeDatasetName,
@@ -253,6 +254,16 @@ async function handleClickRedirect(
 
   const isUniqueCookie = !hasUniqueCookie(cookieHeader, program.id);
 
+  const connection = traffic.rule_context.is_datacenter ? "datacenter" : "residential";
+  const geo = {
+    continent: clickContext.continent,
+    region: clickContext.region,
+    city: clickContext.city,
+    isp: clickContext.isp,
+    language: traffic.rule_context.language,
+    connection,
+    referrer_domain: clickContext.referrer_domain,
+  };
   let lpToken: string | null = null;
   if (useWaeOnly && offerId && offerUrl) {
     lpToken = await signLpToken(signingSecret, {
@@ -268,7 +279,7 @@ async function handleClickRedirect(
       traffic_source_id: program.traffic_source_id ?? null,
       creative_id: requestedCreative,
       country: clickContext.country,
-      region: clickContext.region ?? null,
+      packed_geo: packGeoNet(geo),
       asn: traffic.rule_context.asn ?? null,
       device_type: clickContext.device_type ?? null,
       os: clickContext.os ?? null,
@@ -329,7 +340,6 @@ async function handleClickRedirect(
   }
 
   const { is_bot: _uaBot, ...contextColumns } = clickContext;
-  const connection = traffic.rule_context.is_datacenter ? "datacenter" : "residential";
   const costs = snapshotClickCosts(
     contextColumns.cost_cents,
     program.source_cost_type,
@@ -350,17 +360,11 @@ async function handleClickRedirect(
       ip: contextColumns.ip ?? null,
       user_agent: contextColumns.user_agent ?? null,
       country: contextColumns.country ?? null,
-      continent: contextColumns.continent ?? null,
-      region: contextColumns.region ?? null,
-      city: contextColumns.city ?? null,
+      ...geo,
       device_type: contextColumns.device_type ?? null,
       os: contextColumns.os ?? null,
       browser: contextColumns.browser ?? null,
-      isp: contextColumns.isp ?? null,
       asn: traffic.rule_context.asn,
-      language: traffic.rule_context.language,
-      connection,
-      referrer_domain: contextColumns.referrer_domain ?? null,
       external_id: contextColumns.external_id ?? null,
       sub1: contextColumns.sub1 ?? null,
       sub2: contextColumns.sub2 ?? null,
@@ -412,17 +416,11 @@ async function handleClickRedirect(
         ip: contextColumns.ip ?? null,
         user_agent: contextColumns.user_agent ?? null,
         country: contextColumns.country ?? null,
-        continent: contextColumns.continent ?? null,
-        region: contextColumns.region ?? null,
-        city: contextColumns.city ?? null,
+        ...geo,
         device_type: contextColumns.device_type ?? null,
         os: contextColumns.os ?? null,
         browser: contextColumns.browser ?? null,
-        isp: contextColumns.isp ?? null,
         asn: traffic.rule_context.asn,
-        language: traffic.rule_context.language,
-        connection,
-        referrer_domain: contextColumns.referrer_domain ?? null,
         external_id: contextColumns.external_id ?? null,
         sub1: contextColumns.sub1 ?? null,
         sub2: contextColumns.sub2 ?? null,
@@ -570,6 +568,7 @@ lp.get("/:clickId", async (c) => {
         traffic_source_id: payload.traffic_source_id ?? null,
         creative_id: payload.creative_id ?? null,
         country: payload.country ?? null,
+        packed_geo: payload.packed_geo,
         region: payload.region ?? null,
         asn: payload.asn ?? null,
         device_type: payload.device_type ?? null,
@@ -707,7 +706,7 @@ lp.get("/:clickId", async (c) => {
             traffic_source_id: enriched?.traffic_source_id ?? target.traffic_source_id ?? null,
             creative_id: enriched?.creative_id ?? null,
             country,
-            region: enriched?.region ?? null,
+            packed_geo: enriched ? packGeoNet(enriched) : null,
             asn: enriched?.asn ?? null,
             device_type: enriched?.device_type ?? null,
             os: enriched?.os ?? null,
@@ -859,13 +858,13 @@ lp.get("/:clickId", async (c) => {
         lander_id: click.lander_id,
         path_id: click.path_id,
         traffic_source_id: click.traffic_source_id,
-        creative_id: (click as { creative_id?: string | null }).creative_id ?? null,
+        creative_id: click.creative_id,
         country: click.country ?? null,
-        region: (click as { region?: string | null }).region ?? null,
-        asn: (click as { asn?: number | null }).asn ?? null,
-        device_type: (click as { device_type?: string | null }).device_type ?? null,
-        os: (click as { os?: string | null }).os ?? null,
-        browser: (click as { browser?: string | null }).browser ?? null,
+        packed_geo: packGeoNet(click),
+        asn: click.asn,
+        device_type: click.device_type,
+        os: click.os,
+        browser: click.browser,
         sub1: click.sub1 ?? null,
         sub2: click.sub2 ?? null,
         sub3: click.sub3 ?? null,

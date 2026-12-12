@@ -80,6 +80,18 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
 }
 
 export type LpClickTarget = TrackedClick & {
+  continent: string | null;
+  region: string | null;
+  city: string | null;
+  isp: string | null;
+  language: string | null;
+  connection: string | null;
+  referrer_domain: string | null;
+  creative_id: string | null;
+  device_type: string | null;
+  os: string | null;
+  browser: string | null;
+  asn: number | null;
   is_unique: number;
   is_bot: number;
   traffic_source_id: string | null;
@@ -98,7 +110,8 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
   return db
     .prepare(
       `SELECT c.id, c.program_id, c.affiliate_id, c.path_id, c.lander_id, c.offer_id,
-        c.external_id, c.country, c.region, c.asn, c.device_type, c.os, c.browser, c.creative_id,
+        c.external_id, c.country, c.continent, c.region, c.city, c.isp, c.language, c.connection,
+        c.referrer_domain, c.asn, c.device_type, c.os, c.browser, c.creative_id,
         c.sub1, c.sub2, c.sub3, c.sub4, c.sub5, c.sub6, c.sub7, c.sub8, c.sub9, c.sub10,
         c.is_unique, c.is_bot, c.lp_clicked_at, c.created_at,
         p.user_id AS program_user_id, p.status AS program_status, p.campaign_key, c.traffic_source_id,

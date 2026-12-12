@@ -156,7 +156,9 @@ export function packSubs6To10(c: WaeClickRecord): string {
   return arr.some(Boolean) ? JSON.stringify(arr) : "";
 }
 
-export function packGeoNet(c: WaeClickRecord): string {
+export function packGeoNet(c: Pick<WaeClickRecord,
+  "continent" | "region" | "city" | "isp" | "language" | "connection" | "referrer_domain"
+>): string {
   const obj: Record<string, string> = {};
   if (c.continent) obj.co = c.continent;
   if (c.region) obj.rg = c.region;
@@ -337,7 +339,7 @@ export function writeLpClickDataPoint(
 ): void {
   const isBot = lp.is_bot ? 1 : 0;
   const isUniqueDim = lp.is_unique === false ? 0 : 1;
-  const packedGeo = lp.packed_geo ?? packGeoNet({ ...lp, id: lp.click_id });
+  const packedGeo = lp.packed_geo ?? packGeoNet(lp);
   const asn = typeof lp.asn === "number" && Number.isFinite(lp.asn) && lp.asn > 0 ? Math.trunc(lp.asn) : 0;
   ae.writeDataPoint({
     indexes: [lp.program_id],
