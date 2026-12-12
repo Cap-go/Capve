@@ -1,3 +1,4 @@
+import { HTTPException } from "hono/http-exception";
 import {
   applyCostUpdate,
   isCostFilterDim,
@@ -211,7 +212,7 @@ export async function syncSourceCost(
     result.queued_groups = work.length;
     work.length = 0;
   }
-  for (const group of work) {
+  const importGroup = async (group: (typeof work)[number]) => {
     const from = Date.parse(`${group.date}T00:00:00Z`);
     const update = await applyCostUpdate(
       env.DB,
@@ -229,7 +230,27 @@ export async function syncSourceCost(
     );
     result.updates += 1;
     result.clicks_updated += update.clicks_updated;
+  };
+
+  // A manual edit may finish while other zones import. Retry only conflicts,
+  // once, so a persistent lock cannot block unrelated groups or loop forever.
+  let pending = work;
+  let persistentConflict: HTTPException | undefined;
+  for (let pass = 0; pass < 2 && pending.length; pass++) {
+    const conflicts: typeof work = [];
+    for (const group of pending) {
+      try {
+        await importGroup(group);
+      } catch (error) {
+        if (!(error instanceof HTTPException && error.status === 409)) throw error;
+        conflicts.push(group);
+        if (pass === 1) persistentConflict ??= error;
+      }
+    }
+    pending = conflicts;
   }
+  // Preserve the existing error contract for manual sync and scheduled sync.
+  if (persistentConflict) throw persistentConflict;
   // Warm the EUR/USD cache for these stats days. A failed rate fetch does not fail the import.
   await ensureEurUsdRates(env.DB, days).catch(() => undefined);
   return result;

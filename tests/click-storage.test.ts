@@ -4343,6 +4343,43 @@ describe("spend attribution and deferred imports", () => {
     expect(emitted).toBe(2000);
   });
 
+  it.each(["d1", "hybrid"] as const)("keeps importing independent %s zones and retries only conflicts", async mode => {
+    const s = await seedOwnerAndCampaign("busy-source");
+    const day = utcDayString(Date.now() - 86_400_000);
+    const at = utcDayStartMs(day) + 1000;
+    const storage: Env = { ...env, AUTH_SECRET, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: mode };
+    const settings = { traffic_source_id: s.sourceId, user_id: s.userId, template: null,
+      tokens: JSON.stringify([{ kind: "zone", slot: "sub1" }]), api_provider: "adcash",
+      api_key_sealed: await sealSecret("test", AUTH_SECRET), status_api_key_sealed: null,
+      last_sync_at: null, last_sync_error: null, updated_at: at };
+    const zones = ["1", "2", "3"];
+    for (const zone of zones) {
+      await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, sub1, cost_cents) VALUES (?, ?, ?, ?, ?, 0)")
+        .bind("zone" + zone, s.programId, s.affId, at, zone).run();
+      if (zone !== "3") await env.DB.prepare(`INSERT INTO click_archive_guards
+        (token, account_id, program_id, from_ms, to_ms, kind, filters, expires_at)
+        VALUES (?, ?, ?, ?, ?, 'cost', ?, ?)`)
+        .bind("edit" + zone, s.userId, s.programId, at, at,
+          JSON.stringify([{ dim: "sub1", value: zone }]), Date.now() + 60_000).run();
+    }
+    // The first edit finishes while zone 3 imports. Zone 2 remains busy.
+    await env.DB.prepare(`CREATE TRIGGER release_zone_one AFTER INSERT ON cost_updates
+      BEGIN DELETE FROM click_archive_guards WHERE token = 'edit1'; END`).run();
+    const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend").mockResolvedValue(
+      zones.map(zone => ({ date: day, zone_id: zone, spend_cents: Number(zone) * 100 })));
+    const fx = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 503 }));
+    try {
+      await expect(syncSourceCost(storage, settings, { days: [day] })).rejects.toMatchObject({ status: 409 });
+      expect((await env.DB.prepare("SELECT cost_cents FROM clicks WHERE program_id = ? ORDER BY sub1")
+        .bind(s.programId).all()).results).toEqual([{ cost_cents: 100 }, { cost_cents: 0 }, { cost_cents: 300 }]);
+      expect(await env.DB.prepare("SELECT COUNT(*) FROM cost_updates WHERE user_id = ?").bind(s.userId).first("COUNT(*)")).toBe(2);
+    } finally {
+      provider.mockRestore();
+      fx.mockRestore();
+      await env.DB.prepare("DROP TRIGGER release_zone_one").run();
+    }
+  });
+
   it("processes two 100-zone imports with bounded D1 calls per delivery and ignores duplicate wakeups", async () => {
     const s = await seedOwnerAndCampaign("manyzones");
     const day = utcDayString(Date.now() - 86_400_000);
