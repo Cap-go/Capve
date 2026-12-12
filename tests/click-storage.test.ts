@@ -3273,7 +3273,12 @@ describe("archive generations and supplemental clicks", () => {
       expect((await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: blockedCleanup },
         { now: now + 86_400_001 })).archivedDays).toBe(1);
       expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeTruthy();
+      // More than one full run of expired copies with the same timestamp.
+      await env.DB.batch(Array.from({ length: 30 }, (_, i) =>
+        env.DB.prepare("INSERT INTO wae_generation_cleanup VALUES (?, '[]', ?)").bind("expired/" + i, now)));
       await archiveWaeDaysToR2(storage, { now: now + 86_400_001 });
+      expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_generation_cleanup WHERE expires_at <= ?")
+        .bind(now + 86_400_001).first("n")).toBe(0);
       expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeNull();
       expect((await lookupArchivedLegacyClickById(storage, clickId))?.cost_cents).toBe(99);
     } finally {
@@ -3727,6 +3732,8 @@ describe("spend attribution and deferred imports", () => {
       expect(written.map(w => w.click_cost_cents)).toEqual([100, 90, 80]);
       expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(1);
       const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ?").bind(s.programId).first<ArchiveDayRow>();
+      await applyCostUpdate(env.DB, input, storage);
+      expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(0);
       for (const [dim, key] of [["ip", "192.0.2.1"], ["ip_range", "192.0.2.xxx"], ["user_agent", "A"]] as const) {
         const live = await queryWaeGroupedClicks(storage, s.programId, dim, at, at + 1, 0);
         const archived = await queryR2ArchivedGroupedClicks(storage, [row!], dim, undefined, undefined, 0);

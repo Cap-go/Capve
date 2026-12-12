@@ -7,8 +7,8 @@ import {
 } from "../worker/lib/click-archive";
 import { initClickStorage, seedOwnerAndCampaign } from "./click-storage-fixtures";
 
-// Run this load test in its own Workers process. Snapshot the first import
-// before testing its replacement so the pool can checkpoint between phases.
+// Keep this file to one scenario. The runner discards its dedicated process
+// and Miniflare storage after the test, including on assertion failure.
 describe("overlapping 50,400-group spend imports", () => {
   let s: Awaited<ReturnType<typeof seedOwnerAndCampaign>>;
   const hour = 3_600_000;

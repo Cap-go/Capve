@@ -972,22 +972,42 @@ export async function archiveWaeDaysToR2(
   if (mode !== "wae") return { archivedDays: 0, failedDays: 0 };
 
   const now = opts.now ?? Date.now();
-  const expired = await env.DB.prepare(
-    `SELECT rollup_key, raw_keys_json FROM wae_generation_cleanup g WHERE expires_at <= ?
-       AND NOT EXISTS (SELECT 1 FROM click_archive_days a WHERE a.rollup_key = g.rollup_key)
-       ORDER BY expires_at LIMIT 5`,
-  ).bind(now).all<{ rollup_key: string; raw_keys_json: string }>();
-  for (const old of expired.results) {
-    try {
-      const keys = [old.rollup_key, ...JSON.parse(old.raw_keys_json) as string[]];
-      for (let i = 0; i < keys.length; i += 1000) await env.CLICKS_ARCHIVE.delete(keys.slice(i, i + 1000));
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM wae_staged_locators WHERE generation = ?").bind(old.rollup_key),
-        env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(old.rollup_key),
-      ]);
-    } catch {
-      console.warn("[archive] Retaining failed generation cleanup for retry", old.rollup_key);
+  // Up to 25 snapshots can be replaced per run. Drain twice that many
+  // generations in small pages so a backlog shrinks without loading all manifests.
+  let expiry = -1;
+  let cursor = "";
+  for (let page = 0; page < 10; page++) {
+    const expired = await env.DB.prepare(
+      `SELECT rollup_key, raw_keys_json, expires_at FROM wae_generation_cleanup g
+       WHERE (expires_at, rollup_key) > (?, ?) AND expires_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM click_archive_days a WHERE a.rollup_key = g.rollup_key)
+       ORDER BY expires_at, rollup_key LIMIT 5`,
+    ).bind(expiry, cursor, now).all<{ rollup_key: string; raw_keys_json: string; expires_at: number }>();
+    if (!expired.results.length) break;
+    const removed: string[] = [];
+    for (const old of expired.results) {
+      expiry = old.expires_at;
+      cursor = old.rollup_key;
+      try {
+        const keys = [old.rollup_key, ...JSON.parse(old.raw_keys_json) as string[]];
+        for (let i = 0; i < keys.length; i += 1000) await env.CLICKS_ARCHIVE.delete(keys.slice(i, i + 1000));
+        removed.push(old.rollup_key);
+      } catch {
+        console.warn("[archive] Retaining failed generation cleanup for retry", old.rollup_key);
+      }
     }
+    if (removed.length) {
+      const ids = JSON.stringify(removed);
+      try {
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM wae_staged_locators WHERE generation IN (SELECT value FROM json_each(?))").bind(ids),
+          env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key IN (SELECT value FROM json_each(?))").bind(ids),
+        ]);
+      } catch {
+        console.warn("[archive] Retaining generation cleanup records for retry");
+      }
+    }
+    if (expired.results.length < 5) break;
   }
   const state = await getClickStorageState(env.DB);
   // Never archive hybrid history from WAE before cutover_at is persisted.

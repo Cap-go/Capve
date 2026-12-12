@@ -540,10 +540,10 @@ async function applyCostUpdateLocked(
               }
             }
 
-            // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
-            // manifest intact until the replacement snapshot is written and verified).
-            if (plan.mode === "wae" && (d1Count > 0 || waeHumans > 0)) {
-              await invalidateArchivedWaeDays(db, targetProgramIds, input.from, input.to, fullEnv, now);
+            // enqueueAdjustments atomically invalidates changed WAE groups.
+            // Only D1 fallback rows need a separate invalidation.
+            if (plan.mode === "wae" && d1Count > 0) {
+              await invalidateArchivedWaeDays(db, [...new Set(d1Slices.map(slice => slice.pid))], input.from, input.to, fullEnv, now);
             }
           }
         } finally {

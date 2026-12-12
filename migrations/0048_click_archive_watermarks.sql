@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
   PRIMARY KEY (program_id, day)
 );
 
+CREATE INDEX IF NOT EXISTS idx_click_archive_days_rollup ON click_archive_days(rollup_key);
 CREATE INDEX IF NOT EXISTS idx_click_archive_days_program_pruned
   ON click_archive_days(program_id, pruned_at, day);
 
@@ -53,7 +54,7 @@ CREATE TABLE IF NOT EXISTS wae_generation_cleanup (
   raw_keys_json TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_wae_cleanup_expiry ON wae_generation_cleanup(expires_at);
+CREATE INDEX IF NOT EXISTS idx_wae_cleanup_expiry ON wae_generation_cleanup(expires_at, rollup_key);
 
 DROP TRIGGER IF EXISTS billing_count_click;
 CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
