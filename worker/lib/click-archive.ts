@@ -32,6 +32,7 @@ import {
   isWaeReadReady,
   listActiveWaeProgramDays,
   packGeoNet,
+  unpackGeoNet,
   packSubs6To10,
   queryWaeMonthlyBillingClicks,
   queryWaeReconciledCostPerClick,
@@ -992,17 +993,18 @@ export async function archiveWaeDaysToR2(
   // Never archive hybrid history from WAE before cutover_at is persisted.
   if (state.cutover_at == null) return { archivedDays: 0, failedDays: 0 };
   const hotDays = opts.lookbackDays ?? DEFAULT_HOT_DAYS;
-  const todayDay = utcDayString(now);
-  const todayStartMs = utcDayStartMs(todayDay);
+  // Let the last hour of writes become SQL-visible before sealing a UTC day.
+  const endDay = utcDayString(now - 3_600_000);
+  const endMs = utcDayStartMs(endDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
   const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
   const windowStartMs = Math.max(state.cutover_at, retentionFloorMs);
-  if (windowStartMs >= todayStartMs) return { archivedDays: 0, failedDays: 0 };
+  if (windowStartMs >= endMs) return { archivedDays: 0, failedDays: 0 };
 
   const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
 
   // 1. Ask WAE directly which (program_id, UTC day) partitions actually have traffic.
-  const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
+  const activePairs = await listActiveWaeProgramDays(env, windowStartMs, endMs);
   // A later spend refresh may still see a sampled-out LP event. Retain
   // confirmed visits through the entire window in which a day can be rebuilt.
   await env.DB.prepare(`DELETE FROM pending_lp_repairs WHERE snapshot_day < ?
@@ -1015,7 +1017,7 @@ export async function archiveWaeDaysToR2(
      UNION SELECT program_id, snapshot_day FROM pending_lp_repairs WHERE snapshot_day >= ?1 AND snapshot_day < ?2
      UNION SELECT program_id, day FROM click_archive_days WHERE source = 'wae'
        AND needs_refresh = 1 AND day >= ?1 AND day < ?2`,
-  ).bind(utcDayString(windowStartMs), todayDay).all<{ program_id: string; day: string }>();
+  ).bind(utcDayString(windowStartMs), endDay).all<{ program_id: string; day: string }>();
   const seen = new Set(activePairs.map(p => p.program_id + "|" + p.day));
   for (const pair of fallback.results) {
     const key = pair.program_id + "|" + pair.day;
@@ -1031,7 +1033,7 @@ export async function archiveWaeDaysToR2(
     `SELECT program_id, day, COALESCE(needs_refresh, 0) AS needs_refresh
      FROM click_archive_days WHERE day >= ? AND day < ?`,
   )
-    .bind(windowStartDay, todayDay)
+    .bind(windowStartDay, endDay)
     .all<{ program_id: string; day: string; needs_refresh: number }>();
   const existingSet = new Set(
     existingRes.results
@@ -1042,7 +1044,7 @@ export async function archiveWaeDaysToR2(
   // Rotate incomplete snapshots behind untouched days, even after a full batch of failures.
   const attempts = await env.DB.prepare(
     "SELECT program_id, day, last_attempt FROM wae_snapshot_versions WHERE day >= ? AND day < ?",
-  ).bind(windowStartDay, todayDay).all<{ program_id: string; day: string; last_attempt: number }>();
+  ).bind(windowStartDay, endDay).all<{ program_id: string; day: string; last_attempt: number }>();
   const last = new Map(attempts.results.map(r => [r.program_id + "|" + r.day, r.last_attempt]));
   const pending = activePairs
     .filter((p) => !existingSet.has(`${p.program_id}|${p.day}`))
@@ -2094,7 +2096,7 @@ async function rebuildAndPublishRollupCas(
 /** Keep failed LP publication retryable independently of browser deduplication. */
 export async function repairLateLp(
   env: Env, programId: string, at: number, now: number, id: string, repeat: boolean,
-  attribution?: Pick<WaeClickRecord, "affiliate_id" | "offer_id" | "country" | "lander_id"> & { is_bot?: boolean | number },
+  attribution?: Omit<WaeClickRecord, "id" | "program_id" | "created_at"> & { packed_geo?: string | null },
 ) {
   if (!env.CLICKS_ARCHIVE || at <= 0 || utcDayString(at) >= utcDayString(now)) return;
   let visitedAt = now;
@@ -2107,8 +2109,12 @@ export async function repairLateLp(
     await env.DB.prepare(`INSERT OR IGNORE INTO pending_lp_repairs
       (click_id, program_id, created_at, visited_at, retry_at, attribution) VALUES (?, ?, ?, ?, ?, ?)`)
       .bind(id, programId, at, now, now + 60_000, attribution && id.startsWith("clk_w_")
-        ? JSON.stringify({ affiliate_id: attribution.affiliate_id, offer_id: attribution.offer_id,
-            lander_id: attribution.lander_id, country: attribution.country, is_bot: !!attribution.is_bot })
+        ? JSON.stringify({
+            ...attribution,
+            ...(attribution.packed_geo ? unpackGeoNet(attribution.packed_geo) : {}),
+            is_unique: attribution.is_unique !== false,
+            is_bot: !!attribution.is_bot,
+          })
         : null).run();
   }
   await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);

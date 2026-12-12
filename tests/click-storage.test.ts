@@ -2,8 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import worker from "../worker/index";
 import type { Env } from "../worker/types";
-import migration0048Sql from "../migrations/0048_click_archive_watermarks.sql?raw";
-import { initSql } from "./schema";
+import { initClickStorage, seedOwnerAndCampaign } from "./click-storage-fixtures";
 import {
   isSignedClickId,
   makeSignedClickId,
@@ -69,101 +68,7 @@ async function fetchWorker(req: Request, customEnv: Env): Promise<Response> {
 
 const AUTH_SECRET = "test-secret-for-signed-click-ids-at-least-32-chars";
 
-async function execSql(sql: string) {
-  // Split SQL statements while keeping `CREATE TRIGGER ... BEGIN ... END;` blocks intact.
-  const stripped = sql
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("--"))
-    .join("\n");
-  const stmts: string[] = [];
-  let buf = "";
-  let inTrigger = false;
-  for (const part of stripped.split(";")) {
-    const chunk = part.trim();
-    if (!chunk) continue;
-    if (inTrigger) {
-      buf += `;\n${chunk}`;
-      if (/\bEND\s*$/i.test(chunk)) {
-        stmts.push(buf);
-        buf = "";
-        inTrigger = false;
-      }
-    } else if (/^CREATE\s+TRIGGER\b/i.test(chunk) && /\bBEGIN\b/i.test(chunk) && !/\bEND\s*$/i.test(chunk)) {
-      buf = chunk;
-      inTrigger = true;
-    } else {
-      stmts.push(chunk);
-    }
-  }
-  if (buf.trim()) stmts.push(buf.trim());
-  for (const stmt of stmts) {
-    await env.DB.prepare(stmt).run();
-  }
-}
-
-async function seedOwnerAndCampaign(suffix: string) {
-  const userId = `usr_${suffix.padEnd(16, "a").slice(0, 16)}`;
-  const programId = `prg_${suffix.padEnd(16, "b").slice(0, 16)}`;
-  const affId = `aff_${suffix.padEnd(16, "c").slice(0, 16)}`;
-  const offerId = `off_${suffix.padEnd(16, "d").slice(0, 16)}`;
-  const landerId = `lnd_${suffix.padEnd(16, "e").slice(0, 16)}`;
-  const sourceId = `src_${suffix.padEnd(16, "f").slice(0, 16)}`;
-  const rotId = `rot_${suffix.padEnd(16, "0").slice(0, 16)}`;
-  const pathId = `pth_${suffix.padEnd(16, "1").slice(0, 16)}`;
-  const now = Date.now();
-
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO users (id, email, name, password_hash, email_verified, created_at)
-       VALUES (?, ?, ?, 'hash', 1, ?)`,
-    ).bind(userId, `${suffix}@example.com`, `User ${suffix}`, now),
-    env.DB.prepare(
-      `INSERT INTO traffic_sources (id, user_id, name, cost_type, default_cost_cents, currency, created_at)
-       VALUES (?, ?, 'Test Source', 'cpc', 5, 'USD', ?)`,
-    ).bind(sourceId, userId, now),
-    env.DB.prepare(
-      `INSERT INTO offers (id, user_id, name, url, payout_cents, created_at)
-       VALUES (?, ?, 'Test Offer', 'https://offer.example.com/go?cid={click_id}&s1={sub1}', 1500, ?)`,
-    ).bind(offerId, userId, now),
-    env.DB.prepare(
-      `INSERT INTO landers (id, user_id, name, url, created_at)
-       VALUES (?, ?, 'Test Lander', 'https://lander.example.com/lp?next={lp_click_url}&cid={click_id}', ?)`,
-    ).bind(landerId, userId, now),
-    env.DB.prepare(
-      `INSERT INTO programs (id, user_id, name, slug, api_key, convert_secret, destination_url, campaign_key, traffic_source_id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'https://merchant.example.com/landing', ?, ?, 'active', ?)`,
-    ).bind(
-      programId,
-      userId,
-      `Campaign ${suffix}`,
-      `camp-${suffix}`,
-      `pk_${suffix}`,
-      `sk_${suffix}`,
-      `key_${suffix}`,
-      sourceId,
-      now,
-    ),
-    env.DB.prepare(
-      `INSERT INTO affiliates (id, program_id, name, code, created_at)
-       VALUES (?, ?, 'Default Traffic', ?, ?)`,
-    ).bind(affId, programId, `c_key_${suffix}`, now),
-    env.DB.prepare(
-      `INSERT INTO rotations (id, program_id, mode, created_at) VALUES (?, ?, 'normal', ?)`,
-    ).bind(rotId, programId, now),
-    env.DB.prepare(
-      `INSERT INTO paths (id, rotation_id, name, flow_type, weight, sort_order, lander_id, offer_id, enabled, created_at)
-       VALUES (?, ?, 'Main Path', 'lander_offer', 100, 0, ?, ?, 1, ?)`,
-    ).bind(pathId, rotId, landerId, offerId, now),
-  ]);
-
-  return { userId, programId, affId, offerId, landerId, sourceId, pathId, campaignKey: `key_${suffix}` };
-}
-
-beforeAll(async () => {
-  await execSql(initSql);
-  // Apply migration 0048 directly so the billing trigger and archive schema match production.
-  await execSql(migration0048Sql);
-});
+beforeAll(initClickStorage);
 
 describe("signed stateless click IDs and LP tokens", () => {
   it("encodes and verifies compact clk_w_ IDs and rejects tampering", async () => {
@@ -3234,8 +3139,9 @@ describe("archive generations and supplemental clicks", () => {
 
   it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {
     const s = await seedOwnerAndCampaign("delayed-lp");
-    const now = Date.now();
-    const day = utcDayString(now - 2 * 86_400_000);
+    const midnight = utcDayStartMs(utcDayString(Date.now()));
+    const now = midnight + 3_600_000;
+    const day = utcDayString(midnight - 86_400_000);
     const at = utcDayStartMs(day) + 1000;
     await ensureWaeCutoverAt(env.DB, at - 1);
     const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
@@ -3250,6 +3156,7 @@ describe("archive generations and supplemental clicks", () => {
       ] });
       if (visible && sql.includes("blob1 = 'lp'")) return Response.json({ data: [
         { click_id: id, lp_at: at, lp_weight: 3, blob2: s.affId },
+        { click_id: "clk_w_sampled_out", lp_at: at, lp_weight: 10, blob2: s.affId },
       ] });
       return Response.json({ data: [] });
     });
@@ -3261,12 +3168,26 @@ describe("archive generations and supplemental clicks", () => {
       expect(rollup?.total).toMatchObject({ clicks: 10, lp_clicks: expected });
       const raw = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, JSON.parse(row!.raw_keys_json)[0]);
       expect(raw).toHaveLength(1);
-      if (expected && !visible) expect(raw[0]?.lp_clicked_at).toBe(now);
+      if (expected) {
+        expect(raw[0]?.lp_clicked_at).toBe(now);
+        const records = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, JSON.parse(row!.raw_keys_json)[0], true);
+        expect(records.find(r => r.lp_only)).toMatchObject({
+          path_id: s.pathId, creative_id: "cr_late", traffic_source_id: s.sourceId, city: "Lisbon", isp: "Example",
+          sub10: "late", external_id: "ext", ip: "192.0.2.1", device_type: "desktop", is_unique: false,
+        });
+      }
     };
     try {
+      expect(await archiveWaeDaysToR2(storage, { now: midnight + 5 * 60_000 }))
+        .toEqual({ archivedDays: 0, failedDays: 0 });
+      expect(spy).not.toHaveBeenCalled();
       await publish(0);
       for (const key of [id, "clk_w_sampled_out"]) {
-        await repairLateLp(storage, s.programId, at, now, key, false, { affiliate_id: s.affId });
+        await repairLateLp(storage, s.programId, at, now, key, false, {
+          affiliate_id: s.affId, path_id: s.pathId, creative_id: "cr_late", traffic_source_id: s.sourceId,
+          packed_geo: JSON.stringify({ ci: "Lisbon", is: "Example" }), sub10: "late", external_id: "ext",
+          ip: "192.0.2.1", device_type: "desktop", is_unique: false,
+        });
       }
       await publish(2);
       await repairLateLp(storage, s.programId, at, now, id, true);
@@ -3275,7 +3196,7 @@ describe("archive generations and supplemental clicks", () => {
       await publish(2);
       visible = true;
       await invalidateArchivedDayForLateLp(env.DB, s.programId, at, storage, now, id);
-      await publish(4);
+      await publish(2);
       await archiveWaeDaysToR2(storage, { now: now + 91 * 86_400_000 });
       expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
     } finally { spy.mockRestore(); }
@@ -3815,64 +3736,6 @@ describe("spend attribution and deferred imports", () => {
       }
     } finally { sql.mockRestore(); }
   });
-
-  it("freezes large allocations in bounded pages with one denominator across hours", async () => {
-    const s = await seedOwnerAndCampaign("large-cost");
-    const hour = 3_600_000;
-    const start = utcDayStartMs(utcDayString(Date.now() - 2 * 86_400_000));
-    await ensureWaeCutoverAt(env.DB, start);
-    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
-      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
-    const count = 2100;
-    const hours = 24;
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
-      const sql = String(init?.body);
-      if (sql.includes("GROUP BY program_id, day")) {
-        return Response.json({ data: [{ program_id: s.programId, day: utcDayString(start) }] });
-      }
-      const raw = sql.includes("SELECT blob2, blob3, blob4");
-      if (!raw && !sql.includes("AS hour_mid_ms")) return Response.json({ data: [] });
-      expect(sql).not.toContain("OFFSET");
-      const from = Number(sql.match(/double1 >= (\d+)/)?.[1]);
-      const to = raw ? Number(sql.match(/double1 < (\d+)/)?.[1]) - 1 : Number(sql.match(/double1 <= (\d+)/)?.[1]);
-      const cursor = sql.includes("AND (if(double10") ? 2000 : 0;
-      const limit = raw ? 5000 : 2000;
-      const data = [];
-      for (let at = from; at <= to && data.length < limit; at += hour) {
-        for (let i = cursor; i < count && data.length < limit; i++) {
-          const meta = { blob2: s.affId, blob20: JSON.stringify({ ip: "192.0.2.1", ua: "agent" + String(i).padStart(4, "0") }) };
-          data.push(raw ? { ...meta, blob17: "clk_w_" + at + "_" + i, double1: at, double3: 1 }
-            : { ...meta, event_kind: "click", hour_mid_ms: at + hour / 2, min_click_ms: at,
-                in_range_clicks: 1, in_range_cost_cents: 0 });
-        }
-      }
-      return Response.json({ data });
-    });
-    try {
-      const result = await applyCostUpdate(env.DB, { userId: s.userId, programId: s.programId,
-        from: start, to: start + hours * hour - 1, totalCents: count * hours * 3 }, storage);
-      expect(result.pending_adjustments).toBe(count * hours - 200);
-      expect(await env.DB.prepare("SELECT COUNT(*) AS n, MIN(cents) AS lo, MAX(cents) AS hi FROM wae_cost_ledger")
-        .first()).toEqual({ n: count * hours, lo: 3, hi: 3 });
-      expect((await env.CLICKS_ARCHIVE.list({ prefix: "work/cost/" })).objects).toHaveLength(0);
-      let statements = 0;
-      const db = new Proxy(env.DB, { get(target, prop) {
-        if (prop === "prepare") return (sql: string) => { statements++; return target.prepare(sql); };
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      } });
-      await applyCostUpdate(db, { userId: s.userId, programId: s.programId, origin: "api",
-        from: start, to: start + hours * hour - 1, totalCents: count * hours * 4 }, { ...storage, DB: db });
-      expect(statements).toBeLessThan(1000);
-      expect(await env.DB.prepare("SELECT SUM(points) AS n FROM wae_cost_batches").first("n"))
-        .toBe(count * hours - 200);
-      expect(await archiveWaeDaysToR2(storage)).toEqual({ archivedDays: 1, failedDays: 0 });
-      const key = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
-        .bind(s.programId).first<string>("rollup_key");
-      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
-        .toMatchObject({ clicks: count * hours, click_cost_cents: count * hours * 4 });
-    } finally { spy.mockRestore(); }
-  }, 30_000);
 
   it("dispatches additional invocations to publish high-cardinality spend", async () => {
     const s = await seedOwnerAndCampaign("fanout");

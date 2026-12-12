@@ -1800,8 +1800,7 @@ export async function forEachWaeRawClicksPageForDay(
          GROUP BY click_id, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
                   blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
          ORDER BY click_id ASC LIMIT ${lpLimit}`);
-      const unmatched = [];
-      const observed = new Set<string>();
+      const unmatched = new Map<string, ReturnType<typeof decode> & { lp_only: true }>();
       const previous = after;
       for (const row of lpRows) {
         const id = String(row.click_id ?? "");
@@ -1810,14 +1809,14 @@ export async function forEachWaeRawClicksPageForDay(
         if (!id || id === after) continue;
         after = id;
         if ((at < startMs && !clickIds.has(id)) || at >= endMs || !(weight > 0)) continue;
-        if (opts.lateVisitDay) observed.add(id);
+
         if (clickIds.has(id)) lpMap.set(id, { at, weight });
-        else unmatched.push({ ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
+        else unmatched.set(id, { ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
       }
-      if (unmatched.length) await onPage(unmatched);
       if (opts.lateVisitDay) {
         // Cover exactly this LP page's ID interval, including the gap after
-        // its last observation. A visible WAE event owns its sampled weight.
+        // its last observation. Each retained late visit is an exact count,
+        // so its sampled event must not additionally represent other visits.
         const upper = lpRows.length === lpLimit ? after
           : last && rows.length === pageSize ? String(last.blob17) : null;
         let lower = previous;
@@ -1832,17 +1831,26 @@ export async function forEachWaeRawClicksPageForDay(
           for (const visit of visits.results) {
             const id = visit.click_id;
             lower = id;
-            if (observed.has(id)) continue;
+            const event = unmatched.get(id);
+            if (event && !visit.attribution) {
+              event.lp_weight = 1;
+              event.lp_clicked_at = visit.visited_at;
+              continue;
+            }
             if (clickIds.has(id)) lpMap.set(id, { at: visit.visited_at, weight: 1 });
-            else if (visit.attribution) supplemental.push({
-              ...JSON.parse(visit.attribution), id, program_id: programId, created_at: visit.created_at,
-              lp_clicked_at: visit.visited_at, lp_weight: 1, lp_only: true,
-            });
+            else if (visit.attribution) {
+              unmatched.delete(id);
+              supplemental.push({
+                ...JSON.parse(visit.attribution), id, program_id: programId, created_at: visit.created_at,
+                lp_clicked_at: visit.visited_at, lp_weight: 1, lp_only: true,
+              });
+            }
           }
           if (supplemental.length) await onPage(supplemental);
           if (visits.results.length < 500) break;
         }
       }
+      if (unmatched.size) await onPage([...unmatched.values()]);
       if (lpRows.length < lpLimit) break;
       if (after <= previous) throw new Error("LP archive cursor did not advance");
     }

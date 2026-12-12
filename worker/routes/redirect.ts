@@ -562,46 +562,47 @@ lp.get("/:clickId", async (c) => {
     }
     const now = Date.now();
     const alreadyLpClicked = hasLpClickedCookie(cookieHeader, payload.id);
+    const lpEvent = {
+      program_id: payload.program_id,
+      ip: payload.ip,
+      user_agent: payload.user_agent,
+      external_id: payload.external_id,
+      affiliate_id: payload.affiliate_id,
+      offer_id: payload.offer_id,
+      lander_id: payload.lander_id,
+      path_id: payload.path_id,
+      traffic_source_id: payload.traffic_source_id ?? null,
+      creative_id: payload.creative_id ?? null,
+      country: payload.country ?? null,
+      packed_geo: payload.packed_geo,
+      region: payload.region ?? null,
+      asn: payload.asn ?? null,
+      device_type: payload.device_type ?? null,
+      os: payload.os ?? null,
+      browser: payload.browser ?? null,
+      sub1: payload.subs.sub1 ?? null,
+      sub2: payload.subs.sub2 ?? null,
+      sub3: payload.subs.sub3 ?? null,
+      sub4: payload.subs.sub4 ?? null,
+      sub5: payload.subs.sub5 ?? null,
+      sub6: payload.subs.sub6 ?? null,
+      sub7: payload.subs.sub7 ?? null,
+      sub8: payload.subs.sub8 ?? null,
+      sub9: payload.subs.sub9 ?? null,
+      sub10: payload.subs.sub10 ?? null,
+      click_id: payload.id,
+      is_bot: payload.is_bot,
+      is_unique: payload.is_unique,
+      // Anchor LP events to the original click's timestamp (matching D1's GROUP BY c.created_at)
+      // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
+      created_at: payload.created_at,
+    };
     if (c.env.CLICKS_AE && !alreadyLpClicked) {
-      writeLpClickDataPoint(c.env.CLICKS_AE, {
-        program_id: payload.program_id,
-        ip: payload.ip,
-        user_agent: payload.user_agent,
-        external_id: payload.external_id,
-        affiliate_id: payload.affiliate_id,
-        offer_id: payload.offer_id,
-        lander_id: payload.lander_id,
-        path_id: payload.path_id,
-        traffic_source_id: payload.traffic_source_id ?? null,
-        creative_id: payload.creative_id ?? null,
-        country: payload.country ?? null,
-        packed_geo: payload.packed_geo,
-        region: payload.region ?? null,
-        asn: payload.asn ?? null,
-        device_type: payload.device_type ?? null,
-        os: payload.os ?? null,
-        browser: payload.browser ?? null,
-        sub1: payload.subs.sub1 ?? null,
-        sub2: payload.subs.sub2 ?? null,
-        sub3: payload.subs.sub3 ?? null,
-        sub4: payload.subs.sub4 ?? null,
-        sub5: payload.subs.sub5 ?? null,
-        sub6: payload.subs.sub6 ?? null,
-        sub7: payload.subs.sub7 ?? null,
-        sub8: payload.subs.sub8 ?? null,
-        sub9: payload.subs.sub9 ?? null,
-        sub10: payload.subs.sub10 ?? null,
-        click_id: payload.id,
-        is_bot: payload.is_bot,
-        is_unique: payload.is_unique,
-        // Anchor LP events to the original click's timestamp (matching D1's GROUP BY c.created_at)
-        // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
-        created_at: payload.created_at,
-      });
+      writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
     }
     if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
       backgroundTasks(c)(
-        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked, payload),
+        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked, lpEvent),
       );
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
@@ -678,44 +679,45 @@ lp.get("/:clickId", async (c) => {
 
         const now = Date.now();
         const alreadyLpClicked = hasLpClickedCookie(cookieHeader, clickId);
+        const lpEvent = {
+          program_id: signed.program_id,
+          ip: enriched?.ip,
+          user_agent: enriched?.user_agent,
+          external_id: enriched?.external_id ?? null,
+          affiliate_id: signed.affiliate_id,
+          offer_id: signed.offer_id,
+          lander_id: enriched?.lander_id ?? null,
+          path_id: enriched?.path_id ?? null,
+          traffic_source_id: enriched?.traffic_source_id ?? target.traffic_source_id ?? null,
+          creative_id: enriched?.creative_id ?? null,
+          country,
+          packed_geo: enriched ? packGeoNet(enriched) : null,
+          asn: enriched?.asn ?? null,
+          device_type: enriched?.device_type ?? null,
+          os: enriched?.os ?? null,
+          browser: enriched?.browser ?? null,
+          sub1: enriched?.sub1 ?? null,
+          sub2: enriched?.sub2 ?? null,
+          sub3: enriched?.sub3 ?? null,
+          sub4: enriched?.sub4 ?? null,
+          sub5: enriched?.sub5 ?? null,
+          sub6: enriched?.sub6 ?? null,
+          sub7: enriched?.sub7 ?? null,
+          sub8: enriched?.sub8 ?? null,
+          sub9: enriched?.sub9 ?? null,
+          sub10: enriched?.sub10 ?? null,
+          click_id: clickId,
+          is_bot: signed.is_bot,
+          is_unique: enriched?.is_unique,
+          created_at: enriched?.created_at ?? signed.created_at,
+        };
         if (c.env.CLICKS_AE && !alreadyLpClicked) {
-          writeLpClickDataPoint(c.env.CLICKS_AE, {
-            program_id: signed.program_id,
-            ip: enriched?.ip,
-            user_agent: enriched?.user_agent,
-            external_id: enriched?.external_id ?? null,
-            affiliate_id: signed.affiliate_id,
-            offer_id: signed.offer_id,
-            lander_id: enriched?.lander_id ?? null,
-            path_id: enriched?.path_id ?? null,
-            traffic_source_id: enriched?.traffic_source_id ?? target.traffic_source_id ?? null,
-            creative_id: enriched?.creative_id ?? null,
-            country,
-            packed_geo: enriched ? packGeoNet(enriched) : null,
-            asn: enriched?.asn ?? null,
-            device_type: enriched?.device_type ?? null,
-            os: enriched?.os ?? null,
-            browser: enriched?.browser ?? null,
-            sub1: enriched?.sub1 ?? null,
-            sub2: enriched?.sub2 ?? null,
-            sub3: enriched?.sub3 ?? null,
-            sub4: enriched?.sub4 ?? null,
-            sub5: enriched?.sub5 ?? null,
-            sub6: enriched?.sub6 ?? null,
-            sub7: enriched?.sub7 ?? null,
-            sub8: enriched?.sub8 ?? null,
-            sub9: enriched?.sub9 ?? null,
-            sub10: enriched?.sub10 ?? null,
-            click_id: clickId,
-            is_bot: signed.is_bot,
-            is_unique: enriched?.is_unique,
-            created_at: enriched?.created_at ?? signed.created_at,
-          });
+          writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
         }
         if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
           backgroundTasks(c)(
             repairLateLp(c.env, signed.program_id, enriched?.created_at ?? signed.created_at, now, clickId,
-              alreadyLpClicked, { ...signed, country, lander_id: enriched?.lander_id }),
+              alreadyLpClicked, lpEvent),
           );
         }
 
@@ -818,49 +820,50 @@ lp.get("/:clickId", async (c) => {
 
   // LP click stat is recorded after the response; it never blocks the offer redirect.
   const now = Date.now();
+  const lpEvent = {
+    program_id: click.program_id,
+    ip: click.ip,
+    user_agent: click.user_agent,
+    external_id: click.external_id,
+    affiliate_id: click.affiliate_id,
+    offer_id: click.offer_id,
+    lander_id: click.lander_id,
+    path_id: click.path_id,
+    traffic_source_id: click.traffic_source_id,
+    creative_id: click.creative_id,
+    country: click.country ?? null,
+    packed_geo: packGeoNet(click),
+    asn: click.asn,
+    device_type: click.device_type,
+    os: click.os,
+    browser: click.browser,
+    sub1: click.sub1 ?? null,
+    sub2: click.sub2 ?? null,
+    sub3: click.sub3 ?? null,
+    sub4: click.sub4 ?? null,
+    sub5: click.sub5 ?? null,
+    sub6: click.sub6 ?? null,
+    sub7: click.sub7 ?? null,
+    sub8: click.sub8 ?? null,
+    sub9: click.sub9 ?? null,
+    sub10: click.sub10 ?? null,
+    click_id: click.id,
+    is_bot: Boolean(click.is_bot),
+    is_unique: click.is_unique !== 0,
+    created_at: click.created_at,
+  };
   if (click.lp_clicked_at == null) {
     backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
     if (c.env.CLICKS_AE && !hasLpClickedCookie(cookieHeader, click.id)) {
-      writeLpClickDataPoint(c.env.CLICKS_AE, {
-        program_id: click.program_id,
-        ip: click.ip,
-        user_agent: click.user_agent,
-        external_id: click.external_id,
-        affiliate_id: click.affiliate_id,
-        offer_id: click.offer_id,
-        lander_id: click.lander_id,
-        path_id: click.path_id,
-        traffic_source_id: click.traffic_source_id,
-        creative_id: click.creative_id,
-        country: click.country ?? null,
-        packed_geo: packGeoNet(click),
-        asn: click.asn,
-        device_type: click.device_type,
-        os: click.os,
-        browser: click.browser,
-        sub1: click.sub1 ?? null,
-        sub2: click.sub2 ?? null,
-        sub3: click.sub3 ?? null,
-        sub4: click.sub4 ?? null,
-        sub5: click.sub5 ?? null,
-        sub6: click.sub6 ?? null,
-        sub7: click.sub7 ?? null,
-        sub8: click.sub8 ?? null,
-        sub9: click.sub9 ?? null,
-        sub10: click.sub10 ?? null,
-        click_id: click.id,
-        is_bot: Boolean(click.is_bot),
-        is_unique: click.is_unique !== 0,
-        created_at: click.created_at,
-      });
+      writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
     }
   }
   if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
     backgroundTasks(c)(
       repairLateLp(c.env, click.program_id, click.created_at, now, click.id,
-        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id), click),
+        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id), lpEvent),
     );
   }
 
