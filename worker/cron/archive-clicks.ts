@@ -17,6 +17,7 @@ import {
   archiveD1ClicksToR2,
   archiveWaeDaysToR2,
   pruneArchivedD1Clicks,
+  recoverExpiredFallbackDay,
   retryLateLpRepairs,
 } from "../lib/click-archive";
 
@@ -51,6 +52,7 @@ export async function runClickArchiveCron(
     console.error("[cron] cost batch continuation failed", err);
   }
   await retryLateLpRepairs(env, now).catch(err => console.error("[cron] LP repair failed", err));
+  await recoverExpiredFallbackDay(env, now).catch(err => console.error("[cron] expired fallback repair deferred", err));
   let archivedD1 = { archivedDays: 0, archivedClicks: 0 };
   let prunedD1 = { prunedClicks: 0, finalizedDays: 0 };
   let archivedWae = { archivedDays: 0, failedDays: 0 };

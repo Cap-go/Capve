@@ -21,6 +21,7 @@ import {
   type StorageState,
 } from "./click-archive";
 import {
+  DEFAULT_HOT_DAYS,
   addBucket,
   emptyBucket,
   hotRetentionDays,
@@ -219,12 +220,12 @@ export async function loadTieredClickPlan(
   const hotDays = hotRetentionDays(env);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
-  // WAE's full `hotDays` (default 90d) retention boundary so delayed archive runs never drop days.
+  // WAE's fixed retention boundary, independent of the preferred reporting window.
   const waeArchivePreferBoundary = utcDayStartMs(
     new Date(now - Math.max(1, hotDays - 2) * DAY_MS).toISOString().slice(0, 10),
   );
   const waeRetentionBoundary = utcDayStartMs(
-    new Date(now - Math.max(1, hotDays) * DAY_MS).toISOString().slice(0, 10),
+    new Date(now - DEFAULT_HOT_DAYS * DAY_MS).toISOString().slice(0, 10),
   );
   const waeHotStartMs = waeReadActive
     ? Math.max(state.cutover_at!, waeArchivePreferBoundary)

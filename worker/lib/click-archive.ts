@@ -2166,6 +2166,61 @@ export function overlapsFinalSnapshot(from: number, to: number, now: number) {
     && from < utcDayStartMs(first) + DAY_MS && to >= utcDayStartMs(first);
 }
 
+// After WAE retention expires, rebuilding from SQL would drop signed rows.
+// Repair one published day per run using its existing parts and live D1 edits.
+export async function recoverExpiredFallbackDay(env: Env, now: number) {
+  if (!env.CLICKS_ARCHIVE || resolveClickStorageMode(env) !== "wae") return;
+  const row = await env.DB.prepare(`SELECT a.* FROM click_archive_days a
+    LEFT JOIN wae_snapshot_versions v ON v.program_id = a.program_id AND v.day = a.day
+    WHERE a.source = 'wae' AND a.needs_refresh = 1 AND a.pruned_at IS NULL AND a.day < ?
+      AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.program_id = a.program_id AND r.snapshot_day = a.day)
+    ORDER BY COALESCE(v.last_attempt, 0), a.day LIMIT 1`)
+    .bind(earliestSnapshotDay(now - WAE_INDEXING_GRACE_MS)).first<ArchiveDayRow>();
+  if (!row) return;
+  const { program_id: program, day } = row;
+  const version = await env.DB.prepare(`INSERT INTO wae_snapshot_versions(program_id, day, last_attempt)
+    VALUES (?, ?, ?) ON CONFLICT(program_id, day) DO UPDATE SET version = version + 1,
+    last_attempt = excluded.last_attempt RETURNING version`).bind(program, day, now).first<number>("version");
+  const keys: string[] = JSON.parse(row.raw_keys_json);
+  if (!Array.isArray(keys) || !keys.length) throw new Error("Missing fallback archive parts");
+  let matched = 0;
+  for (const key of keys) {
+    const { items, etag } = await costPart(env.CLICKS_ARCHIVE, key);
+    const legacy = new Map(items.filter(c => !c.lp_only && !c.id.startsWith("clk_w_")).map(c => [c.id, c]));
+    const ids = [...legacy.keys()];
+    let changed = false;
+    for (let i = 0; i < ids.length; i += 5000) {
+      const live = await env.DB.prepare(`SELECT id, cost_cents, lp_clicked_at FROM clicks
+        WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
+        .bind(JSON.stringify(ids.slice(i, i + 5000)), program)
+        .all<Pick<ArchivedRawClick, "id" | "cost_cents" | "lp_clicked_at">>();
+      for (const click of live.results) {
+        matched++;
+        const raw = legacy.get(click.id)!;
+        if (raw.cost_cents !== click.cost_cents || (!raw.lp_clicked_at && click.lp_clicked_at)) {
+          raw.cost_cents = click.cost_cents;
+          raw.lp_clicked_at ??= click.lp_clicked_at;
+          changed = true;
+        }
+      }
+    }
+    if (changed && !await putGzipNdjsonIfMatch(env.CLICKS_ARCHIVE, key, items.map(c => JSON.stringify(c)), etag)) {
+      throw new Error("Concurrent fallback archive edit");
+    }
+  }
+  const start = utcDayStartMs(day);
+  const expected = await env.DB.prepare(`SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?
+    AND created_at >= ? AND created_at < ? AND substr(id, 1, 6) != 'clk_w_'
+    AND substr(id, 1, 9) != 'clk_test_' AND COALESCE(user_agent, '') != 'Capve Funnel Test'`)
+    .bind(program, start, start + DAY_MS).first<number>("n");
+  if (matched !== expected) throw new Error("Unarchived fallback clicks remain on " + day);
+  await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, row, keys);
+  await env.DB.prepare(`UPDATE click_archive_days SET needs_refresh = 0, archived_at = ?
+    WHERE program_id = ? AND day = ? AND rollup_key = ? AND needs_refresh = 1
+      AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
+    .bind(now, program, day, row.rollup_key, program, day, version).run();
+}
+
 export async function retryLateLpRepairs(env: Env, now: number) {
   // Keep attribution if an old archive is missing, but don't spend one of
   // three repair slots until a manifest is restored for that campaign-day.

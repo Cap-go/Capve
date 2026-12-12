@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
   PRIMARY KEY (program_id, day)
 );
 
+CREATE INDEX IF NOT EXISTS idx_expired_wae_refresh ON click_archive_days(day, program_id)
+  WHERE source = 'wae' AND needs_refresh = 1 AND pruned_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_click_archive_days_rollup ON click_archive_days(rollup_key);
 CREATE INDEX IF NOT EXISTS idx_click_archive_days_program_pruned
   ON click_archive_days(program_id, pruned_at, day);
