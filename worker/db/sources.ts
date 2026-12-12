@@ -8,7 +8,7 @@ import {
   applyArchivedR2CostUpdate,
   getGzipJson,
   putGzipJson,
-  invalidateArchivedWaeDays,
+  fallbackSpendInvalidations,
   loadArchivedR2CostMatches,
   overlapsFinalSnapshot,
   type ArchiveDayRow,
@@ -315,9 +315,13 @@ async function applyCostUpdateLocked(
 
         // Reject the whole replacement before changing any tier. Invalidating the
         // last eligible export would leave no later cron run to publish the edit.
-        if (fullEnv.CLICKS_ARCHIVE && targetProgramIds.some(pid =>
-          plan.byProgram.get(pid)?.waeRanges.some(range => overlapsFinalSnapshot(range.from, range.to, now))
-        )) {
+        const cutover = plan.state.cutover_at;
+        if (fullEnv.CLICKS_ARCHIVE && plan.mode === "wae" && cutover != null && targetProgramIds.some(pid => {
+          const part = plan.byProgram.get(pid);
+          return part?.waeRanges.some(range => overlapsFinalSnapshot(range.from, range.to, now))
+            || part?.d1Ranges.some(range => !range.samplesOnly && range.to >= cutover
+              && overlapsFinalSnapshot(Math.max(range.from, cutover), range.to, now));
+        })) {
           throw new HTTPException(409, { message: "The final click archive is being published. Retry the spend update after 01:00 UTC." });
         }
 
@@ -505,6 +509,9 @@ async function applyCostUpdateLocked(
                 );
               }
               if (d1Stmts.length > 0) {
+                if (plan.mode === "wae") {
+                  d1Stmts.push(...fallbackSpendInvalidations(db, d1Slices, fullEnv, now));
+                }
                 await db.batch(d1Stmts);
               }
             }
@@ -548,12 +555,6 @@ async function applyCostUpdateLocked(
                 }
                 pending += await enqueueAdjustments(fullEnv, { ...input, updateId }, pendingWaeWrites, budget);
               }
-            }
-
-            // enqueueAdjustments atomically invalidates changed WAE groups.
-            // Only D1 fallback rows need a separate invalidation.
-            if (plan.mode === "wae" && d1Count > 0) {
-              await invalidateArchivedWaeDays(db, [...new Set(d1Slices.map(slice => slice.pid))], input.from, input.to, fullEnv, now);
             }
           }
         } finally {

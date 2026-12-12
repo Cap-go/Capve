@@ -2032,49 +2032,34 @@ export async function lookupArchivedLegacyClickById(
   return null;
 }
 
-/**
- * Marks still-hot archived WAE days as needing refresh (`needs_refresh = 1`) after a retroactive
- * cost adjustment so the next archive run re-snapshots them from WAE with the updated spend before
- * they leave the 90-day hot window — while keeping the last verified archive manifest intact until
- * its replacement is written and verified.
- */
-export async function invalidateArchivedWaeDays(
+/** Include these statements in the same D1 batch as the fallback spend edits. */
+export function fallbackSpendInvalidations(
   db: D1Database,
-  programIds: string[],
-  fromMs: number,
-  toMs: number,
-  env?: Partial<Env>,
-  now = Date.now(),
-): Promise<void> {
-  if (programIds.length === 0 || toMs < fromMs) return;
-  const hotDays = hotRetentionDays((env ?? {}) as Env);
-  // Keep 2-day safety margin matching loadTieredClickPlan's waeHotStartMs boundary.
-  const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
-  const fromDay = utcDayString(fromMs);
-  const toDay = utcDayString(toMs);
-  const effectiveFromDay = fromDay < minRefreshableDay ? minRefreshableDay : fromDay;
-  if (toDay < effectiveFromDay) return;
-
-  try {
-    for (let i = 0; i < programIds.length; i += 80) {
-      const chunk = programIds.slice(i, i + 80);
-      await db.batch([
-        db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
-          WHERE program_id IN (${chunk.map(() => "?").join(",")}) AND day BETWEEN ? AND ?`)
-          .bind(...chunk, effectiveFromDay, toDay),
-        db.prepare(
-          `UPDATE click_archive_days
-           SET needs_refresh = 1
-           WHERE source = 'wae'
-             AND program_id IN (${chunk.map(() => "?").join(",")})
-             AND day >= ? AND day <= ?`,
-        )
-        .bind(...chunk, effectiveFromDay, toDay),
-      ]);
-    }
-  } catch (error) {
-    if (!/no such table/i.test(String(error))) throw error;
+  slices: { pid: string; from: number; to: number }[],
+  env: Env,
+  now: number,
+): D1PreparedStatement[] {
+  // Stop in-flight exports for the full snapshot window, even when reports
+  // switch to R2 earlier. Only schedule new rebuilds for still-hot days.
+  const oldest = earliestSnapshotDay(now);
+  const hot = utcDayString(now - Math.max(1, hotRetentionDays(env) - 2) * DAY_MS);
+  const ranges = slices.filter(s => utcDayString(s.to) >= oldest)
+    .map(s => [s.pid, utcDayString(s.from), utcDayString(s.to)]);
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < ranges.length; i += 80) {
+    const chunk = JSON.stringify(ranges.slice(i, i + 80));
+    const affected = `SELECT json_extract(value, '$[0]') AS pid,
+      json_extract(value, '$[1]') AS start_day, json_extract(value, '$[2]') AS end_day FROM json_each(?)`;
+    statements.push(
+      db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+        FROM (${affected}) WHERE program_id = pid AND day BETWEEN start_day AND end_day AND day >= ?`)
+        .bind(chunk, oldest),
+      db.prepare(`UPDATE click_archive_days SET needs_refresh = 1
+        FROM (${affected}) WHERE program_id = pid AND day BETWEEN start_day AND end_day AND day >= ? AND source = 'wae'`)
+        .bind(chunk, hot),
+    );
   }
+  return statements;
 }
 
 /**
@@ -2258,7 +2243,7 @@ export async function invalidateArchivedDayForLateLp(
   // The report cutoff precedes the final snapshot by one day. A pending
   // rebuild can still replace the raw parts, even on a shorter hot tier.
   const signed = clickId?.startsWith("clk_w_");
-  const awaitingSnapshot = signed && (!existing || existing.needs_refresh === 1)
+  const awaitingSnapshot = (!existing || existing.needs_refresh === 1)
     && clickDay >= earliestSnapshotDay(now);
   if ((!existing || existing.source === "wae") && (clickDay >= minRefreshableDay || awaitingSnapshot)) {
     await db.batch([

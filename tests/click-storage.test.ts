@@ -3328,6 +3328,66 @@ describe("archive generations and supplemental clicks", () => {
     } finally { sql.mockRestore(); }
   });
 
+  it.each([
+    { change: "spend", hotDays: "90", refresh: true },
+    { change: "spend", hotDays: "7", refresh: false },
+    { change: "visit", hotDays: "90", refresh: false },
+    { change: "visit", hotDays: "90", refresh: true },
+  ])("retries a day-89 snapshot after a fallback $change (hot days $hotDays, refresh $refresh)", async ({ change, hotDays, refresh }) => {
+    const s = await seedOwnerAndCampaign("fallback-race");
+    const now = Date.UTC(2026, 11, 12, 12);
+    const at = now - 89 * 86_400_000;
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae", CLICK_HOT_DAYS: hotDays,
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, cost_cents) VALUES ('fallback', ?, ?, ?, 5)")
+      .bind(s.programId, s.affId, at).run();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
+    try {
+      if (refresh) {
+        expect((await archiveWaeDaysToR2(storage, { now: now - 600_000 })).archivedDays).toBe(1);
+        await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?").bind(s.programId).run();
+      }
+      const edit = () => applyCostUpdate(env.DB, {
+        userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 70,
+      }, storage);
+      if (hotDays === "7") {
+        // A short live reporting window leaves only the fallback D1 range at 23:55.
+        clock.mockReturnValue(now + 12 * 3_600_000 - 300_000);
+        await expect(edit()).rejects.toMatchObject({ status: 409 });
+        clock.mockReturnValue(now);
+      }
+      let changed = false;
+      const bucket = new Proxy(env.CLICKS_ARCHIVE, {
+        get(target, prop) {
+          if (prop === "head") return async (key: string) => {
+            if (!changed && key.endsWith(".json.gz")) {
+              changed = true;
+              if (change === "spend") {
+                await expect(edit()).resolves.toMatchObject({ clicks_updated: 1 });
+              } else {
+                await env.DB.prepare("UPDATE clicks SET lp_clicked_at = ? WHERE id = 'fallback'").bind(now).run();
+                await repairLateLp(storage, s.programId, at, now, "fallback", false);
+              }
+            }
+            return target.head(key);
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      expect(await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: bucket }, { now }))
+        .toEqual({ archivedDays: 0, failedDays: 0 });
+      expect(changed).toBe(true);
+      expect((await archiveWaeDaysToR2(storage, { now: now + 600_000 })).archivedDays).toBe(1);
+      const key = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
+        .bind(s.programId).first<string>("rollup_key");
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
+        .toMatchObject({ clicks: 1, lp_clicks: change === "visit" ? 1 : 0, click_cost_cents: change === "spend" ? 70 : 5 });
+    } finally { clock.mockRestore(); sql.mockRestore(); }
+  });
+
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
     const s = await seedOwnerAndCampaign("midnight-spend");
     const dayMs = 86_400_000;
