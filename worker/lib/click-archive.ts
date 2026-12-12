@@ -775,7 +775,7 @@ export async function pruneArchivedD1Clicks(
 
   const pending = await env.DB.prepare(
     `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
-     WHERE pruned_at IS NULL AND day < ? AND archived_at <= ?
+     WHERE pruned_at IS NULL AND needs_refresh = 0 AND day < ? AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
     .bind(cutoffDay, maxArchivedAt)
@@ -817,6 +817,8 @@ export async function pruneArchivedD1Clicks(
 
     while (batchesUsed < maxBatches) {
       batchesUsed++;
+      // A spend edit or LP visit can invalidate the day during the R2 checks.
+      // Prune only the verified generation, rechecking inside each write.
       const res = await env.DB.prepare(
         `DELETE FROM clicks WHERE id IN (
            SELECT c.id FROM clicks c
@@ -827,9 +829,12 @@ export async function pruneArchivedD1Clicks(
              AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
              AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
            LIMIT ?
+         ) AND EXISTS (
+           SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+             AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
          )`,
       )
-        .bind(row.program_id, startMs, endMs, batchSize)
+        .bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key)
         .run();
       const deleted = res.meta?.changes ?? 0;
       prunedClicks += deleted;
@@ -840,12 +845,13 @@ export async function pruneArchivedD1Clicks(
     }
 
     if (dayDone) {
-      await env.DB.prepare(
-        "UPDATE click_archive_days SET pruned_at = ? WHERE program_id = ? AND day = ?",
+      const finalized = await env.DB.prepare(
+        `UPDATE click_archive_days SET pruned_at = ? WHERE program_id = ? AND day = ?
+          AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL`,
       )
-        .bind(now, row.program_id, row.day)
+        .bind(now, row.program_id, row.day, row.rollup_key)
         .run();
-      finalizedDays++;
+      finalizedDays += finalized.meta.changes;
     }
   }
 
@@ -2465,12 +2471,14 @@ async function rewriteCostPart(
       throw new Error(`Archived cost matches changed in ${part.key}`);
     }
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
-    if (day.row.source === "d1" && day.row.pruned_at == null) {
+    if (day.row.pruned_at == null) {
       // Each allocation has at most two prices (base and the extra cent).
       // Bound JSON binds and update only IDs still present after partial pruning.
       const byPrice = new Map<number, string[]>();
       for (const click of items) {
-        if (!matchesCost(click, day)) continue;
+        // WAE snapshots also contain D1 fallback rows. A pending refresh
+        // reads those prices from D1, while signed WAE events live separately.
+        if (click.id.startsWith("clk_w_") || !matchesCost(click, day)) continue;
         const price = Math.round(click.cost_cents!);
         const ids = byPrice.get(price) ?? [];
         ids.push(click.id);
