@@ -37,6 +37,7 @@
  * - double10: is_unique_dim (1 if originating click is unique, 0 if repeat; preserved on 'click', 'lp', and 'cost_adj')
  */
 
+import { isSignedClickId } from "./click-token";
 import type { ClickLogRow, Env } from "../types";
 
 export type ClickStorageMode = "d1" | "hybrid" | "wae";
@@ -1805,7 +1806,10 @@ export async function forEachWaeRawClicksPageForDay(
         const weight = Number(row.lp_weight ?? 1);
         if (!id || id === after) continue;
         after = id;
-        if ((at < startMs && !clickIds.has(id)) || at >= endMs || !(weight > 0)) continue;
+        // Tokenless signed LP visits can carry only whole seconds when the
+        // originating click was sampled out. Legacy IDs still use exact cutover.
+        const signedBoundary = at === Math.floor(startMs / 1000) * 1000 && isSignedClickId(id);
+        if ((at < startMs && !clickIds.has(id) && !signedBoundary) || at >= endMs || !(weight > 0)) continue;
 
         if (clickIds.has(id)) lpMap.set(id, { at, weight });
         else unmatched.set(id, { ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });

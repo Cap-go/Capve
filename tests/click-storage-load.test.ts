@@ -35,6 +35,10 @@ describe("overlapping 50,400-group spend imports", () => {
       const from = Number(sql.match(/double1 >= (\d+)/)?.[1]);
       const to = raw ? Number(sql.match(/double1 < (\d+)/)?.[1]) - 1 : Number(sql.match(/double1 <= (\d+)/)?.[1]);
       const cursor = sql.includes("AND (if(double10") ? 2000 : 0;
+      if (cursor) {
+        const lastKey = JSON.stringify({ ip: "192.0.2.1", ua: "agent1999" });
+        expect(sql).toContain(`blob20 > '${lastKey}' OR (blob20 = '${lastKey}' AND blob1 > 'click'`);
+      }
       const limit = raw ? 5000 : 2000;
       const data = [];
       for (let at = from; at <= to && data.length < limit; at += hour) {

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { markLpClick, recordClick } from "../db/queries";
 import { getTriggersForEvent } from "../db/ops";
+import { rememberSignedTargets } from "../db/entities";
 import { getCreativeById } from "../db/creatives";
 import {
   getAffiliateLinkTarget,
@@ -37,6 +38,7 @@ import {
   getClickSigningSecret,
   getClickVerifySecrets,
   hasLpClickedCookie,
+  needsLpRepairCookie,
   hasUniqueCookie,
   isSignedClickId,
   lpClickedCookieHeader,
@@ -241,7 +243,8 @@ async function handleClickRedirect(
   if (useWaeOnly) {
     // Persist the WAE cutover boundary before accepting the first WAE-only click in this isolate
     // so the click is never invisible to WAE reads if deferred D1 initialization fails.
-    useWaeOnly = await canReadAnalytics(c.env, now) && await ensureWaeCutoverOnce(c.env.DB, now);
+    useWaeOnly = await canReadAnalytics(c.env, now) && await ensureWaeCutoverOnce(c.env.DB, now)
+      && await rememberSignedTargets(c.env.DB, program.id, offerId, landerId);
   }
 
   let clickId = useWaeOnly
@@ -523,6 +526,25 @@ lp.get("/:clickId", async (c) => {
   const lpToken = c.req.query("t")?.trim();
   const cookieHeader = c.req.header("cookie") ?? null;
   const verifySecrets = getClickVerifySecrets(c.env);
+  const retryRepair = needsLpRepairCookie(cookieHeader, clickId);
+  // Only the durable enqueue precedes the response. R2 work and repeat
+  // checks stay in the background. If enqueue fails, still serve the offer.
+  async function queueVisit(programId: string, at: number, now: number, repeat: boolean,
+    attribution?: Parameters<typeof repairLateLp>[6]) {
+    if (!c.env.CLICKS_ARCHIVE || at <= 0 || utcDayString(at) >= utcDayString(now)) return true;
+    const defer = backgroundTasks(c);
+    if (repeat && !retryRepair) {
+      defer(repairLateLp(c.env, programId, at, now, clickId, true, attribution));
+      return true;
+    }
+    try {
+      await repairLateLp(c.env, programId, at, now, clickId, false, attribution, defer);
+      return true;
+    } catch {
+      console.warn("[lp] Archive enqueue failed, retry on next visit");
+      return false;
+    }
+  }
 
   // Stateless signed LP token path (WAE mode): zero D1 writes and works with no click row in D1.
   if (lpToken && verifySecrets.length > 0) {
@@ -600,21 +622,17 @@ lp.get("/:clickId", async (c) => {
     if (c.env.CLICKS_AE && !alreadyLpClicked) {
       writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
     }
-    if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
-      backgroundTasks(c)(
-        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked, lpEvent),
-      );
-    }
-    if (resolveClickStorageMode(c.env) !== "wae") {
+    const queued = await queueVisit(payload.program_id, payload.created_at, now, alreadyLpClicked, lpEvent);
+    if (queued && resolveClickStorageMode(c.env) !== "wae") {
       backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
     }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
     url = withQueryParam(url, "click_id", payload.id);
     const headers = new Headers({ Location: url.toString() });
-    if (!alreadyLpClicked) {
+    if (!alreadyLpClicked || retryRepair) {
       headers.append(
         "Set-Cookie",
-        lpClickedCookieHeader(cookieHeader, payload.id, isSecureRequest(new URL(c.req.url))),
+        lpClickedCookieHeader(cookieHeader, payload.id, isSecureRequest(new URL(c.req.url)), !queued),
       );
     }
     return new Response(null, { status: 302, headers });
@@ -714,20 +732,15 @@ lp.get("/:clickId", async (c) => {
         if (c.env.CLICKS_AE && !alreadyLpClicked) {
           writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
         }
-        if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
-          backgroundTasks(c)(
-            repairLateLp(c.env, signed.program_id, enriched?.created_at ?? signed.created_at, now, clickId,
-              alreadyLpClicked, lpEvent),
-          );
-        }
+        const queued = await queueVisit(signed.program_id, lpEvent.created_at, now, alreadyLpClicked, lpEvent);
 
         let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
         url = withQueryParam(url, "click_id", clickId);
         const headers = new Headers({ Location: url.toString() });
-        if (!alreadyLpClicked) {
+        if (!alreadyLpClicked || retryRepair) {
           headers.append(
             "Set-Cookie",
-            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url))),
+            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url)), !queued),
           );
         }
         return new Response(null, { status: 302, headers });
@@ -772,18 +785,14 @@ lp.get("/:clickId", async (c) => {
         const now = Date.now();
         const alreadyLpClicked =
           archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
-        if (archived.created_at > 0) {
-          backgroundTasks(c)(
-            repairLateLp(c.env, archived.program_id, archived.created_at, now, archived.id, alreadyLpClicked),
-          );
-        }
+        const queued = await queueVisit(archived.program_id, archived.created_at, now, alreadyLpClicked);
         let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
         url = withQueryParam(url, "click_id", archived.id);
         const headers = new Headers({ Location: url.toString() });
-        if (!alreadyLpClicked) {
+        if (!alreadyLpClicked || retryRepair) {
           headers.append(
             "Set-Cookie",
-            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url))),
+            lpClickedCookieHeader(cookieHeader, clickId, isSecureRequest(new URL(c.req.url)), !queued),
           );
         }
         return new Response(null, { status: 302, headers });
@@ -818,7 +827,7 @@ lp.get("/:clickId", async (c) => {
     return c.text("Invalid offer URL", 503);
   }
 
-  // LP click stat is recorded after the response; it never blocks the offer redirect.
+  // The offer remains available if recording fails.
   const now = Date.now();
   const lpEvent = {
     program_id: click.program_id,
@@ -852,25 +861,20 @@ lp.get("/:clickId", async (c) => {
     is_unique: click.is_unique !== 0,
     created_at: click.created_at,
   };
+  const hasCookie = hasLpClickedCookie(cookieHeader, click.id);
+  const queued = await queueVisit(click.program_id, click.created_at, now,
+    click.lp_clicked_at != null || hasCookie, lpEvent);
   if (click.lp_clicked_at == null) {
-    backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
+    if (queued) backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
-    if (c.env.CLICKS_AE && !hasLpClickedCookie(cookieHeader, click.id)) {
-      writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
-    }
-  }
-  if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
-    backgroundTasks(c)(
-      repairLateLp(c.env, click.program_id, click.created_at, now, click.id,
-        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id), lpEvent),
-    );
+    if (c.env.CLICKS_AE && !hasCookie) writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
   }
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);
   url = withQueryParam(url, "click_id", click.id);
-  if (isSignedClickId(click.id) && !hasLpClickedCookie(cookieHeader, click.id)) {
-    c.header("Set-Cookie", lpClickedCookieHeader(cookieHeader, click.id, isSecureRequest(new URL(c.req.url))), { append: true });
+  if ((isSignedClickId(click.id) && !hasCookie) || retryRepair || !queued) {
+    c.header("Set-Cookie", lpClickedCookieHeader(cookieHeader, click.id, isSecureRequest(new URL(c.req.url)), !queued), { append: true });
   }
   return c.redirect(url.toString(), 302);
 });

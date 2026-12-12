@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { getProgram } from "../db/queries";
 import {
   createCampaignCreative,
-  creativeHasClicks,
+  creativeClickHint,
   getCampaignCreative,
   listCampaignCreatives,
   updateCampaignCreative,
@@ -121,15 +121,15 @@ creatives.patch("/:id/creatives/:creativeId", async (c) => {
     }
     patch.status = body.status as CreativeStatus;
   }
-  const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
-  const [base, hasClicks] = await Promise.all([
+  const [base, hint] = await Promise.all([
     trackingBase(c.env.DB, c.env.APP_URL, program),
-    creativeHasClicks(c.env.DB, program.id, creative.id, c.env),
+    creativeClickHint(c.env.DB, program.id, current.id, c.env),
   ]);
+  const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
   return c.json({
     creative: {
       ...creative,
-      has_clicks: hasClicks,
+      ...hint,
       tracking_url: base ? withCreativeParam(base, creative.id) : null,
     },
   });

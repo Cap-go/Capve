@@ -707,14 +707,14 @@ const creativeFields = {
 };
 const creativeSaved = object({
   ...creativeFields,
-  has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+  has_clicks: describe(boolean, "True for recorded clicks or uncertain history. When history_unavailable is true, click history could not be verified."),
   tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
 });
 contracts.list_campaign_creatives = object({
   can_write: describe(boolean, "Whether this session can add or edit creatives."),
   creatives: array(object({
     ...creativeFields,
-    has_clicks: describe(boolean, "True when any click stored this creative id. Those clicks are not deleted."),
+    has_clicks: describe(boolean, "True for recorded clicks or uncertain history. When history_unavailable is true, click history could not be verified."),
     tracking_url: describe(nullableText, "Campaign tracking link plus cr=<id>, including the traffic source macros. Null when the campaign has no tracking key."),
     history: array(creativeHistory, "Append-only changes, newest first."),
   }), "Creatives on this campaign, oldest first, including archived ones."),

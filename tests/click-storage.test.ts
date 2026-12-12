@@ -45,7 +45,7 @@ import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTiere
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
 import { sealSecret } from "../worker/lib/secret-box";
-import { applyCostUpdate, listCostUpdates } from "../worker/db/sources";
+import { applyCostUpdate, listCostUpdates, getSourceSettingsRow, publicSettings } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
 import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "../worker/cron/archive-clicks";
@@ -1321,7 +1321,18 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
         { from: cutoverAt, to: now, limit: 1, offset: 2500 }, waeEnv);
       expect(mixed.map(row => row.id)).toEqual(["clk_w_mixed"]);
       expect(fetchSpy).toHaveBeenCalledTimes(2);
-      await env.DB.prepare("DELETE FROM clicks WHERE id = 'fallback'").run();
+      // Insert a newer sample after the D1 count, during the remote count.
+      // This page must use the same one-row local prefix it used for the seek.
+      fetchSpy.mockImplementationOnce(async (_, init) => {
+        expect(String(init?.body)).toContain("SELECT COUNT() AS n");
+        await env.DB.prepare(`INSERT INTO clicks(id, program_id, affiliate_id, created_at, user_agent)
+          VALUES ('new-sample', ?, ?, ?, 'Capve Funnel Test')`).bind(seeded.programId, seeded.affId, now).run();
+        return Response.json({ data: [{ n: 3000 }] });
+      });
+      const concurrent = await listClickLog(env.DB, seeded.programId,
+        { from: cutoverAt, to: now, limit: 1, offset: 2500 }, waeEnv);
+      expect(concurrent.map(row => row.id)).toEqual(["clk_w_mixed"]);
+      await env.DB.prepare("DELETE FROM clicks WHERE id IN ('fallback', 'new-sample')").run();
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -2897,6 +2908,75 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
 });
 
 describe("bounded WAE cost imports", () => {
+  it("resumes from the first unread allocation page after an interrupted replacement", async () => {
+    const s = await seedOwnerAndCampaign("journal");
+    const at = utcDayStartMs(utcDayString(Date.now() - 86_400_000)) + 1000;
+    await ensureWaeCutoverAt(env.DB, at);
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
+      if (prop === "get") return (key: string) => key.endsWith("/1.json.gz") ? null : target.get(key);
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const fx = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const seek = String(init?.body).includes("AND (if(double10");
+      return Response.json({ data: Array.from({ length: seek ? 1 : 2000 }, (_, i) => ({
+        blob2: s.affId, blob12: String(seek ? 2000 : i), event_kind: "click", min_click_ms: at,
+        hour_mid_ms: at + 1799000, in_range_clicks: 1, in_range_cost_cents: 0,
+      })) });
+    });
+    try {
+      const input = { userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 4002 };
+      await expect(applyCostUpdate(env.DB, input, { ...storage, CLICKS_ARCHIVE: bucket }))
+        .rejects.toThrow("Missing spend allocation page");
+      expect(await env.DB.prepare("SELECT next_page FROM wae_cost_plans").first("next_page")).toBe(1);
+      expect(await listCostUpdates(env.DB, s.userId, s.programId, null)).toHaveLength(1);
+      await expect(applyCostUpdate(env.DB, input, storage)).rejects.toMatchObject({ status: 409 });
+      await runCostWork(storage);
+      expect(await env.DB.prepare("SELECT * FROM wae_cost_plans").first()).toBeNull();
+      expect(await env.DB.prepare("SELECT COUNT(*) AS n, SUM(cents) AS total FROM wae_cost_ledger").first())
+        .toEqual({ n: 2001, total: 4002 });
+      expect((await env.CLICKS_ARCHIVE.list({ prefix: "work/cost/" })).objects).toHaveLength(0);
+    } finally { fx.mockRestore(); }
+  });
+
+  it("rejects a stale lease inside the ledger transaction", async () => {
+    const s = await seedOwnerAndCampaign("fenced");
+    const at = Date.now();
+    const ctx: Env = { ...env, APP_URL: "https://capve.app" };
+    const scope = { userId: s.userId, from: at, to: at };
+    await serializeCostUpdate(ctx, scope, async lease => {
+      await env.DB.prepare("UPDATE wae_cost_leases SET token = 'new-owner' WHERE account_id = ?").bind(s.userId).run();
+      await expect(enqueueAdjustments(ctx, { ...scope, lease }, [
+        { program_id: s.programId, created_at: at, delta_cost_cents: 100 },
+      ], { remaining: 0 })).rejects.toThrow(/CHECK/);
+    });
+    expect(await env.DB.prepare("SELECT * FROM wae_cost_ledger").first()).toBeNull();
+    expect(await env.DB.prepare("SELECT * FROM wae_cost_batches").first()).toBeNull();
+  });
+
+  it("continues publishing other accounts after a rejected write", async () => {
+    const a = await seedOwnerAndCampaign("failed-publish");
+    const b = await seedOwnerAndCampaign("next-publish");
+    const at = Date.now();
+    const sent: string[] = [];
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint(p) {
+        const id = String(p!.indexes![0]);
+        if (id === a.programId) throw new Error("failure");
+        sent.push(id);
+      } } };
+    for (const account of [a, b]) {
+      await enqueueAdjustments(storage, { userId: account.userId, from: at, to: at }, [
+        { program_id: account.programId, created_at: at, delta_cost_cents: 1 },
+      ], { remaining: 0 });
+    }
+    await resumeCostBatches(storage, { remaining: 200 });
+    expect(sent).toEqual([b.programId]);
+    expect(await env.DB.prepare("SELECT account_id FROM wae_cost_batches").first("account_id")).toBe(a.userId);
+  });
+
   it("limits pending conflicts to matching campaigns and skips a busy account during resume", async () => {
     const a = await seedOwnerAndCampaign("pending-a");
     const b = await seedOwnerAndCampaign("pending-b");
@@ -2973,7 +3053,10 @@ describe("bounded WAE cost imports", () => {
       expect(cents).toHaveLength(200);
       if (origin === "api") {
         for (let multiplier = 6; multiplier <= 10; multiplier++) {
-          await applyCostUpdate(env.DB, { ...input, totalCents: 201 * multiplier }, storage, budget);
+          const latest = await applyCostUpdate(env.DB, { ...input, totalCents: 201 * multiplier }, storage, budget);
+          const history = await listCostUpdates(env.DB, seeded.userId, seeded.programId, null);
+          expect(history.find(row => row.id === latest.id)?.pending_adjustments).toBe(201);
+          expect(history.filter(row => row.id !== latest.id).every(row => !row.pending_adjustments)).toBe(true);
           expect(await env.DB.prepare("SELECT SUM(points) AS n FROM wae_cost_batches WHERE sent_at IS NULL")
             .first("n")).toBe(201);
         }
@@ -3602,20 +3685,29 @@ describe("archive generations and supplemental clicks", () => {
     const count = R2_READ_CONCURRENCY + 2;
     for (let i = 0; i < count; i++) {
       const programId = "p" + i;
-      const key = rawPartKeyFor(programId, day, 0);
-      await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
-        id: "c" + i, program_id: programId, created_at: at, ip: "192.0.2.1", cost_cents: 5,
-      })]);
-      plan.byProgram.set(programId, { programId, d1Ranges: [], waeRanges: [], effectiveRange: { from: at, to: at + 1 },
-        r2Days: [{ program_id: programId, day, source: "wae", archived_at: at, pruned_at: at,
-          clicks_count: 1, real_clicks_count: 1, rollup_key: "unused", raw_keys_json: JSON.stringify([key]) }] });
-      dates.set(programId, new Set([day]));
+      const length = i === 0 ? count : 1;
+      const r2Days: ArchiveDayRow[] = [];
+      for (let d = 0; d < length; d++) {
+        const created = at + d * 86_400_000;
+        const date = utcDayString(created);
+        const key = rawPartKeyFor(programId, date, 0);
+        await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+          id: `c${i}-${d}`, program_id: programId, created_at: created, ip: "192.0.2.1", cost_cents: 5 + d,
+        })]);
+        r2Days.push({ program_id: programId, day: date, source: "wae", archived_at: created, pruned_at: created,
+          clicks_count: 1, real_clicks_count: 1, rollup_key: "unused", raw_keys_json: JSON.stringify([key]) });
+      }
+      plan.byProgram.set(programId, { programId, d1Ranges: [], waeRanges: [], r2Days,
+        effectiveRange: { from: at, to: at + (length - 1) * 86_400_000 + 1 } });
+      dates.set(programId, new Set([i === 0 ? "2026-01-02" : day]));
     }
+    const reads: string[] = [];
     let active = 0;
     let peak = 0;
     const bucket = new Proxy(env.CLICKS_ARCHIVE, {
       get(target, prop) {
         if (prop === "get") return async (key: string) => {
+          reads.push(key);
           peak = Math.max(peak, ++active);
           try { return await target.get(key); } finally { active--; }
         };
@@ -3625,9 +3717,17 @@ describe("archive generations and supplemental clicks", () => {
     const storage = { ...env, APP_URL: "https://capve.app", CLICKS_ARCHIVE: bucket };
     const groups = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
     expect(groups).toHaveLength(count);
-    for (const group of groups) expect(group.rows).toMatchObject([{ k: "192.0.2.1", clicks: 1, cost: 5 }]);
-    const costs = await queryTieredImportedDayClickCosts(storage, plan, dates);
-    expect([...costs.values()]).toEqual(Array(count).fill(5));
+    for (const group of groups) {
+      const n = group.programId === "p0" ? count : 1;
+      expect(group.rows).toMatchObject([{ k: "192.0.2.1", clicks: n, cost: 5 * n + n * (n - 1) / 2 }]);
+    }
+    reads.length = 0;
+    const costs = await queryTieredImportedDayClickCosts(storage, plan, dates, 330);
+    for (let i = 0; i < count; i++) expect(costs.get("p" + i)).toBe(i === 0 ? 6 : 5);
+    // The second local day spans the end of Jan 1 and the start of Jan 2 UTC.
+    expect(reads).toHaveLength(count + 1);
+    expect(reads).toContain(rawPartKeyFor("p0", day, 0));
+    expect(reads).toContain(rawPartKeyFor("p0", "2026-01-02", 0));
     expect(peak).toBeGreaterThan(1);
     expect(peak).toBeLessThanOrEqual(R2_READ_CONCURRENCY);
   });
@@ -3714,13 +3814,18 @@ describe("archive generations and supplemental clicks", () => {
       // The day is outside the normal refresh cutoff, but an earlier
       // invalidation still has one final opportunity to replace its manifest.
       const finalRun = now + 88 * 86_400_000;
+      // A clean manifest can still be invalidated by a spend edit planned
+      // before publication. Its direct LP patch must survive that replacement.
+      await repairLateLp(storage, s.programId, at, finalRun, "clk_w_clean", false, { affiliate_id: s.affId });
+      expect(await env.DB.prepare("SELECT snapshot_day FROM pending_lp_repairs WHERE click_id = 'clk_w_clean'")
+        .first("snapshot_day")).toBe(day);
       await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?")
         .bind(s.programId).run();
       await repairLateLp(storage, s.programId, at, finalRun, "clk_w_boundary", false, { affiliate_id: s.affId });
       expect((await archiveWaeDaysToR2(storage, { now: finalRun })).archivedDays).toBe(1);
       const finalKey = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
         .bind(s.programId).first<string>("rollup_key");
-      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, finalKey!))?.total.lp_clicks).toBe(3);
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, finalKey!))?.total.lp_clicks).toBe(4);
       await archiveWaeDaysToR2(storage, { now: now + 91 * 86_400_000 });
       expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
     } finally { spy.mockRestore(); }
@@ -3803,6 +3908,8 @@ describe("archive generations and supplemental clicks", () => {
       await archiveWaeDaysToR2(storage, { now: now + 86_400_001 });
       expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_generation_cleanup WHERE expires_at <= ?")
         .bind(now + 86_400_001).first("n")).toBe(0);
+      expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeTruthy();
+      await archiveWaeDaysToR2(storage, { now: now + 86_400_001 + 3_600_000 });
       expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeNull();
       expect((await lookupArchivedLegacyClickById(storage, clickId))?.cost_cents).toBe(99);
     } finally {
@@ -4402,7 +4509,7 @@ describe("spend attribution and deferred imports", () => {
       if (prop === "batch") return async (statements: D1PreparedStatement[]) => {
         const result = await target.batch(statements);
         // Release the manual edit immediately after the broad group loses its guard.
-        if (!released && statements.length === 2 && result[0]?.meta.changes === 0 &&
+        if (!released && statements.length === 2 && result[0]?.meta.changes === 0 && result[1]?.meta.changes === 0 &&
           await target.prepare("SELECT 1 FROM click_archive_guards WHERE token = 'manual'").first()) {
           released = true;
           await target.prepare("DELETE FROM click_archive_guards WHERE token = 'manual'").run();
@@ -4448,6 +4555,31 @@ describe("spend attribution and deferred imports", () => {
       expect((await env.DB.prepare("SELECT cost_cents FROM clicks WHERE program_id = ? ORDER BY sub1")
         .bind(s.programId).all()).results).toEqual(campaigns.map(c => ({ cost_cents: Number(c) * 100 })));
     } finally { clock.mockRestore(); provider.mockRestore(); fx.mockRestore(); }
+  });
+
+  it("retires failed jobs on an empty resync without hiding the source warning", async () => {
+    const s = await seedOwnerAndCampaign("retire");
+    const day = utcDayString(Date.now() - 86_400_000);
+    const storage: Env = { ...env, AUTH_SECRET, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await env.DB.prepare(`INSERT INTO traffic_source_settings
+      (traffic_source_id,user_id,tokens,api_provider,api_key_sealed,last_sync_error,updated_at)
+      VALUES (?, ?, '[]', 'adcash', ?, 'Unmapped campaign', ?)`)
+      .bind(s.sourceId, s.userId, await sealSecret("test", AUTH_SECRET), Date.now()).run();
+    const settings = (await getSourceSettingsRow(env.DB, s.sourceId))!;
+    const fx = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend")
+      .mockResolvedValueOnce([{ date: day, spend_cents: 50 }]).mockResolvedValueOnce([]);
+    try {
+      await syncSourceCost(storage, settings, { days: [day] });
+      await env.DB.prepare("INSERT INTO wae_cost_leases VALUES (?, 'manual', ?)").bind(s.userId, Date.now() + 60_000).run();
+      await runCostWork(storage);
+      const warning = async () => publicSettings(await getSourceSettingsRow(env.DB, s.sourceId), s.sourceId).last_sync_error;
+      expect(await warning()).toContain("Unmapped campaign Spend processing delayed");
+      await syncSourceCost(storage, settings, { days: [day] });
+      expect(await warning()).toBe("Unmapped campaign");
+      expect(await env.DB.prepare("SELECT * FROM source_cost_jobs").first()).toBeNull();
+    } finally { provider.mockRestore(); fx.mockRestore(); }
   });
 
   it("processes two 100-zone imports with bounded D1 calls per delivery and ignores duplicate wakeups", async () => {
@@ -4523,5 +4655,87 @@ describe("spend attribution and deferred imports", () => {
       expect(catalog.clicks.get("cr_out")).toBe(1);
       expect(await creativeHasClicks(env.DB, s.programId, "cr_out", storage)).toBe(true);
     } finally { sql.mockRestore(); }
+  });
+});
+
+describe("late LP delivery and archive retention", () => {
+  it.each([true, false])("retries failed LP enqueue without duplicating the event (D1 row present %s)", async live => {
+    const s = await seedOwnerAndCampaign("lp-retry");
+    const at = Date.now() - 100 * 86_400_000;
+    const day = utcDayString(at);
+    const key = rawPartKeyFor(s.programId, day, 0);
+    const rollup = rollupKeyFor(s.programId, day);
+    const clickId = id("clk");
+    const writeDataPoint = vi.fn();
+    const storage: Env = { ...env, APP_URL: "https://capve.app", AUTH_SECRET, CLICKS_AE: { writeDataPoint } };
+    await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+      id: clickId, program_id: s.programId, affiliate_id: s.affId, offer_id: s.offerId, created_at: at,
+    })]);
+    await env.DB.prepare(`INSERT INTO click_archive_days
+      (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at)
+      VALUES (?, ?, 'd1', 1, 1, ?, ?, ?)`).bind(s.programId, day, rollup, JSON.stringify([key]), Date.now()).run();
+    await env.DB.prepare("INSERT INTO legacy_click_parts VALUES (?, ?, ?)").bind(clickId, s.programId, key).run();
+    if (live) await env.DB.prepare("INSERT INTO clicks (id, program_id, affiliate_id, offer_id, created_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(clickId, s.programId, s.affId, s.offerId, at).run();
+    const visit = (cookie = "") => fetchWorker(new Request("https://capve.app/lp/" + clickId, { headers: { cookie } }), storage);
+    await env.DB.prepare(`CREATE TRIGGER fail_enqueue BEFORE INSERT ON pending_lp_repairs
+      BEGIN SELECT RAISE(ABORT, 'forced enqueue failure'); END`).run();
+    const first = await visit();
+    expect(first.status).toBe(302);
+    expect(await env.CLICKS_ARCHIVE.head(rollup)).toBeNull();
+    await env.DB.prepare("DROP TRIGGER fail_enqueue").run();
+    const second = await visit(first.headers.get("set-cookie")?.split(";")[0]);
+    expect(second.status).toBe(302);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.lp_clicks).toBe(1);
+    expect((await visit(second.headers.get("set-cookie")?.split(";")[0])).status).toBe(302);
+    expect(writeDataPoint).toHaveBeenCalledTimes(live ? 1 : 0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
+  });
+
+  it("keeps only the sampled-out signed LP from the start of the cutover second", async () => {
+    const s = await seedOwnerAndCampaign("lp-second");
+    const at = utcDayStartMs(utcDayString(Date.now())) - 2 * 86_400_000 + 1000;
+    const day = utcDayString(at);
+    await ensureWaeCutoverAt(env.DB, at + 900);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const query = String(init?.body);
+      if (query.includes("GROUP BY program_id, day")) {
+        expect(query).toContain(`double1 >= ${at} AND`);
+        return Response.json({ data: [{ program_id: s.programId, day }] });
+      }
+      if (query.includes("blob1 = 'lp'")) return Response.json({ data: [
+        { click_id: "clk_legacy", lp_at: at, lp_weight: 1, blob2: s.affId },
+        { click_id: "clk_w_signed", lp_at: at, lp_weight: 5, blob2: s.affId },
+      ] });
+      return Response.json({ data: [] });
+    });
+    try {
+      expect((await archiveWaeDaysToR2(storage)).archivedDays).toBe(1);
+      const row = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
+        .bind(s.programId).first<string>("rollup_key");
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!))?.total).toMatchObject({ clicks: 0, lp_clicks: 5 });
+    } finally { sql.mockRestore(); }
+  });
+
+  it("moves 50 failed generations behind another expired generation", async () => {
+    const now = Date.now();
+    await env.DB.batch(Array.from({ length: 51 }, (_, i) =>
+      env.DB.prepare("INSERT INTO wae_generation_cleanup VALUES (?, '[]', ?)").bind("old/" + i, now - 51 + i)));
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
+      if (prop === "delete") return async () => { throw new Error("delete failure"); };
+      return Reflect.get(target, prop, target);
+    } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try { await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: bucket }, { now }); }
+    finally { warn.mockRestore(); }
+    await archiveWaeDaysToR2(storage, { now: now + 60_000 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_generation_cleanup").first("n")).toBe(50);
+    expect(await env.DB.prepare("SELECT 1 FROM wae_generation_cleanup WHERE rollup_key = 'old/50'").first()).toBeNull();
+    await archiveWaeDaysToR2(storage, { now: now + 3_600_000 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_generation_cleanup").first("n")).toBe(0);
   });
 });

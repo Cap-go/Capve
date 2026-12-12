@@ -19,6 +19,7 @@
  *    outside the hot WAE window) is read exclusively from R2 rollups/raw, and excluded from D1 click scans.
  */
 
+import type { Defer } from "./background";
 import { withCostLease } from "./wae-cost-lease";
 import type { ClickLogRow, Env } from "../types";
 import {
@@ -993,6 +994,7 @@ export async function archiveWaeDaysToR2(
     ).bind(expiry, cursor, now).all<{ rollup_key: string; raw_keys_json: string; expires_at: number }>();
     if (!expired.results.length) break;
     const removed: string[] = [];
+    const failed: string[] = [];
     for (const old of expired.results) {
       expiry = old.expires_at;
       cursor = old.rollup_key;
@@ -1001,6 +1003,7 @@ export async function archiveWaeDaysToR2(
         for (let i = 0; i < keys.length; i += 1000) await env.CLICKS_ARCHIVE.delete(keys.slice(i, i + 1000));
         removed.push(old.rollup_key);
       } catch {
+        failed.push(old.rollup_key);
         console.warn("[archive] Retaining failed generation cleanup for retry", old.rollup_key);
       }
     }
@@ -1012,8 +1015,15 @@ export async function archiveWaeDaysToR2(
           env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key IN (SELECT value FROM json_each(?))").bind(ids),
         ]);
       } catch {
+        failed.push(...removed);
         console.warn("[archive] Retaining generation cleanup records for retry");
       }
+    }
+    if (failed.length) {
+      // Move persistent failures behind other expired generations.
+      await env.DB.prepare("UPDATE wae_generation_cleanup SET expires_at = ? WHERE rollup_key IN (SELECT value FROM json_each(?))")
+        .bind(now + 3_600_000, JSON.stringify(failed)).run()
+        .catch(() => console.warn("[archive] Unable to defer failed cleanup"));
     }
     if (expired.results.length < 5) break;
   }
@@ -1032,7 +1042,9 @@ export async function archiveWaeDaysToR2(
   const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
 
   // 1. Ask WAE directly which (program_id, UTC day) partitions actually have traffic.
-  const activePairs = await listActiveWaeProgramDays(env, windowStartMs, endMs);
+  // A tokenless LP can be the only visible event in the cutover second.
+  // Discover that whole second, then enforce exact click bounds in the export.
+  const activePairs = await listActiveWaeProgramDays(env, Math.floor(windowStartMs / 1000) * 1000, endMs);
   // A later spend refresh may still see a sampled-out LP event. Retain
   // confirmed visits through the entire window in which a day can be rebuilt.
   await env.DB.prepare(`DELETE FROM pending_lp_repairs WHERE snapshot_day < ?
@@ -2119,6 +2131,7 @@ async function rebuildAndPublishRollupCas(
 export async function repairLateLp(
   env: Env, programId: string, at: number, now: number, id: string, repeat: boolean,
   attribution?: Omit<WaeClickRecord, "id" | "program_id" | "created_at"> & { packed_geo?: string | null },
+  defer?: Defer,
 ) {
   if (!env.CLICKS_ARCHIVE || at <= 0 || utcDayString(at) >= utcDayString(now)) return;
   let visitedAt = now;
@@ -2139,6 +2152,12 @@ export async function repairLateLp(
           })
         : null).run();
   }
+  const repair = finishLateLpRepair(env, programId, at, now, id, visitedAt);
+  if (defer) defer(repair);
+  else await repair;
+}
+
+async function finishLateLpRepair(env: Env, programId: string, at: number, now: number, id: string, visitedAt: number) {
   // The final 23:55 UTC run can be discovering or publishing a day on
   // either side of midnight. Anchor both bounds to that day's expiry.
   const day = utcDayString(at);
@@ -2361,10 +2380,28 @@ export async function invalidateArchivedDayForLateLp(
     const index = located ? partKeys.indexOf(located) : -1;
     if (index > 0) candidates = [partKeys[index]!, ...partKeys.filter((_, i) => i !== index)];
   }
+  const publishLp = async () => {
+    await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE!, existing, partKeys);
+    if (!signed || existing.source !== "wae" || clickDay < firstRefreshableWaeDay(now)) return;
+    // Retain exact visits even on a clean cold manifest until its last possible
+    // rebuild. If another manifest won, leave the job retryable against that one.
+    const [retained] = await db.batch([
+      db.prepare(`UPDATE pending_lp_repairs SET snapshot_day = ?
+        WHERE click_id = ? AND program_id = ? AND EXISTS (
+          SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ? AND needs_refresh = 0
+        )`).bind(clickDay, clickId, programId, programId, clickDay, existing.rollup_key),
+      db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+        WHERE program_id = ? AND day = ? AND EXISTS (
+          SELECT 1 FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day = ?
+        )`).bind(programId, clickDay, clickId, clickDay),
+    ]);
+    if (!retained!.meta.changes && await db.prepare("SELECT 1 FROM pending_lp_repairs WHERE click_id = ?")
+      .bind(clickId).first()) throw new Error("LP archive changed during repair");
+  };
   for (const key of candidates) {
     if (!await patchLpPart(env.CLICKS_ARCHIVE, key, clickId, visitedAt)) continue;
     // Rebuild even on a retry after the raw write succeeded but publication failed.
-    await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
+    await publishLp();
     return;
   }
   if (!signed) return;
@@ -2381,7 +2418,7 @@ export async function invalidateArchivedDayForLateLp(
   };
   await indexArchiveRefs(db, programId, [JSON.stringify(visit)]);
   await patchLpPart(env.CLICKS_ARCHIVE, partKeys[partKeys.length - 1]!, clickId, pending.visited_at, visit);
-  await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
+  await publishLp();
 }
 
 async function patchLpPart(

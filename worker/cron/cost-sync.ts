@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import {
   applyCostUpdate,
+  resumeCostAllocation,
   isCostFilterDim,
   listCostApiSources,
   recordSyncResult,
@@ -168,27 +169,6 @@ export async function syncSourceCost(
   }
   result.warning = notes.length > 0 ? notes.join(" ") : null;
 
-  // Replace each synced day in full so a dropped zone cannot keep yesterday's cents.
-  const spendCurrency = providerSpendCurrency(provider.id) ?? "USD";
-  await replaceSourceDailyStats(env.DB, {
-    userId: settings.user_id,
-    trafficSourceId: settings.traffic_source_id,
-    dates: days,
-    rows: [...dailyStatsMap.values()].map((stats) => ({
-      programId: stats.programId,
-      date: stats.date,
-      externalCampaignId: stats.externalCampaignId,
-      externalZoneId: stats.externalZoneId,
-      impressions: stats.impressions,
-      spendCents: stats.cents,
-      currency: spendCurrency,
-    })),
-  });
-  for (const stats of dailyStatsMap.values()) {
-    result.daily_stats_created += 1;
-    result.total_impressions += stats.impressions;
-  }
-
   // Second pass: spread only unmapped spend onto clicks. Mapped spend stays on daily stats.
   const groups = new Map<string, { date: string; filters: CostFilter[]; cents: number }>();
   for (let index = 0; index < rows.length; index++) {
@@ -206,10 +186,34 @@ export async function syncSourceCost(
   const budget = options.budget ?? { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   const storage = env as Env;
   const work = [...groups.values()];
-  if (work.length && resolveClickStorageMode(storage) === "wae") {
+  const stage = resolveClickStorageMode(storage) === "wae";
+  // Replace each synced day in full so a dropped zone cannot keep yesterday's cents.
+  const spendCurrency = providerSpendCurrency(provider.id) ?? "USD";
+  await replaceSourceDailyStats(env.DB, {
+    userId: settings.user_id,
+    trafficSourceId: settings.traffic_source_id,
+    dates: days,
+    replaceJobs: stage ? date => sourceJobStatements(storage, settings.user_id, settings.traffic_source_id,
+      work.filter(group => group.date === date), date) : undefined,
+    rows: [...dailyStatsMap.values()].map((stats) => ({
+      programId: stats.programId,
+      date: stats.date,
+      externalCampaignId: stats.externalCampaignId,
+      externalZoneId: stats.externalZoneId,
+      impressions: stats.impressions,
+      spendCents: stats.cents,
+      currency: spendCurrency,
+    })),
+  });
+  for (const stats of dailyStatsMap.values()) {
+    result.daily_stats_created += 1;
+    result.total_impressions += stats.impressions;
+  }
+
+  if (stage) {
     // Even a single group may contend with a different source's account lease.
-    await stageSourceCosts(storage, settings.user_id, settings.traffic_source_id, work);
-    result.queued_groups = work.length;
+    await wakeCostWorkers(storage, Math.ceil(work.length / GROUPS_PER_INVOCATION));
+    if (work.length) result.queued_groups = work.length;
     work.length = 0;
   }
   const importGroup = async (group: (typeof work)[number]) => {
@@ -294,9 +298,11 @@ export async function syncAllSourceCosts(
 
 const GROUPS_PER_INVOCATION = 4;
 
-export async function stageSourceCosts(env: Env, account: string, source: string,
-  groups: { date: string; filters: CostFilter[]; cents: number }[]) {
-  const statements = [];
+function sourceJobStatements(env: Env, account: string, source: string,
+  groups: { date: string; filters: CostFilter[]; cents: number }[], day: string) {
+  // A pull replaces the entire requested day, even if all rows are now mapped.
+  const statements = [env.DB.prepare(`DELETE FROM source_cost_jobs
+    WHERE source_id = ? AND day = ?`).bind(source, day)];
   for (let i = 0; i < groups.length; i += 100) {
     statements.push(env.DB.prepare(
       // Reinsert superseded jobs so their queue position follows the new
@@ -307,9 +313,7 @@ export async function stageSourceCosts(env: Env, account: string, source: string
        FROM json_each(?) ORDER BY key`,
     ).bind(account, source, JSON.stringify(groups.slice(i, i + 100))));
   }
-  if (!statements.length) return;
-  await env.DB.batch(statements);
-  await wakeCostWorkers(env, Math.ceil(groups.length / GROUPS_PER_INVOCATION));
+  return statements;
 }
 
 const CLAIMABLE_SOURCE_JOBS = `SELECT j.id FROM source_cost_jobs j WHERE j.retry_at <= ?
@@ -328,6 +332,7 @@ export async function runCostWork(env: Env) {
   if (resolveClickStorageMode(env) !== "wae") return;
   const now = Date.now();
   const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
+  await resumeCostAllocation(env, budget);
   // An earlier overlapping job blocks successors even when it is already
   // claimed or waiting for retry. Jobs claimed together are therefore disjoint.
   const jobs = await env.DB.prepare(
@@ -346,22 +351,13 @@ export async function runCostWork(env: Env) {
         userId: job.account_id, trafficSourceId: job.source_id, from, to: from + DAY_MS - 1,
         filters: JSON.parse(job.filters), totalCents: job.cents, origin: "api", jobId: job.id,
       }, env, budget);
-      const [removed] = await env.DB.batch([
-        env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id),
-        env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = NULL
-          WHERE traffic_source_id = ? AND last_sync_error = 'Spend processing delayed. Retrying automatically.'
-            AND NOT EXISTS (SELECT 1 FROM source_cost_jobs WHERE source_id = ?)`).bind(job.source_id, job.source_id),
-      ]);
-      if (removed!.meta.changes) progressed = true;
+      const removed = await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id).run();
+      if (removed.meta.changes) progressed = true;
     } catch (error) {
       console.error("[cost-sync] Deferred group failed", job.id, error);
-      const [retry] = await env.DB.batch([
-        env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ? WHERE id = ?").bind(now + 60_000, job.id),
-        env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = 'Spend processing delayed. Retrying automatically.'
-          WHERE traffic_source_id = ? AND last_sync_error IS NULL AND EXISTS
-            (SELECT 1 FROM source_cost_jobs WHERE id = ?)`).bind(job.source_id, job.id),
-      ]);
-      if (retry!.meta.changes) deferred = true;
+      const retry = await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ?, delayed = 1 WHERE id = ?")
+        .bind(now + 60_000, job.id).run();
+      if (retry.meta.changes) deferred = true;
     }
   }
   // Initial signals can all arrive while an earlier group blocks its successors.

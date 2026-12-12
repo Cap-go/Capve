@@ -175,6 +175,7 @@ export async function replaceSourceDailyStats(
     trafficSourceId: string;
     dates: string[];
     rows: DailyStatsReplacement[];
+    replaceJobs?: (date: string) => D1PreparedStatement[];
     origin?: string;
   },
 ): Promise<void> {
@@ -223,6 +224,7 @@ export async function replaceSourceDailyStats(
           ),
       );
     }
+    if (input.replaceJobs) statements.push(...input.replaceJobs(date));
     groups.push(statements);
   }
   for (const batch of packStatementGroups(groups)) {

@@ -17,6 +17,7 @@ import {
   readGzipNdjson,
   utcDayEndMs,
   utcDayStartMs,
+  utcDayString,
   type ArchiveDayRow,
   type ArchivedRawClick,
   type StorageState,
@@ -692,7 +693,13 @@ export async function queryTieredImportedDayClickCosts(
       );
     }
 
-    for (const day of part.r2Days) days.push(day);
+    for (const day of part.r2Days) {
+      // A UTC partition can cover two local dates, including fractional offsets.
+      const from = Math.max(part.effectiveRange.from, utcDayStartMs(day.day));
+      const to = Math.min(part.effectiveRange.to, utcDayEndMs(day.day));
+      if (from <= to && (dates.has(utcDayString(from + tz * 60_000)) ||
+        dates.has(utcDayString(to + tz * 60_000)))) days.push(day);
+    }
   }
 
   const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async row => {
@@ -1006,6 +1013,7 @@ async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, 
 // Merge the sparse D1 side before applying either a log offset or an export cap.
 async function* mergedLogPages(
   env: Env, programId: string, seg: RemoteSegment, requested: number, overlap: boolean, start = 0,
+  localMaxRowId?: number,
 ): AsyncGenerator<ArchivedRawClick[]> {
   const remote = remoteLogPages(env, programId, seg, requested, start);
   if (!overlap) {
@@ -1024,9 +1032,10 @@ async function* mergedLogPages(
       pending = (await env.DB.prepare(
         `SELECT id, program_id, affiliate_id, ip, user_agent, created_at, lander_id, offer_id, path_id
          FROM clicks WHERE program_id = ? AND created_at BETWEEN ? AND ? AND ${predicate}
+           ${localMaxRowId == null ? "" : "AND rowid <= ?"}
            ${last ? "AND (created_at, id) < (?, ?)" : ""}
          ORDER BY created_at DESC, id DESC LIMIT ?`,
-      ).bind(programId, seg.from, seg.to, ...(last ? [last.created_at, last.id] : []), limit)
+      ).bind(programId, seg.from, seg.to, ...(localMaxRowId == null ? [] : [localMaxRowId]), ...(last ? [last.created_at, last.id] : []), limit)
         .all<ArchivedRawClick>()).results;
       next = 0;
       exhausted = pending.length < limit;
@@ -1235,12 +1244,17 @@ export async function queryTieredClickLog(
       continue;
     }
     let start = 0;
+    let localMaxRowId: number | undefined;
     if (seg.kind === "wae" && overlap && remainingOffset >= 2000) {
       // Even if every local row precedes the requested page, these remote
       // rows must be skipped. Merge the remaining window with all local rows.
-      const local = await env.DB.prepare(`SELECT COUNT(*) AS n FROM clicks
+      // Freeze the local insertion boundary with the count. A later funnel
+      // sample must not displace a remote row already skipped by the seek.
+      const snapshot = await env.DB.prepare(`SELECT COUNT(*) AS n, MAX(rowid) AS last_id FROM clicks
         WHERE program_id = ? AND created_at BETWEEN ? AND ? AND substr(id, 1, 6) != 'clk_w_'`)
-        .bind(programId, seg.from, seg.to).first<number>("n") ?? 0;
+        .bind(programId, seg.from, seg.to).first<{ n: number; last_id: number | null }>();
+      const local = snapshot?.n ?? 0;
+      localMaxRowId = snapshot?.last_id ?? 0;
       const remote = await queryWaeClickCount(env, programId, seg.from, seg.to);
       if (remainingOffset >= remote + local) {
         remainingOffset -= remote + local;
@@ -1249,7 +1263,7 @@ export async function queryTieredClickLog(
       start = Math.max(0, remainingOffset - local);
       remainingOffset -= start;
     }
-    for await (const rows of mergedLogPages(env, programId, seg, remainingOffset + remainingLimit, overlap, start)) {
+    for await (const rows of mergedLogPages(env, programId, seg, remainingOffset + remainingLimit, overlap, start, localMaxRowId)) {
       const skip = Math.min(remainingOffset, rows.length);
       remainingOffset -= skip;
       const taken = rows.slice(skip);

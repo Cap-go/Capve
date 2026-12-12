@@ -1,6 +1,6 @@
 import { HTTPException } from "hono/http-exception";
-import { spendBusy } from "../lib/wae-cost-lease";
-import { enqueueAdjustments, serializeCostUpdate, type CostWriteBudget } from "../lib/wae-cost-batches";
+import { costFence, spendBusy, withCostLease } from "../lib/wae-cost-lease";
+import { enqueueAdjustments, serializeCostUpdate, type CostScope, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { SUB_KEYS } from "../lib/click-context";
 import { normalizePropellerTokens, withCreativeToken, type SourceToken } from "../lib/source-templates";
 import { id } from "../lib/utils";
@@ -34,6 +34,7 @@ export type SourceSettingsRow = {
   status_api_key_sealed: string | null;
   last_sync_at: number | null;
   last_sync_error: string | null;
+  delayed?: number;
   updated_at: number;
 };
 
@@ -71,13 +72,16 @@ export function publicSettings(row: SourceSettingsRow | null, sourceId: string):
     has_api_key: Boolean(row?.api_key_sealed),
     has_status_api_key: Boolean(row?.status_api_key_sealed),
     last_sync_at: row?.last_sync_at ?? null,
-    last_sync_error: row?.last_sync_error ?? null,
+    last_sync_error: [row?.last_sync_error, row?.delayed && "Spend processing delayed. Retrying automatically."]
+      .filter(Boolean).join(" ") || null,
   };
 }
 
 export async function getSourceSettingsRow(db: D1Database, sourceId: string) {
   return db
-    .prepare("SELECT * FROM traffic_source_settings WHERE traffic_source_id = ?")
+    .prepare(`SELECT s.*, EXISTS (SELECT 1 FROM source_cost_jobs j
+        WHERE j.source_id = s.traffic_source_id AND j.delayed = 1) AS delayed
+      FROM traffic_source_settings s WHERE traffic_source_id = ?`)
     .bind(sourceId)
     .first<SourceSettingsRow>();
 }
@@ -126,6 +130,7 @@ export async function upsertSourceSettings(
         : (current?.status_api_key_sealed ?? null),
     last_sync_at: current?.last_sync_at ?? null,
     last_sync_error: current?.last_sync_error ?? null,
+    delayed: current?.delayed,
     updated_at: Date.now(),
   };
   await db
@@ -241,10 +246,10 @@ export async function applyCostUpdate(
   env?: Partial<Env>,
   budget: CostWriteBudget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION },
 ): Promise<CostUpdate> {
-  const run = async () => {
+  const run = async (lease?: string) => {
     if (input.jobId && !await db.prepare("SELECT 1 FROM source_cost_jobs WHERE id = ?")
       .bind(input.jobId).first()) throw new Error("Spend job superseded");
-    if (!env?.CLICKS_ARCHIVE) return applyCostUpdateLocked(db, input, env, budget);
+    if (!env?.CLICKS_ARCHIVE) return applyCostUpdateLocked(db, input, env, budget, lease);
     // Register before planning. An archive that publishes first will be in the plan.
     // Otherwise invalidate its snapshot and block new snapshots until the write finishes.
     const token = crypto.randomUUID();
@@ -275,7 +280,7 @@ export async function applyCostUpdate(
     ]);
     if (!guard!.meta.changes) spendBusy();
     try {
-      return await applyCostUpdateLocked(db, input, env, budget);
+      return await applyCostUpdateLocked(db, input, env, budget, lease);
     } finally {
       await db.prepare("DELETE FROM click_archive_guards WHERE token = ?").bind(token).run();
     }
@@ -289,12 +294,33 @@ async function applyCostUpdateLocked(
   input: Parameters<typeof applyCostUpdate>[1],
   env: Partial<Env> | undefined,
   budget: CostWriteBudget,
+  lease?: string,
 ): Promise<CostUpdate> {
   const filters = input.filters ?? [];
   const now = Date.now();
   let updated = 0;
   const updateId = id("cst");
   let pending = 0;
+  let logged = false;
+  function auditRow(): CostUpdate {
+    const filterDim = filters.map((f) => f.dim).join(",") || null;
+    const filterValue = filters.map((f) => f.value).join(",") || null;
+    const log: CostUpdate = {
+      id: updateId,
+      user_id: input.userId,
+      program_id: input.programId ?? null,
+      traffic_source_id: input.trafficSourceId ?? null,
+      from_ms: input.from,
+      to_ms: input.to,
+      filter_dim: filterDim,
+      filter_value: filterValue,
+      total_cents: input.totalCents,
+      clicks_updated: updated,
+      origin: input.origin ?? "manual",
+      created_at: now,
+    };
+    return log;
+  }
   const scope = input.programId
     ? { sql: "program_id = ?", binds: [input.programId] }
     : input.trafficSourceId
@@ -396,7 +422,6 @@ async function applyCostUpdateLocked(
 
         // Freeze the observed groups before computing the global denominator.
         // Spill full pages to R2 so the second pass sees exactly the same traffic.
-        type Entry = { pid: string; group: WaeCostAdjustmentGroup };
         const pages: string[] = [];
         let buffer: Entry[] = [];
         let waeHumans = 0;
@@ -411,14 +436,7 @@ async function applyCostUpdateLocked(
           await putGzipJson(bucket, key, buffer);
           buffer = [];
         };
-        async function* plannedPages() {
-          for (const key of pages) {
-            const page = await getGzipJson<Entry[]>(bucket, key);
-            if (!page) throw new Error("Missing spend allocation page");
-            yield page;
-          }
-          if (buffer.length) yield buffer;
-        }
+        let journaled = false;
         try {
           for (const pid of targetProgramIds) {
             for (const range of plan.byProgram.get(pid)?.waeRanges ?? []) {
@@ -433,6 +451,8 @@ async function applyCostUpdateLocked(
               }
             }
           }
+
+          if (pages.length && buffer.length) await spill();
 
           // 3. Count matching human clicks in unarchived D1 slices RIGHT before writing (with zero
           //    remote I/O between count and update) and cap each slice with `created_at <= snapshotTs`
@@ -529,53 +549,37 @@ async function applyCostUpdateLocked(
                 if (plan.mode === "wae") {
                   d1Stmts.push(...fallbackSpendInvalidations(db, d1Slices, now));
                 }
+                if (lease) d1Stmts.unshift(costFence(db, input.userId, lease, input.jobId));
                 await db.batch(d1Stmts);
               }
             }
 
             if (waeHumans && fullEnv.CLICKS_AE) {
-              for await (const page of plannedPages()) {
-                const pendingWaeWrites: Parameters<typeof enqueueAdjustments>[2] = [];
-                for (const { pid, group } of page) {
-                  const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
-                  const deltaCents = targetCents - group.existing_cost;
-                  if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
-                    pendingWaeWrites.push({
-                      program_id: pid,
-                      created_at: group.hour_mid_ms,
-                      delta_cost_cents: deltaCents,
-                      resolved_unknown_costs: group.unknown_costs,
-                      affiliate_id: group.affiliate_id,
-                      offer_id: group.offer_id,
-                      lander_id: group.lander_id,
-                      path_id: group.path_id,
-                      traffic_source_id: group.traffic_source_id,
-                      creative_id: group.creative_id,
-                      country: group.country,
-                      device_type: group.device_type,
-                      os: group.os,
-                      browser: group.browser,
-                      sub1: group.sub1,
-                      sub2: group.sub2,
-                      sub3: group.sub3,
-                      sub4: group.sub4,
-                      sub5: group.sub5,
-                      packed_subs: group.packed_subs,
-                      packed_geo: group.packed_geo,
-                      asn: group.asn ?? 0,
-                      external_id: group.external_id || null,
-                      ip: group.ip ?? null,
-                      user_agent: group.user_agent ?? null,
-                      is_unique: group.is_unique,
-                    });
-                  }
-                }
-                pending += await enqueueAdjustments(fullEnv, { ...input, updateId }, pendingWaeWrites, budget);
+              const scope = { ...input, updateId };
+              if (pages.length) {
+                if (!lease) throw new Error("Missing spend lease");
+                const allocation = { scope, pages, waeTargetTotalCents, waeHumans };
+                // The journal owns all pages once this batch commits. A lost
+                // response must never cause finally to delete recoverable data.
+                journaled = true;
+                await db.batch([
+                  costFence(db, input.userId, lease, input.jobId),
+                  insertCostLog(db, auditRow()),
+                  db.prepare("INSERT INTO wae_cost_plans(account_id, update_id, allocation) VALUES (?, ?, ?)")
+                    .bind(input.userId, updateId, JSON.stringify(allocation)),
+                  db.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(pages[0]),
+                ]);
+                logged = true;
+                pending = await finishAllocation(fullEnv, allocation, lease, budget, 0);
+              } else {
+                pending = await enqueueAdjustments(fullEnv, { ...scope, lease },
+                  allocatePage(buffer, waeTargetTotalCents, waeHumans), budget, [insertCostLog(db, auditRow())]);
+                logged = true;
               }
             }
           }
         } finally {
-          if (pages.length) {
+          if (pages.length && !journaled) {
             try {
               for (let i = 0; i < pages.length; i += 1000) await bucket.delete(pages.slice(i, i + 1000));
               await db.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(pages[0]).run();
@@ -620,23 +624,13 @@ async function applyCostUpdateLocked(
     }
   }
 
-  const filterDim = filters.map((f) => f.dim).join(",") || null;
-  const filterValue = filters.map((f) => f.value).join(",") || null;
-  const log: CostUpdate = {
-    id: updateId,
-    user_id: input.userId,
-    program_id: input.programId ?? null,
-    traffic_source_id: input.trafficSourceId ?? null,
-    from_ms: input.from,
-    to_ms: input.to,
-    filter_dim: filterDim,
-    filter_value: filterValue,
-    total_cents: input.totalCents,
-    clicks_updated: updated,
-    origin: input.origin ?? "manual",
-    created_at: now,
-  };
-  await db
+  const log = auditRow();
+  if (!logged) await insertCostLog(db, log).run();
+  return pending ? { ...log, pending_adjustments: pending } : log;
+}
+
+function insertCostLog(db: D1Database, log: CostUpdate) {
+  return db
     .prepare(
       `INSERT INTO cost_updates
        (id, user_id, program_id, traffic_source_id, from_ms, to_ms, filter_dim, filter_value, total_cents, clicks_updated, origin, created_at)
@@ -655,9 +649,100 @@ async function applyCostUpdateLocked(
       log.clicks_updated,
       log.origin,
       log.created_at,
-    )
-    .run();
-  return pending ? { ...log, pending_adjustments: pending } : log;
+    );
+}
+
+type Entry = { pid: string; group: WaeCostAdjustmentGroup };
+type Allocation = {
+  scope: CostScope & { updateId: string };
+  pages: string[];
+  waeTargetTotalCents: number;
+  waeHumans: number;
+};
+
+function allocatePage(page: Entry[], waeTargetTotalCents: number, waeHumans: number) {
+  const pendingWaeWrites: Parameters<typeof enqueueAdjustments>[2] = [];
+  for (const { pid, group } of page) {
+    const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
+    const deltaCents = targetCents - group.existing_cost;
+    if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
+      pendingWaeWrites.push({
+        program_id: pid,
+        created_at: group.hour_mid_ms,
+        delta_cost_cents: deltaCents,
+        resolved_unknown_costs: group.unknown_costs,
+        affiliate_id: group.affiliate_id,
+        offer_id: group.offer_id,
+        lander_id: group.lander_id,
+        path_id: group.path_id,
+        traffic_source_id: group.traffic_source_id,
+        creative_id: group.creative_id,
+        country: group.country,
+        device_type: group.device_type,
+        os: group.os,
+        browser: group.browser,
+        sub1: group.sub1,
+        sub2: group.sub2,
+        sub3: group.sub3,
+        sub4: group.sub4,
+        sub5: group.sub5,
+        packed_subs: group.packed_subs,
+        packed_geo: group.packed_geo,
+        asn: group.asn ?? 0,
+        external_id: group.external_id || null,
+        ip: group.ip ?? null,
+        user_agent: group.user_agent ?? null,
+        is_unique: group.is_unique,
+      });
+    }
+  }
+  return pendingWaeWrites;
+}
+
+async function finishAllocation(env: Env, plan: Allocation, lease: string, budget: CostWriteBudget, start: number) {
+  const { pages, scope, waeTargetTotalCents, waeHumans } = plan;
+  const bucket = env.CLICKS_ARCHIVE!;
+  let pending = 0;
+  for (let i = start; i < pages.length; i++) {
+    const page = await getGzipJson<Entry[]>(bucket, pages[i]!);
+    if (!page) throw new Error("Missing spend allocation page");
+    // Advance in the same transaction as each ledger delta. After acceptance
+    // the job may be superseded, but its frozen replacement must finish first.
+    pending += await enqueueAdjustments(env, { ...scope, jobId: undefined, lease },
+      allocatePage(page, waeTargetTotalCents, waeHumans), budget, [
+        env.DB.prepare("UPDATE wae_cost_plans SET next_page = ? WHERE update_id = ?").bind(i + 1, scope.updateId),
+      ]);
+  }
+  await env.DB.batch([
+    costFence(env.DB, scope.userId, lease),
+    env.DB.prepare("INSERT INTO wae_generation_cleanup VALUES (?, ?, ?)").bind(pages[0], JSON.stringify(pages.slice(1)), Date.now() + 86_400_000),
+    env.DB.prepare("DELETE FROM wae_cost_plans WHERE update_id = ?").bind(scope.updateId),
+  ]);
+  try {
+    for (let i = 0; i < pages.length; i += 1000) await bucket.delete(pages.slice(i, i + 1000));
+    await env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(pages[0]).run();
+  } catch {
+    console.warn("[cost] Staging cleanup deferred", scope.updateId);
+  }
+  return pending;
+}
+
+export async function resumeCostAllocation(env: Env, budget: CostWriteBudget) {
+  const row = await env.DB.prepare(`SELECT account_id, update_id FROM wae_cost_plans p WHERE retry_at <= ?
+    AND NOT EXISTS (SELECT 1 FROM wae_cost_leases l WHERE l.account_id = p.account_id AND expires_at > ?)
+    ORDER BY retry_at LIMIT 1`).bind(Date.now(), Date.now()).first<{ account_id: string; update_id: string }>();
+  if (!row) return;
+  try {
+    await withCostLease(env.DB, row.account_id, async lease => {
+      const saved = await env.DB.prepare("SELECT allocation, next_page FROM wae_cost_plans WHERE update_id = ?")
+        .bind(row.update_id).first<{ allocation: string; next_page: number }>();
+      if (saved) await finishAllocation(env, JSON.parse(saved.allocation), lease, budget, saved.next_page);
+    }, true);
+  } catch (error) {
+    await env.DB.prepare("UPDATE wae_cost_plans SET retry_at = ? WHERE update_id = ?")
+      .bind(Date.now() + 60_000, row.update_id).run();
+    console.error("[cost] Allocation recovery deferred", row.update_id, error);
+  }
 }
 
 /** Cost updates of a campaign, plus source-wide syncs of its traffic source. */
@@ -670,8 +755,12 @@ export async function listCostUpdates(
 ): Promise<CostUpdate[]> {
   const { results } = await db
     .prepare(
-      `SELECT u.*, (SELECT SUM(points) FROM wae_cost_batches
-          WHERE update_id = u.id AND sent_at IS NULL) AS pending_adjustments FROM cost_updates u
+      `SELECT u.*, (SELECT SUM(points) FROM (
+          SELECT points FROM wae_cost_batches b WHERE b.update_id = u.id AND sent_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM wae_cost_owners o WHERE o.batch_id = b.id)
+          UNION ALL SELECT points FROM wae_cost_owners WHERE update_id = u.id
+          UNION ALL SELECT 1 FROM wae_cost_plans WHERE update_id = u.id
+        )) AS pending_adjustments FROM cost_updates u
        WHERE user_id = ? AND (program_id = ? OR (program_id IS NULL AND traffic_source_id = ?))
        ORDER BY created_at DESC LIMIT ?`,
     )

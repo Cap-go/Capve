@@ -58,21 +58,25 @@ export async function listCreativeCatalog(db: D1Database, programId: string) {
 }
 
 async function creativeReferences(env: Env, programId: string, ids: string[]) {
-  const refs = await env.DB.prepare(
-    "SELECT entity_id FROM archived_click_refs WHERE program_id = ? AND kind = 'creative' AND entity_id IN (SELECT value FROM json_each(?))",
-  ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
-  const found = new Set(refs.results.map(r => r.entity_id));
+  const found = new Set<string>();
   const unavailable = new Set<string>();
-  if (found.size < ids.length && resolveClickStorageMode(env) === "wae") {
-    try {
+  try {
+    const refs = await env.DB.prepare(
+      "SELECT entity_id FROM archived_click_refs WHERE program_id = ? AND kind = 'creative' AND entity_id IN (SELECT value FROM json_each(?))",
+    ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
+    for (const row of refs.results) found.add(row.entity_id);
+    if (found.size === ids.length || !await env.DB.prepare(
+      "SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL",
+    ).first()) return { found, unavailable };
+    if (resolveClickStorageMode(env) === "wae") {
       const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
       for (const id of ids) if (live.get(id)?.clicks) found.add(id);
-    } catch {
-      // A missing hint must not fail a saved edit or imply that history can be discarded.
-      console.warn("[creatives] Live click history unavailable");
-      for (const id of ids) if (!found.has(id)) unavailable.add(id);
     }
+  } catch {
+    console.warn("[creatives] Click history unavailable");
   }
+  // After cutover, sampling can hide the only click even when SQL succeeds.
+  for (const id of ids) if (!found.has(id)) unavailable.add(id);
   return { found, unavailable };
 }
 
@@ -106,7 +110,7 @@ export async function listCampaignCreatives(db: D1Database, programId: string, e
   ]);
   const clicks = new Map<string, number>();
   for (const row of clickResult.results ?? []) clicks.set(row.id, row.n);
-  if (env && hasTieredClickStorage(env) && ids.some(id => !clicks.get(id))) {
+  if (env && ids.some(id => !clicks.get(id))) {
     const missing = ids.filter(id => !clicks.get(id));
     const refs = await creativeReferences(env, programId, missing);
     for (const id of refs.found) clicks.set(id, 1);
@@ -198,12 +202,18 @@ export async function updateCampaignCreative(
   return next;
 }
 
-export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string, env?: Env) {
+export async function creativeClickHint(db: D1Database, programId: string, creativeId: string, env?: Env) {
   const lookup = creativeIdLookupQuery(programId, creativeId);
   const row = await db.prepare(lookup.sql).bind(...lookup.binds).first<{ hit: number }>();
-  if (row || !env || !hasTieredClickStorage(env)) return Boolean(row);
+  if (row || !env) return { has_clicks: Boolean(row) };
   const refs = await creativeReferences(env, programId, [creativeId]);
-  return refs.found.has(creativeId) || refs.unavailable.has(creativeId);
+  return refs.unavailable.has(creativeId)
+    ? { has_clicks: true, history_unavailable: true }
+    : { has_clicks: refs.found.has(creativeId) };
+}
+
+export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string, env?: Env) {
+  return (await creativeClickHint(db, programId, creativeId, env)).has_clicks;
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */

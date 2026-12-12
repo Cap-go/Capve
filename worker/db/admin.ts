@@ -66,7 +66,9 @@ export async function getPlatformOverview(db: D1Database, env?: Env): Promise<Pl
         (SELECT COUNT(*) FROM users) AS users,
         (SELECT COUNT(*) FROM programs) AS programs,
         (SELECT COUNT(*) FROM affiliates) AS affiliates,
-        ${tiered === undefined ? "(SELECT COUNT(*) FROM clicks)" : "?"} AS clicks,
+        ${tiered === undefined ? `CASE WHEN EXISTS (
+          SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL
+        ) THEN NULL ELSE (SELECT COUNT(*) FROM clicks) END` : "?"} AS clicks,
         (SELECT COUNT(*) FROM conversions) AS conversions,
         (SELECT COALESCE(SUM(amount_cents), 0) FROM conversions) AS revenue_cents`,
     )

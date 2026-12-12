@@ -487,17 +487,23 @@ function readLpCookieTags(cookieHeader: string | null): string[] {
 /** Fast browser-side check preventing repeat/double-click LP events for the same click_id. */
 export function hasLpClickedCookie(cookieHeader: string | null, clickId: string): boolean {
   const tag = lpClickTag(clickId);
-  return tag.length > 0 && readLpCookieTags(cookieHeader).includes(tag);
+  return tag.length > 0 && readLpCookieTags(cookieHeader).some(t => t === tag || t === "~" + tag);
+}
+
+// A tilde records event delivery without claiming that archive repair was queued.
+export function needsLpRepairCookie(cookieHeader: string | null, clickId: string): boolean {
+  return readLpCookieTags(cookieHeader).includes("~" + lpClickTag(clickId));
 }
 
 export function lpClickedCookieHeader(
   cookieHeader: string | null,
   clickId: string,
   secure: boolean,
+  retryRepair = false,
 ): string {
   const tag = lpClickTag(clickId);
-  const existing = readLpCookieTags(cookieHeader).filter((t) => t !== tag);
-  existing.push(tag);
+  const existing = readLpCookieTags(cookieHeader).filter((t) => t !== tag && t !== "~" + tag);
+  existing.push(retryRepair ? "~" + tag : tag);
   const value = existing.slice(-MAX_LP_DEDUPE_IDS).join(".");
   return `${LP_DEDUPE_COOKIE}=${value}; Path=/lp; Max-Age=86400; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 }

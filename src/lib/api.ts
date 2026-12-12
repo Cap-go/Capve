@@ -500,6 +500,7 @@ export type CampaignCreative = {
   created_at: number;
   updated_at: number;
   has_clicks: boolean;
+  history_unavailable?: boolean;
   tracking_url: string | null;
   history?: Array<{
     id: string;

@@ -795,6 +795,7 @@ CREATE TABLE IF NOT EXISTS source_cost_jobs (
   filters TEXT NOT NULL,
   cents INTEGER NOT NULL,
   retry_at INTEGER NOT NULL DEFAULT 0,
+  delayed INTEGER NOT NULL DEFAULT 0,
   UNIQUE(source_id, day, filters)
 );
 CREATE INDEX IF NOT EXISTS idx_source_cost_order ON source_cost_jobs(source_id, day);
@@ -804,6 +805,19 @@ CREATE TABLE IF NOT EXISTS wae_cost_leases (
   account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   token TEXT NOT NULL,
   expires_at INTEGER NOT NULL
+);
+
+-- A stale owner must abort the whole D1 batch, including the ledger and cursor.
+CREATE TABLE IF NOT EXISTS wae_cost_fence (
+  stale INTEGER NOT NULL CHECK (stale = 0)
+);
+
+CREATE TABLE IF NOT EXISTS wae_cost_plans (
+  account_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  update_id TEXT NOT NULL UNIQUE,
+  allocation TEXT NOT NULL,
+  next_page INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS pending_lp_repairs (
@@ -841,6 +855,13 @@ CREATE TABLE IF NOT EXISTS wae_cost_batches (
   attempted_at INTEGER,
   sent_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS wae_cost_owners (
+  batch_id TEXT NOT NULL REFERENCES wae_cost_batches(id) ON DELETE CASCADE,
+  update_id TEXT NOT NULL,
+  points INTEGER NOT NULL,
+  PRIMARY KEY (batch_id, update_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wae_owner_update ON wae_cost_owners(update_id);
 CREATE INDEX IF NOT EXISTS idx_wae_pending_update ON wae_cost_batches(update_id) WHERE sent_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_pending ON wae_cost_batches(sent_at);

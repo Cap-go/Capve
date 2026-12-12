@@ -1,12 +1,12 @@
-import { spendBusy, withCostLease } from "./wae-cost-lease";
+import { costFence, spendBusy, withCostLease } from "./wae-cost-lease";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
 import { utcDayString } from "./click-archive";
 import { DEFAULT_HOT_DAYS, clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
-type PendingPoint = Adjustment & { accepted?: boolean };
-type Scope = { updateId?: string; origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
+type PendingPoint = Adjustment & { accepted?: boolean; owner?: string };
+export type CostScope = { lease?: string; jobId?: string; updateId?: string; origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
 export type CostWriteBudget = { remaining: number };
 
@@ -23,10 +23,11 @@ export async function wakeCostWorkers(env: Env, invocations: number, delaySecond
   }
 }
 
-export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => Promise<T>): Promise<T> {
-  return withCostLease(env.DB, scope.userId, async () => {
+export async function serializeCostUpdate<T>(env: Env, scope: CostScope, run: (lease: string) => Promise<T>): Promise<T> {
+  return withCostLease(env.DB, scope.userId, async lease => {
+    if (await env.DB.prepare("SELECT 1 FROM wae_cost_plans WHERE account_id = ?").bind(scope.userId).first()) spendBusy();
     // Scheduled replacements include queued deltas in their baseline under this lease.
-    if (scope.origin === "api") return run();
+    if (scope.origin === "api") return run(lease);
     const queued = await env.DB.prepare(
       `SELECT 1 FROM source_cost_jobs j JOIN programs p ON p.traffic_source_id = j.source_id
        WHERE j.account_id = ? AND j.day BETWEEN ? AND ? AND (? IS NULL OR p.id = ?)
@@ -49,15 +50,15 @@ export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => 
     ).bind(scope.userId, scope.to, scope.from, scope.programId ?? null, scope.programId ?? null,
       scope.programId ? null : scope.trafficSourceId ?? null, scope.programId ? null : scope.trafficSourceId ?? null).all<Pick<Batch, "filters">>();
     for (const batch of prior.results) {
-      const filters = JSON.parse(batch.filters) as Scope["filters"];
+      const filters = JSON.parse(batch.filters) as CostScope["filters"];
       if (filters?.some(a => scope.filters?.some(b => a.dim === b.dim && a.value !== b.value))) continue;
       spendBusy();
     }
-    return run();
+    return run(lease);
   });
 }
 
-async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
+async function publish(env: Env, batch: Batch, budget: CostWriteBudget, lease?: string) {
   if (!env.CLICKS_AE) return false;
   const writes = JSON.parse(batch.payload) as PendingPoint[];
   // The account lease excludes concurrent publishers. A previous attempt can have
@@ -70,8 +71,9 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
   });
   if (missing.length > budget.remaining) return false;
   const attempt = await env.DB.prepare(
-    "UPDATE wae_cost_batches SET attempted_at = ? WHERE id = ? AND sent_at IS NULL RETURNING id",
-  ).bind(Date.now(), batch.id).first();
+    "UPDATE wae_cost_batches SET attempted_at = ? WHERE id = ? AND sent_at IS NULL " +
+    "AND (? IS NULL OR EXISTS (SELECT 1 FROM wae_cost_leases l WHERE l.account_id = wae_cost_batches.account_id AND token = ? AND expires_at > ?)) RETURNING id",
+  ).bind(Date.now(), batch.id, lease ?? null, lease ?? null, Date.now()).first();
   if (!attempt) return false;
   budget.remaining -= missing.length;
   try {
@@ -103,9 +105,14 @@ function fingerprint(key: string) {
 
 // Allocate the entire provider group before splitting it. Never reallocate the day's spend
 // to the remaining subset when the next scheduled invocation continues the import.
-export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustment[], budget: CostWriteBudget) {
-  if (!writes.length) return 0;
-  const updates: D1PreparedStatement[] = [];
+export async function enqueueAdjustments(env: Env, scope: CostScope, writes: Adjustment[], budget: CostWriteBudget,
+  checkpoint: D1PreparedStatement[] = []) {
+  const updates = scope.lease ? [costFence(env.DB, scope.userId, scope.lease, scope.jobId)] : [];
+  updates.push(...checkpoint);
+  if (!writes.length) {
+    if (checkpoint.length) await env.DB.batch(updates);
+    return 0;
+  }
   // Record the incoming delta exactly once, even when folded into an older
   // unsent batch. Publication and receipt recovery never alter this baseline.
   for (let i = 0; i < writes.length; i += 200) {
@@ -140,7 +147,7 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
       ).bind(JSON.stringify(ids)).all<{ id: string; payload: string }>();
       const changedBatches: [string, string][] = [];
       for (const row of rows.results) {
-        const points = JSON.parse(row.payload) as Adjustment[];
+        const points = JSON.parse(row.payload) as PendingPoint[];
         let changed = false;
         for (const point of points) {
           const id = adjustmentKey(point);
@@ -148,6 +155,7 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
           if (!next) continue;
           point.delta_cost_cents += next.delta_cost_cents;
           point.resolved_unknown_costs = (point.resolved_unknown_costs ?? 0) + (next.resolved_unknown_costs ?? 0);
+          point.owner = scope.updateId;
           incoming.delete(id);
           changed = true;
         }
@@ -159,6 +167,18 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
           UPDATE wae_cost_batches SET payload = (SELECT payload FROM changes WHERE changes.id = wae_cost_batches.id)
           WHERE id IN (SELECT id FROM changes) AND attempted_at IS NULL AND sent_at IS NULL`)
           .bind(...changedBatches.flat()));
+        // A batch can contain untouched points as well as several replacements.
+        // Index the latest owner of each point without changing its receipt ID.
+        const ids = JSON.stringify(changedBatches.map(([id]) => id));
+        updates.push(
+          env.DB.prepare("DELETE FROM wae_cost_owners WHERE batch_id IN (SELECT value FROM json_each(?))").bind(ids),
+          env.DB.prepare(`INSERT INTO wae_cost_owners(batch_id, update_id, points)
+            SELECT b.id, coalesce(json_extract(p.value, '$.owner'), b.update_id), count(*)
+            FROM wae_cost_batches b, json_each(b.payload) p
+            WHERE b.id IN (SELECT value FROM json_each(?))
+              AND coalesce(json_extract(p.value, '$.owner'), b.update_id) IS NOT NULL
+            GROUP BY 1, 2`).bind(ids),
+        );
       }
     }
     writes = [...incoming.values()];
@@ -214,14 +234,14 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   if (scope.origin === "api") {
     // Use the import invocation's allowance on the oldest queued points, too.
     const before = budget.remaining;
-    await drainAccount(env, scope.userId, budget, Date.now() - 5 * 60_000);
+    await drainAccount(env, scope.userId, budget, Date.now() - 5 * 60_000, scope.lease);
     const deferred = Math.max(0, writes.length - (before - budget.remaining));
     if (deferred) await wakeCostWorkers(env, Math.ceil(deferred / MAX_WAE_COST_WRITES_PER_INVOCATION));
     return 0;
   }
   let remaining = writes.length;
   for (const batch of batches) {
-    if (!await publish(env, batch, budget)) break;
+    if (!await publish(env, batch, budget, scope.lease)) break;
     remaining -= batch.points;
   }
   if (remaining) await wakeCostWorkers(env, Math.ceil(remaining / MAX_WAE_COST_WRITES_PER_INVOCATION));
@@ -237,22 +257,26 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
   ).bind(retryBefore).all<{ account_id: string }>();
   for (const { account_id } of pending.results) {
     if (!budget.remaining) break;
-    await withCostLease(env.DB, account_id, async () => {
-      await drainAccount(env, account_id, budget, retryBefore);
-    }, true);
+    try {
+      await withCostLease(env.DB, account_id, async lease => {
+        await drainAccount(env, account_id, budget, retryBefore, lease);
+      }, true);
+    } catch (error) {
+      console.error("[cost-sync] Account publication deferred", account_id, error);
+    }
   }
   // A final snapshot started before midnight may still be reading the previous UTC day.
   const cutoff = Date.now() - (DEFAULT_HOT_DAYS + 1) * 86_400_000;
   await env.DB.prepare("DELETE FROM wae_cost_ledger WHERE anchor < ?").bind(cutoff).run();
 }
 
-async function drainAccount(env: Env, account: string, budget: CostWriteBudget, retryBefore: number) {
+async function drainAccount(env: Env, account: string, budget: CostWriteBudget, retryBefore: number, lease?: string) {
   if (!budget.remaining) return;
   const rows = await env.DB.prepare(
     "SELECT * FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL ORDER BY rowid LIMIT 10",
   ).bind(account).all<Batch>();
   for (const batch of rows.results) {
     if (batch.attempted_at != null && batch.attempted_at > retryBefore) break;
-    if (!await publish(env, batch, budget)) break;
+    if (!await publish(env, batch, budget, lease)) break;
   }
 }

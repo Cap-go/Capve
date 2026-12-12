@@ -945,22 +945,32 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function reload() {
+  const revision = useRef(0);
+  const submitting = useRef(false);
+
+  async function reload(version: number) {
     const [l, u] = await Promise.all([
       sourcesApi.sourceLink(programId),
       sourcesApi.costUpdates(programId),
     ]);
+    if (version !== revision.current) return;
     setLink(l);
     setUpdates(u.cost_updates);
   }
 
   useEffect(() => {
     setError("");
-    reload().catch((err) => setError(message(err)));
+    const version = ++revision.current;
+    submitting.current = false;
+    setBusy(false);
+    reload(version).catch((err) => { if (version === revision.current) setError(message(err)); });
+    return () => { revision.current++; };
   }, [programId]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
+    const version = ++revision.current;
+    submitting.current = true;
     setBusy(true);
     setError("");
     try {
@@ -970,29 +980,37 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
         total_cents: Math.round(Number(total) * 100),
         ...(filterDim && filterValue.trim() ? { filter_dim: filterDim, filter_value: filterValue.trim() } : {}),
       });
+      if (version !== revision.current) return;
       setTotal("");
       if (cost_update.pending_adjustments) {
         setUpdates(rows => [cost_update, ...rows.filter(row => row.id !== cost_update.id)]);
       }
-      await reload();
+      await reload(version);
     } catch (err) {
-      setError(message(err));
+      if (version === revision.current) setError(message(err));
     } finally {
-      setBusy(false);
+      if (version === revision.current) {
+        submitting.current = false;
+        setBusy(false);
+      }
     }
   }
 
   const pending = updates.some(update => update.pending_adjustments);
   useEffect(() => {
-    if (!pending) return;
+    if (!pending || busy) return;
     let cancelled = false;
+    let polling = false;
     const timer = window.setInterval(() => {
+      if (submitting.current || polling) return;
+      polling = true;
+      const version = revision.current;
       sourcesApi.costUpdates(programId).then(result => {
-        if (!cancelled) setUpdates(result.cost_updates);
-      }).catch(() => { /* Keep the last known state and retry. */ });
+        if (!cancelled && version === revision.current) setUpdates(result.cost_updates);
+      }).catch(() => { /* Keep the last known state and retry. */ }).finally(() => { polling = false; });
     }, 10_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [programId, pending]);
+  }, [programId, pending, busy]);
 
   // A source token can be named like a built-in filter (e.g. Adcash `country`): keep the first.
   const filterOptions = [

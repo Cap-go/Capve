@@ -304,6 +304,44 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export type DeleteResult = { ok: true } | { ok: false; status: 404 | 409 | 503; error: string };
 
+// The first signed link needs a durable, unsampled reference even if WAE
+// drops its click. One row per campaign and entity, never one per visitor.
+const recordedTargets = new WeakMap<D1Database, Set<string>>();
+
+export async function rememberSignedTargets(
+  db: D1Database, programId: string, offerId: string | null, landerId: string | null,
+): Promise<boolean> {
+  if (!offerId && !landerId) return true;
+  let seen = recordedTargets.get(db);
+  if (!seen) {
+    seen = new Set();
+    recordedTargets.set(db, seen);
+  }
+  const key = JSON.stringify([programId, offerId, landerId]);
+  if (seen.has(key)) return true;
+  try {
+    const rows = await db.prepare(
+      `INSERT OR IGNORE INTO archived_click_refs (program_id, kind, entity_id)
+       SELECT ?, 'offer', id FROM offers WHERE id = ?
+       UNION ALL SELECT ?, 'lander', id FROM landers WHERE id = ?`,
+    ).bind(programId, offerId, programId, landerId).run();
+    const expected = Number(!!offerId) + Number(!!landerId);
+    if (rows.meta.changes < expected) {
+      // INSERT OR IGNORE also skips an entity removed after routing selected it.
+      const confirmed = await db.prepare(
+        `SELECT COUNT(*) AS n FROM archived_click_refs WHERE program_id = ?
+         AND ((kind = 'offer' AND entity_id = ?) OR (kind = 'lander' AND entity_id = ?))`,
+      ).bind(programId, offerId, landerId).first<number>("n");
+      if (confirmed !== expected) return false;
+    }
+    if (seen.size >= 4096) seen.clear();
+    seen.add(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Deletes a traffic source, network, lander or offer. Refuses (409) while it is still
  * referenced by campaigns, offers, paths or recorded clicks so reports stay intact.
@@ -327,9 +365,16 @@ export async function deleteEntity(
     const n = await count(db, "SELECT COUNT(*) AS n FROM offers WHERE network_id = ?", entityId);
     if (n) blockers.push(`used by ${plural(n, "offer")}`);
   }
+  if (kind === "offer") {
+    const campaigns = await count(db, "SELECT COUNT(*) AS n FROM programs WHERE offer_id = ?", entityId);
+    if (campaigns) blockers.push(`selected by ${plural(campaigns, "campaign")}`);
+  }
   if (kind === "lander" || kind === "offer") {
     const column = kind === "lander" ? "lander_id" : "offer_id";
-    const paths = await count(db, `SELECT COUNT(*) AS n FROM paths WHERE ${column} = ?`, entityId);
+    const paths = await count(db, `SELECT COUNT(*) AS n FROM (
+      SELECT id FROM paths WHERE ${column} = ?
+      UNION SELECT path_id FROM path_${kind}s WHERE ${column} = ?
+    )`, entityId, entityId);
     if (paths) blockers.push(`used by ${plural(paths, "path")}`);
     const clicks = await count(db, `SELECT COUNT(*) AS n FROM clicks WHERE ${column} = ?`, entityId);
     if (clicks) blockers.push(`has ${plural(clicks, "tracked click")}`);
@@ -337,17 +382,13 @@ export async function deleteEntity(
       const archived = await db.prepare(
         "SELECT 1 FROM archived_click_refs WHERE kind = ? AND entity_id = ? LIMIT 1",
       ).bind(kind, entityId).first();
-      if (archived) blockers.push("has archived clicks");
+      if (archived) blockers.push("has signed or archived clicks");
       else if (await db.prepare("SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL").first()) {
         const live = await liveEntityHasClicks(env, kind, entityId).catch(() => null);
         if (live == null) return { ok: false, status: 503, error: "Click history unavailable. Retry later." };
         if (live) blockers.push("has tracked clicks");
       }
     }
-  }
-  if (kind === "offer") {
-    const campaigns = await count(db, "SELECT COUNT(*) AS n FROM programs WHERE offer_id = ?", entityId);
-    if (campaigns) blockers.push(`selected by ${plural(campaigns, "campaign")}`);
   }
   if (blockers.length > 0) {
     const label = { traffic_source: "Traffic source", network: "Network", lander: "Lander", offer: "Offer" }[kind];
@@ -358,6 +399,17 @@ export async function deleteEntity(
     };
   }
 
+  if (kind === "offer" || kind === "lander") {
+    // A redirect may have recorded its first reference during the live lookup.
+    const [deleted] = await db.batch([
+      db.prepare(`DELETE FROM ${OWNED_ENTITY_TABLES[kind]} WHERE id = ? AND user_id = ?
+        AND NOT EXISTS (SELECT 1 FROM archived_click_refs WHERE kind = ? AND entity_id = ?)`)
+        .bind(entityId, userId, kind, entityId),
+      db.prepare("DELETE FROM entity_notes WHERE changes() > 0 AND user_id = ? AND entity_type = ? AND entity_id = ?")
+        .bind(userId, kind, entityId),
+    ]);
+    return deleted!.meta.changes ? { ok: true } : { ok: false, status: 409, error: "Entity has tracked clicks." };
+  }
   const statements: D1PreparedStatement[] = [deleteNotesStatement(db, userId, kind, entityId)];
   if (kind === "traffic_source" || kind === "network") {
     const column = kind === "traffic_source" ? "traffic_source_id" : "network_id";
