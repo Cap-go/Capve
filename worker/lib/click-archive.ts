@@ -2641,25 +2641,31 @@ export async function applyArchivedR2CostUpdate(
   for (const day of days) {
     // A superseded job has no retry. Stop changing prices immediately on
     // ownership loss, but publish the actual committed parts before returning.
-    let attemptedWrite = false;
+    let repairToken: string | undefined;
     const beforeWrite = async () => {
       await checkOwner?.();
-      attemptedWrite = true;
+      if (repairToken) return;
+      // A terminated Worker cannot run finally. Give each writer its own repair
+      // and let cron take over after the 16-minute spend lease expires.
+      const token = crypto.randomUUID();
+      await env.DB.prepare("INSERT INTO click_rollup_repairs (rollup_key, token, retry_at) VALUES (?, ?, ?)")
+        .bind(day.row.rollup_key, token, Date.now() + 17 * 60_000).run();
+      repairToken = token;
     };
     try {
       for (const part of day.parts) {
         if (part.count) await rewriteCostPart(env.CLICKS_ARCHIVE, env.DB, day, part, base, cutoff, beforeWrite);
       }
     } finally {
-      if (attemptedWrite) {
+      if (repairToken) {
         try {
           await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, day.row, day.parts.map(p => p.key), maxKeysPerDim);
         } catch (error) {
-          // Recovery must not depend on the lifetime of the originating job.
-          await env.DB.prepare("INSERT OR REPLACE INTO click_rollup_repairs (rollup_key, token, retry_at) VALUES (?, ?, ?)")
-            .bind(day.row.rollup_key, crypto.randomUUID(), Date.now()).run();
+          await env.DB.prepare("UPDATE click_rollup_repairs SET retry_at = ? WHERE token = ?")
+            .bind(Date.now(), repairToken).run();
           throw error;
         }
+        await env.DB.prepare("DELETE FROM click_rollup_repairs WHERE token = ?").bind(repairToken).run();
       }
     }
   }
@@ -2669,7 +2675,7 @@ export async function applyArchivedR2CostUpdate(
 export async function retryCostRollup(env: Env, now: number) {
   if (!env.CLICKS_ARCHIVE) return;
   const repair = await env.DB.prepare(`UPDATE click_rollup_repairs SET retry_at = ?
-    WHERE rollup_key = (SELECT rollup_key FROM click_rollup_repairs WHERE retry_at <= ? ORDER BY retry_at LIMIT 1)
+    WHERE token = (SELECT token FROM click_rollup_repairs WHERE retry_at <= ? ORDER BY retry_at LIMIT 1)
     RETURNING rollup_key, token`).bind(now + 3_600_000, now).first<{ rollup_key: string; token: string }>();
   if (!repair) return;
   // A new snapshot can retire this generation. Never reconstruct a retired key.

@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
 
 -- A superseded spend job may no longer exist when its rollup needs retrying.
 CREATE TABLE IF NOT EXISTS click_rollup_repairs (
-  rollup_key TEXT PRIMARY KEY,
-  token TEXT NOT NULL,
+  rollup_key TEXT NOT NULL,
+  token TEXT PRIMARY KEY NOT NULL,
   retry_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_click_rollup_due ON click_rollup_repairs(retry_at);

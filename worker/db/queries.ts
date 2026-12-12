@@ -552,9 +552,14 @@ export async function recordConversion(
     .bind(conversion.program_id, conversion.order_id)
     .first<StoredConversion>();
   if (!existing) return { status: "duplicate", conversion: inserted };
-  if (!update || existing.click_id !== (conversion.click_id ?? null)) {
+  if (existing.click_id !== inserted.click_id) {
     return { status: "duplicate", conversion: existing };
   }
+
+  // A duplicate insert rolled back click enrichment too. Replay it only
+  // after verifying the existing order belongs to this click.
+  if (existing.click_id && preStatements?.length) await db.batch(preStatements);
+  if (!update) return { status: "duplicate", conversion: existing };
 
   const next: StoredConversion = {
     ...existing,

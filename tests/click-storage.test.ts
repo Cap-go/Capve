@@ -178,6 +178,35 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     expect(meta).toEqual([packedGeo, JSON.stringify({ ex: "ext_d1" })]);
   });
 
+  it.each(["lead", "approved"])("recovers delayed click attributes on a repeated %s postback", async status => {
+    const s = await seedOwnerAndCampaign("retry-" + status);
+    const created = Date.now();
+    const click = await makeSignedClickId(AUTH_SECRET, {
+      program_id: s.programId, affiliate_id: s.affId, offer_id: s.offerId, created_at: created, is_bot: false,
+    });
+    const storage: Env = {
+      ...env, APP_URL: "https://capve.app", AUTH_SECRET, CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acct", CF_ANALYTICS_API_TOKEN: "token", CLICKS_AE: { writeDataPoint() {} },
+    };
+    const post = (state: string) => fetchWorker(new Request(
+      `https://capve.app/click?cnv_id=${encodeURIComponent(click)}&order_id=repeat&cnv_status=${state}`,
+    ), storage);
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
+    try {
+      expect((await post("lead")).status).toBe(200);
+      expect(await env.DB.prepare("SELECT country FROM clicks WHERE id = ?").bind(click).first("country")).toBeNull();
+      sql.mockImplementation(async () => Response.json({ data: [{
+        blob2: s.affId, blob3: s.offerId, blob8: "FR", blob12: "publisher", blob17: click, double1: created,
+      }] }));
+      expect((await post(status)).status).toBe(200);
+      const rows = await env.DB.prepare(`SELECT c.country, c.sub1, cv.status FROM clicks c
+        JOIN conversions cv ON cv.click_id = c.id WHERE c.id = ?`).bind(click).all();
+      expect(rows.results).toEqual([{ country: "FR", sub1: "publisher", status }]);
+    } finally {
+      sql.mockRestore();
+    }
+  });
+
   it("records clicks to WAE with zero D1 writes, serves /lp?t=, and materializes converted clicks", async () => {
     const seeded = await seedOwnerAndCampaign("wae1");
     const points: Array<{ indexes?: string[]; blobs?: string[]; doubles?: number[] }> = [];
@@ -4216,7 +4245,8 @@ describe("bounded archive cost allocation", () => {
     expect(Object.fromEntries(costs)).toEqual({ a: 11, b: 11, c: 11, d: 10, e: 10, f: 10, g: 10, z: 50 });
   });
 
-  it.each([false, true])("rebuilds the daily rollup when a spend job loses ownership between raw parts (R2 outage %s)", async outage => {
+  it.each(["normal", "outage", "interrupted"])("rebuilds the daily rollup when a spend job loses ownership between raw parts (%s)", async mode => {
+    const outage = mode === "outage";
     const s = await seedOwnerAndCampaign("cost-superseded");
     const storage: Env = { ...env, APP_URL: "https://capve.app" };
     const day = "2026-01-05";
@@ -4240,15 +4270,33 @@ describe("bounded archive cost allocation", () => {
     const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
       if (prop === "put") return async (...args: Parameters<R2Bucket["put"]>) => {
         if (outage && args[0] === rollup) throw new Error("R2 outage");
+        if (mode === "interrupted" && args[0] === rollup && !recovered) {
+          // Run recovery before this request can return or execute any cleanup.
+          const now = Date.now();
+          await env.DB.prepare("INSERT INTO click_rollup_repairs (rollup_key, token, retry_at) VALUES (?, 'other', ?)")
+            .bind(rollup, otherRetry).run();
+          await runClickArchiveCron(storage, now + 10 * 60_000);
+          expect((await getGzipJson<DailyClickRollup>(target, rollup))?.total.click_cost_cents).toBe(10);
+          await runClickArchiveCron(storage, now + 18 * 60_000);
+          recovered = (await getGzipJson<DailyClickRollup>(target, rollup))?.total.click_cost_cents === 105;
+        }
         return target.put(...args);
       };
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
     } });
+    const otherRetry = Date.now() + 30 * 60_000;
+    let recovered = false;
     let checks = 0;
     await expect(applyArchivedR2CostUpdate({ ...storage, CLICKS_ARCHIVE: bucket }, plan.days, 200, undefined, async () => {
       if (++checks === 2) throw new Error("Superseded");
     })).rejects.toThrow(outage ? "R2 outage" : "Superseded");
+    if (mode === "interrupted") {
+      expect(recovered).toBe(true);
+      const pending = await env.DB.prepare("SELECT token, retry_at FROM click_rollup_repairs").all();
+      expect(pending.results).toEqual([{ token: "other", retry_at: otherRetry }]);
+      await runClickArchiveCron(storage, otherRetry);
+    }
     if (outage) {
       expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total.click_cost_cents).toBe(10);
       await runClickArchiveCron(storage, Date.now() + 600_000);
