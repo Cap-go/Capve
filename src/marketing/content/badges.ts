@@ -27,4 +27,12 @@ export const DIRECTORY_BADGES: DirectoryBadge[] = [
     width: 230,
     height: 50,
   },
+  {
+    name: "LLM Relevance",
+    href: "https://www.llmrelevance.com",
+    imgSrc: "https://www.llmrelevance.com/badges/llm-relevance-horizontal-light.svg",
+    alt: "LLM Relevance",
+    width: 154,
+    height: 44,
+  },
 ];
