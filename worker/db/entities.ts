@@ -1,5 +1,4 @@
 import type { Env } from "../types";
-import { hasTieredClickStorage } from "../lib/click-query";
 import { liveEntityHasClicks } from "../lib/wae-clicks";
 import type {
   AffiliateNetwork,
@@ -303,7 +302,7 @@ async function count(db: D1Database, sql: string, ...params: string[]): Promise<
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-export type DeleteResult = { ok: true } | { ok: false; status: 404 | 409; error: string };
+export type DeleteResult = { ok: true } | { ok: false; status: 404 | 409 | 503; error: string };
 
 /**
  * Deletes a traffic source, network, lander or offer. Refuses (409) while it is still
@@ -334,12 +333,16 @@ export async function deleteEntity(
     if (paths) blockers.push(`used by ${plural(paths, "path")}`);
     const clicks = await count(db, `SELECT COUNT(*) AS n FROM clicks WHERE ${column} = ?`, entityId);
     if (clicks) blockers.push(`has ${plural(clicks, "tracked click")}`);
-    if (!blockers.length && env && hasTieredClickStorage(env)) {
+    if (!blockers.length && env) {
       const archived = await db.prepare(
         "SELECT 1 FROM archived_click_refs WHERE kind = ? AND entity_id = ? LIMIT 1",
       ).bind(kind, entityId).first();
       if (archived) blockers.push("has archived clicks");
-      else if (await liveEntityHasClicks(env, kind, entityId)) blockers.push("has tracked clicks");
+      else if (await db.prepare("SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL").first()) {
+        const live = await liveEntityHasClicks(env, kind, entityId).catch(() => null);
+        if (live == null) return { ok: false, status: 503, error: "Click history unavailable. Retry later." };
+        if (live) blockers.push("has tracked clicks");
+      }
     }
   }
   if (kind === "offer") {

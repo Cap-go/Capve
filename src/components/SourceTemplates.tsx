@@ -961,13 +961,16 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
     setBusy(true);
     setError("");
     try {
-      await sourcesApi.updateCost(programId, {
+      const { cost_update } = await sourcesApi.updateCost(programId, {
         from,
         to,
         total_cents: Math.round(Number(total) * 100),
         ...(filterDim && filterValue.trim() ? { filter_dim: filterDim, filter_value: filterValue.trim() } : {}),
       });
       setTotal("");
+      if (cost_update.pending_adjustments) {
+        setUpdates(rows => [cost_update, ...rows.filter(row => row.id !== cost_update.id)]);
+      }
       await reload();
     } catch (err) {
       setError(message(err));
@@ -975,6 +978,18 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
       setBusy(false);
     }
   }
+
+  const pending = updates.some(update => update.pending_adjustments);
+  useEffect(() => {
+    if (!pending) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      sourcesApi.costUpdates(programId).then(result => {
+        if (!cancelled) setUpdates(result.cost_updates);
+      }).catch(() => { /* Keep the last known state and retry. */ });
+    }, 10_000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [programId, pending]);
 
   // A source token can be named like a built-in filter (e.g. Adcash `country`): keep the first.
   const filterOptions = [
@@ -1065,7 +1080,13 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
                     <td className="mono text-xs">
                       {u.filter_dim ? `${u.filter_dim}=${u.filter_value}` : "all"}
                     </td>
-                    <td>{formatMoney(u.total_cents)}</td>
+                    <td>{formatMoney(u.total_cents)}
+                      {!!u.pending_adjustments && (
+                        <div role="status" className="text-xs text-[var(--velo-muted)]">
+                          Updating reports · {u.pending_adjustments} pending
+                        </div>
+                      )}
+                    </td>
                     <td>{u.clicks_updated}</td>
                     <td>{u.origin === "api" ? "API sync" : "Manual"}</td>
                   </tr>

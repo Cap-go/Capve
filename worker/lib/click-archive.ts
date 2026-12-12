@@ -976,12 +976,16 @@ export async function archiveWaeDaysToR2(
        ORDER BY expires_at LIMIT 5`,
   ).bind(now).all<{ rollup_key: string; raw_keys_json: string }>();
   for (const old of expired.results) {
-    const keys = [old.rollup_key, ...JSON.parse(old.raw_keys_json) as string[]];
-    for (let i = 0; i < keys.length; i += 1000) await env.CLICKS_ARCHIVE.delete(keys.slice(i, i + 1000));
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM wae_staged_locators WHERE generation = ?").bind(old.rollup_key),
-      env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(old.rollup_key),
-    ]);
+    try {
+      const keys = [old.rollup_key, ...JSON.parse(old.raw_keys_json) as string[]];
+      for (let i = 0; i < keys.length; i += 1000) await env.CLICKS_ARCHIVE.delete(keys.slice(i, i + 1000));
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM wae_staged_locators WHERE generation = ?").bind(old.rollup_key),
+        env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(old.rollup_key),
+      ]);
+    } catch {
+      console.warn("[archive] Retaining failed generation cleanup for retry", old.rollup_key);
+    }
   }
   const state = await getClickStorageState(env.DB);
   // Never archive hybrid history from WAE before cutover_at is persisted.
@@ -1000,7 +1004,9 @@ export async function archiveWaeDaysToR2(
   const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
   // An outage can leave an entire day in D1 without any visible WAE event.
   const fallback = await env.DB.prepare(
-    `SELECT program_id, day FROM d1_click_days WHERE day >= ? AND day < ?`,
+    `SELECT program_id, day FROM d1_click_days WHERE day >= ?1 AND day < ?2
+     UNION SELECT program_id, day FROM click_archive_days WHERE source = 'wae'
+       AND needs_refresh = 1 AND day >= ?1 AND day < ?2`,
   ).bind(utcDayString(windowStartMs), todayDay).all<{ program_id: string; day: string }>();
   const seen = new Set(activePairs.map(p => p.program_id + "|" + p.day));
   for (const pair of fallback.results) {
@@ -1084,12 +1090,45 @@ export async function archiveWaeDaysToR2(
 
     // Ordinary IDs belong to D1 before cutover and during fallback. Their mirrors
     // use a separate WAE index, so this slice is disjoint from the export below.
-    const d1Count = await collectD1ClicksForSlice(
-      env.DB, programId, dayStart, dayEndExclusive, async (click) => {
-        addClickToRollup(rollup, click, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
-        await appendRawClick(click);
-      },
-    );
+    // Each generation starts with D1 rows in (created_at, id) order. Merge
+    // the previous prefix with the live cursor, including partially pruned days.
+    const previous = await env.DB.prepare(
+      "SELECT raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae'",
+    ).bind(programId, day).first<{ raw_keys_json: string }>();
+    async function* previousD1() {
+      for (const key of JSON.parse(previous?.raw_keys_json ?? "[]") as string[]) {
+        const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
+        if (!part) throw new Error("Missing previous snapshot part " + key);
+        for (const row of part.items) {
+          if (row.id.startsWith("clk_w_") || row.lp_only) return;
+          yield row;
+        }
+      }
+    }
+    const prior = previousD1();
+    let old = (await prior.next()).value;
+    let d1Count = 0;
+    const emit = async (row: ArchivedRawClick) => {
+      addClickToRollup(rollup, row, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
+      await appendRawClick(row);
+      d1Count++;
+    };
+    await collectD1ClicksForSlice(env.DB, programId, dayStart, dayEndExclusive, async click => {
+      while (old && (old.created_at < click.created_at ||
+        (old.created_at === click.created_at && old.id < click.id))) {
+        await emit(old);
+        old = (await prior.next()).value;
+      }
+      if (old && old.id === click.id) {
+        click.lp_clicked_at ??= old.lp_clicked_at;
+        old = (await prior.next()).value;
+      }
+      await emit(click);
+    });
+    while (old) {
+      await emit(old);
+      old = (await prior.next()).value;
+    }
 
     // B. Stream post-cutover WAE raw clicks for this day into compressed NDJSON parts.
     //    If this day received retroactive `cost_adj` datapoints, reconcile each raw human click's
@@ -1222,15 +1261,9 @@ export async function archiveWaeDaysToR2(
     await putGzipJson(bucket, rKey, rollup);
 
     // Verify rollup AND every raw NDJSON part persisted in R2 before recording the watermark.
-    if (!(await bucket.head(rKey))) return;
-    let allPartsOk = true;
-    for (const pk of rawKeys) {
-      if (!(await bucket.head(pk))) {
-        allPartsOk = false;
-        break;
-      }
+    for (const key of [rKey, ...rawKeys]) {
+      if (!(await bucket.head(key))) throw new Error("Missing snapshot object " + key);
     }
-    if (!allPartsOk) return;
 
     // Switch the manifest and its legacy locators in one transaction. Retire the
     // previous generation after a grace period for readers holding its manifest.

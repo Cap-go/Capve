@@ -998,13 +998,13 @@ function hasD1Overlap(part: ProgramClickPartition, seg: RemoteSegment) {
   return part.d1Ranges.some(range => range.from <= seg.to && range.to >= seg.from);
 }
 
-async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, requested: number) {
+async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, requested: number, start = 0) {
   if (seg.kind === "r2") {
     yield* readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, requested);
     return;
   }
-  for (let offset = 0; offset < requested;) {
-    const limit = Math.min(2000, requested - offset);
+  for (let offset = start; offset < start + requested;) {
+    const limit = Math.min(2000, start + requested - offset);
     const rows = await queryWaeClickLog(env, programId, { from: seg.from, to: seg.to, limit, offset });
     if (!rows.length) return;
     yield rows;
@@ -1015,9 +1015,9 @@ async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, 
 
 // Merge the sparse D1 side before applying either a log offset or an export cap.
 async function* mergedLogPages(
-  env: Env, programId: string, seg: RemoteSegment, requested: number, overlap: boolean,
+  env: Env, programId: string, seg: RemoteSegment, requested: number, overlap: boolean, start = 0,
 ): AsyncGenerator<ArchivedRawClick[]> {
-  const remote = remoteLogPages(env, programId, seg, requested);
+  const remote = remoteLogPages(env, programId, seg, requested, start);
   if (!overlap) {
     yield* remote;
     return;
@@ -1244,7 +1244,22 @@ export async function queryTieredClickLog(
       remainingOffset -= seg.dayRow.clicks_count;
       continue;
     }
-    for await (const rows of mergedLogPages(env, programId, seg, remainingOffset + remainingLimit, overlap)) {
+    let start = 0;
+    if (seg.kind === "wae" && overlap && remainingOffset >= 2000) {
+      // Even if every local row precedes the requested page, these remote
+      // rows must be skipped. Merge the remaining window with all local rows.
+      const local = await env.DB.prepare(`SELECT COUNT(*) AS n FROM clicks
+        WHERE program_id = ? AND created_at BETWEEN ? AND ? AND substr(id, 1, 6) != 'clk_w_'`)
+        .bind(programId, seg.from, seg.to).first<number>("n") ?? 0;
+      const remote = await queryWaeClickCount(env, programId, seg.from, seg.to);
+      if (remainingOffset >= remote + local) {
+        remainingOffset -= remote + local;
+        continue;
+      }
+      start = Math.max(0, remainingOffset - local);
+      remainingOffset -= start;
+    }
+    for await (const rows of mergedLogPages(env, programId, seg, remainingOffset + remainingLimit, overlap, start)) {
       const skip = Math.min(remainingOffset, rows.length);
       remainingOffset -= skip;
       const taken = rows.slice(skip);

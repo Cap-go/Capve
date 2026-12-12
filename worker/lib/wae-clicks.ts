@@ -511,43 +511,40 @@ const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
 
 async function ledgerCosts(env: Env, programId: string, from: number, to: number, filters: { dim: string; value: string }[] = []) {
   const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
-  const start = new Date(from).toISOString().slice(0, 10);
-  const end = new Date(to).toISOString().slice(0, 10);
-  let cursor = "";
+  let anchor = from;
+  let metadata = "";
   for (;;) {
     const page = await env.DB.prepare(
-      `SELECT b.id, b.payload FROM wae_cost_batches b
-       JOIN (SELECT DISTINCT batch_id FROM wae_cost_batch_days
-             WHERE program_id = ? AND day BETWEEN ? AND ? AND batch_id > ?) d ON d.batch_id = b.id
-       WHERE NOT EXISTS (
-         SELECT 1 FROM json_each(?) f JOIN json_each(b.filters) prior
-           ON json_extract(f.value, '$.dim') = json_extract(prior.value, '$.dim')
-          AND json_extract(f.value, '$.value') != json_extract(prior.value, '$.value'))
-       ORDER BY b.id LIMIT 8`,
-    ).bind(programId, start, end, cursor, JSON.stringify(filters)).all<{ id: string; payload: string }>();
-    for (const batch of page.results) {
-      cursor = batch.id;
-      for (const adj of JSON.parse(batch.payload) as CostAdjustment[]) {
-        if (adj.program_id !== programId || adj.created_at < from || adj.created_at > to) continue;
-        const { blobs } = costAdjustmentPoint(adj);
-        const hour = Math.floor(adj.created_at / 3_600_000);
-        const key = JSON.stringify([hour, adj.is_unique !== false, adj.asn ?? 0, blobs]);
-        const group = groups.get(key);
-        if (group) {
-          group.cost_cents += adj.delta_cost_cents;
-          group.unknown_costs -= adj.resolved_unknown_costs ?? 0;
-          continue;
-        }
-        groups.set(key, {
-          ...Object.fromEntries(blobs.map((value, i) => [`blob${i + 1}`, value])),
-          hour_mid_ms: hour * 3_600_000 + 1_800_000,
-          event_kind: "cost_adj", is_unique_dim: adj.is_unique === false ? 0 : 1,
-          asn: adj.asn ?? 0, cost_cents: adj.delta_cost_cents,
-          unknown_costs: -(adj.resolved_unknown_costs ?? 0),
-        });
+      `SELECT anchor, metadata, cents, resolved FROM wae_cost_ledger
+       WHERE program_id = ? AND anchor BETWEEN ? AND ? AND (anchor, metadata) > (?, ?)
+         AND NOT EXISTS (SELECT 1 FROM json_each(?) f
+           WHERE json_extract(metadata, '$.' || json_extract(f.value, '$.dim')) != json_extract(f.value, '$.value'))
+       ORDER BY anchor, metadata LIMIT 500`,
+    ).bind(programId, anchor, to, anchor, metadata, JSON.stringify(filters))
+      .all<{ anchor: number; metadata: string; cents: number; resolved: number }>();
+    for (const row of page.results) {
+      anchor = row.anchor;
+      metadata = row.metadata;
+      const adj: CostAdjustment = { ...JSON.parse(metadata), program_id: programId, created_at: anchor,
+        delta_cost_cents: row.cents, resolved_unknown_costs: row.resolved };
+      const { blobs } = costAdjustmentPoint(adj);
+      const hour = Math.floor(adj.created_at / 3_600_000);
+      const key = JSON.stringify([hour, adj.is_unique !== false, adj.asn ?? 0, blobs]);
+      const group = groups.get(key);
+      if (group) {
+        group.cost_cents += adj.delta_cost_cents;
+        group.unknown_costs -= adj.resolved_unknown_costs ?? 0;
+        continue;
       }
+      groups.set(key, {
+        ...Object.fromEntries(blobs.map((value, i) => [`blob${i + 1}`, value])),
+        hour_mid_ms: hour * 3_600_000 + 1_800_000,
+        event_kind: "cost_adj", is_unique_dim: adj.is_unique === false ? 0 : 1,
+        asn: adj.asn ?? 0, cost_cents: adj.delta_cost_cents,
+        unknown_costs: -(adj.resolved_unknown_costs ?? 0),
+      });
     }
-    if (page.results.length < 8) return Array.from(groups.values());
+    if (page.results.length < 500) return Array.from(groups.values());
   }
 }
 
@@ -599,8 +596,13 @@ export async function queryWaeCostGroupsForAdjustment(
   }
 
   const inRangeCond = `double1 >= ${floorFrom} AND double1 <= ${floorTo}`;
-  const rows = await queryWaeSql<Record<string, unknown>>(env,
-    `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
+  const dimensions = `hour_mid_ms, is_unique_dim, asn, blob2, blob3, blob4, blob5, blob6, blob7, blob8,
+              blob9, blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`;
+  const rows: Record<string, unknown>[] = [];
+  const pageSize = 2000;
+  for (;;) {
+    const page = await queryWaeSql<Record<string, unknown>>(env,
+      `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
             if(double10 > 0 OR double3 > 0, 1, 0) AS is_unique_dim, double7 AS asn,
             blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
             blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, blob1 AS event_kind,
@@ -611,20 +613,22 @@ export async function queryWaeCostGroupsForAdjustment(
             MIN(if(blob1 = 'click' AND ${inRangeCond}, double1, 9007199254740991)) AS min_click_ms
      FROM ${dataset}
      WHERE ${conds.join(" AND ")} AND blob1 IN ('click', 'cost_adj')
-     GROUP BY hour_mid_ms, is_unique_dim, asn, blob2, blob3, blob4, blob5, blob6, blob7, blob8,
-              blob9, blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`,
-  );
+     GROUP BY ${dimensions} ORDER BY ${dimensions}
+     LIMIT ${pageSize} OFFSET ${rows.length}`);
+    rows.push(...page);
+    if (page.length < pageSize) break;
+  }
 
   const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo, filters)).filter(row =>
     filters.every(f => !DIRECT_BLOB_DIM[f.dim] || row[DIRECT_BLOB_DIM[f.dim]!] === f.value));
   for (const row of ledger) rows.push(row);
   // Older adjustments covered either a whole base group or one external ID.
   // Split those amounts among the narrower IP/agent groups just once.
-  const legacy = new Map<string, { humans: number; cost: number; unknown: number }>();
+  const legacy = new Map<string, { cost: number; unknown: number }>();
   function totals(key: string) {
     let value = legacy.get(key);
     if (!value) {
-      value = { humans: 0, cost: 0, unknown: 0 };
+      value = { cost: 0, unknown: 0 };
       legacy.set(key, value);
     }
     return value;
@@ -722,11 +726,6 @@ export async function queryWaeCostGroupsForAdjustment(
       prior.unknown += inRangeUnknown;
       continue;
     }
-    if (!isCostAdj) {
-      totals(baseKey).humans += inRangeClicks - inRangeBots;
-      totals(exKey).humans += inRangeClicks - inRangeBots;
-    }
-    if (targetExternalId !== null && ex !== targetExternalId) continue;
     const key = clickCostMetadataKey(baseKey, meta);
     const prev = merged.get(key);
     const clickCost = isCostAdj ? 0 : inRangeCost;
@@ -775,18 +774,40 @@ export async function queryWaeCostGroupsForAdjustment(
     }
   }
 
-  const out: WaeCostAdjustmentGroup[] = [];
-  for (const g of merged.values()) {
+  // Resolve narrow adjustments first. A sampled-out resolution in one
+  // cohort cannot cancel another cohort's unknown weight.
+  const groups = [...merged.values()].map(g => {
     const humans = Math.max(0, Math.round(g.in_range_clicks) - Math.round(g.in_range_bots));
-    if (humans <= 0) continue;
-    let existingCost = g.in_range_click_cost + g.hour_adj_cost;
-    let unknownCosts = g.in_range_click_unknown + g.hour_adj_unknown;
-    for (const scope of [g.baseKey, JSON.stringify([g.baseKey, g.external_id])]) {
-      const prior = legacy.get(scope);
-      if (!prior?.humans) continue;
-      existingCost += prior.cost * humans / prior.humans;
-      unknownCosts += prior.unknown * humans / prior.humans;
+    return { g, humans, unknown: Math.min(humans, Math.max(0, g.in_range_click_unknown + g.hour_adj_unknown)),
+      cost: g.in_range_click_cost + g.hour_adj_cost };
+  });
+  for (const external of [true, false]) {
+    if (!legacy.size) break;
+    const scopes = new Map<string, typeof groups>();
+    for (const group of groups) {
+      const { baseKey, external_id } = group.g;
+      const key = external ? JSON.stringify([baseKey, external_id]) : baseKey;
+      if (!legacy.has(key)) continue;
+      const cohort = scopes.get(key) ?? [];
+      cohort.push(group);
+      scopes.set(key, cohort);
     }
+    for (const [key, cohort] of scopes) {
+      const prior = legacy.get(key)!;
+      let resolutions = Math.max(0, -prior.unknown);
+      let known = 0;
+      for (const group of cohort) {
+        const resolved = Math.min(group.unknown, resolutions);
+        group.unknown -= resolved;
+        resolutions -= resolved;
+        known += group.humans - group.unknown;
+      }
+      if (known) for (const group of cohort) group.cost += prior.cost * (group.humans - group.unknown) / known;
+    }
+  }
+  const out: WaeCostAdjustmentGroup[] = [];
+  for (const { g, humans, unknown: unknownCosts, cost: existingCost } of groups) {
+    if (humans <= 0 || (targetExternalId !== null && g.external_id !== targetExternalId)) continue;
     out.push({
       hour_mid_ms: g.target_ms,
       affiliate_id: g.affiliate_id,
@@ -1700,7 +1721,6 @@ export async function forEachWaeRawClicksPageForDay(
   }
 
   let totalExported = 0;
-  let cursorMs = -1;
   let cursorId = "";
   let pages = 0;
 
@@ -1709,10 +1729,9 @@ export async function forEachWaeRawClicksPageForDay(
       return { totalExported, truncated: true };
     }
     pages++;
-    const cursorClause =
-      cursorMs >= 0
-        ? ` AND (double1 > ${cursorMs} OR (double1 = ${cursorMs} AND blob17 > ${sqlLiteral(cursorId)}))`
-        : "";
+    // Older tokenless LP events use second precision. Page both streams by
+    // click ID so a fractional-second boundary cannot split a matched pair.
+    const cursorClause = cursorId ? ` AND blob17 > ${sqlLiteral(cursorId)}` : "";
     const rows = await queryWaeSql<Record<string, unknown>>(
       env,
       `SELECT blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
@@ -1722,19 +1741,15 @@ export async function forEachWaeRawClicksPageForDay(
        WHERE index1 = ${sqlLiteral(programId)}
          AND blob1 = 'click'
          AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}${cursorClause}
-       ORDER BY double1 ASC, blob17 ASC
+       ORDER BY blob17 ASC
        LIMIT ${pageSize}`,
     );
-    // LP events are anchored to the click timestamp. Use the same disjoint
-    // keyset interval, including any LP observations beyond the last click.
     const last = rows.at(-1);
-    const end = last && rows.length === pageSize
-      ? ` AND (double1 < ${Number(last.double1)} OR (double1 = ${Number(last.double1)} AND blob17 <= ${sqlLiteral(String(last.blob17))}))`
-      : "";
+    const end = last && rows.length === pageSize ? ` AND blob17 <= ${sqlLiteral(String(last.blob17))}` : "";
     const clickIds = new Set(rows.map(r => String(r.blob17)));
     const lpMap = new Map<string, LpObservation>();
     const lpLimit = 2000;
-    let after = "";
+    let after = cursorId;
     for (;;) {
       const lpRows = await queryWaeSql<Record<string, unknown>>(env,
         `SELECT blob17 AS click_id, MIN(double1) AS lp_at, AVG(double5 * _sample_interval) AS lp_weight,
@@ -1742,7 +1757,7 @@ export async function forEachWaeRawClicksPageForDay(
                 blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
          FROM ${dataset}
          WHERE index1 = ${sqlLiteral(programId)} AND blob1 = 'lp'
-           AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}${cursorClause}${end}
+           AND double1 >= ${Math.floor(startMs / 1000) * 1000} AND double1 < ${Math.floor(endMs)}${end}
            AND blob17 > ${sqlLiteral(after)}
          GROUP BY click_id, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
                   blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
@@ -1755,7 +1770,7 @@ export async function forEachWaeRawClicksPageForDay(
         const weight = Number(row.lp_weight ?? 1);
         if (!id || id === after) continue;
         after = id;
-        if (at < startMs || at >= endMs || !(weight > 0)) continue;
+        if ((at < startMs && !clickIds.has(id)) || at >= endMs || !(weight > 0)) continue;
         if (clickIds.has(id)) lpMap.set(id, { at, weight });
         else unmatched.push({ ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
       }
@@ -1771,7 +1786,6 @@ export async function forEachWaeRawClicksPageForDay(
       if (!clickId) continue;
       const createdAt = Math.round(Number(r.double1 ?? 0));
       batch.push(decode(r, clickId, createdAt, lpMap.get(clickId)));
-      cursorMs = createdAt;
       cursorId = clickId;
     }
 
@@ -1788,7 +1802,7 @@ export async function forEachWaeRawClicksPageForDay(
 
 /** Entity IDs are globally unique. A single lookup covers all of an owner's campaigns. */
 export async function liveEntityHasClicks(env: Env, kind: "offer" | "lander", id: string) {
-  if (resolveClickStorageMode(env) !== "wae") return false;
+  if (resolveClickStorageMode(env) !== "wae") return null;
   const rows = await queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)}
     WHERE blob1 = 'click' AND ${kind === "offer" ? "blob3" : "blob4"} = ${sqlLiteral(id)} LIMIT 1`);
   return rows.length > 0;

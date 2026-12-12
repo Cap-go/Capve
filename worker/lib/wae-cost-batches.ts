@@ -6,7 +6,7 @@ import { clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCA
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
-type Scope = { origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
+type Scope = { updateId?: string; origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
 export type CostWriteBudget = { remaining: number; groupsRemaining?: number };
 
@@ -109,9 +109,8 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
       .bind(JSON.stringify(writes), batch.id).run();
     throw error;
   }
-  // Retain the adjustment ledger throughout the hot window. WAE may sample individual writes.
-  await env.DB.prepare("UPDATE wae_cost_batches SET sent_at = ? WHERE id = ?")
-    .bind(Date.now(), batch.id).run();
+  // The cumulative ledger was committed atomically with the queue entry.
+  await env.DB.prepare("DELETE FROM wae_cost_batches WHERE id = ?").bind(batch.id).run();
   return true;
 }
 
@@ -120,19 +119,35 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
 export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustment[], budget: CostWriteBudget) {
   if (!writes.length) return 0;
   const updates: D1PreparedStatement[] = [];
+  // Record the incoming delta exactly once, even when folded into an older
+  // unsent batch. Publication and receipt recovery never alter this baseline.
+  for (let i = 0; i < writes.length; i += 200) {
+    updates.push(env.DB.prepare(`INSERT INTO wae_cost_ledger(program_id, anchor, metadata, cents, resolved)
+      SELECT json_extract(value, '$.program_id'), json_extract(value, '$.created_at'),
+        json_remove(value, '$.program_id', '$.created_at', '$.delta_cost_cents', '$.resolved_unknown_costs'),
+        json_extract(value, '$.delta_cost_cents'), coalesce(json_extract(value, '$.resolved_unknown_costs'), 0)
+      FROM json_each(?) WHERE true
+      ON CONFLICT(program_id, anchor, metadata) DO UPDATE SET
+        cents = cents + excluded.cents, resolved = resolved + excluded.resolved`)
+      .bind(JSON.stringify(writes.slice(i, i + 200))));
+  }
   const affectedDays = new Set(writes.map(w => JSON.stringify([w.program_id, utcDayString(w.created_at)])));
   // Under the account lease, fold replacements into untouched points only.
   // An attempted batch retains immutable point IDs and amounts for receipt recovery.
   if (scope.origin === "api") {
     const key = (w: Adjustment) => JSON.stringify([w.program_id, w.created_at, clickCostMetadataKey(clickCostGroupKey(w), w)]);
+    const programs = JSON.stringify([...new Set(writes.map(w => w.program_id))]);
     const incoming = new Map(writes.map(w => [key(w), w]));
     let cursor = 0;
     while (incoming.size) {
       const rows = await env.DB.prepare(
         `SELECT rowid AS seq, id, payload FROM wae_cost_batches
          WHERE account_id = ? AND sent_at IS NULL AND attempted_at IS NULL
-           AND from_ms <= ? AND to_ms >= ? AND rowid > ? AND filters = ? ORDER BY rowid LIMIT 8`,
-      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? [])).all<{ seq: number; id: string; payload: string }>();
+           AND from_ms <= ? AND to_ms >= ? AND rowid > ? AND filters = ?
+           AND EXISTS (SELECT 1 FROM wae_cost_batch_days d WHERE d.batch_id = wae_cost_batches.id
+             AND d.program_id IN (SELECT value FROM json_each(?)))
+         ORDER BY rowid LIMIT 8`,
+      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? []), programs).all<{ seq: number; id: string; payload: string }>();
       for (const row of rows.results) {
         cursor = row.seq;
         const points = JSON.parse(row.payload) as Adjustment[];
@@ -178,8 +193,8 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   await env.DB.batch([
     ...updates,
     ...batches.map(batch => env.DB.prepare(
-      "INSERT INTO wae_cost_batches(id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).bind(batch.id, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)),
+      "INSERT INTO wae_cost_batches(id, update_id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).bind(batch.id, scope.updateId ?? null, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)),
     env.DB.prepare(`INSERT OR IGNORE INTO wae_cost_batch_days (program_id, day, batch_id)
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
       FROM json_each(?)`).bind(days),
@@ -218,7 +233,7 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
       await drainAccount(env, account_id, budget, retryBefore);
     }, true);
   }
-  await env.DB.prepare("DELETE FROM wae_cost_batches WHERE sent_at < ?").bind(Date.now() - 90 * 86_400_000).run();
+  await env.DB.prepare("DELETE FROM wae_cost_ledger WHERE anchor < ?").bind(Date.now() - 90 * 86_400_000).run();
 }
 
 async function drainAccount(env: Env, account: string, budget: CostWriteBudget, retryBefore: number) {

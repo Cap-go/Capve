@@ -37,7 +37,7 @@ export type PlatformOverview = {
   users: number;
   programs: number;
   affiliates: number;
-  clicks: number;
+  clicks: number | null;
   conversions: number;
   revenue_cents: number;
 };

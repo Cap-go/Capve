@@ -7,6 +7,7 @@ async function platformClicks(env: Env) {
   const ids = programs.results.map(p => p.id);
   const now = Date.now();
   const plan = await loadTieredClickPlan(env, ids, new Map(ids.map(id => [id, { from: 0, to: now }])), { now });
+  if (plan.state.cutover_at != null && plan.mode !== "wae") return null;
   let total = 0;
   const live = new Map<string, { from: number; to: number; ids: Set<string> }>();
   const ranges: [string, number, number, number][] = [];
@@ -43,7 +44,7 @@ export type PlatformOverview = {
   users: number;
   programs: number;
   affiliates: number;
-  clicks: number;
+  clicks: number | null;
   conversions: number;
   revenue_cents: number;
 };
@@ -58,18 +59,18 @@ export type PlatformUserRow = {
 };
 
 export async function getPlatformOverview(db: D1Database, env?: Env): Promise<PlatformOverview> {
-  const tiered = env && hasTieredClickStorage(env) ? await platformClicks(env) : null;
+  const tiered = env && hasTieredClickStorage(env) ? await platformClicks(env).catch(() => null) : undefined;
   const row = await db
     .prepare(
       `SELECT
         (SELECT COUNT(*) FROM users) AS users,
         (SELECT COUNT(*) FROM programs) AS programs,
         (SELECT COUNT(*) FROM affiliates) AS affiliates,
-        ${tiered == null ? "(SELECT COUNT(*) FROM clicks)" : "?"} AS clicks,
+        ${tiered === undefined ? "(SELECT COUNT(*) FROM clicks)" : "?"} AS clicks,
         (SELECT COUNT(*) FROM conversions) AS conversions,
         (SELECT COALESCE(SUM(amount_cents), 0) FROM conversions) AS revenue_cents`,
     )
-    .bind(...(tiered == null ? [] : [tiered]))
+    .bind(...(tiered === undefined ? [] : [tiered]))
     .first<PlatformOverview>();
   return (
     row ?? {

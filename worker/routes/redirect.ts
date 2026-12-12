@@ -598,37 +598,21 @@ lp.get("/:clickId", async (c) => {
         // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
         created_at: payload.created_at,
       });
-      if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
-        backgroundTasks(c)(
-          invalidateArchivedDayForLateLp(
-            c.env.DB,
-            payload.program_id,
-            payload.created_at,
-            c.env,
-            now,
-            payload.id,
-          ),
-        );
-      }
+    }
+    if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
+      backgroundTasks(c)(
+        invalidateArchivedDayForLateLp(
+          c.env.DB,
+          payload.program_id,
+          payload.created_at,
+          c.env,
+          now,
+          payload.id,
+        ),
+      );
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
       backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
-      if (
-        !c.env.CLICKS_AE &&
-        payload.created_at > 0 &&
-        utcDayString(payload.created_at) < utcDayString(now)
-      ) {
-        backgroundTasks(c)(
-          invalidateArchivedDayForLateLp(
-            c.env.DB,
-            payload.program_id,
-            payload.created_at,
-            c.env,
-            now,
-            payload.id,
-          ),
-        );
-      }
     }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
     url = withQueryParam(url, "click_id", payload.id);
@@ -732,20 +716,20 @@ lp.get("/:clickId", async (c) => {
             click_id: clickId,
             is_bot: signed.is_bot,
             is_unique: enriched?.is_unique,
-            created_at: signed.created_at,
+            created_at: enriched?.created_at ?? signed.created_at,
           });
-          if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
-            backgroundTasks(c)(
-              invalidateArchivedDayForLateLp(
-                c.env.DB,
-                signed.program_id,
-                signed.created_at,
-                c.env,
-                now,
-                clickId,
-              ),
-            );
-          }
+        }
+        if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
+          backgroundTasks(c)(
+            invalidateArchivedDayForLateLp(
+              c.env.DB,
+              signed.program_id,
+              signed.created_at,
+              c.env,
+              now,
+              clickId,
+            ),
+          );
         }
 
         let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
@@ -853,8 +837,8 @@ lp.get("/:clickId", async (c) => {
   }
 
   // LP click stat is recorded after the response; it never blocks the offer redirect.
+  const now = Date.now();
   if (click.lp_clicked_at == null) {
-    const now = Date.now();
     backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
@@ -892,18 +876,18 @@ lp.get("/:clickId", async (c) => {
         created_at: click.created_at,
       });
     }
-    if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
-      backgroundTasks(c)(
-        invalidateArchivedDayForLateLp(
-          c.env.DB,
-          click.program_id,
-          click.created_at,
-          c.env,
-          now,
-          click.id,
-        ),
-      );
-    }
+  }
+  if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
+    backgroundTasks(c)(
+      invalidateArchivedDayForLateLp(
+        c.env.DB,
+        click.program_id,
+        click.created_at,
+        c.env,
+        now,
+        click.id,
+      ),
+    );
   }
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);

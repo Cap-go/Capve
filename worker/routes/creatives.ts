@@ -54,7 +54,7 @@ creatives.get("/:id/creatives", async (c) => {
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
-  const [{ creatives: rows, history, clicks }, base] = await Promise.all([
+  const [{ creatives: rows, history, clicks, unavailable }, base] = await Promise.all([
     listCampaignCreatives(c.env.DB, program.id, c.env),
     trackingBase(c.env.DB, c.env.APP_URL, program),
   ]);
@@ -63,6 +63,7 @@ creatives.get("/:id/creatives", async (c) => {
     creatives: rows.map((row) => ({
       ...row,
       has_clicks: (clicks.get(row.id) ?? 0) > 0,
+      ...(unavailable.has(row.id) ? { history_unavailable: true } : {}),
       tracking_url: base ? withCreativeParam(base, row.id) : null,
       history: history.filter((entry) => entry.creative_id === row.id),
     })),

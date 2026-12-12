@@ -1287,8 +1287,8 @@ export async function getGroupedReport(
   }
   // Choose join direction per campaign from its actual in-range click count: selective ranges
   // probe clicks -> conversions (avoiding historical conversion scans), while broad ranges
-  // probe conversions -> clicks (avoiding wide click scans). Campaigns with 0 clicks are skipped.
-  const convertedProgramIds = programIds.filter((id) => (clicksByProgram.get(id) ?? 0) > 0);
+  // probe conversions -> clicks (avoiding wide click scans). Sampled-out clicks may still have D1 conversions.
+  const convertedProgramIds = programIds;
   const convertedQueries = convertedProgramIds.map((programId) => {
     const strategy: ConvertedScanStrategy =
       (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD
@@ -1760,9 +1760,7 @@ async function runImportedClickCost(
   const replaced = new Map<string, number>();
   if (plan.windows.length === 0 && plan.cpaEntries.length === 0) return replaced;
 
-  const activeCpaEntries = plan.cpaEntries.filter(
-    ([programId]) => (clicksByProgram.get(programId) ?? 0) > 0,
-  );
+  const activeCpaEntries = plan.cpaEntries;
   const cpaQueries = activeCpaEntries.map(([programId, span]) => {
     const strategy: ConvertedScanStrategy =
       (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD

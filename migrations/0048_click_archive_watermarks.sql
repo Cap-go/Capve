@@ -147,8 +147,20 @@ CREATE TABLE IF NOT EXISTS wae_cost_leases (
   expires_at INTEGER NOT NULL
 );
 
+-- One cumulative amount per observed cohort, independent of import frequency.
+CREATE TABLE IF NOT EXISTS wae_cost_ledger (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  anchor INTEGER NOT NULL,
+  metadata TEXT NOT NULL,
+  cents REAL NOT NULL,
+  resolved REAL NOT NULL,
+  PRIMARY KEY (program_id, anchor, metadata)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_wae_cost_expiry ON wae_cost_ledger(anchor);
+
 CREATE TABLE IF NOT EXISTS wae_cost_batches (
   id TEXT PRIMARY KEY,
+  update_id TEXT,
   account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   from_ms INTEGER NOT NULL,
   to_ms INTEGER NOT NULL,
@@ -158,6 +170,7 @@ CREATE TABLE IF NOT EXISTS wae_cost_batches (
   attempted_at INTEGER,
   sent_at INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_wae_pending_update ON wae_cost_batches(update_id) WHERE sent_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_pending ON wae_cost_batches(sent_at);
 

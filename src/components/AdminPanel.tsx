@@ -44,7 +44,7 @@ export function AdminPanel() {
             { label: "Users", value: overview.users },
             { label: "Campaigns", value: overview.programs },
             { label: "Affiliates", value: overview.affiliates },
-            { label: "Clicks", value: overview.clicks },
+            { label: "Clicks", value: overview.clicks ?? "Unavailable" },
             { label: "Conversions", value: overview.conversions },
             { label: "Revenue", value: formatMoney(overview.revenue_cents) },
           ].map((item) => (

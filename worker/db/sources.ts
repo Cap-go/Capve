@@ -271,6 +271,7 @@ async function applyCostUpdateLocked(
   const filters = input.filters ?? [];
   const now = Date.now();
   let updated = 0;
+  const updateId = id("cst");
   let pending = 0;
   const scope = input.programId
     ? { sql: "program_id = ?", binds: [input.programId] }
@@ -544,7 +545,7 @@ async function applyCostUpdateLocked(
           }
 
           if (pendingWaeWrites.length > 0 && fullEnv.CLICKS_AE) {
-            pending = await enqueueAdjustments(fullEnv, input, pendingWaeWrites, budget);
+            pending = await enqueueAdjustments(fullEnv, { ...input, updateId }, pendingWaeWrites, budget);
           }
 
           // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
@@ -592,7 +593,7 @@ async function applyCostUpdateLocked(
   const filterDim = filters.map((f) => f.dim).join(",") || null;
   const filterValue = filters.map((f) => f.value).join(",") || null;
   const log: CostUpdate = {
-    id: id("cst"),
+    id: updateId,
     user_id: input.userId,
     program_id: input.programId ?? null,
     traffic_source_id: input.trafficSourceId ?? null,
@@ -639,7 +640,8 @@ export async function listCostUpdates(
 ): Promise<CostUpdate[]> {
   const { results } = await db
     .prepare(
-      `SELECT * FROM cost_updates
+      `SELECT u.*, (SELECT SUM(points) FROM wae_cost_batches
+          WHERE update_id = u.id AND sent_at IS NULL) AS pending_adjustments FROM cost_updates u
        WHERE user_id = ? AND (program_id = ? OR (program_id IS NULL AND traffic_source_id = ?))
        ORDER BY created_at DESC LIMIT ?`,
     )

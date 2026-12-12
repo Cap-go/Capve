@@ -36,12 +36,12 @@ import {
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
-import { queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
+import { queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
 import { sealSecret } from "../worker/lib/secret-box";
-import { applyCostUpdate } from "../worker/db/sources";
+import { applyCostUpdate, listCostUpdates } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
 import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "../worker/cron/archive-clicks";
@@ -346,6 +346,11 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
     // 2. Follow the signed {lp_click_url} from the lander redirect (still 0 rows in D1 clicks!).
     const lpUrl = loc.searchParams.get("next")!;
     expect(lpUrl).toContain(`/lp/${clickId}?t=`);
+    const encoded = new URL(lpUrl).searchParams.get("t")!.split(".")[0]!;
+    const body = atob(encoded.replace(/-/g, "+").replace(/_/g, "/"));
+    expect(body.charCodeAt(0)).toBe(1); // AES-GCM envelope
+    expect(body).not.toContain("192.0.2.1");
+    expect(body).not.toContain("Mozilla/5.0");
     const lpRes = await fetchWorker(new Request(lpUrl), waeEnv);
     expect(lpRes.status).toBe(302);
     const offerLoc = new URL(lpRes.headers.get("location")!);
@@ -427,11 +432,7 @@ describe("WAE hot path, stateless LP click, and conversion materialization", () 
 describe("WAE SQL aggregation with _sample_interval weighting and cutover_at separation", () => {
   it("merges pre-cutover D1 clicks and post-cutover WAE clicks without double-counting materialized clk_w_ rows", async () => {
     const seeded = await seedOwnerAndCampaign("wae2");
-    // Pin at least 12h into the current UTC month so `cutoverAt = now - 1h` and pre-cutover clicks
-    // always fall in the same UTC month even if tests run near 00:00 UTC on the 1st of a month.
-    const realNow = new Date();
-    const minSameMonthTs = Date.UTC(realNow.getUTCFullYear(), realNow.getUTCMonth(), 1, 12, 0, 0);
-    const now = Math.max(realNow.getTime(), minSameMonthTs);
+    const now = Date.UTC(2026, 5, 15, 12);
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const cutoverAt = now - 3_600_000; // 1 hour ago
     await ensureWaeCutoverAt(env.DB, cutoverAt);
@@ -1356,6 +1357,9 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
           headers: { "content-type": "application/json" },
         });
       }
+      if (sql.includes("OFFSET 2499")) {
+        return Response.json({ data: [{ id: "clk_w_mixed", affiliate_id: seeded.affId, created_at: cutoverAt + 5000 }] });
+      }
       if (sql.includes("OFFSET 2500")) {
         return new Response(
           JSON.stringify({
@@ -1400,6 +1404,14 @@ describe("lossless D1 -> R2 archive and >90-day query parity", () => {
       const ob = await onboardingStatus(env.DB, seeded.userId, waeEnv);
       expect(ob.steps.click).toBe(true);
       expect(ob.nextStep).toBe("conversion");
+      await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at) VALUES ('fallback', ?, ?, ?)")
+        .bind(seeded.programId, seeded.affId, now - 1).run();
+      fetchSpy.mockClear();
+      const mixed = await listClickLog(env.DB, seeded.programId,
+        { from: cutoverAt, to: now, limit: 1, offset: 2500 }, waeEnv);
+      expect(mixed.map(row => row.id)).toEqual(["clk_w_mixed"]);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      await env.DB.prepare("DELETE FROM clicks WHERE id = 'fallback'").run();
     } finally {
       fetchSpy.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -3015,6 +3027,9 @@ describe("bounded WAE cost imports", () => {
     }
     for (let tick = 0; tick < 3; tick++) await resumeCostBatches(storage, { remaining: 200 });
     expect(cents).toBe(10_000);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n, SUM(cents) AS cents FROM wae_cost_ledger").first())
+      .toEqual({ n: 2000, cents: 10_000 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_cost_batches").first("n")).toBe(0);
   });
 
   it.each(["api", "manual"] as const)("queues %s spend across 201 groups and resumes in order", async (origin) => {
@@ -3047,9 +3062,11 @@ describe("bounded WAE cost imports", () => {
         }
       } else {
         expect(result.pending_adjustments).toBe(1);
+        expect((await listCostUpdates(env.DB, seeded.userId, seeded.programId, null))[0]?.pending_adjustments).toBe(1);
       }
       await resumeCostBatches(storage, { remaining: 200 });
       await resumeCostBatches(storage, { remaining: 200 });
+      expect((await listCostUpdates(env.DB, seeded.userId, seeded.programId, null))[0]?.pending_adjustments).toBeFalsy();
       expect(cents).toHaveLength(origin === "api" ? 401 : 201);
       expect(cents.reduce((a, b) => a + b, 0)).toBe(origin === "api" ? 2010 : 1005);
     } finally {
@@ -3255,6 +3272,26 @@ describe("archive generations and supplemental clicks", () => {
       expect((await manifest())!.rollup_key).not.toBe(first!.rollup_key);
       expect(await locator()).not.toBe(original);
       expect((await lookupArchivedLegacyClickById(storage, clickId))?.cost_cents).toBe(99);
+      await env.DB.prepare("DELETE FROM clicks WHERE id = ?").bind(clickId).run();
+      await invalidate();
+      const missing = new Proxy(env.CLICKS_ARCHIVE, {
+        get(target, prop) {
+          if (prop === "head") return async () => null;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      expect((await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: missing }, { now })).failedDays).toBe(1);
+      const blockedCleanup = new Proxy(env.CLICKS_ARCHIVE, {
+        get(target, prop) {
+          if (prop === "delete") return async () => { throw new Error("transient delete failure"); };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      expect((await archiveWaeDaysToR2({ ...storage, CLICKS_ARCHIVE: blockedCleanup },
+        { now: now + 86_400_001 })).archivedDays).toBe(1);
+      expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeTruthy();
       await archiveWaeDaysToR2(storage, { now: now + 86_400_001 });
       expect(await env.CLICKS_ARCHIVE.head(first!.rollup_key)).toBeNull();
       expect((await lookupArchivedLegacyClickById(storage, clickId))?.cost_cents).toBe(99);
@@ -3284,6 +3321,24 @@ describe("archive generations and supplemental clicks", () => {
     expect((await csv!.next()).value[0][0]).toBe("clk_sample_39");
     await env.DB.prepare("DELETE FROM clicks WHERE user_agent = 'Capve Funnel Test'").run();
     expect((await listClickLog(env.DB, seeded.programId, filters, storage)).map(c => c.id)).toEqual(["clk_actual"]);
+  });
+
+  it("allocates legacy spend only to eligible cohorts after scoped sampling", async () => {
+    const s = await seedOwnerAndCampaign("scoped");
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const at = Date.now();
+    const a = JSON.stringify({ ex: "A" });
+    const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [
+      { event_kind: "click", blob20: a, clicks: 2, unknown_costs: 1 },
+      { event_kind: "click", blob20: JSON.stringify({ ex: "B" }), clicks: 1, unknown_costs: 1 },
+      { event_kind: "cost_adj", blob20: a, unknown_costs: -2 },
+      { event_kind: "cost_adj", blob20: "", cost_cents: 90 },
+    ] }));
+    try {
+      const groups = await queryWaeCostGroupsForAdjustment(storage, s.programId, at, at, []);
+      expect(groups.map(g => [g.existing_cost, g.unknown_costs])).toEqual([[90, 0], [0, 1]]);
+    } finally { sql.mockRestore(); }
   });
 
   it.each([1, 2])("keeps 100 cents when an adjustment resolves %i of two unknown clicks", async (resolved) => {
@@ -3759,7 +3814,7 @@ describe("spend attribution and deferred imports", () => {
         provider.mockResolvedValue(Array.from({ length: 100 }, (_, i) => ({ date: day, zone_id: String(i), spend_cents })));
         queries = 0;
         const result = await syncSourceCost(storage, settings, { days: [day] });
-        expect(result.warning).toContain("100 spend groups queued");
+        expect(result.queued_groups).toBe(100);
         expect(queries).toBeLessThan(50);
         expect(signals).toBe(25);
         while (signals > 0) {
@@ -3784,7 +3839,16 @@ describe("spend attribution and deferred imports", () => {
       VALUES ('cr_out', ?, 'Saved', 'https://merchant.example.com', 'active', 1, 1)`).bind(s.programId).run();
     const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
     try {
-      expect((await listCampaignCreatives(env.DB, s.programId, storage)).clicks.get("cr_out")).toBe(1);
+      await ensureWaeCutoverAt(env.DB, Date.now() - 60_000);
+      expect(await getPlatformOverview(env.DB, storage)).toMatchObject({ clicks: null, users: 1, programs: 1 });
+      await env.DB.prepare("DELETE FROM paths WHERE id = ?").bind(s.pathId).run();
+      for (const token of ["", "t"]) {
+        expect(await deleteEntity(env.DB, "lander", s.landerId, s.userId, { ...storage, CF_ANALYTICS_API_TOKEN: token }))
+          .toMatchObject({ ok: false, status: 503 });
+      }
+      const catalog = await listCampaignCreatives(env.DB, s.programId, storage);
+      expect(catalog.unavailable.has("cr_out")).toBe(true);
+      expect(catalog.clicks.get("cr_out")).toBe(1);
       expect(await creativeHasClicks(env.DB, s.programId, "cr_out", storage)).toBe(true);
     } finally { sql.mockRestore(); }
   });

@@ -31,6 +31,7 @@ export type CostSyncResult = {
   days: string[];
   rows: number;
   updates: number;
+  queued_groups?: number;
   clicks_updated: number;
   total_cents: number;
   daily_stats_created: number;
@@ -205,16 +206,10 @@ export async function syncSourceCost(
   const storage = env as Env;
   const work = [...groups.values()];
   if (work.length && resolveClickStorageMode(storage) === "wae") {
-    // Bound work across all sources, including the first sync of a high-zone campaign.
-    budget.groupsRemaining ??= GROUPS_PER_INVOCATION;
-    const backlog = await env.DB.prepare("SELECT 1 FROM source_cost_jobs WHERE source_id = ? LIMIT 1")
-      .bind(settings.traffic_source_id).first();
-    if (backlog || work.length > budget.groupsRemaining) {
-      await stageSourceCosts(storage, settings.user_id, settings.traffic_source_id, work);
-      result.warning = [result.warning, `${work.length} spend groups queued for processing.`].filter(Boolean).join(" ");
-      work.length = 0;
-    }
-    budget.groupsRemaining -= work.length;
+    // Even a single group may contend with a different source's account lease.
+    await stageSourceCosts(storage, settings.user_id, settings.traffic_source_id, work);
+    result.queued_groups = work.length;
+    work.length = 0;
   }
   for (const group of work) {
     const from = Date.parse(`${group.date}T00:00:00Z`);
@@ -307,10 +302,20 @@ export async function runCostWork(env: Env) {
         userId: job.account_id, trafficSourceId: job.source_id, from, to: from + DAY_MS - 1,
         filters: JSON.parse(job.filters), totalCents: job.cents, origin: "api", jobId: job.id,
       }, env, budget);
-      await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id).run();
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id),
+        env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = NULL
+          WHERE traffic_source_id = ? AND last_sync_error = 'Spend processing delayed. Retrying automatically.'
+            AND NOT EXISTS (SELECT 1 FROM source_cost_jobs WHERE source_id = ?)`).bind(job.source_id, job.source_id),
+      ]);
     } catch (error) {
       console.error("[cost-sync] Deferred group failed", job.id, error);
-      await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ? WHERE id = ?").bind(now + 60_000, job.id).run();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ? WHERE id = ?").bind(now + 60_000, job.id),
+        env.DB.prepare(`UPDATE traffic_source_settings SET last_sync_error = 'Spend processing delayed. Retrying automatically.'
+          WHERE traffic_source_id = ? AND last_sync_error IS NULL AND EXISTS
+            (SELECT 1 FROM source_cost_jobs WHERE id = ?)`).bind(job.source_id, job.id),
+      ]);
     }
   }
   if (budget.remaining) await resumeCostBatches(env, budget);
