@@ -1003,15 +1003,24 @@ export async function archiveWaeDaysToR2(
 
   // 1. Ask WAE directly which (program_id, UTC day) partitions actually have traffic.
   const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
+  // A later spend refresh may still see a sampled-out LP event. Retain
+  // confirmed visits through the entire window in which a day can be rebuilt.
+  await env.DB.prepare(`DELETE FROM pending_lp_repairs WHERE snapshot_day < ?
+    AND EXISTS (SELECT 1 FROM click_archive_days a WHERE a.program_id = pending_lp_repairs.program_id
+      AND a.day = pending_lp_repairs.snapshot_day AND a.source = 'wae' AND a.needs_refresh = 0)`)
+    .bind(utcDayString(now - DEFAULT_HOT_DAYS * DAY_MS)).run();
   // An outage can leave an entire day in D1 without any visible WAE event.
   const fallback = await env.DB.prepare(
     `SELECT program_id, day FROM d1_click_days WHERE day >= ?1 AND day < ?2
+     UNION SELECT program_id, snapshot_day FROM pending_lp_repairs WHERE snapshot_day >= ?1 AND snapshot_day < ?2
      UNION SELECT program_id, day FROM click_archive_days WHERE source = 'wae'
        AND needs_refresh = 1 AND day >= ?1 AND day < ?2`,
   ).bind(utcDayString(windowStartMs), todayDay).all<{ program_id: string; day: string }>();
   const seen = new Set(activePairs.map(p => p.program_id + "|" + p.day));
   for (const pair of fallback.results) {
-    if (!seen.has(pair.program_id + "|" + pair.day)) activePairs.push(pair);
+    const key = pair.program_id + "|" + pair.day;
+    if (!seen.has(key)) activePairs.push(pair);
+    seen.add(key);
   }
   activePairs.sort((a, b) => a.day.localeCompare(b.day));
   if (activePairs.length === 0) return { archivedDays: 0, failedDays: 0 };
@@ -1055,6 +1064,11 @@ export async function archiveWaeDaysToR2(
        ON CONFLICT(program_id, day) DO UPDATE SET last_attempt = excluded.last_attempt RETURNING version`,
     ).bind(programId, day, Date.now()).first<{ version: number }>();
     if (!snapshot) return;
+    // Recheck after capturing the version so a visit between discovery and
+    // export is either merged here or invalidates the publication below.
+    const hasLateVisits = !!await env.DB.prepare(
+      "SELECT 1 FROM pending_lp_repairs WHERE snapshot_day = ? AND program_id = ? LIMIT 1",
+    ).bind(day, programId).first();
     const generation = crypto.randomUUID();
     const rKey = `rollups/v1/${programId}/${day}/${generation}.json.gz`;
     // Register before uploading so interrupted generations are recoverable by the sweeper.
@@ -1241,7 +1255,7 @@ export async function archiveWaeDaysToR2(
           await appendRawClick(archivedClick);
         }
       },
-      { pageSize: opts.rawPageSize, maxPages: opts.maxRawPages },
+      { pageSize: opts.rawPageSize, maxPages: opts.maxRawPages, lateVisitDay: hasLateVisits ? day : undefined },
     );
     for await (const slice of costSlices(waeStartMs, dayEndExclusive - 1,
       (from, to) => queryWaeReconciledCostPerClick(env, programId, from, to + 1))) {
@@ -2078,26 +2092,32 @@ async function rebuildAndPublishRollupCas(
 }
 
 /** Keep failed LP publication retryable independently of browser deduplication. */
-export async function repairLateLp(env: Env, programId: string, at: number, now: number, id: string, repeat: boolean) {
+export async function repairLateLp(
+  env: Env, programId: string, at: number, now: number, id: string, repeat: boolean,
+  attribution?: Pick<WaeClickRecord, "affiliate_id" | "offer_id" | "country" | "lander_id"> & { is_bot?: boolean | number },
+) {
   if (!env.CLICKS_ARCHIVE || at <= 0 || utcDayString(at) >= utcDayString(now)) return;
   let visitedAt = now;
   if (repeat) {
-    const pending = await env.DB.prepare("SELECT visited_at FROM pending_lp_repairs WHERE click_id = ?")
+    const pending = await env.DB.prepare("SELECT visited_at FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL")
       .bind(id).first<number>("visited_at");
     if (pending == null) return;
     visitedAt = pending;
   } else {
     await env.DB.prepare(`INSERT OR IGNORE INTO pending_lp_repairs
-      (click_id, program_id, created_at, visited_at, retry_at) VALUES (?, ?, ?, ?, ?)`)
-      .bind(id, programId, at, now, now + 60_000).run();
+      (click_id, program_id, created_at, visited_at, retry_at, attribution) VALUES (?, ?, ?, ?, ?, ?)`)
+      .bind(id, programId, at, now, now + 60_000, attribution && id.startsWith("clk_w_")
+        ? JSON.stringify({ affiliate_id: attribution.affiliate_id, offer_id: attribution.offer_id,
+            lander_id: attribution.lander_id, country: attribution.country, is_bot: !!attribution.is_bot })
+        : null).run();
   }
   await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
-  await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ?").bind(id).run();
+  await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL").bind(id).run();
 }
 
 export async function retryLateLpRepairs(env: Env, now: number) {
   const jobs = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
-    WHERE click_id IN (SELECT click_id FROM pending_lp_repairs WHERE retry_at <= ? ORDER BY retry_at LIMIT 3)
+    WHERE click_id IN (SELECT click_id FROM pending_lp_repairs WHERE snapshot_day IS NULL AND retry_at <= ? ORDER BY retry_at LIMIT 3)
     RETURNING click_id, program_id, created_at`).bind(now + 900_000, now)
     .all<{ click_id: string; program_id: string; created_at: number }>();
   for (const job of jobs.results) {
@@ -2142,6 +2162,11 @@ export async function invalidateArchivedDayForLateLp(
     .first<ArchiveDayRow>();
   if ((!existing || existing.source === "wae") && clickDay >= minRefreshableDay) {
     await db.batch([
+      // Move signed visits out of the retry queue atomically with invalidation.
+      // A successful invalidation alone does not prove that WAE indexed the LP.
+      db.prepare(`UPDATE pending_lp_repairs SET snapshot_day = ?
+        WHERE click_id = ? AND program_id = ? AND substr(click_id, 1, 6) = 'clk_w_'`)
+        .bind(clickDay, clickId ?? null, programId),
       db.prepare("UPDATE wae_snapshot_versions SET version = version + 1 WHERE program_id = ? AND day = ?")
         .bind(programId, clickDay),
       db.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ? AND day = ? AND source = 'wae'")

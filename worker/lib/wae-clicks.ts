@@ -1697,7 +1697,7 @@ export async function forEachWaeRawClicksPageForDay(
   onPage: (
     clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; lp_only?: boolean; sample_weight?: number }>,
   ) => Promise<void>,
-  opts: { pageSize?: number; maxPages?: number } = {},
+  opts: { pageSize?: number; maxPages?: number; lateVisitDay?: string } = {},
 ): Promise<{ totalExported: number; truncated: boolean }> {
   if (!isWaeReadReady(env) || endMs <= startMs) return { totalExported: 0, truncated: false };
   const dataset = waeDatasetName(env);
@@ -1801,6 +1801,7 @@ export async function forEachWaeRawClicksPageForDay(
                   blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
          ORDER BY click_id ASC LIMIT ${lpLimit}`);
       const unmatched = [];
+      const observed = new Set<string>();
       const previous = after;
       for (const row of lpRows) {
         const id = String(row.click_id ?? "");
@@ -1809,10 +1810,39 @@ export async function forEachWaeRawClicksPageForDay(
         if (!id || id === after) continue;
         after = id;
         if ((at < startMs && !clickIds.has(id)) || at >= endMs || !(weight > 0)) continue;
+        if (opts.lateVisitDay) observed.add(id);
         if (clickIds.has(id)) lpMap.set(id, { at, weight });
         else unmatched.push({ ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
       }
       if (unmatched.length) await onPage(unmatched);
+      if (opts.lateVisitDay) {
+        // Cover exactly this LP page's ID interval, including the gap after
+        // its last observation. A visible WAE event owns its sampled weight.
+        const upper = lpRows.length === lpLimit ? after
+          : last && rows.length === pageSize ? String(last.blob17) : null;
+        let lower = previous;
+        for (;;) {
+          const visits = await env.DB.prepare(`SELECT click_id, created_at, visited_at, attribution
+            FROM pending_lp_repairs WHERE snapshot_day = ? AND program_id = ?
+              AND click_id > ? AND (? IS NULL OR click_id <= ?)
+              AND created_at >= ? AND created_at < ? ORDER BY click_id LIMIT 500`)
+            .bind(opts.lateVisitDay, programId, lower, upper, upper, Math.floor(startMs / 1000) * 1000, endMs)
+            .all<{ click_id: string; created_at: number; visited_at: number; attribution: string | null }>();
+          const supplemental: Array<WaeClickRecord & { lp_only: true; lp_clicked_at: number; lp_weight: number }> = [];
+          for (const visit of visits.results) {
+            const id = visit.click_id;
+            lower = id;
+            if (observed.has(id)) continue;
+            if (clickIds.has(id)) lpMap.set(id, { at: visit.visited_at, weight: 1 });
+            else if (visit.attribution) supplemental.push({
+              ...JSON.parse(visit.attribution), id, program_id: programId, created_at: visit.created_at,
+              lp_clicked_at: visit.visited_at, lp_weight: 1, lp_only: true,
+            });
+          }
+          if (supplemental.length) await onPage(supplemental);
+          if (visits.results.length < 500) break;
+        }
+      }
       if (lpRows.length < lpLimit) break;
       if (after <= previous) throw new Error("LP archive cursor did not advance");
     }

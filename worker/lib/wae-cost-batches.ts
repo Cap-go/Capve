@@ -114,6 +114,17 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
   return true;
 }
 
+function adjustmentKey(w: Adjustment) {
+  return JSON.stringify([w.program_id, w.created_at, clickCostMetadataKey(clickCostGroupKey(w), w)]);
+}
+
+// Keep the lookup compact. A collision can only add an extra candidate read.
+function fingerprint(key: string) {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+  return hash;
+}
+
 // Allocate the entire provider group before splitting it. Never reallocate the day's spend
 // to the remaining subset when the next scheduled invocation continues the import.
 export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustment[], budget: CostWriteBudget) {
@@ -135,27 +146,28 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   // Under the account lease, fold replacements into untouched points only.
   // An attempted batch retains immutable point IDs and amounts for receipt recovery.
   if (scope.origin === "api") {
-    const key = (w: Adjustment) => JSON.stringify([w.program_id, w.created_at, clickCostMetadataKey(clickCostGroupKey(w), w)]);
-    const programs = JSON.stringify([...new Set(writes.map(w => w.program_id))]);
-    const incoming = new Map(writes.map(w => [key(w), w]));
-    let cursor = 0;
-    while (incoming.size) {
+    const incoming = new Map(writes.map(w => [adjustmentKey(w), w]));
+    const hashes = JSON.stringify(Array.from(incoming.keys(), fingerprint));
+    const candidates = await env.DB.prepare(
+      `SELECT DISTINCT b.id FROM json_each(?) h
+       CROSS JOIN wae_pending_groups g ON g.fingerprint = h.value
+       CROSS JOIN wae_cost_batches b ON b.id = g.batch_id
+       WHERE b.account_id = ? AND b.sent_at IS NULL AND b.attempted_at IS NULL
+         AND b.from_ms <= ? AND b.to_ms >= ? AND b.filters = ?
+         AND (? IS NULL OR b.update_id IS NOT ?)`,
+    ).bind(hashes, scope.userId, scope.to, scope.from, JSON.stringify(scope.filters ?? []),
+      scope.updateId ?? null, scope.updateId ?? null).all<{ id: string }>();
+    for (let i = 0; i < candidates.results.length && incoming.size; i += 8) {
+      const ids = candidates.results.slice(i, i + 8).map(row => row.id);
       const rows = await env.DB.prepare(
-        `SELECT rowid AS seq, id, payload FROM wae_cost_batches
-         WHERE account_id = ? AND sent_at IS NULL AND attempted_at IS NULL
-           AND from_ms <= ? AND to_ms >= ? AND rowid > ? AND filters = ?
-           AND (? IS NULL OR update_id IS NOT ?)
-           AND EXISTS (SELECT 1 FROM wae_cost_batch_days d WHERE d.batch_id = wae_cost_batches.id
-             AND d.program_id IN (SELECT value FROM json_each(?)))
-         ORDER BY rowid LIMIT 8`,
-      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? []),
-        scope.updateId ?? null, scope.updateId ?? null, programs).all<{ seq: number; id: string; payload: string }>();
+        "SELECT id, payload FROM wae_cost_batches WHERE id IN (SELECT value FROM json_each(?))",
+      ).bind(JSON.stringify(ids)).all<{ id: string; payload: string }>();
+      const changedBatches: [string, string][] = [];
       for (const row of rows.results) {
-        cursor = row.seq;
         const points = JSON.parse(row.payload) as Adjustment[];
         let changed = false;
         for (const point of points) {
-          const id = key(point);
+          const id = adjustmentKey(point);
           const next = incoming.get(id);
           if (!next) continue;
           point.delta_cost_cents += next.delta_cost_cents;
@@ -163,21 +175,27 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
           incoming.delete(id);
           changed = true;
         }
-        if (changed) updates.push(env.DB.prepare(
-          "UPDATE wae_cost_batches SET payload = ? WHERE id = ? AND attempted_at IS NULL AND sent_at IS NULL",
-        ).bind(JSON.stringify(points), row.id));
+        if (changed) changedBatches.push([row.id, JSON.stringify(points)]);
       }
-      if (rows.results.length < 8) break;
+      if (changedBatches.length) {
+        updates.push(env.DB.prepare(`WITH changes(id, payload) AS
+          (VALUES ${changedBatches.map(() => "(?, ?)").join(",")})
+          UPDATE wae_cost_batches SET payload = (SELECT payload FROM changes WHERE changes.id = wae_cost_batches.id)
+          WHERE id IN (SELECT id FROM changes) AND attempted_at IS NULL AND sent_at IS NULL`)
+          .bind(...changedBatches.flat()));
+      }
     }
     writes = [...incoming.values()];
   }
   const batches: Batch[] = [];
   const partitions: [string, string, string][] = [];
+  const fingerprints: [number, string][] = [];
   for (let i = 0; i < writes.length; i += 100) {
     const chunk = writes.slice(i, i + 100);
     const id = crypto.randomUUID();
     const seen = new Set<string>();
     for (const point of chunk) {
+      fingerprints.push([fingerprint(adjustmentKey(point)), id]);
       const day = utcDayString(point.created_at);
       const key = day + point.program_id;
       if (!seen.has(key)) partitions.push([point.program_id, day, id]);
@@ -197,6 +215,10 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
       .bind(...chunk.flatMap(batch => [batch.id, scope.updateId ?? null, scope.userId,
         scope.from, scope.to, batch.filters, batch.payload, batch.points])));
   }
+
+  if (fingerprints.length) updates.push(env.DB.prepare(`INSERT OR IGNORE INTO wae_pending_groups
+    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)`)
+    .bind(JSON.stringify(fingerprints)));
 
   // Make the visibility barrier and invalidation atomic with queueing, even if the
   // invocation stops before it can emit the first adjustment.

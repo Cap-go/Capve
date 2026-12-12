@@ -3232,6 +3232,55 @@ describe("archive generations and supplemental clicks", () => {
     expect(reads).toEqual([]);
   });
 
+  it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {
+    const s = await seedOwnerAndCampaign("delayed-lp");
+    const now = Date.now();
+    const day = utcDayString(now - 2 * 86_400_000);
+    const at = utcDayStartMs(day) + 1000;
+    await ensureWaeCutoverAt(env.DB, at - 1);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const id = "clk_w_late";
+    let visible = false;
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
+      const sql = String(init?.body);
+      if (sql.includes("GROUP BY program_id, day")) return Response.json({ data: [{ program_id: s.programId, day }] });
+      if (sql.includes("SELECT blob2, blob3, blob4")) return Response.json({ data: [
+        { blob2: s.affId, blob17: id, double1: at, sample_interval: 10 },
+      ] });
+      if (visible && sql.includes("blob1 = 'lp'")) return Response.json({ data: [
+        { click_id: id, lp_at: at, lp_weight: 3, blob2: s.affId },
+      ] });
+      return Response.json({ data: [] });
+    });
+    const publish = async (expected: number) => {
+      expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(1);
+      const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ?")
+        .bind(s.programId).first<ArchiveDayRow>();
+      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!.rollup_key);
+      expect(rollup?.total).toMatchObject({ clicks: 10, lp_clicks: expected });
+      const raw = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, JSON.parse(row!.raw_keys_json)[0]);
+      expect(raw).toHaveLength(1);
+      if (expected && !visible) expect(raw[0]?.lp_clicked_at).toBe(now);
+    };
+    try {
+      await publish(0);
+      for (const key of [id, "clk_w_sampled_out"]) {
+        await repairLateLp(storage, s.programId, at, now, key, false, { affiliate_id: s.affId });
+      }
+      await publish(2);
+      await repairLateLp(storage, s.programId, at, now, id, true);
+      expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(0);
+      await invalidateArchivedDayForLateLp(env.DB, s.programId, at, storage, now, id);
+      await publish(2);
+      visible = true;
+      await invalidateArchivedDayForLateLp(env.DB, s.programId, at, storage, now, id);
+      await publish(4);
+      await archiveWaeDaysToR2(storage, { now: now + 91 * 86_400_000 });
+      expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
+    } finally { spy.mockRestore(); }
+  });
+
   it("retains the published manifest and locator through failed and invalidated refreshes", async () => {
     const seeded = await seedOwnerAndCampaign("generations");
     const now = Date.now();
@@ -3806,11 +3855,22 @@ describe("spend attribution and deferred imports", () => {
       expect(await env.DB.prepare("SELECT COUNT(*) AS n, MIN(cents) AS lo, MAX(cents) AS hi FROM wae_cost_ledger")
         .first()).toEqual({ n: count * hours, lo: 3, hi: 3 });
       expect((await env.CLICKS_ARCHIVE.list({ prefix: "work/cost/" })).objects).toHaveLength(0);
+      let statements = 0;
+      const db = new Proxy(env.DB, { get(target, prop) {
+        if (prop === "prepare") return (sql: string) => { statements++; return target.prepare(sql); };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      } });
+      await applyCostUpdate(db, { userId: s.userId, programId: s.programId, origin: "api",
+        from: start, to: start + hours * hour - 1, totalCents: count * hours * 4 }, { ...storage, DB: db });
+      expect(statements).toBeLessThan(1000);
+      expect(await env.DB.prepare("SELECT SUM(points) AS n FROM wae_cost_batches").first("n"))
+        .toBe(count * hours - 200);
       expect(await archiveWaeDaysToR2(storage)).toEqual({ archivedDays: 1, failedDays: 0 });
       const key = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
         .bind(s.programId).first<string>("rollup_key");
       expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
-        .toMatchObject({ clicks: count * hours, click_cost_cents: count * hours * 3 });
+        .toMatchObject({ clicks: count * hours, click_cost_cents: count * hours * 4 });
     } finally { spy.mockRestore(); }
   }, 30_000);
 

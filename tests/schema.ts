@@ -804,9 +804,12 @@ CREATE TABLE IF NOT EXISTS pending_lp_repairs (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   created_at INTEGER NOT NULL,
   visited_at INTEGER NOT NULL,
-  retry_at INTEGER NOT NULL
+  retry_at INTEGER NOT NULL,
+  snapshot_day TEXT,
+  attribution TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_lp_repair_retry ON pending_lp_repairs(retry_at);
+CREATE INDEX IF NOT EXISTS idx_lp_repair_retry ON pending_lp_repairs(retry_at) WHERE snapshot_day IS NULL;
+CREATE INDEX IF NOT EXISTS idx_lp_repair_day ON pending_lp_repairs(snapshot_day, program_id, click_id);
 
 -- One cumulative amount per observed cohort, independent of import frequency.
 CREATE TABLE IF NOT EXISTS wae_cost_ledger (
@@ -834,6 +837,14 @@ CREATE TABLE IF NOT EXISTS wae_cost_batches (
 CREATE INDEX IF NOT EXISTS idx_wae_pending_update ON wae_cost_batches(update_id) WHERE sent_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_account ON wae_cost_batches(account_id, to_ms);
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batches_pending ON wae_cost_batches(sent_at);
+
+-- Candidate lookup only. Folding still compares the full attribution key.
+CREATE TABLE IF NOT EXISTS wae_pending_groups (
+  fingerprint INTEGER NOT NULL,
+  batch_id TEXT NOT NULL REFERENCES wae_cost_batches(id) ON DELETE CASCADE,
+  PRIMARY KEY (fingerprint, batch_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_wae_pending_batch ON wae_pending_groups(batch_id);
 
 CREATE TABLE IF NOT EXISTS wae_cost_batch_days (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,

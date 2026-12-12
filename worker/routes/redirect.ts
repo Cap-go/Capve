@@ -601,7 +601,7 @@ lp.get("/:clickId", async (c) => {
     }
     if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
       backgroundTasks(c)(
-        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked),
+        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked, payload),
       );
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
@@ -714,7 +714,8 @@ lp.get("/:clickId", async (c) => {
         }
         if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
           backgroundTasks(c)(
-            repairLateLp(c.env, signed.program_id, signed.created_at, now, clickId, alreadyLpClicked),
+            repairLateLp(c.env, signed.program_id, enriched?.created_at ?? signed.created_at, now, clickId,
+              alreadyLpClicked, { ...signed, country, lander_id: enriched?.lander_id }),
           );
         }
 
@@ -859,7 +860,7 @@ lp.get("/:clickId", async (c) => {
   if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
     backgroundTasks(c)(
       repairLateLp(c.env, click.program_id, click.created_at, now, click.id,
-        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id)),
+        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id), click),
     );
   }
 
