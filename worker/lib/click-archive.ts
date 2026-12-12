@@ -2149,16 +2149,17 @@ export async function repairLateLp(
           })
         : null).run();
   }
-  // A pre-midnight run may still be discovering or publishing its final day.
-  // Keep the visit durable until that run can finish, then patch its manifest.
-  const firstDay = earliestSnapshotDay(now);
+  // The final 23:55 UTC run can be discovering or publishing a day on
+  // either side of midnight. Anchor both bounds to that day's expiry.
   const day = utcDayString(at);
-  if (day < firstDay && day >= earliestSnapshotDay(now - WAE_INDEXING_GRACE_MS)) {
+  const expiresAt = utcDayStartMs(day) + DEFAULT_HOT_DAYS * DAY_MS;
+  const retryAt = expiresAt + WAE_INDEXING_GRACE_MS;
+  if (now >= expiresAt - WAE_INDEXING_GRACE_MS && now < retryAt) {
     const deferred = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
       WHERE click_id = ? AND NOT EXISTS (
         SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
           AND (source = 'd1' OR needs_refresh = 0)
-      )`).bind(utcDayStartMs(utcDayString(now)) + WAE_INDEXING_GRACE_MS, id, programId, day).run();
+      )`).bind(retryAt, id, programId, day).run();
     if (deferred.meta.changes) return;
   }
   await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
