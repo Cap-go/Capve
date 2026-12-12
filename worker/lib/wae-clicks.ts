@@ -412,6 +412,7 @@ export type WaeCostAdjustmentGroup = {
   is_unique: boolean;
   humans: number;
   existing_cost: number;
+  adjusted: boolean;
   original_unknown: number;
   unknown_costs: number;
 };
@@ -702,6 +703,7 @@ export async function queryWaeCostGroupsForAdjustment(
       in_range_bots: number;
       in_range_click_cost: number;
       in_range_click_unknown: number;
+      adjusted: boolean;
       hour_adj_cost: number;
       hour_adj_unknown: number;
     }
@@ -776,6 +778,7 @@ export async function queryWaeCostGroupsForAdjustment(
       prev.in_range_bots += inRangeBots;
       prev.in_range_click_cost += clickCost;
       prev.in_range_click_unknown += clickUnknown;
+      prev.adjusted ||= isCostAdj;
       prev.hour_adj_cost += adjCost;
       prev.hour_adj_unknown += adjUnknown;
     } else {
@@ -806,6 +809,7 @@ export async function queryWaeCostGroupsForAdjustment(
         in_range_bots: inRangeBots,
         in_range_click_cost: clickCost,
         in_range_click_unknown: clickUnknown,
+        adjusted: isCostAdj,
         hour_adj_cost: adjCost,
         hour_adj_unknown: adjUnknown,
       });
@@ -835,6 +839,7 @@ export async function queryWaeCostGroupsForAdjustment(
       let resolutions = Math.max(0, -prior.unknown);
       let known = 0;
       for (const group of cohort) {
+        group.g.adjusted = true;
         const resolved = Math.min(group.unknown, resolutions);
         group.unknown -= resolved;
         resolutions -= resolved;
@@ -870,6 +875,7 @@ export async function queryWaeCostGroupsForAdjustment(
       is_unique: g.is_unique,
       humans,
       existing_cost: existingCost,
+      adjusted: g.adjusted,
       original_unknown: g.in_range_click_unknown,
       unknown_costs: Math.max(0, Math.round(unknownCosts)),
     });
@@ -935,11 +941,7 @@ export function clickCostMetadataKey(baseKey: string, meta: {
   return JSON.stringify([baseKey, meta.ip ?? null, meta.user_agent ?? null, meta.external_id ?? ""]);
 }
 
-/**
- * Checks whether any `cost_adj` datapoints exist for `(programId, [startMs, endMs))` and, if so,
- * returns a map from `clickCostGroupKey` -> reconciled per-human-click cost in cents (plus a
- * day-level fallback rate) so archived raw NDJSON rows preserve exact adjusted spend.
- */
+/** Only adjusted cohorts override individual raw click prices during export. */
 export async function queryWaeReconciledCostPerClick(
   env: Env,
   programId: string,
@@ -948,7 +950,6 @@ export async function queryWaeReconciledCostPerClick(
 ): Promise<{
   byGroup: Map<string, number>;
   resolvedUnknown: Map<string, number>;
-  fallbackPerHuman: number;
 } | null> {
   if (!isWaeReadReady(env) || endMs <= startMs) return null;
   const dataset = waeDatasetName(env);
@@ -967,21 +968,17 @@ export async function queryWaeReconciledCostPerClick(
 
   const groups = await queryWaeCostGroupsForAdjustment(env, programId, startMs, endMs - 1, [], ledger);
   const byGroup = new Map<string, number>();
-  let totalHumans = 0;
-  let totalCost = 0;
   const resolvedUnknown = new Map<string, number>();
   for (const g of groups) {
+    if (!g.adjusted) continue;
     const k = clickCostMetadataKey(clickCostGroupKey({ ...g, created_at: g.hour_mid_ms }), g);
     const known = g.humans - g.unknown_costs;
     resolvedUnknown.set(k, Math.max(0, g.original_unknown - g.unknown_costs));
     if (known > 0) byGroup.set(k, g.existing_cost / known);
-    totalHumans += g.humans;
-    totalCost += g.existing_cost;
   }
   return {
     byGroup,
     resolvedUnknown,
-    fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
   };
 }
 

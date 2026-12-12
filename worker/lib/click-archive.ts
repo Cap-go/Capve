@@ -2223,6 +2223,15 @@ export async function invalidateArchivedDayForLateLp(
   const hotDays = hotRetentionDays((env ?? {}) as Env);
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
 
+  // A run started before midnight can still be publishing yesterday's
+  // oldest eligible day. Fence it before reading the manifest to patch.
+  if (clickDay < earliestSnapshotDay(now)) {
+    await db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+      WHERE program_id = ?1 AND day = ?2 AND EXISTS (
+        SELECT 1 FROM click_archive_days WHERE program_id = ?1 AND day = ?2
+          AND source = 'wae' AND needs_refresh = 1
+      )`).bind(programId, clickDay).run();
+  }
   const existing = await db
     .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
     .bind(programId, clickDay)
@@ -2468,8 +2477,10 @@ async function rewriteCostPart(
       const updates: D1PreparedStatement[] = [];
       for (const [price, ids] of byPrice) {
         for (let i = 0; i < ids.length; i += 5000) {
+          // Unary + keeps the ownership check but disqualifies the campaign
+          // index, so SQLite seeks the primary key for each supplied ID.
           updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
-            WHERE id IN (SELECT value FROM json_each(?)) AND program_id = ?`)
+            WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
             .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
         }
       }
