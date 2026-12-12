@@ -51,7 +51,7 @@ export async function runClickArchiveCron(
   }
   let archivedD1 = { archivedDays: 0, archivedClicks: 0 };
   let prunedD1 = { prunedClicks: 0, finalizedDays: 0 };
-  let archivedWae = { archivedDays: 0 };
+  let archivedWae = { archivedDays: 0, failedDays: 0 };
 
   try {
     archivedD1 = await archiveD1ClicksToR2(env, { now });
@@ -72,7 +72,7 @@ export async function runClickArchiveCron(
   console.log(
     `click-archive: archived ${archivedD1.archivedDays} D1 day(s) (${archivedD1.archivedClicks} clicks), ` +
       `pruned ${prunedD1.prunedClicks} D1 clicks (${prunedD1.finalizedDays} day(s) finalized), ` +
-      `archived ${archivedWae.archivedDays} WAE day(s)`,
+      `archived ${archivedWae.archivedDays} WAE day(s), ${archivedWae.failedDays} failed`,
   );
 
   return {

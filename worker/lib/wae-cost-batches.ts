@@ -6,7 +6,7 @@ import { resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-cli
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
-type Scope = { userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
+type Scope = { origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
 export type CostWriteBudget = { remaining: number };
 
@@ -14,8 +14,7 @@ function busy(): never {
   throw new HTTPException(409, { message: "An overlapping spend update is still processing. Retry after it appears in reports." });
 }
 
-// Serialize planning and publication across isolates. After release, overlapping replacements
-// wait for unsent batches and read completed adjustments from D1.
+// Serialize planning and publication across isolates so each replacement sees the prior ledger.
 function withLease<T>(db: D1Database, account: string, run: () => Promise<T>): Promise<T>;
 function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy: true): Promise<T | undefined>;
 async function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy = false): Promise<T | undefined> {
@@ -37,6 +36,8 @@ async function withLease<T>(db: D1Database, account: string, run: () => Promise<
 
 export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => Promise<T>): Promise<T> {
   return withLease(env.DB, scope.userId, async () => {
+    // Scheduled replacements include queued deltas in their baseline under this lease.
+    if (scope.origin === "api") return run();
     const prior = await env.DB.prepare(
       `SELECT filters FROM wae_cost_batches b
        WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?
@@ -125,6 +126,10 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
     env.DB.prepare(`UPDATE click_archive_days SET needs_refresh = 1
       WHERE source = 'wae' AND (program_id, day) IN (${affected})`).bind(days),
   ]);
+  // Preserve FIFO when an earlier scheduled import has not finished publishing.
+  if (scope.origin === "api" && await env.DB.prepare(
+    "SELECT 1 FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL AND rowid < (SELECT rowid FROM wae_cost_batches WHERE id = ?) LIMIT 1",
+  ).bind(scope.userId, batches[0]!.id).first()) return;
   for (const batch of batches) {
     if (!await publish(env, batch, budget)) break;
   }
@@ -141,9 +146,10 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
     if (!budget.remaining) break;
     await withLease(env.DB, account_id, async () => {
       const rows = await env.DB.prepare(
-        "SELECT * FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL AND (attempted_at IS NULL OR attempted_at <= ?) ORDER BY rowid LIMIT 10",
-      ).bind(account_id, retryBefore).all<Batch>();
+        "SELECT * FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL ORDER BY rowid LIMIT 10",
+      ).bind(account_id).all<Batch>();
       for (const batch of rows.results) {
+        if (batch.attempted_at != null && batch.attempted_at > retryBefore) break;
         if (!await publish(env, batch, budget)) break;
         const writes = JSON.parse(batch.payload) as Adjustment[];
         const times = writes.map(w => w.created_at);

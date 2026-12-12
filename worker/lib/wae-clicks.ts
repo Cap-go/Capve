@@ -498,7 +498,7 @@ function costAdjustmentPoint(adj: CostAdjustment) {
 // sampled WAE mirrors for replacement and archive calculations, retaining legacy deltas.
 const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
 
-async function publishedCosts(env: Env, programId: string, from: number, to: number) {
+async function ledgerCosts(env: Env, programId: string, from: number, to: number, includeQueued = false) {
   const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
   const start = new Date(from).toISOString().slice(0, 10);
   const end = new Date(to).toISOString().slice(0, 10);
@@ -508,8 +508,8 @@ async function publishedCosts(env: Env, programId: string, from: number, to: num
       `SELECT b.id, b.payload FROM wae_cost_batches b
        JOIN (SELECT DISTINCT batch_id FROM wae_cost_batch_days
              WHERE program_id = ? AND day BETWEEN ? AND ? AND batch_id > ?) d ON d.batch_id = b.id
-       WHERE b.sent_at IS NOT NULL ORDER BY b.id LIMIT 8`,
-    ).bind(programId, start, end, cursor).all<{ id: string; payload: string }>();
+       WHERE (? = 1 OR b.sent_at IS NOT NULL) ORDER BY b.id LIMIT 8`,
+    ).bind(programId, start, end, cursor, Number(includeQueued)).all<{ id: string; payload: string }>();
     for (const batch of page.results) {
       cursor = batch.id;
       for (const adj of JSON.parse(batch.payload) as CostAdjustment[]) {
@@ -547,7 +547,7 @@ export async function queryWaeCostGroupsForAdjustment(
   fromMs: number,
   toMs: number,
   filters: Array<{ dim: string; value: string }>,
-  published?: Awaited<ReturnType<typeof publishedCosts>>,
+  published?: Awaited<ReturnType<typeof ledgerCosts>>,
 ): Promise<WaeCostAdjustmentGroup[]> {
   if (!isWaeReadReady(env) || toMs < fromMs) return [];
   const dataset = waeDatasetName(env);
@@ -621,7 +621,7 @@ export async function queryWaeCostGroupsForAdjustment(
     );
   };
 
-  const ledger = (published ?? await publishedCosts(env, programId, floorFrom, floorTo)).filter(row =>
+  const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo, true)).filter(row =>
     filters.every(f => !DIRECT_BLOB_DIM[f.dim] || row[DIRECT_BLOB_DIM[f.dim]!] === f.value));
   let includeMeta = targetExternalId !== null || ledger.some(row => !!row.blob20);
   let rows = await runGroupQuery(includeMeta);
@@ -930,7 +930,7 @@ export async function queryWaeReconciledCostPerClick(
 } | null> {
   if (!isWaeReadReady(env) || endMs <= startMs) return null;
   const dataset = waeDatasetName(env);
-  const ledger = await publishedCosts(env, programId, startMs, endMs - 1);
+  const ledger = await ledgerCosts(env, programId, startMs, endMs - 1);
   const check = await queryWaeSql<Record<string, unknown>>(
     env,
     `SELECT SUM(double6 * _sample_interval) AS adj_total,
@@ -1246,9 +1246,13 @@ export async function queryWaeSql<T extends Record<string, unknown>>(
     const errText = await res.text().catch(() => "");
     throw new Error(`WAE SQL query failed (${res.status}): ${errText.slice(0, 300)}`);
   }
-  const payload = (await res.json()) as { data?: T[]; errors?: Array<{ message?: string }> };
+  const payload = (await res.json()) as { data?: T[]; rows_before_limit_at_least?: number; errors?: Array<{ message?: string }> };
   if (!Array.isArray(payload.data)) {
     throw new Error(`WAE SQL returned invalid response: ${JSON.stringify(payload.errors ?? payload).slice(0, 200)}`);
+  }
+  if (payload.errors?.length || (!/\bLIMIT\s+\d+/i.test(sql) &&
+      Number(payload.rows_before_limit_at_least ?? 0) > payload.data.length)) {
+    throw new Error("Incomplete WAE SQL result");
   }
   return payload.data;
 }
@@ -1370,8 +1374,8 @@ function waeDimSpec(
   }
   if (dimension === "asn") {
     return {
-      expr: "toString(toInt64(double7))",
-      decode: (raw) => (raw === "0" || !raw ? null : raw),
+      expr: "double7",
+      decode: (raw) => Number(raw) > 0 ? String(Math.trunc(Number(raw))) : null,
     };
   }
   if (dimension === "uniqueness") {
@@ -1751,7 +1755,7 @@ export async function queryWaeMonthlyBillingClicks(
   for (const r of rows) {
     const pid = String(r.program_id ?? "");
     const count = Math.round(Number(r.real_clicks ?? 0));
-    if (pid && !pid.startsWith("d1:") && count > 0) out.set(pid, count);
+    if (pid && !pid.startsWith("d1:") && count >= 0) out.set(pid, count);
   }
   return out;
 }
@@ -1799,7 +1803,7 @@ export async function forEachWaeRawClicksPageForDay(
   startMs: number,
   endMs: number,
   onPage: (
-    clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; sample_weight?: number }>,
+    clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; sample_weight?: number }>,
   ) => Promise<void>,
   opts: { pageSize?: number; maxPages?: number } = {},
 ): Promise<{ totalExported: number; truncated: boolean }> {
@@ -1812,18 +1816,18 @@ export async function forEachWaeRawClicksPageForDay(
   // Widen the upper bound by 1 day so any cross-midnight LP event is still matched to its click.
   const lpRows = await queryWaeSql<Record<string, unknown>>(
     env,
-    `SELECT blob17 AS click_id, MIN(double1) AS lp_at
+    `SELECT blob17 AS click_id, MIN(double1) AS lp_at, AVG(double5 * _sample_interval) AS lp_weight
      FROM ${dataset}
      WHERE index1 = ${sqlLiteral(programId)}
        AND blob1 = 'lp'
        AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs + 86_400_000)}
      GROUP BY click_id`,
   );
-  const lpMap = new Map<string, number>();
+  const lpMap = new Map<string, { at: number; weight: number }>();
   for (const r of lpRows) {
     const cid = String(r.click_id ?? "");
     const lpAt = Math.round(Number(r.lp_at ?? 0));
-    if (cid && lpAt > 0) lpMap.set(cid, lpAt);
+    if (cid && lpAt > 0) lpMap.set(cid, { at: lpAt, weight: Number(r.lp_weight ?? 1) });
   }
 
   let totalExported = 0;
@@ -1854,7 +1858,7 @@ export async function forEachWaeRawClicksPageForDay(
     );
     if (rows.length === 0) break;
 
-    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null; sample_weight?: number }> = [];
+    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; sample_weight?: number }> = [];
     for (const r of rows) {
       const clickId = String(r.blob17 ?? "");
       if (!clickId) continue;
@@ -1905,7 +1909,8 @@ export async function forEachWaeRawClicksPageForDay(
         is_unique: Number(r.double3 ?? 0) > 0,
         is_bot: Number(r.double4 ?? 0) > 0,
         created_at: createdAt,
-        lp_clicked_at: lpMap.get(clickId) ?? null,
+        lp_clicked_at: lpMap.get(clickId)?.at ?? null,
+        lp_weight: lpMap.get(clickId)?.weight,
         ...(sampleWeight !== undefined ? { sample_weight: sampleWeight } : {}),
       });
 

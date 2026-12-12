@@ -56,7 +56,7 @@ export async function listCreativeCatalog(db: D1Database, programId: string) {
   return results ?? [];
 }
 
-export async function listCampaignCreatives(db: D1Database, programId: string) {
+export async function listCampaignCreatives(db: D1Database, programId: string, env?: Env) {
   const { results } = await db
     .prepare(
       `SELECT id, program_id, name, destination_url, status, created_at, updated_at
@@ -85,6 +85,12 @@ export async function listCampaignCreatives(db: D1Database, programId: string) {
   ]);
   const clicks = new Map<string, number>();
   for (const row of clickResult.results ?? []) clicks.set(row.id, row.n);
+  if (env && hasTieredClickStorage(env) && ids.some(id => !clicks.get(id))) {
+    const { extraRows } = await queryTieredCreativeClicks(env, programId, null, null, {});
+    for (const row of extraRows) {
+      if (row.k && row.clicks && !clicks.has(row.k)) clicks.set(row.k, row.clicks);
+    }
+  }
   return { creatives, history: historyResult.results ?? [], clicks };
 }
 
@@ -168,10 +174,12 @@ export async function updateCampaignCreative(
   return next;
 }
 
-export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string) {
+export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string, env?: Env) {
   const lookup = creativeIdLookupQuery(programId, creativeId);
   const row = await db.prepare(lookup.sql).bind(...lookup.binds).first<{ hit: number }>();
-  return Boolean(row);
+  if (row || !env || !hasTieredClickStorage(env)) return Boolean(row);
+  const { extraRows } = await queryTieredCreativeClicks(env, programId, null, null, {});
+  return extraRows.some(r => r.k === creativeId && r.clicks > 0);
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */

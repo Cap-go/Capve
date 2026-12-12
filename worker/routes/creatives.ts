@@ -55,7 +55,7 @@ creatives.get("/:id/creatives", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
   const [{ creatives: rows, history, clicks }, base] = await Promise.all([
-    listCampaignCreatives(c.env.DB, program.id),
+    listCampaignCreatives(c.env.DB, program.id, c.env),
     trackingBase(c.env.DB, c.env.APP_URL, program),
   ]);
   return c.json({
@@ -123,7 +123,7 @@ creatives.patch("/:id/creatives/:creativeId", async (c) => {
   const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
   const [base, hasClicks] = await Promise.all([
     trackingBase(c.env.DB, c.env.APP_URL, program),
-    creativeHasClicks(c.env.DB, program.id, creative.id),
+    creativeHasClicks(c.env.DB, program.id, creative.id, c.env),
   ]);
   return c.json({
     creative: {

@@ -422,8 +422,8 @@ async function applyCostUpdateLocked(
               : 0;
           const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
 
-          // Allocate once across all matching groups. Manual requests must fit one invocation.
-          // Provider imports share a write budget and persist any remaining batches.
+          // Allocate once across all matching groups.
+          // Persist any batches beyond the invocation write budget.
           const pendingWaeWrites: Array<{
             program_id: string;
             created_at: number;
@@ -482,11 +482,6 @@ async function applyCostUpdateLocked(
                   is_unique: group.is_unique,
                 });
               }
-            }
-            if (input.origin !== "api" && pendingWaeWrites.length > budget.remaining) {
-              throw new Error(
-                `Cost update spans ${pendingWaeWrites.length} Analytics Engine groups (max ${MAX_WAE_COST_WRITES_PER_INVOCATION} per request). Narrow the date range or add filters and retry.`,
-              );
             }
           }
 

@@ -71,20 +71,22 @@ const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
 const cutoverRecorded = new WeakMap<D1Database, number>();
-const verifiedSql = new WeakMap<AnalyticsEngineDataset, { account: string; token: string; until: number }>();
+const verifiedSql = new WeakMap<AnalyticsEngineDataset, { account: string; token: string; until: number; ready: Promise<boolean> }>();
 
 async function canReadAnalytics(env: Env, now: number): Promise<boolean> {
   const account = env.CF_ACCOUNT_ID! + "/" + waeDatasetName(env);
   const token = env.CF_ANALYTICS_API_TOKEN!;
   const cached = verifiedSql.get(env.CLICKS_AE!);
-  if (cached && cached.account === account && cached.token === token && cached.until > now) return true;
-  try {
-    await queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)} LIMIT 1`, AbortSignal.timeout(2000));
-    verifiedSql.set(env.CLICKS_AE!, { account, token, until: now + 300_000 });
-    return true;
-  } catch {
-    return false;
-  }
+  if (cached && cached.account === account && cached.token === token && cached.until > now) return cached.ready;
+  const entry = {
+    account, token, until: now + 2_000,
+    ready: queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)} LIMIT 1`, AbortSignal.timeout(2000))
+      .then(() => true, () => false),
+  };
+  verifiedSql.set(env.CLICKS_AE!, entry);
+  const ready = await entry.ready;
+  entry.until = Date.now() + (ready ? 300_000 : 15_000);
+  return ready;
 }
 
 async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<boolean> {
@@ -517,6 +519,7 @@ const lp = new Hono<AppContext>();
 lp.get("/:clickId", async (c) => {
   const clickId = c.req.param("clickId");
   const lpToken = c.req.query("t")?.trim();
+  const cookieHeader = c.req.header("cookie") ?? null;
   const verifySecrets = getClickVerifySecrets(c.env);
 
   // Stateless signed LP token path (WAE mode): zero D1 writes and works with no click row in D1.
@@ -556,7 +559,6 @@ lp.get("/:clickId", async (c) => {
       return c.text("Invalid offer URL", 503);
     }
     const now = Date.now();
-    const cookieHeader = c.req.header("cookie") ?? null;
     const alreadyLpClicked = hasLpClickedCookie(cookieHeader, payload.id);
     if (c.env.CLICKS_AE && !alreadyLpClicked) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
@@ -694,7 +696,6 @@ lp.get("/:clickId", async (c) => {
         }
 
         const now = Date.now();
-        const cookieHeader = c.req.header("cookie") ?? null;
         const alreadyLpClicked = hasLpClickedCookie(cookieHeader, clickId);
         if (c.env.CLICKS_AE && !alreadyLpClicked) {
           writeLpClickDataPoint(c.env.CLICKS_AE, {
@@ -790,7 +791,6 @@ lp.get("/:clickId", async (c) => {
           return c.text("Invalid offer URL", 503);
         }
         const now = Date.now();
-        const cookieHeader = c.req.header("cookie") ?? null;
         const alreadyLpClicked =
           archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
         if (archived.created_at > 0) {
@@ -850,7 +850,9 @@ lp.get("/:clickId", async (c) => {
   if (click.lp_clicked_at == null) {
     const now = Date.now();
     backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
-    if (c.env.CLICKS_AE) {
+    // Conversion can materialize a signed click after its first stateless LP visit.
+    // Backfill the D1 marker above without duplicating the existing WAE event.
+    if (c.env.CLICKS_AE && !hasLpClickedCookie(cookieHeader, click.id)) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: click.program_id,
         external_id: click.external_id,
@@ -898,6 +900,9 @@ lp.get("/:clickId", async (c) => {
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);
   url = withQueryParam(url, "click_id", click.id);
+  if (isSignedClickId(click.id) && !hasLpClickedCookie(cookieHeader, click.id)) {
+    c.header("Set-Cookie", lpClickedCookieHeader(cookieHeader, click.id, isSecureRequest(new URL(c.req.url))), { append: true });
+  }
   return c.redirect(url.toString(), 302);
 });
 

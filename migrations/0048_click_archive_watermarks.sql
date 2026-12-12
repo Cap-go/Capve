@@ -76,6 +76,25 @@ WHEN NEW.is_bot = 0
   ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
 END;
 
+-- Discover archive work by campaign-day without scanning every retained click on each run.
+CREATE TABLE IF NOT EXISTS d1_click_days (
+  day TEXT NOT NULL,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  PRIMARY KEY(day, program_id)
+) WITHOUT ROWID;
+INSERT OR IGNORE INTO d1_click_days(day, program_id)
+SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch'), program_id FROM clicks
+WHERE substr(id, 1, 6) != 'clk_w_' AND substr(id, 1, 9) != 'clk_test_'
+  AND COALESCE(user_agent, '') != 'Capve Funnel Test';
+CREATE TRIGGER IF NOT EXISTS d1_click_day_insert AFTER INSERT ON clicks
+WHEN substr(NEW.id, 1, 6) != 'clk_w_' AND substr(NEW.id, 1, 9) != 'clk_test_'
+  AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test'
+BEGIN
+  INSERT INTO d1_click_days(day, program_id)
+  VALUES (strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch'), NEW.program_id)
+  ON CONFLICT(day, program_id) DO NOTHING;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at)
   WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)

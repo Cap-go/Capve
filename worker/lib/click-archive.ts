@@ -98,6 +98,7 @@ export type DailyClickRollup = {
 
 export type ArchivedRawClick = WaeClickRecord & {
   lp_clicked_at?: number | null;
+  lp_weight?: number;
   /** Preserved WAE `_sample_interval` weight when a click observation was burst-sampled (>1). Defaults to 1. */
   sample_weight?: number;
   /** Unresolved portion of a partially priced sampled observation. */
@@ -425,7 +426,7 @@ function addClickToRollup(
     clicks: w,
     unique_clicks: isUnique * w,
     bots: isBot * w,
-    lp_clicks: isLp * w,
+    lp_clicks: isLp * (click.lp_weight ?? w),
     click_cost_cents: cost * w,
     ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
   };
@@ -522,18 +523,14 @@ export async function archiveD1ClicksToR2(
 
   // Find distinct (program_id, UTC day) pairs in D1 older than cutoff that are not yet archived.
   const candidates = await env.DB.prepare(
-    `SELECT DISTINCT p.user_id, c.program_id, strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day
-     FROM clicks c JOIN programs p ON p.id = c.program_id
-     LEFT JOIN click_archive_days a ON a.program_id = c.program_id AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
-     WHERE c.created_at < ?
-       AND substr(c.id, 1, 9) != 'clk_test_'
-       AND substr(c.id, 1, 6) != 'clk_w_'
-       AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
-       AND a.day IS NULL
-     ORDER BY day ASC
+    `SELECT p.user_id, c.program_id, c.day
+     FROM d1_click_days c JOIN programs p ON p.id = c.program_id
+     LEFT JOIN click_archive_days a ON a.program_id = c.program_id AND a.day = c.day
+     WHERE c.day < ? AND a.day IS NULL
+     ORDER BY c.day ASC
      LIMIT ?`,
   )
-    .bind(cutoffMs, maxDays)
+    .bind(utcDayString(cutoffMs), maxDays)
     .all<{ user_id: string; program_id: string; day: string }>();
 
   await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
@@ -927,10 +924,10 @@ export async function archiveWaeDaysToR2(
     maxRawPages?: number;
     maxKeysPerDim?: number;
   } = {},
-): Promise<{ archivedDays: number }> {
-  if (!env.CLICKS_ARCHIVE || !isWaeReadReady(env)) return { archivedDays: 0 };
+): Promise<{ archivedDays: number; failedDays: number }> {
+  if (!env.CLICKS_ARCHIVE || !isWaeReadReady(env)) return { archivedDays: 0, failedDays: 0 };
   const mode = resolveClickStorageMode(env);
-  if (mode !== "wae") return { archivedDays: 0 };
+  if (mode !== "wae") return { archivedDays: 0, failedDays: 0 };
 
   const now = opts.now ?? Date.now();
   const expired = await env.DB.prepare(
@@ -948,14 +945,14 @@ export async function archiveWaeDaysToR2(
   }
   const state = await getClickStorageState(env.DB);
   // Never archive hybrid history from WAE before cutover_at is persisted.
-  if (state.cutover_at == null) return { archivedDays: 0 };
+  if (state.cutover_at == null) return { archivedDays: 0, failedDays: 0 };
   const hotDays = opts.lookbackDays ?? DEFAULT_HOT_DAYS;
   const todayDay = utcDayString(now);
   const todayStartMs = utcDayStartMs(todayDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
   const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
   const windowStartMs = Math.max(state.cutover_at, retentionFloorMs);
-  if (windowStartMs >= todayStartMs) return { archivedDays: 0 };
+  if (windowStartMs >= todayStartMs) return { archivedDays: 0, failedDays: 0 };
 
   const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
 
@@ -963,17 +960,14 @@ export async function archiveWaeDaysToR2(
   const activePairs = await listActiveWaeProgramDays(env, windowStartMs, todayStartMs);
   // An outage can leave an entire day in D1 without any visible WAE event.
   const fallback = await env.DB.prepare(
-    `SELECT DISTINCT program_id, strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS day
-     FROM clicks WHERE created_at >= ? AND created_at < ?
-       AND substr(id, 1, 6) != 'clk_w_' AND substr(id, 1, 9) != 'clk_test_'
-       AND COALESCE(user_agent, '') != 'Capve Funnel Test'`,
-  ).bind(windowStartMs, todayStartMs).all<{ program_id: string; day: string }>();
+    `SELECT program_id, day FROM d1_click_days WHERE day >= ? AND day < ?`,
+  ).bind(utcDayString(windowStartMs), todayDay).all<{ program_id: string; day: string }>();
   const seen = new Set(activePairs.map(p => p.program_id + "|" + p.day));
   for (const pair of fallback.results) {
     if (!seen.has(pair.program_id + "|" + pair.day)) activePairs.push(pair);
   }
   activePairs.sort((a, b) => a.day.localeCompare(b.day));
-  if (activePairs.length === 0) return { archivedDays: 0 };
+  if (activePairs.length === 0) return { archivedDays: 0, failedDays: 0 };
 
   // 2. Exclude partitions already durably archived in D1 `click_archive_days` unless flagged `needs_refresh = 1`.
   const windowStartDay = utcDayString(windowStartMs);
@@ -994,7 +988,8 @@ export async function archiveWaeDaysToR2(
     .slice(0, maxPairs);
 
   let archivedDays = 0;
-  for (const { program_id: programId, day } of pending) {
+  const bucket = env.CLICKS_ARCHIVE;
+  const archivePair = async (programId: string, day: string) => {
     const dayStart = utcDayStartMs(day);
     const dayEndExclusive = dayStart + DAY_MS;
     // On a mid-day cutover, WAE covers [cutover_at, dayEnd] while D1 holds [dayStart, cutover_at).
@@ -1006,7 +1001,7 @@ export async function archiveWaeDaysToR2(
       `INSERT INTO wae_snapshot_versions (program_id, day) VALUES (?, ?)
        ON CONFLICT(program_id, day) DO UPDATE SET version = version RETURNING version`,
     ).bind(programId, day).first<{ version: number }>();
-    if (!snapshot || !(await archiveCostsVisible(env, programId, day))) continue;
+    if (!snapshot || !(await archiveCostsVisible(env, programId, day))) return;
     const generation = crypto.randomUUID();
     const rKey = `rollups/v1/${programId}/${day}/${generation}.json.gz`;
     // Register before uploading so interrupted generations are recoverable by the sweeper.
@@ -1023,7 +1018,7 @@ export async function archiveWaeDaysToR2(
       rawKeys.push(key);
       await env.DB.prepare("UPDATE wae_generation_cleanup SET raw_keys_json = ? WHERE rollup_key = ?")
         .bind(JSON.stringify(rawKeys), rKey).run();
-      await putGzipNdjson(env.CLICKS_ARCHIVE!, key, partLines);
+      await putGzipNdjson(bucket, key, partLines);
       const ids = partLines.map(line => (JSON.parse(line) as ArchivedRawClick).id)
         .filter(id => !id.startsWith("clk_w_"));
       if (ids.length) {
@@ -1149,6 +1144,7 @@ export async function archiveWaeDaysToR2(
             is_unique: c.is_unique,
             is_bot: c.is_bot,
             lp_clicked_at: c.lp_clicked_at ?? null,
+            lp_weight: c.lp_weight,
             created_at: c.created_at,
             ...(c.sample_weight != null && c.sample_weight > 1
               ? { sample_weight: c.sample_weight }
@@ -1164,26 +1160,26 @@ export async function archiveWaeDaysToR2(
     );
     if (rawExport.truncated) {
       // Never mark a day archived if raw export did not reach exhaustion.
-      continue;
+      return;
     }
     await flushPart();
 
     if (d1Count === 0 && rawExport.totalExported === 0) {
-      continue;
+      return;
     }
 
-    await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
+    await putGzipJson(bucket, rKey, rollup);
 
     // Verify rollup AND every raw NDJSON part persisted in R2 before recording the watermark.
-    if (!(await env.CLICKS_ARCHIVE.head(rKey))) continue;
+    if (!(await bucket.head(rKey))) return;
     let allPartsOk = true;
     for (const pk of rawKeys) {
-      if (!(await env.CLICKS_ARCHIVE.head(pk))) {
+      if (!(await bucket.head(pk))) {
         allPartsOk = false;
         break;
       }
     }
-    if (!allPartsOk) continue;
+    if (!allPartsOk) return;
 
     // Switch the manifest and its legacy locators in one transaction. Retire the
     // previous generation after a grace period for readers holding its manifest.
@@ -1214,9 +1210,17 @@ export async function archiveWaeDaysToR2(
         .bind(rKey, programId, day, rKey),
     ]);
     if (published!.meta.changes) archivedDays++;
+  };
+  let failedDays = 0;
+  for (const { program_id, day } of pending) {
+    try {
+      await archivePair(program_id, day);
+    } catch (error) {
+      failedDays++;
+      console.error("[archive] WAE snapshot failed", program_id, day, error);
+    }
   }
-
-  return { archivedDays };
+  return { archivedDays, failedDays };
 }
 
 /**
@@ -1329,7 +1333,7 @@ export async function syncWaeBillingUsage(
         `INSERT INTO billing_usage (account_id, period, clicks)
          VALUES (?, ?, ? + COALESCE((SELECT clicks FROM d1_billing_subtotals
            WHERE account_id = ? AND period = ?), 0))
-         ON CONFLICT (account_id, period) DO UPDATE SET clicks = MAX(billing_usage.clicks, excluded.clicks)`,
+         ON CONFLICT (account_id, period) DO UPDATE SET clicks = excluded.clicks`,
       ).bind(accountId, period, waeClicks, accountId, period).run();
       accountsUpdated++;
       lastSyncedAccountId = accountId;
@@ -1551,7 +1555,7 @@ export async function queryR2ArchivedGroupedClicks(
           clicks: w,
           unique_clicks: (click.is_unique === false ? 0 : 1) * w,
           bots: isBot * w,
-          lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * w,
+          lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * (click.lp_weight ?? w),
           click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
           ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
         });
@@ -2053,55 +2057,36 @@ export async function invalidateArchivedDayForLateLp(
   }
   if (partKeys.length === 0) return;
 
-  const MAX_CAS_RETRIES = 3;
-  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
-    const parts: Array<{ key: string; clicks: ArchivedRawClick[]; etag: string; dirty: boolean }> = [];
-    let matchedClick = false;
-    let rawModified = false;
-
-    for (const key of partKeys) {
-      const loaded = await readGzipNdjsonWithEtag<ArchivedRawClick>(env.CLICKS_ARCHIVE, key);
-      if (!loaded) throw new Error(`Archived raw part missing: ${key}`);
-      let dirty = false;
-      for (const c of loaded.items) {
-        if (c.id === clickId) {
-          matchedClick = true;
-          if (c.lp_clicked_at == null) {
-            c.lp_clicked_at = now;
-            dirty = true;
-            rawModified = true;
-          }
-        }
-      }
-      parts.push({ key, clicks: loaded.items, etag: loaded.etag, dirty });
-    }
-    if (!matchedClick) return;
-
-    let casConflict = false;
-    if (rawModified) {
-      for (const part of parts) {
-        if (!part.dirty) continue;
-        const ok = await putGzipNdjsonIfMatch(
-          env.CLICKS_ARCHIVE,
-          part.key,
-          part.clicks.map((c) => JSON.stringify(c)),
-          part.etag,
-        );
-        if (!ok) {
-          casConflict = true;
-          break;
-        }
-      }
-    }
-    if (casConflict) continue;
-
-    // Always rebuild and publish the rollup via CAS snapshot validation whenever the click
-    // matched (even if a previous attempt already persisted `lp_clicked_at` to raw NDJSON
-    // before failing on the rollup write).
+  // Only trust a locator belonging to the manifest we just read. Older days and
+  // signed clicks may have no locator, so scan one part at a time as a fallback.
+  let candidates = partKeys;
+  if (!clickId.startsWith("clk_w_")) {
+    const located = await db.prepare("SELECT part_key FROM legacy_click_parts WHERE click_id = ? AND program_id = ?")
+      .bind(clickId, programId).first<string>("part_key");
+    const index = located ? partKeys.indexOf(located) : -1;
+    if (index > 0) candidates = [partKeys[index]!, ...partKeys.filter((_, i) => i !== index)];
+  }
+  for (const key of candidates) {
+    if (!await patchLpPart(env.CLICKS_ARCHIVE, key, clickId, now)) continue;
+    // Rebuild even on a retry after the raw write succeeded but publication failed.
     await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
     return;
   }
-  throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${MAX_CAS_RETRIES} CAS retries`);
+}
+
+async function patchLpPart(bucket: R2Bucket, key: string, clickId: string, now: number): Promise<boolean> {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
+    if (!part) throw new Error(`Archived raw part missing: ${key}`);
+    const click = part.items.find(c => c.id === clickId);
+    if (!click) return false;
+    if (click.lp_clicked_at != null) return true;
+    click.lp_clicked_at = now;
+    click.lp_weight = 1;
+    if (await putGzipNdjsonIfMatch(bucket, key, part.items.map(c => JSON.stringify(c)), part.etag)) return true;
+  }
+  throw new Error(`Failed to patch late LP click ${clickId} in R2 after ${maxAttempts} CAS retries`);
 }
 
 type CostPart = { key: string; count: number; weight: number; first: string; last: string };
