@@ -1018,7 +1018,7 @@ export async function archiveWaeDaysToR2(
   const endDay = utcDayString(now - WAE_INDEXING_GRACE_MS);
   const endMs = utcDayStartMs(endDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
-  const retentionFloorMs = utcDayStartMs(utcDayString(now - Math.max(1, hotDays - 1) * DAY_MS));
+  const retentionFloorMs = utcDayStartMs(earliestSnapshotDay(now, hotDays));
   const windowStartMs = Math.max(state.cutover_at, retentionFloorMs);
   if (windowStartMs >= endMs) return { archivedDays: 0, failedDays: 0 };
 
@@ -2153,10 +2153,25 @@ export async function repairLateLp(
   await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL").bind(id).run();
 }
 
+function earliestSnapshotDay(now: number, days = DEFAULT_HOT_DAYS) {
+  return utcDayString(now - Math.max(1, days - 1) * DAY_MS);
+}
+
 export async function retryLateLpRepairs(env: Env, now: number) {
+  // Keep attribution if an old archive is missing, but don't spend one of
+  // three repair slots until a manifest is restored for that campaign-day.
+  const floor = utcDayStartMs(earliestSnapshotDay(now));
   const jobs = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
-    WHERE click_id IN (SELECT click_id FROM pending_lp_repairs WHERE snapshot_day IS NULL AND retry_at <= ? ORDER BY retry_at LIMIT 3)
-    RETURNING click_id, program_id, created_at`).bind(now + 900_000, now)
+    WHERE click_id IN (
+      SELECT r.click_id FROM pending_lp_repairs r
+      WHERE r.snapshot_day IS NULL AND r.retry_at <= ?
+        AND (r.created_at >= ? OR substr(r.click_id, 1, 6) != 'clk_w_' OR EXISTS (
+          SELECT 1 FROM click_archive_days a
+          WHERE a.program_id = r.program_id AND a.day = date(r.created_at / 1000, 'unixepoch')
+        ))
+      ORDER BY r.retry_at LIMIT 3
+    )
+    RETURNING click_id, program_id, created_at`).bind(now + 900_000, now, floor)
     .all<{ click_id: string; program_id: string; created_at: number }>();
   for (const job of jobs.results) {
     try {
@@ -2198,7 +2213,12 @@ export async function invalidateArchivedDayForLateLp(
     .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
     .bind(programId, clickDay)
     .first<ArchiveDayRow>();
-  if ((!existing || existing.source === "wae") && clickDay >= minRefreshableDay) {
+  // The report cutoff precedes the final snapshot by one day. A pending
+  // rebuild can still replace the raw parts, even on a shorter hot tier.
+  const signed = clickId?.startsWith("clk_w_");
+  const awaitingSnapshot = signed && (!existing || existing.needs_refresh === 1)
+    && clickDay >= earliestSnapshotDay(now);
+  if ((!existing || existing.source === "wae") && (clickDay >= minRefreshableDay || awaitingSnapshot)) {
     await db.batch([
       // Move signed visits out of the retry queue atomically with invalidation.
       // A successful invalidation alone does not prove that WAE indexed the LP.
@@ -2213,7 +2233,6 @@ export async function invalidateArchivedDayForLateLp(
     return;
   }
 
-  const signed = clickId?.startsWith("clk_w_");
   if (!existing) {
     if (signed) throw new Error("Signed LP visit awaiting an archive manifest");
     return;

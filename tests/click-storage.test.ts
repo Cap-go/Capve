@@ -19,6 +19,7 @@ import {
   getGzipJson,
   invalidateArchivedDayForLateLp,
   repairLateLp,
+  retryLateLpRepairs,
   loadArchivedR2CostMatches,
   lookupArchivedLegacyClickById,
   pruneArchivedD1Clicks,
@@ -3182,15 +3183,23 @@ describe("archive generations and supplemental clicks", () => {
     });
     await expect(repairLateLp({ ...storage, CLICKS_ARCHIVE: broken }, s.programId, at, now + 1, id, true))
       .rejects.toThrow("rollup unavailable");
-    await repairLateLp(storage, s.programId, at, now + 2, id, true);
-    await repairLateLp(storage, s.programId, at, now + 3, id, true);
+    // Older missing manifests must not occupy the three cron slots.
+    await env.DB.prepare(`INSERT INTO pending_lp_repairs
+      (click_id, program_id, created_at, visited_at, retry_at)
+      SELECT 'clk_w_stuck_' || value, ?, ?, ?, ? FROM json_each(?)`)
+      .bind(s.programId, at - 86_400_000, now, now, JSON.stringify(Array.from({ length: 200 }, (_, i) => i))).run();
+    await retryLateLpRepairs(storage, now + 60_001);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs WHERE retry_at = ?")
+      .bind(now).first("n")).toBe(200);
+    await repairLateLp(storage, s.programId, at, now + 60_002, id, true);
     expect(await readGzipNdjson(env.CLICKS_ARCHIVE, key)).toHaveLength(1);
     const all = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, key, true);
     expect(all).toHaveLength(2);
     expect(all[1]).toMatchObject({ id, lp_only: true, lp_clicked_at: now, country: "PT", sub1: "late" });
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup))?.total)
       .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 15 });
-    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs WHERE click_id = ?")
+      .bind(id).first("n")).toBe(0);
   });
 
   it("merges late visits before WAE visibility and preserves them on subsequent refreshes", async () => {
@@ -3253,6 +3262,16 @@ describe("archive generations and supplemental clicks", () => {
       visible = true;
       await invalidateArchivedDayForLateLp(env.DB, s.programId, at, storage, now, id);
       await publish(2);
+      // The day is outside the normal refresh cutoff, but an earlier
+      // invalidation still has one final opportunity to replace its manifest.
+      const finalRun = now + 88 * 86_400_000;
+      await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ?")
+        .bind(s.programId).run();
+      await repairLateLp(storage, s.programId, at, finalRun, "clk_w_boundary", false, { affiliate_id: s.affId });
+      expect((await archiveWaeDaysToR2(storage, { now: finalRun })).archivedDays).toBe(1);
+      const finalKey = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
+        .bind(s.programId).first<string>("rollup_key");
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, finalKey!))?.total.lp_clicks).toBe(3);
       await archiveWaeDaysToR2(storage, { now: now + 91 * 86_400_000 });
       expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs").first("n")).toBe(0);
     } finally { spy.mockRestore(); }
