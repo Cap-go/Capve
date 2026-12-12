@@ -24,6 +24,7 @@ import {
   addBucket,
   clickCostGroupKey,
   clickCostMetadataKey,
+  costSlices,
   DEFAULT_HOT_DAYS,
   emptyBucket,
   forEachWaeRawClicksPageForDay,
@@ -1134,17 +1135,11 @@ export async function archiveWaeDaysToR2(
     //    If this day received retroactive `cost_adj` datapoints, reconcile each raw human click's
     //    `cost_cents` to its group's adjusted per-click cost so raw-fallback reports match rollups.
     //    If pagination stops early (truncated), DO NOT finalize the archive watermark.
-    const reconciledCosts = await queryWaeReconciledCostPerClick(
-      env,
-      programId,
-      waeStartMs,
-      dayEndExclusive,
-    );
-    const rawExport = await forEachWaeRawClicksPageForDay(
-      env,
-      programId,
-      waeStartMs,
-      dayEndExclusive,
+    let totalExported = 0;
+    const exportSlice = async (
+      from: number, to: number, reconciledCosts: Awaited<ReturnType<typeof queryWaeReconciledCostPerClick>>,
+    ) => forEachWaeRawClicksPageForDay(
+      env, programId, from, to + 1,
       async (pageClicks) => {
         for (const c of pageClicks) {
           if (c.lp_only) {
@@ -1182,7 +1177,7 @@ export async function archiveWaeDaysToR2(
             if (rate != null && effectiveCostCents != null) {
               effectiveCostCents = rate;
             } else if (rate != null) {
-              // Raw pages are chronological. Only consume the number of unknown
+              // Only consume the number of unknown
               // clicks actually resolved by the adjustment, leaving later ones null.
               const weight = c.sample_weight ?? 1;
               const remaining = reconciledCosts.resolvedUnknown.get(key) ?? 0;
@@ -1248,13 +1243,15 @@ export async function archiveWaeDaysToR2(
       },
       { pageSize: opts.rawPageSize, maxPages: opts.maxRawPages },
     );
-    if (rawExport.truncated) {
-      // Never mark a day archived if raw export did not reach exhaustion.
-      return;
+    for await (const slice of costSlices(waeStartMs, dayEndExclusive - 1,
+      (from, to) => queryWaeReconciledCostPerClick(env, programId, from, to + 1))) {
+      const raw = await exportSlice(slice.from, slice.to, slice.value);
+      if (raw.truncated) return;
+      totalExported += raw.totalExported;
     }
     await flushPart();
 
-    if (d1Count === 0 && rawExport.totalExported === 0 && !rollup.total.lp_clicks) {
+    if (d1Count === 0 && totalExported === 0 && !rollup.total.lp_clicks) {
       return;
     }
 
@@ -2080,6 +2077,38 @@ async function rebuildAndPublishRollupCas(
   );
 }
 
+/** Keep failed LP publication retryable independently of browser deduplication. */
+export async function repairLateLp(env: Env, programId: string, at: number, now: number, id: string, repeat: boolean) {
+  if (!env.CLICKS_ARCHIVE || at <= 0 || utcDayString(at) >= utcDayString(now)) return;
+  let visitedAt = now;
+  if (repeat) {
+    const pending = await env.DB.prepare("SELECT visited_at FROM pending_lp_repairs WHERE click_id = ?")
+      .bind(id).first<number>("visited_at");
+    if (pending == null) return;
+    visitedAt = pending;
+  } else {
+    await env.DB.prepare(`INSERT OR IGNORE INTO pending_lp_repairs
+      (click_id, program_id, created_at, visited_at, retry_at) VALUES (?, ?, ?, ?, ?)`)
+      .bind(id, programId, at, now, now + 60_000).run();
+  }
+  await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
+  await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ?").bind(id).run();
+}
+
+export async function retryLateLpRepairs(env: Env, now: number) {
+  const jobs = await env.DB.prepare(`UPDATE pending_lp_repairs SET retry_at = ?
+    WHERE click_id IN (SELECT click_id FROM pending_lp_repairs WHERE retry_at <= ? ORDER BY retry_at LIMIT 3)
+    RETURNING click_id, program_id, created_at`).bind(now + 900_000, now)
+    .all<{ click_id: string; program_id: string; created_at: number }>();
+  for (const job of jobs.results) {
+    try {
+      await repairLateLp(env, job.program_id, job.created_at, now, job.click_id, true);
+    } catch {
+      console.warn("[archive] LP repair deferred");
+    }
+  }
+}
+
 /**
  * Refreshes an archived partition when a late LP click arrives after the click's UTC day
  * has already been archived (e.g., Monday's click followed on Tuesday after the 03:17 cron):
@@ -2097,6 +2126,7 @@ export async function invalidateArchivedDayForLateLp(
   env?: Partial<Env>,
   now = Date.now(),
   clickId?: string,
+  visitedAt = now,
 ): Promise<void> {
   if (!Number.isFinite(clickCreatedAtMs) || clickCreatedAtMs <= 0) return;
   const clickDay = utcDayString(clickCreatedAtMs);
@@ -2106,16 +2136,10 @@ export async function invalidateArchivedDayForLateLp(
   const hotDays = hotRetentionDays((env ?? {}) as Env);
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
 
-  let existing: ArchiveDayRow | null = null;
-  try {
-    existing = await db
-      .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
-      .bind(programId, clickDay)
-      .first<ArchiveDayRow>();
-  } catch {
-    // Table may not exist in older unit-test schemas.
-    return;
-  }
+  const existing = await db
+    .prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
+    .bind(programId, clickDay)
+    .first<ArchiveDayRow>();
   if ((!existing || existing.source === "wae") && clickDay >= minRefreshableDay) {
     await db.batch([
       db.prepare("UPDATE wae_snapshot_versions SET version = version + 1 WHERE program_id = ? AND day = ?")
@@ -2151,7 +2175,7 @@ export async function invalidateArchivedDayForLateLp(
     if (index > 0) candidates = [partKeys[index]!, ...partKeys.filter((_, i) => i !== index)];
   }
   for (const key of candidates) {
-    if (!await patchLpPart(env.CLICKS_ARCHIVE, key, clickId, now)) continue;
+    if (!await patchLpPart(env.CLICKS_ARCHIVE, key, clickId, visitedAt)) continue;
     // Rebuild even on a retry after the raw write succeeded but publication failed.
     await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE, existing, partKeys);
     return;

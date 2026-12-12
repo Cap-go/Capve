@@ -147,6 +147,15 @@ CREATE TABLE IF NOT EXISTS wae_cost_leases (
   expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS pending_lp_repairs (
+  click_id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  visited_at INTEGER NOT NULL,
+  retry_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lp_repair_retry ON pending_lp_repairs(retry_at);
+
 -- One cumulative amount per observed cohort, independent of import frequency.
 CREATE TABLE IF NOT EXISTS wae_cost_ledger (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,

@@ -72,6 +72,7 @@ export type CampaignMapping = {
 };
 
 export type CostSyncResult = {
+  queued_groups?: number;
   days?: string[];
   updates: number;
   clicks_updated: number;

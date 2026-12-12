@@ -17,6 +17,7 @@ import {
   archiveD1ClicksToR2,
   archiveWaeDaysToR2,
   pruneArchivedD1Clicks,
+  retryLateLpRepairs,
 } from "../lib/click-archive";
 
 /** Runs every 10 minutes in its own Worker invocation to drain D1/WAE archive backlogs smoothly. */
@@ -49,6 +50,7 @@ export async function runClickArchiveCron(
   } catch (err) {
     console.error("[cron] cost batch continuation failed", err);
   }
+  await retryLateLpRepairs(env, now).catch(err => console.error("[cron] LP repair failed", err));
   let archivedD1 = { archivedDays: 0, archivedClicks: 0 };
   let prunedD1 = { prunedClicks: 0, finalizedDays: 0 };
   let archivedWae = { archivedDays: 0, failedDays: 0 };

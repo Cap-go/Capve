@@ -459,7 +459,10 @@ export function SourceSettingsPanel({
         setApiProvider(fresh.api_provider ?? "");
         const spendCurrency = providerSpendCurrency(fresh.api_provider) ?? currency;
         const summary = `Synced ${formatMoney(result.total_cents, spendCurrency)} for ${result.days?.length ? result.days[0] + (result.days.length > 1 ? ` – ${result.days[result.days.length - 1]}` : "") : "the requested days"} (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).`;
-        setNotice(result.warning ? `${summary} ${result.warning}` : summary);
+        const queued = result.queued_groups
+          ? `${result.queued_groups} spend ${result.queued_groups === 1 ? "group is" : "groups are"} queued. Reports will update as processing finishes.`
+          : "";
+        setNotice([summary, queued, result.warning].filter(Boolean).join(" "));
       } catch (err) {
         const fresh = await sourcesApi.settings(sourceId).catch(() => null);
         if (fresh) {

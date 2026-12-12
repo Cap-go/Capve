@@ -8,7 +8,7 @@ type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
 type Scope = { updateId?: string; origin?: "manual" | "api"; userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
-export type CostWriteBudget = { remaining: number; groupsRemaining?: number };
+export type CostWriteBudget = { remaining: number };
 
 /** Send only wakeups. If delivery fails the next cron picks up the same D1 work. */
 export async function wakeCostWorkers(env: Env, invocations: number) {
@@ -144,10 +144,12 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
         `SELECT rowid AS seq, id, payload FROM wae_cost_batches
          WHERE account_id = ? AND sent_at IS NULL AND attempted_at IS NULL
            AND from_ms <= ? AND to_ms >= ? AND rowid > ? AND filters = ?
+           AND (? IS NULL OR update_id IS NOT ?)
            AND EXISTS (SELECT 1 FROM wae_cost_batch_days d WHERE d.batch_id = wae_cost_batches.id
              AND d.program_id IN (SELECT value FROM json_each(?)))
          ORDER BY rowid LIMIT 8`,
-      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? []), programs).all<{ seq: number; id: string; payload: string }>();
+      ).bind(scope.userId, scope.to, scope.from, cursor, JSON.stringify(scope.filters ?? []),
+        scope.updateId ?? null, scope.updateId ?? null, programs).all<{ seq: number; id: string; payload: string }>();
       for (const row of rows.results) {
         cursor = row.seq;
         const points = JSON.parse(row.payload) as Adjustment[];
@@ -185,6 +187,17 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
       payload: JSON.stringify(chunk), points: chunk.length, attempted_at: null, sent_at: null });
   }
 
+  // A page can contain many batches. Keep each SQL payload bounded while
+  // sharing one statement across batches to leave room for the next page.
+  for (let i = 0; i < batches.length; i += 4) {
+    const chunk = batches.slice(i, i + 4);
+    updates.push(env.DB.prepare(`INSERT INTO wae_cost_batches
+      (id, update_id, account_id, from_ms, to_ms, filters, payload, points)
+      VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(",")}`)
+      .bind(...chunk.flatMap(batch => [batch.id, scope.updateId ?? null, scope.userId,
+        scope.from, scope.to, batch.filters, batch.payload, batch.points])));
+  }
+
   // Make the visibility barrier and invalidation atomic with queueing, even if the
   // invocation stops before it can emit the first adjustment.
   const days = JSON.stringify(partitions);
@@ -192,9 +205,6 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
   const affected = `SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)`;
   await env.DB.batch([
     ...updates,
-    ...batches.map(batch => env.DB.prepare(
-      "INSERT INTO wae_cost_batches(id, update_id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).bind(batch.id, scope.updateId ?? null, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)),
     env.DB.prepare(`INSERT OR IGNORE INTO wae_cost_batch_days (program_id, day, batch_id)
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
       FROM json_each(?)`).bind(days),

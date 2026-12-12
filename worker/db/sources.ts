@@ -5,6 +5,8 @@ import { id } from "../lib/utils";
 import type { Env } from "../types";
 import {
   applyArchivedR2CostUpdate,
+  getGzipJson,
+  putGzipJson,
   invalidateArchivedWaeDays,
   loadArchivedR2CostMatches,
   type ArchiveDayRow,
@@ -12,6 +14,7 @@ import {
 import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from "../lib/click-query";
 import {
   MAX_WAE_COST_WRITES_PER_INVOCATION,
+  costSlices,
   queryWaeCostGroupsForAdjustment,
   resolveClickStorageMode,
   type WaeCostAdjustmentGroup,
@@ -360,160 +363,58 @@ async function applyCostUpdateLocked(
         );
         const r2Humans = r2Loaded.totalMatched;
 
-        // 2. Query matching human click groups in hot WAE slices.
-        const waeEntries: Array<{ pid: string; group: WaeCostAdjustmentGroup }> = [];
-        const waeQueried = await Promise.all(
-          targetProgramIds.map(async (pid) => {
-            const part = plan.byProgram.get(pid);
-            if (!part || part.waeRanges.length === 0) return { pid, groups: [] as WaeCostAdjustmentGroup[] };
-            const nested = await Promise.all(
-              part.waeRanges.map((wr) =>
-                queryWaeCostGroupsForAdjustment(fullEnv, pid, wr.from, wr.to, filters),
-              ),
-            );
-            return { pid, groups: nested.flat() };
-          }),
-        );
-        for (const item of waeQueried) {
-          for (const group of item.groups) {
-            if (group.humans > 0) waeEntries.push({ pid: item.pid, group });
+        // Freeze the observed groups before computing the global denominator.
+        // Spill full pages to R2 so the second pass sees exactly the same traffic.
+        type Entry = { pid: string; group: WaeCostAdjustmentGroup };
+        const pages: string[] = [];
+        let buffer: Entry[] = [];
+        let waeHumans = 0;
+        const bucket = fullEnv.CLICKS_ARCHIVE!;
+        const spill = async () => {
+          const key = `work/cost/${updateId}/${pages.length}.json.gz`;
+          pages.push(key);
+          // Register before uploading. A terminated Worker cannot run finally.
+          await db.prepare(`INSERT INTO wae_generation_cleanup VALUES (?, ?, ?)
+            ON CONFLICT(rollup_key) DO UPDATE SET raw_keys_json = excluded.raw_keys_json`)
+            .bind(pages[0], JSON.stringify(pages.slice(1)), now + 86_400_000).run();
+          await putGzipJson(bucket, key, buffer);
+          buffer = [];
+        };
+        async function* plannedPages() {
+          for (const key of pages) {
+            const page = await getGzipJson<Entry[]>(bucket, key);
+            if (!page) throw new Error("Missing spend allocation page");
+            yield page;
           }
+          if (buffer.length) yield buffer;
         }
-        const waeHumans = waeEntries.reduce((sum, e) => sum + e.group.humans, 0);
-
-        // 3. Count matching human clicks in unarchived D1 slices RIGHT before writing (with zero
-        //    remote I/O between count and update) and cap each slice with `created_at <= snapshotTs`
-        //    and `LIMIT slice.count` so concurrent arrivals cannot inflate the written total.
-        const d1SnapshotTs = Math.min(input.to, Date.now());
-        const d1Slices: Array<{ pid: string; from: number; to: number; count: number }> = [];
-        for (const pid of targetProgramIds) {
-          const part = plan.byProgram.get(pid);
-          if (!part) continue;
-          for (const range of part.d1Ranges) {
-            if (range.samplesOnly) continue;
-            const sliceTo = Math.min(range.to, d1SnapshotTs);
-            if (sliceTo < range.from) continue;
-            const conds = [
-              "program_id = ?",
-              "created_at >= ?",
-              "created_at <= ?",
-              "is_bot = 0",
-              ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
-              ...d1FilterSql,
-            ];
-            const count = await db
-              .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${conds.join(" AND ")}`)
-              .bind(pid, range.from, sliceTo, ...d1FilterVals)
-              .first<{ n: number }>();
-            const n = count?.n ?? 0;
-            if (n > 0) {
-              d1Slices.push({ pid, from: range.from, to: sliceTo, count: n });
-            }
-          }
-        }
-        const d1Count = d1Slices.reduce((sum, s) => sum + s.count, 0);
-
-        const totalHumans = d1Count + r2Humans + waeHumans;
-        updated = totalHumans;
-
-        if (totalHumans > 0) {
-          const d1TargetCents =
-            d1Count > 0 ? Math.round((input.totalCents * d1Count) / totalHumans) : 0;
-          const remainingAfterD1 = input.totalCents - d1TargetCents;
-          const r2TargetCents =
-            r2Humans > 0
-              ? waeHumans > 0
-                ? Math.round((remainingAfterD1 * r2Humans) / (r2Humans + waeHumans))
-                : remainingAfterD1
-              : 0;
-          const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
-
-          // Allocate once across all matching groups.
-          // Persist any batches beyond the invocation write budget.
-          const pendingWaeWrites: Array<{
-            program_id: string;
-            created_at: number;
-            delta_cost_cents: number;
-            resolved_unknown_costs: number;
-            affiliate_id: string;
-            offer_id: string;
-            lander_id: string;
-            path_id: string;
-            traffic_source_id: string;
-            creative_id: string;
-            country: string;
-            device_type: string;
-            os: string;
-            browser: string;
-            sub1: string;
-            sub2: string;
-            sub3: string;
-            sub4: string;
-            sub5: string;
-            packed_subs: string;
-            packed_geo: string;
-            asn: number;
-            external_id: string | null;
-            ip: string | null;
-            user_agent: string | null;
-            is_unique: boolean;
-          }> = [];
-          if (waeHumans > 0 && fullEnv.CLICKS_AE) {
-            for (const { pid, group } of waeEntries) {
-              const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
-              const deltaCents = targetCents - group.existing_cost;
-              if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
-                pendingWaeWrites.push({
-                  program_id: pid,
-                  created_at: group.hour_mid_ms,
-                  delta_cost_cents: deltaCents,
-                  resolved_unknown_costs: group.unknown_costs,
-                  affiliate_id: group.affiliate_id,
-                  offer_id: group.offer_id,
-                  lander_id: group.lander_id,
-                  path_id: group.path_id,
-                  traffic_source_id: group.traffic_source_id,
-                  creative_id: group.creative_id,
-                  country: group.country,
-                  device_type: group.device_type,
-                  os: group.os,
-                  browser: group.browser,
-                  sub1: group.sub1,
-                  sub2: group.sub2,
-                  sub3: group.sub3,
-                  sub4: group.sub4,
-                  sub5: group.sub5,
-                  packed_subs: group.packed_subs,
-                  packed_geo: group.packed_geo,
-                  asn: group.asn ?? 0,
-                  external_id: group.external_id || null,
-                  ip: group.ip ?? null,
-                  user_agent: group.user_agent ?? null,
-                  is_unique: group.is_unique,
-                });
+        try {
+          for (const pid of targetProgramIds) {
+            for (const range of plan.byProgram.get(pid)?.waeRanges ?? []) {
+              for await (const slice of costSlices(range.from, range.to, (from, to) =>
+                queryWaeCostGroupsForAdjustment(fullEnv, pid, from, to, filters))) {
+                for (const group of slice.value) {
+                  if (group.humans <= 0) continue;
+                  waeHumans += group.humans;
+                  buffer.push({ pid, group });
+                  if (buffer.length === 2000) await spill();
+                }
               }
             }
           }
 
-          // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
-          // D1 (single atomic db.batch across all slices) -> durable WAE batches.
-          if (r2Humans > 0) {
-            await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
-          }
-
-          if (d1Count > 0) {
-            let remCents = d1TargetCents;
-            let remCount = d1Count;
-            const d1Stmts: D1PreparedStatement[] = [];
-            for (const slice of d1Slices) {
-              const sliceTarget =
-                slice.count === remCount
-                  ? remCents
-                  : Math.round((remCents * slice.count) / remCount);
-              remCents -= sliceTarget;
-              remCount -= slice.count;
-              const base = Math.floor(sliceTarget / slice.count);
-              const remainder = sliceTarget - base * slice.count;
+          // 3. Count matching human clicks in unarchived D1 slices RIGHT before writing (with zero
+          //    remote I/O between count and update) and cap each slice with `created_at <= snapshotTs`
+          //    and `LIMIT slice.count` so concurrent arrivals cannot inflate the written total.
+          const d1SnapshotTs = Math.min(input.to, Date.now());
+          const d1Slices: Array<{ pid: string; from: number; to: number; count: number }> = [];
+          for (const pid of targetProgramIds) {
+            const part = plan.byProgram.get(pid);
+            if (!part) continue;
+            for (const range of part.d1Ranges) {
+              if (range.samplesOnly) continue;
+              const sliceTo = Math.min(range.to, d1SnapshotTs);
+              if (sliceTo < range.from) continue;
               const conds = [
                 "program_id = ?",
                 "created_at >= ?",
@@ -521,37 +422,138 @@ async function applyCostUpdateLocked(
                 "is_bot = 0",
                 ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
                 ...d1FilterSql,
-              ].join(" AND ");
-              d1Stmts.push(
-                db
-                  .prepare(
-                    `WITH matched AS (
-                       SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn
-                       FROM clicks
-                       WHERE ${conds}
-                       ORDER BY created_at, id
-                       LIMIT ?
-                     )
-                     UPDATE clicks SET cost_cents = ? + CASE
-                       WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
-                     WHERE id IN (SELECT id FROM matched)`,
-                  )
-                  .bind(slice.pid, slice.from, slice.to, ...d1FilterVals, slice.count, base, remainder),
-              );
-            }
-            if (d1Stmts.length > 0) {
-              await db.batch(d1Stmts);
+              ];
+              const count = await db
+                .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${conds.join(" AND ")}`)
+                .bind(pid, range.from, sliceTo, ...d1FilterVals)
+                .first<{ n: number }>();
+              const n = count?.n ?? 0;
+              if (n > 0) {
+                d1Slices.push({ pid, from: range.from, to: sliceTo, count: n });
+              }
             }
           }
+          const d1Count = d1Slices.reduce((sum, s) => sum + s.count, 0);
 
-          if (pendingWaeWrites.length > 0 && fullEnv.CLICKS_AE) {
-            pending = await enqueueAdjustments(fullEnv, { ...input, updateId }, pendingWaeWrites, budget);
+          const totalHumans = d1Count + r2Humans + waeHumans;
+          updated = totalHumans;
+
+          if (totalHumans > 0) {
+            const d1TargetCents =
+              d1Count > 0 ? Math.round((input.totalCents * d1Count) / totalHumans) : 0;
+            const remainingAfterD1 = input.totalCents - d1TargetCents;
+            const r2TargetCents =
+              r2Humans > 0
+                ? waeHumans > 0
+                  ? Math.round((remainingAfterD1 * r2Humans) / (r2Humans + waeHumans))
+                  : remainingAfterD1
+                : 0;
+            const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
+
+            // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
+            // D1 (single atomic db.batch across all slices) -> durable WAE batches.
+            if (r2Humans > 0) {
+              await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents);
+            }
+
+            if (d1Count > 0) {
+              let remCents = d1TargetCents;
+              let remCount = d1Count;
+              const d1Stmts: D1PreparedStatement[] = [];
+              for (const slice of d1Slices) {
+                const sliceTarget =
+                  slice.count === remCount
+                    ? remCents
+                    : Math.round((remCents * slice.count) / remCount);
+                remCents -= sliceTarget;
+                remCount -= slice.count;
+                const base = Math.floor(sliceTarget / slice.count);
+                const remainder = sliceTarget - base * slice.count;
+                const conds = [
+                  "program_id = ?",
+                  "created_at >= ?",
+                  "created_at <= ?",
+                  "is_bot = 0",
+                  ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
+                  ...d1FilterSql,
+                ].join(" AND ");
+                d1Stmts.push(
+                  db
+                    .prepare(
+                      `WITH matched AS (
+                         SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn
+                         FROM clicks
+                         WHERE ${conds}
+                         ORDER BY created_at, id
+                         LIMIT ?
+                       )
+                       UPDATE clicks SET cost_cents = ? + CASE
+                         WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
+                       WHERE id IN (SELECT id FROM matched)`,
+                    )
+                    .bind(slice.pid, slice.from, slice.to, ...d1FilterVals, slice.count, base, remainder),
+                );
+              }
+              if (d1Stmts.length > 0) {
+                await db.batch(d1Stmts);
+              }
+            }
+
+            if (waeHumans && fullEnv.CLICKS_AE) {
+              for await (const page of plannedPages()) {
+                const pendingWaeWrites: Parameters<typeof enqueueAdjustments>[2] = [];
+                for (const { pid, group } of page) {
+                  const targetCents = (waeTargetTotalCents * group.humans) / waeHumans;
+                  const deltaCents = targetCents - group.existing_cost;
+                  if (Math.abs(deltaCents) > 0.0001 || group.unknown_costs > 0) {
+                    pendingWaeWrites.push({
+                      program_id: pid,
+                      created_at: group.hour_mid_ms,
+                      delta_cost_cents: deltaCents,
+                      resolved_unknown_costs: group.unknown_costs,
+                      affiliate_id: group.affiliate_id,
+                      offer_id: group.offer_id,
+                      lander_id: group.lander_id,
+                      path_id: group.path_id,
+                      traffic_source_id: group.traffic_source_id,
+                      creative_id: group.creative_id,
+                      country: group.country,
+                      device_type: group.device_type,
+                      os: group.os,
+                      browser: group.browser,
+                      sub1: group.sub1,
+                      sub2: group.sub2,
+                      sub3: group.sub3,
+                      sub4: group.sub4,
+                      sub5: group.sub5,
+                      packed_subs: group.packed_subs,
+                      packed_geo: group.packed_geo,
+                      asn: group.asn ?? 0,
+                      external_id: group.external_id || null,
+                      ip: group.ip ?? null,
+                      user_agent: group.user_agent ?? null,
+                      is_unique: group.is_unique,
+                    });
+                  }
+                }
+                pending += await enqueueAdjustments(fullEnv, { ...input, updateId }, pendingWaeWrites, budget);
+              }
+            }
+
+            // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
+            // manifest intact until the replacement snapshot is written and verified).
+            if (plan.mode === "wae" && (d1Count > 0 || waeHumans > 0)) {
+              await invalidateArchivedWaeDays(db, targetProgramIds, input.from, input.to, fullEnv, now);
+            }
           }
-
-          // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
-          // manifest intact until the replacement snapshot is written and verified).
-          if (plan.mode === "wae" && (d1Count > 0 || waeHumans > 0)) {
-            await invalidateArchivedWaeDays(db, targetProgramIds, input.from, input.to, fullEnv, now);
+        } finally {
+          if (pages.length) {
+            try {
+              for (let i = 0; i < pages.length; i += 1000) await bucket.delete(pages.slice(i, i + 1000));
+              await db.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(pages[0]).run();
+            } catch {
+              console.warn("[cost] Staging cleanup deferred", updateId);
+            }
           }
         }
         }

@@ -57,7 +57,7 @@ import {
 } from "../lib/wae-clicks";
 import {
   ensureWaeCutoverAt,
-  invalidateArchivedDayForLateLp,
+  repairLateLp,
   lookupArchivedLegacyClickById,
   lookupR2ArchivedClickById,
   utcDayString,
@@ -601,14 +601,7 @@ lp.get("/:clickId", async (c) => {
     }
     if (payload.created_at > 0 && utcDayString(payload.created_at) < utcDayString(now)) {
       backgroundTasks(c)(
-        invalidateArchivedDayForLateLp(
-          c.env.DB,
-          payload.program_id,
-          payload.created_at,
-          c.env,
-          now,
-          payload.id,
-        ),
+        repairLateLp(c.env, payload.program_id, payload.created_at, now, payload.id, alreadyLpClicked),
       );
     }
     if (resolveClickStorageMode(c.env) !== "wae") {
@@ -721,14 +714,7 @@ lp.get("/:clickId", async (c) => {
         }
         if (signed.created_at > 0 && utcDayString(signed.created_at) < utcDayString(now)) {
           backgroundTasks(c)(
-            invalidateArchivedDayForLateLp(
-              c.env.DB,
-              signed.program_id,
-              signed.created_at,
-              c.env,
-              now,
-              clickId,
-            ),
+            repairLateLp(c.env, signed.program_id, signed.created_at, now, clickId, alreadyLpClicked),
           );
         }
 
@@ -785,14 +771,7 @@ lp.get("/:clickId", async (c) => {
           archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
         if (archived.created_at > 0) {
           backgroundTasks(c)(
-            invalidateArchivedDayForLateLp(
-              c.env.DB,
-              archived.program_id,
-              archived.created_at,
-              c.env,
-              now,
-              archived.id,
-            ),
+            repairLateLp(c.env, archived.program_id, archived.created_at, now, archived.id, alreadyLpClicked),
           );
         }
         let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
@@ -879,14 +858,8 @@ lp.get("/:clickId", async (c) => {
   }
   if (click.created_at > 0 && utcDayString(click.created_at) < utcDayString(now)) {
     backgroundTasks(c)(
-      invalidateArchivedDayForLateLp(
-        c.env.DB,
-        click.program_id,
-        click.created_at,
-        c.env,
-        now,
-        click.id,
-      ),
+      repairLateLp(c.env, click.program_id, click.created_at, now, click.id,
+        click.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, click.id)),
     );
   }
 

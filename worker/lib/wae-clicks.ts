@@ -509,6 +509,26 @@ function costAdjustmentPoint(adj: CostAdjustment) {
 // sampled WAE mirrors for replacement and archive calculations, retaining legacy deltas.
 const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
 
+// Split only at UTC hour boundaries so a group and its adjustment always
+// belong to the same slice. Small ranges still take a single SQL query.
+class SplitCostRange extends Error {}
+
+export async function* costSlices<T>(
+  from: number, to: number, read: (from: number, to: number) => Promise<T>,
+): AsyncGenerator<{ from: number; to: number; value: T }> {
+  try {
+    const value = await read(from, to);
+    yield { from, to, value };
+  } catch (error) {
+    const first = Math.floor(from / 3_600_000);
+    const last = Math.floor(to / 3_600_000);
+    if (!(error instanceof SplitCostRange) || first === last) throw error;
+    const mid = Math.ceil((first + last) / 2) * 3_600_000;
+    yield* costSlices(from, mid - 1, read);
+    yield* costSlices(mid, to, read);
+  }
+}
+
 async function ledgerCosts(env: Env, programId: string, from: number, to: number, filters: { dim: string; value: string }[] = []) {
   const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
   let anchor = from;
@@ -543,6 +563,9 @@ async function ledgerCosts(env: Env, programId: string, from: number, to: number
         asn: adj.asn ?? 0, cost_cents: adj.delta_cost_cents,
         unknown_costs: -(adj.resolved_unknown_costs ?? 0),
       });
+    }
+    if (groups.size >= 2000 && Math.floor(from / 3_600_000) !== Math.floor(to / 3_600_000)) {
+      throw new SplitCostRange();
     }
     if (page.results.length < 500) return Array.from(groups.values());
   }
@@ -600,6 +623,7 @@ export async function queryWaeCostGroupsForAdjustment(
               blob9, blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, event_kind`;
   const rows: Record<string, unknown>[] = [];
   const pageSize = 2000;
+  let seek = "";
   for (;;) {
     const page = await queryWaeSql<Record<string, unknown>>(env,
       `SELECT intDiv(double1, 3600000) * 3600000 + 1800000 AS hour_mid_ms,
@@ -612,11 +636,25 @@ export async function queryWaeCostGroupsForAdjustment(
             SUM(if(${inRangeCond}, double9 * _sample_interval, 0)) AS in_range_unknown_costs,
             MIN(if(blob1 = 'click' AND ${inRangeCond}, double1, 9007199254740991)) AS min_click_ms
      FROM ${dataset}
-     WHERE ${conds.join(" AND ")} AND blob1 IN ('click', 'cost_adj')
+     WHERE ${conds.join(" AND ")} AND blob1 IN ('click', 'cost_adj')${seek}
      GROUP BY ${dimensions} ORDER BY ${dimensions}
-     LIMIT ${pageSize} OFFSET ${rows.length}`);
+     LIMIT ${pageSize}`);
     rows.push(...page);
     if (page.length < pageSize) break;
+    if (hourEndMs - hourStartMs >= 3_600_000) throw new SplitCostRange();
+    // In a dense hour, seek by all grouped columns. Inserts ahead of the
+    // cursor cannot shift the page and charge the previous group again.
+    const last = page.at(-1)!;
+    let tail = "";
+    for (const name of dimensions.split(/,\s*/).slice(1).reverse()) {
+      const column = name === "is_unique_dim" ? "if(double10 > 0 OR double3 > 0, 1, 0)"
+        : name === "asn" ? "double7" : name === "event_kind" ? "blob1" : name;
+      const value = name === "is_unique_dim" || name === "asn"
+        ? String(Number(last[name] ?? 0)) : sqlLiteral(String(last[name] ?? ""));
+      tail = tail ? `(${column} > ${value} OR (${column} = ${value} AND ${tail}))` : `${column} > ${value}`;
+    }
+    if (seek === " AND " + tail) throw new Error("Spend group cursor did not advance");
+    seek = " AND " + tail;
   }
 
   const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo, filters)).filter(row =>
@@ -1647,7 +1685,7 @@ export async function listActiveWaeProgramDays(
 
 /**
  * Streams raw click pages for one `(programId, [startMs, endMs))` slice from WAE using
- * keyset pagination `(double1, blob17)` without buffering the entire day in memory.
+ * keyset pagination by `blob17` without buffering the entire day in memory.
  * Returns `{ totalExported, truncated }` so callers NEVER finalize an archive watermark
  * if pagination hit `maxPages` before exhausting the day's rows.
  */
