@@ -28,6 +28,7 @@ import {
   SolutionPage,
   SolutionsIndexPage,
 } from "./marketing/pages/FeaturePages";
+import { FeaturedPage } from "./marketing/pages/FeaturedPage";
 import { HomePage } from "./marketing/pages/HomePage";
 import { PricingPage } from "./marketing/pages/PricingPage";
 import { SecurityPage } from "./marketing/pages/SecurityPage";
@@ -80,6 +81,7 @@ export function AppRoutes() {
         <Route path="/migrate" element={<MigrateIndexPage />} />
         <Route path="/migrate/:slug" element={<MigratePage />} />
         <Route path="/security" element={<SecurityPage />} />
+        <Route path="/featured" element={<FeaturedPage />} />
         <Route path="/imprint" element={<ImprintPage />} />
         <Route path="/privacy" element={<PrivacyPage />} />
         <Route path="/terms" element={<TermsPage />} />

@@ -7,6 +7,8 @@
  * home.html, because index.html must stay the empty SPA shell for /app and other client routes;
  * the Worker serves home.html for `/` (worker/index.ts).
  *
+ * Pages marked `unlisted` in the registry are prerendered but kept out of sitemap.xml and llms.txt.
+ *
  * Run with Bun: `bun scripts/prerender.tsx`.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +21,7 @@ import { AppRoutes } from "../src/App";
 import { AuthProvider } from "../src/lib/auth";
 import { COMPETITORS } from "../src/marketing/content/competitors";
 import { MCP_TOOL_COUNT } from "../src/marketing/content/features";
-import { absoluteUrl, PAGES, type PageMeta } from "../src/marketing/registry";
+import { absoluteUrl, LISTED_PAGES, PAGES, type PageMeta } from "../src/marketing/registry";
 
 const OUT_DIR = fileURLToPath(new URL("../dist/client/", import.meta.url));
 const META_BLOCK = /<!-- page-meta:start[\s\S]*?<!-- page-meta:end -->/;
@@ -36,6 +38,7 @@ function headTags(meta: PageMeta): string {
   const tags = [
     `<title>${title}</title>`,
     `<meta name="description" content="${description}" />`,
+    ...(meta.robots ? [`<meta name="robots" content="${escapeHtml(meta.robots)}" />`] : []),
     `<link rel="canonical" href="${url}" />`,
     `<meta property="og:url" content="${url}" />`,
     `<meta property="og:title" content="${title}" />`,
@@ -110,6 +113,6 @@ for (const page of PAGES) {
 }
 
 const today = new Date().toISOString().slice(0, 10);
-writeFileSync(join(OUT_DIR, "sitemap.xml"), sitemap(PAGES, today));
-writeFileSync(join(OUT_DIR, "llms.txt"), llmsTxt(PAGES));
+writeFileSync(join(OUT_DIR, "sitemap.xml"), sitemap(LISTED_PAGES, today));
+writeFileSync(join(OUT_DIR, "llms.txt"), llmsTxt(LISTED_PAGES));
 console.log(`Prerendered ${PAGES.length} pages, sitemap.xml and llms.txt into dist/client`);

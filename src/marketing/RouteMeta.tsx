@@ -28,6 +28,9 @@ export function RouteMeta() {
     setMeta('meta[property="og:description"]', "property", "og:description", description);
     setMeta('meta[name="twitter:title"]', "name", "twitter:title", title);
     setMeta('meta[name="twitter:description"]', "name", "twitter:description", description);
+    const robots = document.head.querySelector<HTMLMetaElement>('meta[name="robots"]');
+    if (meta?.robots) setMeta('meta[name="robots"]', "name", "robots", meta.robots);
+    else robots?.remove();
     // Structured data belongs to one URL: drop the previous page's and add this page's.
     document.head.querySelectorAll('script[type="application/ld+json"]').forEach((script) => script.remove());
     for (const data of meta?.jsonLd ?? []) {
