@@ -170,7 +170,7 @@ export function packGeoNet(c: Pick<WaeClickRecord,
   return Object.keys(obj).length > 0 ? JSON.stringify(obj) : "";
 }
 
-function packRawMeta(c: WaeClickRecord): string {
+function packRawMeta(c: Partial<WaeClickRecord>): string {
   const obj: Record<string, unknown> = {};
   if (c.ip) obj.ip = c.ip;
   if (c.user_agent) obj.ua = c.user_agent.slice(0, 512);
@@ -302,6 +302,8 @@ export function writeLpClickDataPoint(
   ae: AnalyticsEngineDataset,
   lp: {
     click_id: string;
+    ip?: string | null;
+    user_agent?: string | null;
     external_id?: string | null;
     program_id: string;
     affiliate_id: string;
@@ -364,7 +366,7 @@ export function writeLpClickDataPoint(
       lp.click_id,
       packSubs6To10({ ...lp, id: lp.click_id }),
       packedGeo,
-      lp.external_id ? JSON.stringify({ ex: lp.external_id }) : "",
+      packRawMeta(lp),
     ],
     doubles: [
       lp.created_at,
@@ -498,7 +500,7 @@ function costAdjustmentPoint(adj: CostAdjustment) {
 // sampled WAE mirrors for replacement and archive calculations, retaining legacy deltas.
 const EXCLUDE_MANAGED_COSTS = "(blob1 != 'cost_adj' OR blob17 = '')";
 
-async function ledgerCosts(env: Env, programId: string, from: number, to: number, includeQueued = false) {
+async function ledgerCosts(env: Env, programId: string, from: number, to: number) {
   const groups = new Map<string, Record<string, unknown> & { cost_cents: number; unknown_costs: number }>();
   const start = new Date(from).toISOString().slice(0, 10);
   const end = new Date(to).toISOString().slice(0, 10);
@@ -508,8 +510,8 @@ async function ledgerCosts(env: Env, programId: string, from: number, to: number
       `SELECT b.id, b.payload FROM wae_cost_batches b
        JOIN (SELECT DISTINCT batch_id FROM wae_cost_batch_days
              WHERE program_id = ? AND day BETWEEN ? AND ? AND batch_id > ?) d ON d.batch_id = b.id
-       WHERE (? = 1 OR b.sent_at IS NOT NULL) ORDER BY b.id LIMIT 8`,
-    ).bind(programId, start, end, cursor, Number(includeQueued)).all<{ id: string; payload: string }>();
+       ORDER BY b.id LIMIT 8`,
+    ).bind(programId, start, end, cursor).all<{ id: string; payload: string }>();
     for (const batch of page.results) {
       cursor = batch.id;
       for (const adj of JSON.parse(batch.payload) as CostAdjustment[]) {
@@ -621,7 +623,7 @@ export async function queryWaeCostGroupsForAdjustment(
     );
   };
 
-  const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo, true)).filter(row =>
+  const ledger = (published ?? await ledgerCosts(env, programId, floorFrom, floorTo)).filter(row =>
     filters.every(f => !DIRECT_BLOB_DIM[f.dim] || row[DIRECT_BLOB_DIM[f.dim]!] === f.value));
   let includeMeta = targetExternalId !== null || ledger.some(row => !!row.blob20);
   let rows = await runGroupQuery(includeMeta);
@@ -1803,7 +1805,7 @@ export async function forEachWaeRawClicksPageForDay(
   startMs: number,
   endMs: number,
   onPage: (
-    clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; sample_weight?: number }>,
+    clicks: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; lp_only?: boolean; sample_weight?: number }>,
   ) => Promise<void>,
   opts: { pageSize?: number; maxPages?: number } = {},
 ): Promise<{ totalExported: number; truncated: boolean }> {
@@ -1812,22 +1814,58 @@ export async function forEachWaeRawClicksPageForDay(
   const pageSize = opts.pageSize ?? 5_000;
   const maxPages = opts.maxPages ?? Number.POSITIVE_INFINITY;
 
-  // Fetch LP click timestamps for this program/day in one query so raw clicks preserve lp_clicked_at.
-  // Widen the upper bound by 1 day so any cross-midnight LP event is still matched to its click.
-  const lpRows = await queryWaeSql<Record<string, unknown>>(
-    env,
-    `SELECT blob17 AS click_id, MIN(double1) AS lp_at, AVG(double5 * _sample_interval) AS lp_weight
-     FROM ${dataset}
-     WHERE index1 = ${sqlLiteral(programId)}
-       AND blob1 = 'lp'
-       AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs + 86_400_000)}
-     GROUP BY click_id`,
-  );
-  const lpMap = new Map<string, { at: number; weight: number }>();
-  for (const r of lpRows) {
-    const cid = String(r.click_id ?? "");
-    const lpAt = Math.round(Number(r.lp_at ?? 0));
-    if (cid && lpAt > 0) lpMap.set(cid, { at: lpAt, weight: Number(r.lp_weight ?? 1) });
+  type LpObservation = { at: number; weight: number };
+  function decode(r: Record<string, unknown>, clickId: string, createdAt: number, lp?: LpObservation) {
+    const subs6 = unpackSubs6To10(String(r.blob18 ?? ""));
+    const geo = unpackGeoNet(String(r.blob19 ?? ""));
+    const meta = unpackRawMeta(String(r.blob20 ?? ""));
+    const asnVal = Math.round(Number(r.double7 ?? 0));
+    const rawSample = Number(r.sample_interval ?? 1);
+    const sampleWeight = Number.isFinite(rawSample) && rawSample > 1 ? rawSample : undefined;
+
+    return {
+      id: clickId,
+      program_id: programId,
+      affiliate_id: String(r.blob2 ?? ""),
+      offer_id: String(r.blob3 ?? "") || null,
+      lander_id: String(r.blob4 ?? "") || null,
+      path_id: String(r.blob5 ?? "") || null,
+      traffic_source_id: String(r.blob6 ?? "") || null,
+      creative_id: String(r.blob7 ?? "") || null,
+      country: String(r.blob8 ?? "") || null,
+      device_type: String(r.blob9 ?? "") || null,
+      os: String(r.blob10 ?? "") || null,
+      browser: String(r.blob11 ?? "") || null,
+      sub1: String(r.blob12 ?? "") || null,
+      sub2: String(r.blob13 ?? "") || null,
+      sub3: String(r.blob14 ?? "") || null,
+      sub4: String(r.blob15 ?? "") || null,
+      sub5: String(r.blob16 ?? "") || null,
+      sub6: subs6[0] || null,
+      sub7: subs6[1] || null,
+      sub8: subs6[2] || null,
+      sub9: subs6[3] || null,
+      sub10: subs6[4] || null,
+      continent: geo.continent,
+      region: geo.region,
+      city: geo.city,
+      isp: geo.isp,
+      language: geo.language,
+      connection: geo.connection,
+      referrer_domain: geo.referrer_domain,
+      ip: meta.ip,
+      user_agent: meta.user_agent,
+      external_id: meta.external_id,
+      cpa_cost_cents: meta.cpa_cost_cents,
+      asn: asnVal > 0 ? asnVal : null,
+      cost_cents: Number(r.double9 ?? 0) > 0 ? null : Number(r.double6 ?? 0),
+      is_unique: Number(r.double3 ?? 0) > 0,
+      is_bot: Number(r.double4 ?? 0) > 0,
+      created_at: createdAt,
+      lp_clicked_at: lp?.at ?? null,
+      lp_weight: lp?.weight,
+      ...(sampleWeight !== undefined ? { sample_weight: sampleWeight } : {}),
+    };
   }
 
   let totalExported = 0;
@@ -1856,64 +1894,52 @@ export async function forEachWaeRawClicksPageForDay(
        ORDER BY double1 ASC, blob17 ASC
        LIMIT ${pageSize}`,
     );
-    if (rows.length === 0) break;
+    // LP events are anchored to the click timestamp. Use the same disjoint
+    // keyset interval, including any LP observations beyond the last click.
+    const last = rows.at(-1);
+    const end = last && rows.length === pageSize
+      ? ` AND (double1 < ${Number(last.double1)} OR (double1 = ${Number(last.double1)} AND blob17 <= ${sqlLiteral(String(last.blob17))}))`
+      : "";
+    const clickIds = new Set(rows.map(r => String(r.blob17)));
+    const lpMap = new Map<string, LpObservation>();
+    const lpLimit = 2000;
+    let after = "";
+    for (;;) {
+      const lpRows = await queryWaeSql<Record<string, unknown>>(env,
+        `SELECT blob17 AS click_id, MIN(double1) AS lp_at, AVG(double5 * _sample_interval) AS lp_weight,
+                blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+                blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
+         FROM ${dataset}
+         WHERE index1 = ${sqlLiteral(programId)} AND blob1 = 'lp'
+           AND double1 >= ${Math.floor(startMs)} AND double1 < ${Math.floor(endMs)}${cursorClause}${end}
+           AND blob17 > ${sqlLiteral(after)}
+         GROUP BY click_id, blob2, blob3, blob4, blob5, blob6, blob7, blob8, blob9, blob10, blob11,
+                  blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20, double7, double10
+         ORDER BY click_id ASC LIMIT ${lpLimit}`);
+      const unmatched = [];
+      const previous = after;
+      for (const row of lpRows) {
+        const id = String(row.click_id ?? "");
+        const at = Math.round(Number(row.lp_at ?? 0));
+        const weight = Number(row.lp_weight ?? 1);
+        if (!id || id === after) continue;
+        after = id;
+        if (at < startMs || at >= endMs || !(weight > 0)) continue;
+        if (clickIds.has(id)) lpMap.set(id, { at, weight });
+        else unmatched.push({ ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
+      }
+      if (unmatched.length) await onPage(unmatched);
+      if (lpRows.length < lpLimit) break;
+      if (after <= previous) throw new Error("LP archive cursor did not advance");
+    }
+    if (!rows.length) break;
 
-    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; sample_weight?: number }> = [];
+    const batch: Array<WaeClickRecord & { lp_clicked_at: number | null; lp_weight?: number; lp_only?: boolean; sample_weight?: number }> = [];
     for (const r of rows) {
       const clickId = String(r.blob17 ?? "");
       if (!clickId) continue;
       const createdAt = Math.round(Number(r.double1 ?? 0));
-      const subs6 = unpackSubs6To10(String(r.blob18 ?? ""));
-      const geo = unpackGeoNet(String(r.blob19 ?? ""));
-      const meta = unpackRawMeta(String(r.blob20 ?? ""));
-      const asnVal = Math.round(Number(r.double7 ?? 0));
-      const rawSample = Number(r.sample_interval ?? 1);
-      const sampleWeight = Number.isFinite(rawSample) && rawSample > 1 ? rawSample : undefined;
-
-      batch.push({
-        id: clickId,
-        program_id: programId,
-        affiliate_id: String(r.blob2 ?? ""),
-        offer_id: String(r.blob3 ?? "") || null,
-        lander_id: String(r.blob4 ?? "") || null,
-        path_id: String(r.blob5 ?? "") || null,
-        traffic_source_id: String(r.blob6 ?? "") || null,
-        creative_id: String(r.blob7 ?? "") || null,
-        country: String(r.blob8 ?? "") || null,
-        device_type: String(r.blob9 ?? "") || null,
-        os: String(r.blob10 ?? "") || null,
-        browser: String(r.blob11 ?? "") || null,
-        sub1: String(r.blob12 ?? "") || null,
-        sub2: String(r.blob13 ?? "") || null,
-        sub3: String(r.blob14 ?? "") || null,
-        sub4: String(r.blob15 ?? "") || null,
-        sub5: String(r.blob16 ?? "") || null,
-        sub6: subs6[0] || null,
-        sub7: subs6[1] || null,
-        sub8: subs6[2] || null,
-        sub9: subs6[3] || null,
-        sub10: subs6[4] || null,
-        continent: geo.continent,
-        region: geo.region,
-        city: geo.city,
-        isp: geo.isp,
-        language: geo.language,
-        connection: geo.connection,
-        referrer_domain: geo.referrer_domain,
-        ip: meta.ip,
-        user_agent: meta.user_agent,
-        external_id: meta.external_id,
-        cpa_cost_cents: meta.cpa_cost_cents,
-        asn: asnVal > 0 ? asnVal : null,
-        cost_cents: Number(r.double9 ?? 0) > 0 ? null : Number(r.double6 ?? 0),
-        is_unique: Number(r.double3 ?? 0) > 0,
-        is_bot: Number(r.double4 ?? 0) > 0,
-        created_at: createdAt,
-        lp_clicked_at: lpMap.get(clickId)?.at ?? null,
-        lp_weight: lpMap.get(clickId)?.weight,
-        ...(sampleWeight !== undefined ? { sample_weight: sampleWeight } : {}),
-      });
-
+      batch.push(decode(r, clickId, createdAt, lpMap.get(clickId)));
       cursorMs = createdAt;
       cursorId = clickId;
     }
@@ -1927,4 +1953,12 @@ export async function forEachWaeRawClicksPageForDay(
   }
 
   return { totalExported, truncated: false };
+}
+
+/** Entity IDs are globally unique. A single lookup covers all of an owner's campaigns. */
+export async function liveEntityHasClicks(env: Env, kind: "offer" | "lander", id: string) {
+  if (resolveClickStorageMode(env) !== "wae") return false;
+  const rows = await queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)}
+    WHERE blob1 = 'click' AND ${kind === "offer" ? "blob3" : "blob4"} = ${sqlLiteral(id)} LIMIT 1`);
+  return rows.length > 0;
 }

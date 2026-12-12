@@ -93,6 +93,8 @@ export type SignedLpPayload = {
   creative_id?: string | null;
   country: string | null;
   packed_geo?: string | null;
+  ip?: string | null;
+  user_agent?: string | null;
   region?: string | null;
   asn?: number | null;
   device_type?: string | null;
@@ -278,6 +280,12 @@ export async function verifySignedClickId(
   return null;
 }
 
+// Signing alone would expose the visitor's IP and user agent in the landing URL.
+async function lpEncryptionKey(secret: string) {
+  const key = await hmacSha256(secret, "capve:lp-encryption:v1", new Uint8Array());
+  return crypto.subtle.importKey("raw", new Uint8Array(key), "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
 /** Signs a compact `/lp/:clickId?t=...` token so LP clicks resolve with zero D1 writes. */
 export async function signLpToken(secret: string, payload: SignedLpPayload): Promise<string> {
   const buildCompact = (includeOfferUrl: boolean): Record<string, unknown> => {
@@ -295,6 +303,8 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
     if (payload.lander_id) compact.l = payload.lander_id;
     if (payload.traffic_source_id) compact.ts_id = payload.traffic_source_id;
     if (payload.creative_id) compact.cr = payload.creative_id;
+    if (payload.ip) compact.ip = payload.ip;
+    if (payload.user_agent) compact.ua = payload.user_agent.slice(0, 512);
     if (payload.country) compact.c = payload.country;
     if (payload.packed_geo) compact.geo = payload.packed_geo;
     else if (payload.region) compact.rg = payload.region;
@@ -326,6 +336,11 @@ export async function signLpToken(secret: string, payload: SignedLpPayload): Pro
     const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
     if (compressed.length < body.length) body = compressed;
   }
+  if (payload.ip || payload.user_agent) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await lpEncryptionKey(secret), body);
+    body = new Uint8Array([1, ...iv, ...new Uint8Array(encrypted)]);
+  }
   const mac = (await hmacSha256(secret, "capve:lp-token:v1", body)).subarray(0, 16);
   return `${bytesToBase64Url(body)}.${bytesToBase64Url(mac)}`;
 }
@@ -343,20 +358,24 @@ export async function verifyLpToken(
   const body = base64UrlToBytes(token.slice(0, dot));
   const mac = base64UrlToBytes(token.slice(dot + 1));
   if (!body || !mac || mac.length !== 16) return null;
-  let matched = false;
+  let matched: string | undefined;
   for (const candidate of secrets) {
     const expected = (await hmacSha256(candidate, "capve:lp-token:v1", body)).subarray(0, 16);
     if (timingSafeEqual(mac, expected)) {
-      matched = true;
+      matched = candidate;
       break;
     }
   }
   if (!matched) return null;
 
   try {
-    const json = body[0] === 0x1f
-      ? await new Response(new Blob([new Uint8Array(body)]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
-      : new TextDecoder().decode(body);
+    const plain = body[0] === 1
+      ? new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: body.slice(1, 13) },
+          await lpEncryptionKey(matched), body.slice(13)))
+      : body;
+    const json = plain[0] === 0x1f
+      ? await new Response(new Blob([new Uint8Array(plain)]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
+      : new TextDecoder().decode(plain);
     const parsed = JSON.parse(json) as {
       id?: string;
       p?: string;
@@ -371,6 +390,8 @@ export async function verifyLpToken(
       cr?: string;
       c?: string;
       geo?: string;
+      ip?: string;
+      ua?: string;
       rg?: string;
       as?: number;
       dt?: string;
@@ -400,6 +421,8 @@ export async function verifyLpToken(
       traffic_source_id: parsed.ts_id ?? null,
       creative_id: parsed.cr ?? null,
       country: parsed.c ?? null,
+      ip: parsed.ip ?? null,
+      user_agent: parsed.ua ?? null,
       packed_geo: parsed.geo ?? null,
       region: parsed.rg ?? null, // Legacy region-only tokens
       asn:

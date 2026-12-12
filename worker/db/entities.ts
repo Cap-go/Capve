@@ -1,7 +1,6 @@
 import type { Env } from "../types";
-import { hasTieredClickStorage, loadTieredClickPlan } from "../lib/click-query";
-import { queryR2ArchivedGroupedClicks } from "../lib/click-archive";
-import { queryWaeGroupedClicks } from "../lib/wae-clicks";
+import { hasTieredClickStorage } from "../lib/click-query";
+import { liveEntityHasClicks } from "../lib/wae-clicks";
 import type {
   AffiliateNetwork,
   CostType,
@@ -336,23 +335,11 @@ export async function deleteEntity(
     const clicks = await count(db, `SELECT COUNT(*) AS n FROM clicks WHERE ${column} = ?`, entityId);
     if (clicks) blockers.push(`has ${plural(clicks, "tracked click")}`);
     if (!blockers.length && env && hasTieredClickStorage(env)) {
-      const programs = await db.prepare("SELECT id FROM programs WHERE user_id = ?").bind(userId).all<{ id: string }>();
-      const plan = await loadTieredClickPlan(env, programs.results.map(p => p.id), new Map());
-      for (const part of plan.byProgram.values()) {
-        for (const range of part.waeRanges) {
-          const live = await queryWaeGroupedClicks(env, part.programId, kind, range.from, range.to, 0);
-          if (live.get(entityId)?.clicks) {
-            blockers.push("has tracked clicks");
-            break;
-          }
-        }
-        if (blockers.length) break;
-        const archived = await queryR2ArchivedGroupedClicks(env, part.r2Days, kind, undefined, undefined, 0);
-        if (archived.get(entityId)?.clicks) {
-          blockers.push("has archived clicks");
-          break;
-        }
-      }
+      const archived = await db.prepare(
+        "SELECT 1 FROM archived_click_refs WHERE kind = ? AND entity_id = ? LIMIT 1",
+      ).bind(kind, entityId).first();
+      if (archived) blockers.push("has archived clicks");
+      else if (await liveEntityHasClicks(env, kind, entityId)) blockers.push("has tracked clicks");
     }
   }
   if (kind === "offer") {

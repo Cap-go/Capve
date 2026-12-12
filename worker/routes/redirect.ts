@@ -281,6 +281,8 @@ async function handleClickRedirect(
       traffic_source_id: program.traffic_source_id ?? null,
       creative_id: requestedCreative,
       country: clickContext.country,
+      ip: clickContext.ip,
+      user_agent: clickContext.user_agent,
       packed_geo: packGeoNet(geo),
       asn: traffic.rule_context.asn ?? null,
       device_type: clickContext.device_type ?? null,
@@ -563,6 +565,8 @@ lp.get("/:clickId", async (c) => {
     if (c.env.CLICKS_AE && !alreadyLpClicked) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: payload.program_id,
+        ip: payload.ip,
+        user_agent: payload.user_agent,
         external_id: payload.external_id,
         affiliate_id: payload.affiliate_id,
         offer_id: payload.offer_id,
@@ -700,6 +704,8 @@ lp.get("/:clickId", async (c) => {
         if (c.env.CLICKS_AE && !alreadyLpClicked) {
           writeLpClickDataPoint(c.env.CLICKS_AE, {
             program_id: signed.program_id,
+            ip: enriched?.ip,
+            user_agent: enriched?.user_agent,
             external_id: enriched?.external_id ?? null,
             affiliate_id: signed.affiliate_id,
             offer_id: signed.offer_id,
@@ -855,6 +861,8 @@ lp.get("/:clickId", async (c) => {
     if (c.env.CLICKS_AE && !hasLpClickedCookie(cookieHeader, click.id)) {
       writeLpClickDataPoint(c.env.CLICKS_AE, {
         program_id: click.program_id,
+        ip: click.ip,
+        user_agent: click.user_agent,
         external_id: click.external_id,
         affiliate_id: click.affiliate_id,
         offer_id: click.offer_id,

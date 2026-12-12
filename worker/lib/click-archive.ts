@@ -19,7 +19,6 @@
  *    outside the hot WAE window) is read exclusively from R2 rollups/raw, and excluded from D1 click scans.
  */
 
-import { archiveCostsVisible } from "./wae-cost-receipts";
 import type { ClickLogRow, Env } from "../types";
 import {
   addBucket,
@@ -99,6 +98,7 @@ export type DailyClickRollup = {
 export type ArchivedRawClick = WaeClickRecord & {
   lp_clicked_at?: number | null;
   lp_weight?: number;
+  lp_only?: boolean;
   /** Preserved WAE `_sample_interval` weight when a click observation was burst-sampled (>1). Defaults to 1. */
   sample_weight?: number;
   /** Unresolved portion of a partially priced sampled observation. */
@@ -106,6 +106,7 @@ export type ArchivedRawClick = WaeClickRecord & {
 };
 
 function clickSampleWeight(click: ArchivedRawClick): number {
+  if (click.lp_only) return 0;
   return typeof click.sample_weight === "number" &&
     Number.isFinite(click.sample_weight) &&
     click.sample_weight > 0
@@ -240,9 +241,9 @@ export async function readGzipNdjsonWithEtag<T>(
   return { items: out, etag: obj.etag };
 }
 
-export async function readGzipNdjson<T>(bucket: R2Bucket, key: string): Promise<T[]> {
+export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLpOnly = false): Promise<T[]> {
   const res = await readGzipNdjsonWithEtag<T>(bucket, key);
-  return res ? res.items : [];
+  return res ? (includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only)) : [];
 }
 
 async function mapConcurrent<T, R>(
@@ -492,7 +493,22 @@ export function createEmptyRollup(programId: string, day: string, source: "d1" |
   };
 }
 
+// References are monotonic. Even an interrupted export has observed a real click.
+async function indexArchiveRefs(db: D1Database, programId: string, lines: string[]) {
+  const refs = new Set<string>();
+  for (const line of lines) {
+    const c = JSON.parse(line) as ArchivedRawClick;
+    if (c.offer_id) refs.add(JSON.stringify(["offer", c.offer_id]));
+    if (c.lander_id) refs.add(JSON.stringify(["lander", c.lander_id]));
+    if (c.creative_id) refs.add(JSON.stringify(["creative", c.creative_id]));
+  }
+  if (refs.size) await db.prepare(`INSERT OR IGNORE INTO archived_click_refs(program_id, kind, entity_id)
+    SELECT ?, json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)`)
+    .bind(programId, "[" + [...refs].join(",") + "]").run();
+}
+
 async function indexLegacyPart(db: D1Database, programId: string, key: string, lines: string[]) {
+  await indexArchiveRefs(db, programId, lines);
   const ids = lines.map(line => (JSON.parse(line) as ArchivedRawClick).id)
     .filter(id => !id.startsWith("clk_w_"));
   if (!ids.length) return;
@@ -509,7 +525,7 @@ async function indexLegacyPart(db: D1Database, programId: string, key: string, l
  */
 export async function archiveD1ClicksToR2(
   env: Env,
-  opts: { now?: number; hotDays?: number; maxDaysPerRun?: number; maxKeysPerDim?: number } = {},
+  opts: { now?: number; hotDays?: number; maxDaysPerRun?: number; maxPagesPerRun?: number; pageSize?: number; maxKeysPerDim?: number } = {},
 ): Promise<{ archivedDays: number; archivedClicks: number }> {
   if (!env.CLICKS_ARCHIVE) return { archivedDays: 0, archivedClicks: 0 };
   const now = opts.now ?? Date.now();
@@ -527,7 +543,7 @@ export async function archiveD1ClicksToR2(
      FROM d1_click_days c JOIN programs p ON p.id = c.program_id
      LEFT JOIN click_archive_days a ON a.program_id = c.program_id AND a.day = c.day
      WHERE c.day < ? AND a.day IS NULL
-     ORDER BY c.day ASC
+     ORDER BY c.last_attempt, c.day ASC
      LIMIT ?`,
   )
     .bind(utcDayString(cutoffMs), maxDays)
@@ -536,8 +552,10 @@ export async function archiveD1ClicksToR2(
   await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
   let archivedDays = 0;
   let archivedClicks = 0;
+  const budget = { pages: opts.maxPagesPerRun ?? 100, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
 
   for (const { user_id: accountId, program_id: programId, day } of candidates.results) {
+    if (budget.pages <= 0) break;
     const archiveStartedAt = Date.now();
     const startMs = utcDayStartMs(day);
     const endMs = startMs + DAY_MS;
@@ -553,12 +571,19 @@ export async function archiveD1ClicksToR2(
       accountId, programId, endMs, startMs, programId, day).first();
     if (!guard) continue;
     try {
+      const exportToken = await env.DB.prepare(
+        `UPDATE d1_click_days SET last_attempt = ?, export_token = COALESCE(export_token, ?)
+         WHERE program_id = ? AND day = ? RETURNING export_token`,
+      ).bind(archiveStartedAt, token, programId, day).first<string>("export_token");
+      if (!exportToken) continue;
       const totalClicks = await archiveGuardedDay(env, env.CLICKS_ARCHIVE, programId, day,
-        startMs, endMs, archiveStartedAt, token, now, opts.maxKeysPerDim);
+        startMs, endMs, token, now, exportToken, budget, opts.maxKeysPerDim);
       if (totalClicks != null) {
         archivedDays++;
         archivedClicks += totalClicks;
       }
+    } catch (error) {
+      console.error("[archive] D1 export failed", programId, day, error);
     } finally {
       try {
         await env.DB.prepare("DELETE FROM click_archive_guards WHERE token = ?").bind(token).run();
@@ -573,20 +598,27 @@ export async function archiveD1ClicksToR2(
 
 async function archiveGuardedDay(
   env: Env, bucket: R2Bucket, programId: string, day: string, startMs: number, endMs: number,
-  archiveStartedAt: number, token: string, now: number, maxKeysPerDim?: number,
+  token: string, now: number, exportToken: string,
+  budget: { pages: number; pageSize: number }, maxKeysPerDim?: number,
 ): Promise<number | null> {
-  const rollup = createEmptyRollup(programId, day, "d1");
-  const rawKeys: string[] = [];
+  const progressKey = `progress/d1/${programId}/${day}.json.gz`;
+  const saved = await getGzipJson<{
+    exportToken: string; cursorCreatedAt: number; cursorId: string;
+    rawKeys: string[]; rollup: DailyClickRollup;
+  }>(bucket, progressKey);
+  const progress = saved?.exportToken === exportToken ? saved : null;
+  const rollup = progress?.rollup ?? createEmptyRollup(programId, day, "d1");
+  const rawKeys = progress?.rawKeys ?? [];
   let partLines: string[] = [];
-  let partIndex = 0;
-  let totalClicks = 0;
-  let realClicks = 0;
-
-  let cursorCreatedAt = -1;
-  let cursorId = "";
-  const PAGE = 2_000;
-
-  while (true) {
+  let partIndex = rawKeys.length;
+  let totalClicks = rollup.total.clicks;
+  let realClicks = totalClicks - rollup.total.bots;
+  let cursorCreatedAt = progress?.cursorCreatedAt ?? -1;
+  let cursorId = progress?.cursorId ?? "";
+  const PAGE = budget.pageSize;
+  let complete = false;
+  while (budget.pages > 0) {
+    budget.pages--;
     const rows = await env.DB.prepare(
       `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
               creative_id, traffic_source_id, country, continent, region, city, device_type,
@@ -599,14 +631,14 @@ async function archiveGuardedDay(
          AND substr(id, 1, 9) != 'clk_test_'
          AND substr(id, 1, 6) != 'clk_w_'
          AND COALESCE(user_agent, '') != 'Capve Funnel Test'
-         AND (created_at > ? OR (created_at = ? AND id > ?))
+         AND (created_at, id) > (?, ?)
        ORDER BY created_at ASC, id ASC
        LIMIT ?`,
     )
-      .bind(programId, startMs, endMs, cursorCreatedAt, cursorCreatedAt, cursorId, PAGE)
+      .bind(programId, Math.max(startMs, cursorCreatedAt), endMs, cursorCreatedAt, cursorId, PAGE)
       .all<Record<string, unknown>>();
 
-    if (rows.results.length === 0) break;
+    if (rows.results.length === 0) { complete = true; break; }
 
     for (const r of rows.results) {
       const click: ArchivedRawClick = {
@@ -665,7 +697,7 @@ async function archiveGuardedDay(
       cursorId = click.id;
     }
 
-    if (rows.results.length < PAGE) break;
+    if (rows.results.length < PAGE) { complete = true; break; }
   }
 
   if (partLines.length > 0) {
@@ -673,6 +705,11 @@ async function archiveGuardedDay(
     await putGzipNdjson(bucket, partKey, partLines);
     await indexLegacyPart(env.DB, programId, partKey, partLines);
     rawKeys.push(partKey);
+  }
+
+  if (!complete) {
+    await putGzipJson(bucket, progressKey, { exportToken, cursorCreatedAt, cursorId, rawKeys, rollup });
+    return null;
   }
 
   const rKey = rollupKeyFor(programId, day);
@@ -688,7 +725,10 @@ async function archiveGuardedDay(
       break;
     }
   }
-  if (!allPartsOk) return null;
+  if (!allPartsOk) {
+    await bucket.delete(progressKey);
+    return null;
+  }
 
   // Both checks must be atomic with publication. A racing writer either dirties this
   // snapshot first or sees the published R2 day when it plans its update.
@@ -697,11 +737,11 @@ async function archiveGuardedDay(
        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
      SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
      WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
-       AND NOT EXISTS (SELECT 1 FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at < ?
-         AND lp_clicked_at >= ?)
+       AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
      ON CONFLICT (program_id, day) DO NOTHING`,
   ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
-    token, Date.now(), programId, startMs, endMs, archiveStartedAt).run();
+    token, Date.now(), programId, day, exportToken).run();
+  if (published.meta.changes && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
   return published.meta.changes ? totalClicks : null;
 }
 
@@ -983,8 +1023,14 @@ export async function archiveWaeDaysToR2(
       .map((r) => `${r.program_id}|${r.day}`),
   );
 
+  // Rotate incomplete snapshots behind untouched days, even after a full batch of failures.
+  const attempts = await env.DB.prepare(
+    "SELECT program_id, day, last_attempt FROM wae_snapshot_versions WHERE day >= ? AND day < ?",
+  ).bind(windowStartDay, todayDay).all<{ program_id: string; day: string; last_attempt: number }>();
+  const last = new Map(attempts.results.map(r => [r.program_id + "|" + r.day, r.last_attempt]));
   const pending = activePairs
     .filter((p) => !existingSet.has(`${p.program_id}|${p.day}`))
+    .sort((a, b) => (last.get(a.program_id + "|" + a.day) ?? 0) - (last.get(b.program_id + "|" + b.day) ?? 0))
     .slice(0, maxPairs);
 
   let archivedDays = 0;
@@ -998,10 +1044,10 @@ export async function archiveWaeDaysToR2(
     const waeStartMs = isCutoverSplitDay ? state.cutover_at! : dayStart;
 
     const snapshot = await env.DB.prepare(
-      `INSERT INTO wae_snapshot_versions (program_id, day) VALUES (?, ?)
-       ON CONFLICT(program_id, day) DO UPDATE SET version = version RETURNING version`,
-    ).bind(programId, day).first<{ version: number }>();
-    if (!snapshot || !(await archiveCostsVisible(env, programId, day))) return;
+      `INSERT INTO wae_snapshot_versions (program_id, day, last_attempt) VALUES (?, ?, ?)
+       ON CONFLICT(program_id, day) DO UPDATE SET last_attempt = excluded.last_attempt RETURNING version`,
+    ).bind(programId, day, Date.now()).first<{ version: number }>();
+    if (!snapshot) return;
     const generation = crypto.randomUUID();
     const rKey = `rollups/v1/${programId}/${day}/${generation}.json.gz`;
     // Register before uploading so interrupted generations are recoverable by the sweeper.
@@ -1019,6 +1065,7 @@ export async function archiveWaeDaysToR2(
       await env.DB.prepare("UPDATE wae_generation_cleanup SET raw_keys_json = ? WHERE rollup_key = ?")
         .bind(JSON.stringify(rawKeys), rKey).run();
       await putGzipNdjson(bucket, key, partLines);
+      await indexArchiveRefs(env.DB, programId, partLines);
       const ids = partLines.map(line => (JSON.parse(line) as ArchivedRawClick).id)
         .filter(id => !id.startsWith("clk_w_"));
       if (ids.length) {
@@ -1061,6 +1108,11 @@ export async function archiveWaeDaysToR2(
       dayEndExclusive,
       async (pageClicks) => {
         for (const c of pageClicks) {
+          if (c.lp_only) {
+            addClickToRollup(rollup, c, opts.maxKeysPerDim);
+            await appendRawClick(c);
+            continue;
+          }
           let effectiveCostCents = c.cost_cents ?? null;
           let unknownWeight = 0;
           if (reconciledCosts && !c.is_bot) {
@@ -1164,7 +1216,7 @@ export async function archiveWaeDaysToR2(
     }
     await flushPart();
 
-    if (d1Count === 0 && rawExport.totalExported === 0) {
+    if (d1Count === 0 && rawExport.totalExported === 0 && !rollup.total.lp_clicks) {
       return;
     }
 
@@ -1538,7 +1590,7 @@ export async function queryR2ArchivedGroupedClicks(
 
     // Raw fallback path: stream compressed NDJSON parts for raw-only dims or exact sub-day boundaries.
     for (const partKey of rawKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, partKey);
+      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, partKey, true);
       for (const click of clicks) {
         if (fromMs != null && click.created_at < fromMs) continue;
         if (toMs != null && click.created_at > toMs) continue;
@@ -2099,7 +2151,7 @@ export type LoadedR2CostDay = {
 };
 
 function matchesCost(click: ArchivedRawClick, day: LoadedR2CostDay): boolean {
-  return !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
+  return !click.lp_only && !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
     && day.filters.every(f => (click as Record<string, unknown>)[f.dim] === f.value);
 }
 

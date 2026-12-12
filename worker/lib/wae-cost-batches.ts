@@ -1,8 +1,8 @@
 import { HTTPException } from "hono/http-exception";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
-import { invalidateArchivedWaeDays, utcDayString } from "./click-archive";
-import { resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
+import { utcDayString } from "./click-archive";
+import { clickCostGroupKey, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
@@ -94,6 +94,42 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget) {
 // Allocate the entire provider group before splitting it. Never reallocate the day's spend
 // to the remaining subset when the next scheduled invocation continues the import.
 export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustment[], budget: CostWriteBudget) {
+  if (!writes.length) return 0;
+  const updates: D1PreparedStatement[] = [];
+  const affectedDays = new Set(writes.map(w => JSON.stringify([w.program_id, utcDayString(w.created_at)])));
+  // Under the account lease, fold replacements into untouched points only.
+  // An attempted batch retains immutable point IDs and amounts for receipt recovery.
+  if (scope.origin === "api") {
+    const key = (w: Adjustment) => JSON.stringify([w.program_id, w.created_at, clickCostGroupKey(w), w.external_id ?? null]);
+    const incoming = new Map(writes.map(w => [key(w), w]));
+    let cursor = 0;
+    while (incoming.size) {
+      const rows = await env.DB.prepare(
+        `SELECT rowid AS seq, id, payload FROM wae_cost_batches
+         WHERE account_id = ? AND sent_at IS NULL AND attempted_at IS NULL
+           AND from_ms <= ? AND to_ms >= ? AND rowid > ? ORDER BY rowid LIMIT 8`,
+      ).bind(scope.userId, scope.to, scope.from, cursor).all<{ seq: number; id: string; payload: string }>();
+      for (const row of rows.results) {
+        cursor = row.seq;
+        const points = JSON.parse(row.payload) as Adjustment[];
+        let changed = false;
+        for (const point of points) {
+          const id = key(point);
+          const next = incoming.get(id);
+          if (!next) continue;
+          point.delta_cost_cents += next.delta_cost_cents;
+          point.resolved_unknown_costs = (point.resolved_unknown_costs ?? 0) + (next.resolved_unknown_costs ?? 0);
+          incoming.delete(id);
+          changed = true;
+        }
+        if (changed) updates.push(env.DB.prepare(
+          "UPDATE wae_cost_batches SET payload = ? WHERE id = ? AND attempted_at IS NULL AND sent_at IS NULL",
+        ).bind(JSON.stringify(points), row.id));
+      }
+      if (rows.results.length < 8) break;
+    }
+    writes = [...incoming.values()];
+  }
   const batches: Batch[] = [];
   const partitions: [string, string, string][] = [];
   for (let i = 0; i < writes.length; i += 100) {
@@ -109,12 +145,14 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
     batches.push({ id, filters: JSON.stringify(scope.filters ?? []),
       payload: JSON.stringify(chunk), points: chunk.length, attempted_at: null, sent_at: null });
   }
-  if (!batches.length) return;
+
   // Make the visibility barrier and invalidation atomic with queueing, even if the
   // invocation stops before it can emit the first adjustment.
   const days = JSON.stringify(partitions);
+  const affectedJson = "[" + [...affectedDays].join(",") + "]";
   const affected = `SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)`;
   await env.DB.batch([
+    ...updates,
     ...batches.map(batch => env.DB.prepare(
       "INSERT INTO wae_cost_batches(id, account_id, from_ms, to_ms, filters, payload, points) VALUES (?, ?, ?, ?, ?, ?, ?)",
     ).bind(batch.id, scope.userId, scope.from, scope.to, batch.filters, batch.payload, batch.points)),
@@ -122,17 +160,21 @@ export async function enqueueAdjustments(env: Env, scope: Scope, writes: Adjustm
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
       FROM json_each(?)`).bind(days),
     env.DB.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
-      WHERE (program_id, day) IN (${affected})`).bind(days),
+      WHERE (program_id, day) IN (${affected})`).bind(affectedJson),
     env.DB.prepare(`UPDATE click_archive_days SET needs_refresh = 1
-      WHERE source = 'wae' AND (program_id, day) IN (${affected})`).bind(days),
+      WHERE source = 'wae' AND (program_id, day) IN (${affected})`).bind(affectedJson),
   ]);
-  // Preserve FIFO when an earlier scheduled import has not finished publishing.
-  if (scope.origin === "api" && await env.DB.prepare(
-    "SELECT 1 FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL AND rowid < (SELECT rowid FROM wae_cost_batches WHERE id = ?) LIMIT 1",
-  ).bind(scope.userId, batches[0]!.id).first()) return;
+  if (scope.origin === "api") {
+    // Use the import invocation's allowance on the oldest queued points, too.
+    await drainAccount(env, scope.userId, budget, Date.now() - 5 * 60_000);
+    return 0;
+  }
+  let remaining = writes.length;
   for (const batch of batches) {
     if (!await publish(env, batch, budget)) break;
+    remaining -= batch.points;
   }
+  return remaining;
 }
 
 export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
@@ -145,18 +187,19 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
   for (const { account_id } of pending.results) {
     if (!budget.remaining) break;
     await withLease(env.DB, account_id, async () => {
-      const rows = await env.DB.prepare(
-        "SELECT * FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL ORDER BY rowid LIMIT 10",
-      ).bind(account_id).all<Batch>();
-      for (const batch of rows.results) {
-        if (batch.attempted_at != null && batch.attempted_at > retryBefore) break;
-        if (!await publish(env, batch, budget)) break;
-        const writes = JSON.parse(batch.payload) as Adjustment[];
-        const times = writes.map(w => w.created_at);
-        await invalidateArchivedWaeDays(env.DB, [...new Set(writes.map(w => w.program_id))],
-          Math.min(...times), Math.max(...times), env, Date.now());
-      }
+      await drainAccount(env, account_id, budget, retryBefore);
     }, true);
   }
   await env.DB.prepare("DELETE FROM wae_cost_batches WHERE sent_at < ?").bind(Date.now() - 90 * 86_400_000).run();
+}
+
+async function drainAccount(env: Env, account: string, budget: CostWriteBudget, retryBefore: number) {
+  if (!budget.remaining) return;
+  const rows = await env.DB.prepare(
+    "SELECT * FROM wae_cost_batches WHERE account_id = ? AND sent_at IS NULL ORDER BY rowid LIMIT 10",
+  ).bind(account).all<Batch>();
+  for (const batch of rows.results) {
+    if (batch.attempted_at != null && batch.attempted_at > retryBefore) break;
+    if (!await publish(env, batch, budget)) break;
+  }
 }

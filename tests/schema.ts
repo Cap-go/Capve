@@ -712,7 +712,22 @@ CREATE TABLE IF NOT EXISTS click_storage_state (
   wae_billing_cursor_account_id TEXT
 );
 INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
-CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at)
+CREATE TABLE IF NOT EXISTS d1_click_days (
+  day TEXT NOT NULL,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  last_attempt INTEGER NOT NULL DEFAULT 0,
+  export_token TEXT,
+  PRIMARY KEY(day, program_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS archived_click_refs (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  PRIMARY KEY (program_id, kind, entity_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_archived_entity ON archived_click_refs(kind, entity_id, program_id);
+
+CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at, id)
   WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
@@ -746,6 +761,7 @@ CREATE TABLE IF NOT EXISTS legacy_click_parts (
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS wae_snapshot_versions (
+  last_attempt INTEGER NOT NULL DEFAULT 0,
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   day TEXT NOT NULL,
   version INTEGER NOT NULL DEFAULT 0,

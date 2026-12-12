@@ -194,6 +194,7 @@ export function isCostFilterDim(value: unknown): value is CostFilterDim {
 export type CostFilter = { dim: CostFilterDim; value: string };
 
 export type CostUpdate = {
+  pending_adjustments?: number;
   id: string;
   user_id: string;
   program_id: string | null;
@@ -267,6 +268,7 @@ async function applyCostUpdateLocked(
   const filters = input.filters ?? [];
   const now = Date.now();
   let updated = 0;
+  let pending = 0;
   const scope = input.programId
     ? { sql: "program_id = ?", binds: [input.programId] }
     : input.trafficSourceId
@@ -535,7 +537,7 @@ async function applyCostUpdateLocked(
           }
 
           if (pendingWaeWrites.length > 0 && fullEnv.CLICKS_AE) {
-            await enqueueAdjustments(fullEnv, input, pendingWaeWrites, budget);
+            pending = await enqueueAdjustments(fullEnv, input, pendingWaeWrites, budget);
           }
 
           // Mark any still-hot archived WAE day as needing refresh (keeping its last verified
@@ -617,7 +619,7 @@ async function applyCostUpdateLocked(
       log.created_at,
     )
     .run();
-  return log;
+  return pending ? { ...log, pending_adjustments: pending } : log;
 }
 
 /** Cost updates of a campaign, plus source-wide syncs of its traffic source. */

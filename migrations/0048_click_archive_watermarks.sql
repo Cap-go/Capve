@@ -80,6 +80,8 @@ END;
 CREATE TABLE IF NOT EXISTS d1_click_days (
   day TEXT NOT NULL,
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  last_attempt INTEGER NOT NULL DEFAULT 0,
+  export_token TEXT,
   PRIMARY KEY(day, program_id)
 ) WITHOUT ROWID;
 INSERT OR IGNORE INTO d1_click_days(day, program_id)
@@ -92,10 +94,10 @@ WHEN substr(NEW.id, 1, 6) != 'clk_w_' AND substr(NEW.id, 1, 9) != 'clk_test_'
 BEGIN
   INSERT INTO d1_click_days(day, program_id)
   VALUES (strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch'), NEW.program_id)
-  ON CONFLICT(day, program_id) DO NOTHING;
+  ON CONFLICT(day, program_id) DO UPDATE SET export_token = NULL WHERE export_token IS NOT NULL;
 END;
 
-CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at)
+CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at, id)
   WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
@@ -110,6 +112,7 @@ CREATE TABLE IF NOT EXISTS wae_snapshot_versions (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   day TEXT NOT NULL,
   version INTEGER NOT NULL DEFAULT 0,
+  last_attempt INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (program_id, day)
 );
 
@@ -152,3 +155,19 @@ CREATE TABLE IF NOT EXISTS wae_cost_batch_days (
   PRIMARY KEY (program_id, day, batch_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_wae_cost_batch_days_batch ON wae_cost_batch_days(batch_id);
+
+-- Any edit between bounded export passes invalidates the checkpoint.
+CREATE TRIGGER IF NOT EXISTS invalidate_d1_export AFTER UPDATE OF cost_cents, lp_clicked_at ON clicks
+BEGIN
+  UPDATE d1_click_days SET export_token = NULL
+  WHERE day = strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')
+    AND program_id = NEW.program_id AND export_token IS NOT NULL;
+END;
+
+CREATE TABLE IF NOT EXISTS archived_click_refs (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  PRIMARY KEY (program_id, kind, entity_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_archived_entity ON archived_click_refs(kind, entity_id, program_id);

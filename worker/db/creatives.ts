@@ -1,3 +1,4 @@
+import { queryWaeCreativeClicks, resolveClickStorageMode } from "../lib/wae-clicks";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedConversionBrandIdSql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
@@ -56,6 +57,18 @@ export async function listCreativeCatalog(db: D1Database, programId: string) {
   return results ?? [];
 }
 
+async function creativeReferences(env: Env, programId: string, ids: string[]) {
+  const refs = await env.DB.prepare(
+    "SELECT entity_id FROM archived_click_refs WHERE program_id = ? AND kind = 'creative' AND entity_id IN (SELECT value FROM json_each(?))",
+  ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
+  const found = new Set(refs.results.map(r => r.entity_id));
+  if (found.size < ids.length && resolveClickStorageMode(env) === "wae") {
+    const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
+    for (const id of ids) if (live.get(id)?.clicks) found.add(id);
+  }
+  return found;
+}
+
 export async function listCampaignCreatives(db: D1Database, programId: string, env?: Env) {
   const { results } = await db
     .prepare(
@@ -86,10 +99,8 @@ export async function listCampaignCreatives(db: D1Database, programId: string, e
   const clicks = new Map<string, number>();
   for (const row of clickResult.results ?? []) clicks.set(row.id, row.n);
   if (env && hasTieredClickStorage(env) && ids.some(id => !clicks.get(id))) {
-    const { extraRows } = await queryTieredCreativeClicks(env, programId, null, null, {});
-    for (const row of extraRows) {
-      if (row.k && row.clicks && !clicks.has(row.k)) clicks.set(row.k, row.clicks);
-    }
+    const missing = ids.filter(id => !clicks.get(id));
+    for (const id of await creativeReferences(env, programId, missing)) clicks.set(id, 1);
   }
   return { creatives, history: historyResult.results ?? [], clicks };
 }
@@ -178,8 +189,7 @@ export async function creativeHasClicks(db: D1Database, programId: string, creat
   const lookup = creativeIdLookupQuery(programId, creativeId);
   const row = await db.prepare(lookup.sql).bind(...lookup.binds).first<{ hit: number }>();
   if (row || !env || !hasTieredClickStorage(env)) return Boolean(row);
-  const { extraRows } = await queryTieredCreativeClicks(env, programId, null, null, {});
-  return extraRows.some(r => r.k === creativeId && r.clicks > 0);
+  return (await creativeReferences(env, programId, [creativeId])).has(creativeId);
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */
