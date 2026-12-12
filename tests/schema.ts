@@ -712,8 +712,32 @@ CREATE TABLE IF NOT EXISTS click_storage_state (
   wae_billing_cursor_account_id TEXT
 );
 INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
+CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at)
+  WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
+
+CREATE TABLE IF NOT EXISTS d1_billing_subtotals (
+  account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  period TEXT NOT NULL,
+  clicks INTEGER NOT NULL,
+  PRIMARY KEY (account_id, period)
+);
+INSERT OR IGNORE INTO d1_billing_subtotals SELECT account_id, period, clicks FROM billing_usage;
+
+CREATE TABLE IF NOT EXISTS wae_staged_locators (
+  generation TEXT NOT NULL,
+  click_id TEXT NOT NULL,
+  part_key TEXT NOT NULL,
+  PRIMARY KEY (generation, click_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS wae_generation_cleanup (
+  rollup_key TEXT PRIMARY KEY,
+  raw_keys_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wae_cleanup_expiry ON wae_generation_cleanup(expires_at);
 
 CREATE TABLE IF NOT EXISTS legacy_click_parts (
   click_id TEXT PRIMARY KEY,

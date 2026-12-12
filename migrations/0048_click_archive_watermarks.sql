@@ -33,6 +33,28 @@ INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
 -- Exclude server-generated test-funnel clicks ('clk_test_...'), materialized WAE
 -- converted clicks ('clk_w_...'), and restored archived legacy clicks from the D1
 -- billing_count_click trigger so WAE billing sync and delayed conversions never double-count.
+CREATE TABLE IF NOT EXISTS d1_billing_subtotals (
+  account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  period TEXT NOT NULL,
+  clicks INTEGER NOT NULL,
+  PRIMARY KEY (account_id, period)
+);
+INSERT OR IGNORE INTO d1_billing_subtotals SELECT account_id, period, clicks FROM billing_usage;
+
+CREATE TABLE IF NOT EXISTS wae_staged_locators (
+  generation TEXT NOT NULL,
+  click_id TEXT NOT NULL,
+  part_key TEXT NOT NULL,
+  PRIMARY KEY (generation, click_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS wae_generation_cleanup (
+  rollup_key TEXT PRIMARY KEY,
+  raw_keys_json TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wae_cleanup_expiry ON wae_generation_cleanup(expires_at);
+
 DROP TRIGGER IF EXISTS billing_count_click;
 CREATE TRIGGER billing_count_click AFTER INSERT ON clicks
 WHEN NEW.is_bot = 0
@@ -48,8 +70,14 @@ WHEN NEW.is_bot = 0
   SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
   FROM programs WHERE id = NEW.program_id
   ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
+  INSERT INTO d1_billing_subtotals (account_id, period, clicks)
+  SELECT user_id, strftime('%Y-%m', NEW.created_at / 1000, 'unixepoch'), 1
+  FROM programs WHERE id = NEW.program_id
+  ON CONFLICT (account_id, period) DO UPDATE SET clicks = clicks + 1;
 END;
 
+CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at)
+  WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
 

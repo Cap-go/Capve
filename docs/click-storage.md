@@ -27,7 +27,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
    - When `CLICKS_ARCHIVE` is bound, `runRetention` never deletes unarchived raw clicks.
 3. **Zero double-counting**:
    - `click_storage_state.cutover_at` marks the exact millisecond WAE-only writes began (persisted before writing the first WAE-only click).
-   - Reports partition every `[from, to]` query into strictly disjoint intervals: verified R2 archived days (`source = 'd1'` and older `source = 'wae'` once archived and fresh), unpruned pre-cutover D1 sub-ranges, and live WAE intervals (preferring R2 once archived beyond `CLICK_HOT_DAYS - 2`, while continuing to read unarchived or `needs_refresh` days from WAE up to WAE's full 90-day retention).
+   - Reports combine disjoint click populations within each requested interval, including fallback clicks and removable D1 samples. The main sources are verified R2 archived days (`source = 'd1'` and older `source = 'wae'` once archived and fresh), unpruned pre-cutover D1 sub-ranges, and live WAE intervals (preferring R2 once archived beyond `CLICK_HOT_DAYS - 2`, while continuing to read unarchived or `needs_refresh` days from WAE up to WAE's full 90-day retention).
    - Materialized converted WAE clicks (`clk_w_...`) are excluded from the D1 `billing_count_click` trigger (`migrations/0048_click_archive_watermarks.sql`) and from D1 click-count scans in WAE mode.
    - Every WAE aggregate query weights metrics by `_sample_interval`, and WAE raw exports to R2 preserve `_sample_interval` as `sample_weight` so multidimensional, partial-day, creative, and cost-update raw-fallback reads stay statistically consistent with rollups even under burst sampling (note: `sample_weight` preserves aggregate estimates, not the individual click IDs omitted by WAE sampling). For workloads requiring 100% unsampled individual click logs above WAE's burst sampling threshold (>100 writes/sec/campaign), run `CLICK_STORAGE_MODE = "hybrid"` so unsampled D1 rows are archived to R2 before pruning.
 
@@ -57,7 +57,9 @@ Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `
 
 ## Recovery and cost imports
 
-Before an isolate switches to WAE-only redirects, it probes the configured dataset with a two-second timeout. Successful probes are cached for five minutes. A failed probe or cutover initialization keeps a D1 copy and mirrors the click to WAE. Previously stored WAE data still requires working SQL credentials. Funnel samples stay in D1 so clearing them removes them from reports.
+Before an isolate switches to WAE-only redirects, it probes the configured dataset with a two-second timeout. Successful probes are cached for five minutes. A failed probe or cutover initialization keeps the click in D1. D1 clicks and their LP events use a separate `d1:` mirror index in WAE. Reports, billing and archives count the D1 originals even when the mirror is sampled out. Monthly D1 subtotals survive pruning and are added to WAE usage. Previously stored WAE data still requires working SQL credentials. Funnel samples stay in D1 so clearing them removes them from reports.
+
+WAE refreshes write new object keys. After verification, one D1 transaction switches the manifest and the legacy click locators if the snapshot version is still current. The cron removes abandoned and superseded generations after a one-day grace period.
 
 Legacy D1 archives retain a click ID to raw part lookup in D1 for delayed conversions. This uses additional D1 space proportional to archived legacy clicks. Signed WAE clicks do not need this index.
 

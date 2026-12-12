@@ -384,6 +384,7 @@ async function applyCostUpdateLocked(
           const part = plan.byProgram.get(pid);
           if (!part) continue;
           for (const range of part.d1Ranges) {
+            if (range.samplesOnly) continue;
             const sliceTo = Math.min(range.to, d1SnapshotTs);
             if (sliceTo < range.from) continue;
             const conds = [
@@ -391,7 +392,7 @@ async function applyCostUpdateLocked(
               "created_at >= ?",
               "created_at <= ?",
               "is_bot = 0",
-              ...(excludeWaeSql ? [excludeWaeSql] : []),
+              ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
               ...d1FilterSql,
             ];
             const count = await db
@@ -513,7 +514,7 @@ async function applyCostUpdateLocked(
                 "created_at >= ?",
                 "created_at <= ?",
                 "is_bot = 0",
-                ...(excludeWaeSql ? [excludeWaeSql] : []),
+                ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
                 ...d1FilterSql,
               ].join(" AND ");
               d1Stmts.push(

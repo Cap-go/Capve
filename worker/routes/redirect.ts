@@ -70,7 +70,7 @@ type AppContext = { Bindings: Env };
 const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
-const cutoverRecorded = new WeakSet<D1Database>();
+const cutoverRecorded = new WeakMap<D1Database, number>();
 const verifiedSql = new WeakMap<AnalyticsEngineDataset, { account: string; token: string; until: number }>();
 
 async function canReadAnalytics(env: Env, now: number): Promise<boolean> {
@@ -88,10 +88,10 @@ async function canReadAnalytics(env: Env, now: number): Promise<boolean> {
 }
 
 async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<boolean> {
-  if (cutoverRecorded.has(db)) return true;
+  if ((cutoverRecorded.get(db) ?? Infinity) <= now) return true;
   try {
-    await ensureWaeCutoverAt(db, now);
-    cutoverRecorded.add(db);
+    const cutover = await ensureWaeCutoverAt(db, now);
+    cutoverRecorded.set(db, Math.min(cutoverRecorded.get(db) ?? Infinity, cutover));
     return true;
   } catch {
     return false;
@@ -385,7 +385,7 @@ async function handleClickRedirect(
   } else {
     // Awaited: /lp and conversions look this click up, so it must exist before the redirect.
     // Uniqueness is computed inside the INSERT (one round trip).
-    await recordClick(c.env.DB, {
+    const unique = await recordClick(c.env.DB, {
       ...contextColumns,
       // Same values rules matched on, so reports group exactly like rules route.
       asn: traffic.rule_context.asn,
@@ -398,11 +398,12 @@ async function handleClickRedirect(
       lander_id: destination.lander_id,
       offer_id: destination.offer_id,
       creative_id: requestedCreative,
-      unique_since: now - UNIQUE_WINDOW_MS,
+      unique_since: isUniqueCookie ? now - UNIQUE_WINDOW_MS : undefined,
+      is_unique: isUniqueCookie,
       is_bot,
       created_at: now,
     });
-    // Mirror hybrid and fallback clicks so an existing cutover still sees them.
+    // Keep D1 authoritative for ordinary IDs, even when their mirror is sampled out.
     if (storageMode !== "d1" && c.env.CLICKS_AE) {
       writeClickDataPoint(c.env.CLICKS_AE, {
         id: clickId,
@@ -434,7 +435,7 @@ async function handleClickRedirect(
         sub10: contextColumns.sub10 ?? null,
         cost_cents: costs.cost_cents,
         cpa_cost_cents: costs.cpa_cost_cents,
-        is_unique: isUniqueCookie,
+        is_unique: unique,
         is_bot,
         created_at: now,
       });
@@ -460,7 +461,7 @@ async function handleClickRedirect(
   if (setVisitorCookie) {
     headers.append("Set-Cookie", visitorCookie(visitorKey, secure));
   }
-  if (useWaeOnly && isUniqueCookie) {
+  if (storageMode !== "d1" && isUniqueCookie) {
     headers.append("Set-Cookie", uniqueCookieHeader(program.id, secure));
   }
 

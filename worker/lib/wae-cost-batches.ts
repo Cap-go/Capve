@@ -6,7 +6,7 @@ import { resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-cli
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean };
-type Scope = { userId: string; from: number; to: number; filters?: { dim: string; value: string }[] };
+type Scope = { userId: string; programId?: string; trafficSourceId?: string | null; from: number; to: number; filters?: { dim: string; value: string }[] };
 type Batch = { id: string; payload: string; points: number; filters: string; attempted_at: number | null; sent_at: number | null };
 export type CostWriteBudget = { remaining: number };
 
@@ -16,7 +16,9 @@ function busy(): never {
 
 // Serialize planning and publication across isolates. After release, overlapping replacements
 // wait for unsent batches and read completed adjustments from D1.
-async function withLease<T>(db: D1Database, account: string, run: () => Promise<T>): Promise<T> {
+function withLease<T>(db: D1Database, account: string, run: () => Promise<T>): Promise<T>;
+function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy: true): Promise<T | undefined>;
+async function withLease<T>(db: D1Database, account: string, run: () => Promise<T>, skipBusy = false): Promise<T | undefined> {
   const token = crypto.randomUUID();
   const now = Date.now();
   const lease = await db.prepare(
@@ -24,6 +26,7 @@ async function withLease<T>(db: D1Database, account: string, run: () => Promise<
      ON CONFLICT(account_id) DO UPDATE SET token = excluded.token, expires_at = excluded.expires_at
      WHERE expires_at <= ? RETURNING token`,
   ).bind(account, token, now + 16 * 60_000, now).first();
+  if (!lease && skipBusy) return;
   if (!lease) busy();
   try {
     return await run();
@@ -35,9 +38,15 @@ async function withLease<T>(db: D1Database, account: string, run: () => Promise<
 export async function serializeCostUpdate<T>(env: Env, scope: Scope, run: () => Promise<T>): Promise<T> {
   return withLease(env.DB, scope.userId, async () => {
     const prior = await env.DB.prepare(
-      `SELECT filters FROM wae_cost_batches
-       WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?`,
-    ).bind(scope.userId, scope.to, scope.from).all<Pick<Batch, "filters">>();
+      `SELECT filters FROM wae_cost_batches b
+       WHERE account_id = ? AND sent_at IS NULL AND from_ms <= ? AND to_ms >= ?
+         AND EXISTS (
+           SELECT 1 FROM wae_cost_batch_days d JOIN programs p ON p.id = d.program_id
+           WHERE d.batch_id = b.id AND (? IS NULL OR d.program_id = ?)
+             AND (? IS NULL OR p.traffic_source_id = ?)
+         )`,
+    ).bind(scope.userId, scope.to, scope.from, scope.programId ?? null, scope.programId ?? null,
+      scope.programId ? null : scope.trafficSourceId ?? null, scope.programId ? null : scope.trafficSourceId ?? null).all<Pick<Batch, "filters">>();
     for (const batch of prior.results) {
       const filters = JSON.parse(batch.filters) as Scope["filters"];
       if (filters?.some(a => scope.filters?.some(b => a.dim === b.dim && a.value !== b.value))) continue;
@@ -141,7 +150,7 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
         await invalidateArchivedWaeDays(env.DB, [...new Set(writes.map(w => w.program_id))],
           Math.min(...times), Math.max(...times), env, Date.now());
       }
-    });
+    }, true);
   }
   await env.DB.prepare("DELETE FROM wae_cost_batches WHERE sent_at < ?").bind(Date.now() - 90 * 86_400_000).run();
 }

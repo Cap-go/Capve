@@ -101,6 +101,7 @@ async function loadTieredBiddingCohort(
                   SUM(CASE WHEN cost_cents IS NULL OR cost_cents < 0 THEN 1 ELSE 0 END) AS unknown_costs
            FROM clicks
            WHERE program_id = ? AND created_at >= ? AND created_at <= ? AND is_bot = 0
+             ${r.samplesOnly ? "AND user_agent = 'Capve Funnel Test'" : ""}
              AND ${config.dimension} IS NOT NULL AND TRIM(${config.dimension}) != ''${excludeWaeSql}
            GROUP BY ${config.dimension}`,
         )

@@ -258,7 +258,8 @@ export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickR
   const unknownCostCount = isBot === 0 && !costKnown ? 1 : 0;
 
   ae.writeDataPoint({
-    indexes: [click.program_id],
+    // D1 mirrors use a separate index so campaign queries never count both copies.
+    indexes: [click.id.startsWith("clk_w_") ? click.program_id : `d1:${click.program_id}`],
     blobs: [
       "click",
       click.affiliate_id,
@@ -342,7 +343,7 @@ export function writeLpClickDataPoint(
   const packedGeo = lp.packed_geo ?? packGeoNet(lp);
   const asn = typeof lp.asn === "number" && Number.isFinite(lp.asn) && lp.asn > 0 ? Math.trunc(lp.asn) : 0;
   ae.writeDataPoint({
-    indexes: [lp.program_id],
+    indexes: [lp.click_id.startsWith("clk_w_") ? lp.program_id : `d1:${lp.program_id}`],
     blobs: [
       "lp",
       lp.affiliate_id,
@@ -405,6 +406,7 @@ export type WaeCostAdjustmentGroup = {
   is_unique: boolean;
   humans: number;
   existing_cost: number;
+  original_unknown: number;
   unknown_costs: number;
 };
 
@@ -846,6 +848,7 @@ export async function queryWaeCostGroupsForAdjustment(
       is_unique: g.is_unique,
       humans,
       existing_cost: existingCost,
+      original_unknown: g.in_range_click_unknown,
       unknown_costs: Math.max(0, Math.round(unknownCosts)),
     });
   }
@@ -922,7 +925,7 @@ export async function queryWaeReconciledCostPerClick(
 ): Promise<{
   byGroup: Map<string, number>;
   byGroupWithEx?: Map<string, number>;
-  unknownGroups: Set<string>;
+  resolvedUnknown: Map<string, number>;
   fallbackPerHuman: number;
 } | null> {
   if (!isWaeReadReady(env) || endMs <= startMs) return null;
@@ -962,10 +965,10 @@ export async function queryWaeReconciledCostPerClick(
                 blob10, blob11, blob12, blob13, blob14, blob15, blob16, blob18, blob19, blob20`,
     );
     for (const row of ledger) rows.push(row);
-    const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number }>();
-    const exTotals = new Map<string, { baseKey: string; humans: number; cost: number; unknown: number }>();
-    const unknownGroups = new Set<string>();
-    const resolved = new Set<string>();
+    const baseTotals = new Map<string, { humans: number; cost: number; unscopedAdj: number; unknown: number }>();
+    const exTotals = new Map<string, { baseKey: string; humans: number; cost: number; unknown: number; original: number }>();
+    const resolvedUnknown = new Map<string, number>();
+    const resolved = new Map<string, number>();
     let totalHumans = 0;
     let totalCost = 0;
 
@@ -1003,20 +1006,22 @@ export async function queryWaeReconciledCostPerClick(
       totalHumans += humans;
       totalCost += costCents;
 
-      const base = baseTotals.get(baseKey) ?? { humans: 0, cost: 0, unscopedAdj: 0 };
+      const base = baseTotals.get(baseKey) ?? { humans: 0, cost: 0, unscopedAdj: 0, unknown: 0 };
       base.humans += humans;
       base.cost += costCents;
       if (kind === "cost_adj" && !rawMeta) {
-        if (Number(r.unknown_costs) < 0) resolved.add(baseKey);
+        resolved.set(baseKey, (resolved.get(baseKey) ?? 0) - Number(r.unknown_costs ?? 0));
         base.unscopedAdj += costCents;
         baseTotals.set(baseKey, base);
         continue;
       }
+      base.unknown += Number(r.unknown_costs ?? 0);
       baseTotals.set(baseKey, base);
 
       const ex = unpackRawMeta(rawMeta).external_id ?? "";
       const exKey = clickCostGroupKeyWithExternalId(baseKey, ex);
-      const exEntry = exTotals.get(exKey) ?? { baseKey, humans: 0, cost: 0, unknown: 0 };
+      const exEntry = exTotals.get(exKey) ?? { baseKey, humans: 0, cost: 0, unknown: 0, original: 0 };
+      if (kind === "click") exEntry.original += Number(r.unknown_costs ?? 0);
       exEntry.unknown += Number(r.unknown_costs ?? 0);
       exEntry.humans += humans;
       exEntry.cost += costCents;
@@ -1031,14 +1036,18 @@ export async function queryWaeReconciledCostPerClick(
     for (const [exKey, entry] of exTotals) {
       if (entry.humans <= 0) continue;
       const base = baseTotals.get(entry.baseKey);
-      const unscopedPerHuman = base && base.humans > 0 ? base.unscopedAdj / base.humans : 0;
-      if (entry.unknown > 0 && !resolved.has(entry.baseKey)) unknownGroups.add(exKey);
-      byGroupWithEx.set(exKey, entry.cost / entry.humans + unscopedPerHuman);
+      const unscoped = resolved.get(entry.baseKey) ?? 0;
+      const covered = base?.unknown ? Math.min(1, unscoped / base.unknown) : 0;
+      const unknown = Math.max(0, entry.unknown * (1 - covered));
+      resolvedUnknown.set(exKey, Math.max(0, entry.original - unknown));
+      const known = entry.humans - unknown;
+      const baseKnown = base ? base.humans - Math.max(0, base.unknown - unscoped) : 0;
+      if (known > 0) byGroupWithEx.set(exKey, entry.cost / known + (baseKnown > 0 ? base!.unscopedAdj / baseKnown : 0));
     }
     return {
       byGroup,
       byGroupWithEx,
-      unknownGroups,
+      resolvedUnknown,
       fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
     };
   }
@@ -1047,7 +1056,7 @@ export async function queryWaeReconciledCostPerClick(
   const byGroup = new Map<string, number>();
   let totalHumans = 0;
   let totalCost = 0;
-  const unknownGroups = new Set<string>();
+  const resolvedUnknown = new Map<string, number>();
   for (const g of groups) {
     const k = clickCostGroupKey({
       created_at: g.hour_mid_ms,
@@ -1071,14 +1080,15 @@ export async function queryWaeReconciledCostPerClick(
       asn: g.asn,
       is_unique: g.is_unique,
     });
-    if (g.unknown_costs > 0) unknownGroups.add(k);
-    byGroup.set(k, g.existing_cost / g.humans);
+    const known = g.humans - g.unknown_costs;
+    resolvedUnknown.set(k, Math.max(0, g.original_unknown - g.unknown_costs));
+    if (known > 0) byGroup.set(k, g.existing_cost / known);
     totalHumans += g.humans;
     totalCost += g.existing_cost;
   }
   return {
     byGroup,
-    unknownGroups,
+    resolvedUnknown,
     fallbackPerHuman: totalHumans > 0 ? totalCost / totalHumans : 0,
   };
 }
@@ -1741,7 +1751,7 @@ export async function queryWaeMonthlyBillingClicks(
   for (const r of rows) {
     const pid = String(r.program_id ?? "");
     const count = Math.round(Number(r.real_clicks ?? 0));
-    if (pid && count > 0) out.set(pid, count);
+    if (pid && !pid.startsWith("d1:") && count > 0) out.set(pid, count);
   }
   return out;
 }
@@ -1770,7 +1780,7 @@ export async function listActiveWaeProgramDays(
   for (const r of rows) {
     const pid = String(r.program_id ?? "");
     const day = String(r.day ?? "");
-    if (pid && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    if (pid && !pid.startsWith("d1:") && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
       out.push({ program_id: pid, day });
     }
   }

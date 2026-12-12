@@ -35,7 +35,7 @@ import {
 
 const DAY_MS = 86_400_000;
 
-export type TimeInterval = { from: number; to: number };
+export type TimeInterval = { from: number; to: number; samplesOnly?: boolean };
 
 export type ProgramClickPartition = {
   programId: string;
@@ -143,7 +143,8 @@ export async function loadTieredClickPlan(
   }
 
   let state: StorageState = emptyState;
-  const samples = new Map<string, number[]>();
+  const samples = new Map<string, TimeInterval>();
+  const fallback = new Map<string, TimeInterval>();
   const archivedByProgram = new Map<string, ArchiveDayRow[]>();
   try {
     const chunks: string[][] = [];
@@ -168,21 +169,33 @@ export async function loadTieredClickPlan(
         ),
       );
     }
+    // Seek the two endpoints in each partial index instead of scanning click
+    // history. Only metadata belongs in this batch, even for all-time reports.
+    const bounds = (predicate: string) => {
+      const endpoint = (order: "ASC" | "DESC") =>
+        `(SELECT created_at FROM clicks WHERE program_id = ids.value
+          AND created_at BETWEEN ? AND ? AND ${predicate} ORDER BY created_at ${order} LIMIT 1)`;
+      const from = opts.from ?? 0;
+      const to = opts.to ?? now;
+      return env.DB.prepare(
+        `SELECT ids.value AS program_id, ${endpoint("ASC")} AS lo, ${endpoint("DESC")} AS hi
+         FROM json_each(?) ids`,
+      ).bind(from, to, from, to, JSON.stringify(programIds));
+    };
+    stmts.push(bounds("user_agent = 'Capve Funnel Test'"));
     if (mode === "wae") {
-      stmts.push(env.DB.prepare(
-        `SELECT program_id, created_at FROM clicks WHERE user_agent = 'Capve Funnel Test'
-         AND program_id IN (SELECT value FROM json_each(?))
-         AND created_at >= (SELECT cutover_at FROM click_storage_state WHERE id = 1)`,
-      ).bind(JSON.stringify(programIds)));
+      stmts.push(bounds(`substr(id, 1, 6) != 'clk_w_'
+        AND created_at >= (SELECT cutover_at FROM click_storage_state WHERE id = 1)`));
     }
     const responses = await env.DB.batch(stmts);
-    if (mode === "wae") {
-      for (const row of responses.pop()!.results as { program_id: string; created_at: number }[]) {
-        const times = samples.get(row.program_id) ?? [];
-        times.push(row.created_at);
-        samples.set(row.program_id, times);
+    const readBounds = (target: Map<string, TimeInterval>) => {
+      for (const r of responses.pop()!.results as { program_id: string; lo: number | null; hi: number | null }[]) {
+        if (r.lo == null || r.hi == null) continue;
+        target.set(r.program_id, { from: r.lo, to: r.hi });
       }
-    }
+    };
+    if (mode === "wae") readBounds(fallback);
+    readBounds(samples);
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
@@ -305,11 +318,24 @@ export async function loadTieredClickPlan(
       d1Ranges = subtractIntervals(baseD1Range, r2ExcludedIntervals);
     }
 
-    // Sample clicks are sparse and mutable. Include each millisecond only once.
-    for (const time of new Set(samples.get(programId))) {
-      if (waeReadActive && time >= effectiveRange.from && time <= effectiveRange.to) {
-        d1Ranges.push({ from: time, to: time });
+    const owned = fallback.get(programId);
+    if (waeReadActive && owned) {
+      const overlap = intersectInterval(effectiveRange, owned);
+      if (overlap) d1Ranges.push(...subtractIntervals(overlap, r2ExcludedIntervals));
+    }
+    // Samples never enter R2. Read only their identities across each contiguous
+    // archived span. Non-archived samples are already in the normal D1 ranges.
+    const sample = samples.get(programId);
+    if (sample) {
+      const spans: TimeInterval[] = [];
+      for (const archived of r2ExcludedIntervals) {
+        const overlap = intersectInterval(archived, sample);
+        if (!overlap) continue;
+        const prev = spans.at(-1);
+        if (prev && prev.to + 1 === overlap.from) prev.to = overlap.to;
+        else spans.push({ ...overlap, samplesOnly: true });
       }
+      d1Ranges.push(...spans);
     }
     if (r2Days.length > 0 || waeRanges.length > 0) {
       hasNonD1Data = true;
@@ -878,19 +904,10 @@ type ClickLogSegment =
 
 function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
-  for (const wr of part.waeRanges) {
-    let from = wr.from;
-    for (const sample of part.d1Ranges.filter(r => r.from === r.to && r.from >= wr.from && r.to <= wr.to)
-      .sort((a, b) => a.from - b.from)) {
-      if (sample.from < wr.to) {
-        segments.push({ kind: "wae", from, to: sample.from });
-        from = sample.from + 1;
-      }
-    }
-    segments.push({ kind: "wae", from, to: wr.to });
-  }
+  for (const wr of part.waeRanges) segments.push({ kind: "wae", ...wr });
   for (const r of part.d1Ranges) {
-    segments.push({ kind: "d1", from: r.from, to: r.to });
+    if (r.samplesOnly) continue;
+    for (const range of subtractIntervals(r, part.waeRanges)) segments.push({ kind: "d1", ...range });
   }
   if (part.effectiveRange) {
     for (const dayRow of part.r2Days) {
@@ -909,7 +926,7 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
       }
     }
   }
-  // All segments from loadTieredClickPlan are strictly disjoint; sorting by `to DESC`
+  // Supplemental D1 rows are merged inside the corresponding WAE or R2 segment. Sorting by `to DESC`
   // guarantees exact chronological order across WAE, unpruned D1, and archived R2 days
   // even around the 88d WAE vs 90d D1 retention boundary.
   segments.sort((a, b) => b.to - a.to || b.from - a.from);
@@ -975,6 +992,80 @@ async function* readR2DayClicksDesc(
   }
 }
 
+type RemoteSegment = Exclude<ClickLogSegment, { kind: "d1" }>;
+
+function hasD1Overlap(part: ProgramClickPartition, seg: RemoteSegment) {
+  return part.d1Ranges.some(range => range.from <= seg.to && range.to >= seg.from);
+}
+
+async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, requested: number) {
+  if (seg.kind === "r2") {
+    yield* readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, requested);
+    return;
+  }
+  for (let offset = 0; offset < requested;) {
+    const limit = Math.min(2000, requested - offset);
+    const rows = await queryWaeClickLog(env, programId, { from: seg.from, to: seg.to, limit, offset });
+    if (!rows.length) return;
+    yield rows;
+    offset += rows.length;
+    if (rows.length < limit) return;
+  }
+}
+
+// Merge the sparse D1 side before applying either a log offset or an export cap.
+async function* mergedLogPages(
+  env: Env, programId: string, seg: RemoteSegment, requested: number, overlap: boolean,
+): AsyncGenerator<ArchivedRawClick[]> {
+  const remote = remoteLogPages(env, programId, seg, requested);
+  if (!overlap) {
+    yield* remote;
+    return;
+  }
+  const predicate = seg.kind === "r2" ? "user_agent = 'Capve Funnel Test'" : "substr(id, 1, 6) != 'clk_w_'";
+  let pending: ArchivedRawClick[] = [];
+  let next = 0;
+  let exhausted = false;
+  let buffer: ArchivedRawClick[] = [];
+  async function peek() {
+    if (next === pending.length && !exhausted) {
+      const last = pending.at(-1);
+      const limit = Math.min(1000, requested);
+      pending = (await env.DB.prepare(
+        `SELECT id, program_id, affiliate_id, ip, user_agent, created_at, lander_id, offer_id, path_id
+         FROM clicks WHERE program_id = ? AND created_at BETWEEN ? AND ? AND ${predicate}
+           ${last ? "AND (created_at, id) < (?, ?)" : ""}
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      ).bind(programId, seg.from, seg.to, ...(last ? [last.created_at, last.id] : []), limit)
+        .all<ArchivedRawClick>()).results;
+      next = 0;
+      exhausted = pending.length < limit;
+    }
+    return pending[next];
+  }
+  for await (const rows of remote) {
+    for (const row of rows) {
+      let local = await peek();
+      while (local && newestFirst(local, row) < 0) {
+        buffer.push(local);
+        next++;
+        if (--requested === 0) { yield buffer; return; }
+        if (buffer.length === 1000) { yield buffer; buffer = []; }
+        local = await peek();
+      }
+      buffer.push(row);
+      if (--requested === 0) { yield buffer; return; }
+      if (buffer.length === 1000) { yield buffer; buffer = []; }
+    }
+  }
+  while (requested > 0 && await peek()) {
+    buffer.push(pending[next++]!);
+    requested--;
+    if (buffer.length === 1000) { yield buffer; buffer = []; }
+  }
+  if (buffer.length) yield buffer;
+}
+
 export async function queryTieredClickLog(
   env: Env,
   programId: string,
@@ -1017,7 +1108,8 @@ export async function queryTieredClickLog(
   for (const seg of segments) {
     if (remainingLimit <= 0) break;
 
-    if (seg.kind === "wae") {
+    const overlap = seg.kind !== "d1" && hasD1Overlap(part, seg);
+    if (seg.kind === "wae" && !overlap) {
       if (remainingOffset + remainingLimit <= 2_000) {
         const waeRows = await queryWaeClickLog(env, programId, {
           from: seg.from,
@@ -1142,9 +1234,9 @@ export async function queryTieredClickLog(
       continue;
     }
 
-    // seg.kind === "r2"
+    // Archived or overlapping segments
     if (
-      remainingOffset > 0 &&
+      seg.kind === "r2" && !overlap && remainingOffset > 0 &&
       seg.isFullDay &&
       seg.dayRow.source === "d1" &&
       remainingOffset >= seg.dayRow.clicks_count
@@ -1152,7 +1244,7 @@ export async function queryTieredClickLog(
       remainingOffset -= seg.dayRow.clicks_count;
       continue;
     }
-    for await (const rows of readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, remainingOffset + remainingLimit)) {
+    for await (const rows of mergedLogPages(env, programId, seg, remainingOffset + remainingLimit, overlap)) {
       const skip = Math.min(remainingOffset, rows.length);
       remainingOffset -= skip;
       const taken = rows.slice(skip);
@@ -1259,39 +1351,6 @@ export async function exportTieredClickLogCsvPages(
     for (const seg of segments) {
       if (emitted >= maxRows) break;
 
-      if (seg.kind === "wae") {
-        let offset = 0;
-        while (emitted < maxRows) {
-          const take = Math.min(pageSize, maxRows - emitted);
-          const rows = await queryWaeClickLog(env, programId, {
-            from: seg.from,
-            to: seg.to,
-            limit: take,
-            offset,
-          });
-          if (rows.length === 0) break;
-          const convertedSet = await getConvertedSet(rows.map((r) => r.id));
-          yield rows.map((r) => {
-            const aff = affMap.get(r.affiliate_id);
-            return [
-              r.id,
-              new Date(r.created_at).toISOString(),
-              aff?.code ?? "",
-              aff?.name ?? r.affiliate_id,
-              r.ip ?? "",
-              r.lander_id ?? "",
-              r.offer_id ?? "",
-              r.path_id ?? "",
-              convertedSet.has(r.id) ? "yes" : "no",
-            ];
-          });
-          emitted += rows.length;
-          offset += rows.length;
-          if (rows.length < take) break;
-        }
-        continue;
-      }
-
       if (seg.kind === "d1") {
         let after: { created_at: number; row_key: string } | null = null;
         while (emitted < maxRows) {
@@ -1346,8 +1405,7 @@ export async function exportTieredClickLogCsvPages(
         continue;
       }
 
-      // seg.kind === "r2"
-      for await (const rows of readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, maxRows - emitted)) {
+      for await (const rows of mergedLogPages(env, programId, seg, maxRows - emitted, hasD1Overlap(part!, seg))) {
         for (let i = 0; i < rows.length; i += pageSize) {
           const slice = rows.slice(i, i + pageSize);
           const convertedSet = await getConvertedSet(slice.map((c) => c.id));

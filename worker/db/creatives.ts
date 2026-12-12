@@ -259,8 +259,9 @@ export function creativeIdClickQuery(
   from: number,
   to: number,
   excludeMaterializedWae = false,
+  samplesOnly = false,
 ) {
-  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT c.creative_id AS k,
            COUNT(*) AS clicks,
@@ -286,10 +287,11 @@ export function networkCreativeClickQuery(
   from: number,
   to: number,
   excludeMaterializedWae = false,
+  samplesOnly = false,
 ) {
   const chosen = safeSlot(slot);
   const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
-  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT ${key} AS k,
            COUNT(*) AS clicks,
@@ -314,10 +316,11 @@ export function creativeShadowClickQuery(
   from: number,
   to: number,
   excludeMaterializedWae = false,
+  samplesOnly = false,
 ) {
   const chosen = safeSlot(slot);
   if (!chosen) throw new Error("invalid creative slot");
-  const waeFilter = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
            COUNT(*) AS clicks,
@@ -455,7 +458,7 @@ export async function creativeClickStats(
   const groups = new Map<string, CreativeClickStat>();
   const effectiveClickBounds = tiered ? tiered.effectiveRange : clickBounds;
   const clickWindows = tiered
-    ? tiered.d1Ranges.flatMap((r) => chunkWindows(r.from, r.to))
+    ? tiered.d1Ranges.flatMap((r) => r.samplesOnly ? [r] : chunkWindows(r.from, r.to))
     : clickBounds
       ? chunkWindows(clickBounds.from, clickBounds.to)
       : [];
@@ -474,11 +477,12 @@ export async function creativeClickStats(
   // Chunks run REPORT_QUERY_CONCURRENCY at a time. Each chunk's statements are
   // sequential so a window never stacks extra scans on top of that limit.
   const clickParts = await mapPool(clickWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
-    const owned = creativeIdClickQuery(programId, window.from, window.to, excludeWae);
+    const samplesOnly = "samplesOnly" in window && Boolean(window.samplesOnly);
+    const owned = creativeIdClickQuery(programId, window.from, window.to, excludeWae, samplesOnly);
     const ownedRows = await db.prepare(owned.sql).bind(...owned.binds).all<ClickAggregate>();
-    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to, excludeWae);
+    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to, excludeWae, samplesOnly);
     const networkRows = await db.prepare(network.sql).bind(...network.binds).all<ClickAggregate>();
-    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to, excludeWae) : null;
+    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to, excludeWae, samplesOnly) : null;
     const shadow = shadowQuery
       ? await db.prepare(shadowQuery.sql).bind(...shadowQuery.binds).all<ClickAggregate>()
       : null;

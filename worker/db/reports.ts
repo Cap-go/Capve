@@ -7,10 +7,8 @@ import {
   loadTieredClickPlan,
   queryTieredExtraGroupedClicks,
   queryTieredImportedDayClickCosts,
-  subtractIntervals,
   type TieredClickPlan,
 } from "../lib/click-query";
-import { utcDayEndMs, utcDayStartMs } from "../lib/click-archive";
 import {
   euroProfit,
   finalizeCost,
@@ -658,6 +656,7 @@ export function groupedClickQuery(
   options: GroupedReportOptions,
   programId: string,
   excludeMaterializedWae = false,
+  samplesOnly = false,
 ): { sql: string; binds: Array<string | number> } {
   const dim = reportDimension(by, options);
   const where = programWhere(userId, options, "p", Boolean(options.campaign_id));
@@ -665,7 +664,7 @@ export function groupedClickQuery(
   const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
   const clickTime = clickTimeClause(options, "c");
   const label = dim.label ?? "NULL";
-  const waeExcludeSql = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   const sql = `SELECT ${dim.click} AS k, MAX(${label}) AS label,
           COUNT(*) AS clicks,
@@ -1128,7 +1127,7 @@ export async function prepareGroupedReportContext(
   const clickWindowCount = clickPlan
     ? [...clickPlan.byProgram.values()].reduce(
         (sum, part) =>
-          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+          sum + part.d1Ranges.reduce((s, r) => s + (r.samplesOnly ? 1 : chunkWindows(r.from, r.to).length), 0),
         0,
       )
     : bounds.reduce(
@@ -1177,7 +1176,8 @@ export async function getGroupedReport(
   const windows = clickPlan
     ? [...clickPlan.byProgram.values()].flatMap((part) =>
         part.d1Ranges.flatMap((range) =>
-          chunkWindows(range.from, range.to).map((window) => ({
+          (range.samplesOnly ? [range] : chunkWindows(range.from, range.to)).map((window) => ({
+            samplesOnly: range.samplesOnly,
             programId: part.programId,
             from: window.from,
             to: window.to,
@@ -1202,6 +1202,7 @@ export async function getGroupedReport(
       { ...options, from: window.from, to: window.to },
       window.programId,
       excludeWae,
+      "samplesOnly" in window && Boolean(window.samplesOnly),
     ),
   );
 
@@ -1573,9 +1574,10 @@ export function importedDayClickCostQuery(
   to: number,
   tzOffsetMinutes?: number,
   excludeMaterializedWae = false,
+  samplesOnly = false,
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
-  const waeExcludeSql = excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
@@ -1711,17 +1713,11 @@ function planImportedClickCost(
     ? rawWindows.flatMap((window) => {
         const part = clickPlan.byProgram.get(window.programId);
         if (!part) return [window];
-        const excluded = part.r2Days.map((d) => ({
-          from: utcDayStartMs(d.day),
-          to: utcDayEndMs(d.day),
-        }));
-        for (const wr of part.waeRanges) excluded.push(wr);
-        return subtractIntervals({ from: window.from, to: window.to }, excluded).map((sub) => ({
-          programId: window.programId,
-          from: sub.from,
-          to: sub.to,
-          dates: window.dates,
-        }));
+        return part.d1Ranges.flatMap(range => {
+          const from = Math.max(window.from, range.from);
+          const to = Math.min(window.to, range.to);
+          return from > to ? [] : [{ ...window, from, to, samplesOnly: range.samplesOnly }];
+        });
       })
     : rawWindows;
 
@@ -1733,6 +1729,7 @@ function planImportedClickCost(
       window.to,
       filters.tz_offset_minutes,
       excludeWae,
+      "samplesOnly" in window && Boolean(window.samplesOnly),
     ),
   );
   // Run at most one CPA query per program over its imported span instead of per 7-day click chunk.
@@ -1867,7 +1864,7 @@ export async function listCampaignReports(
   const groupedClickWindowCount = clickPlan
     ? [...clickPlan.byProgram.values()].reduce(
         (sum, part) =>
-          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+          sum + part.d1Ranges.reduce((s, r) => s + (r.samplesOnly ? 1 : chunkWindows(r.from, r.to).length), 0),
         0,
       )
     : bounds.reduce(
@@ -2115,7 +2112,7 @@ export async function getCampaignTrendsWithCurrency(
   const clickWindowCount = clickPlan
     ? [...clickPlan.byProgram.values()].reduce(
         (sum, part) =>
-          sum + part.d1Ranges.reduce((s, r) => s + chunkWindows(r.from, r.to).length, 0),
+          sum + part.d1Ranges.reduce((s, r) => s + (r.samplesOnly ? 1 : chunkWindows(r.from, r.to).length), 0),
         0,
       )
     : bounds[0]?.bounds

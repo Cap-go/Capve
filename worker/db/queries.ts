@@ -369,7 +369,7 @@ export async function recordClick(
   const uniqueBinds = uniqueInline
     ? [click.program_id, click.visitor_hash ?? null, click.unique_since!]
     : [click.is_unique === false ? 0 : 1];
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO clicks (
         id, program_id, affiliate_id, ip, user_agent,
@@ -380,7 +380,7 @@ export async function recordClick(
         (SELECT traffic_source_id FROM programs WHERE id = ?),
         CASE WHEN ? IS NULL THEN (SELECT CASE WHEN ts.cost_type = 'cpa' THEN ts.default_cost_cents END
           ${CLICK_SOURCE_SQL}) END,
-        ${uniqueSql}, ?, ?)`,
+        ${uniqueSql}, ?, ?) RETURNING is_unique`,
     )
     .bind(
       click.id,
@@ -402,7 +402,8 @@ export async function recordClick(
       click.is_bot ? 1 : 0,
       click.created_at,
     )
-    .run();
+    .first<{ is_unique: number }>();
+  return Boolean(row?.is_unique);
 }
 
 /** Unique = no click from the same ip+UA hash on this campaign within the window. */
@@ -743,6 +744,7 @@ export async function getProgramStats(
             .prepare(
               `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
                FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at <= ?${waeFilter}
+                 ${range.samplesOnly ? "AND user_agent = 'Capve Funnel Test'" : ""}
                GROUP BY affiliate_id`,
             )
             .bind(program.id, range.from, range.to)
