@@ -3389,6 +3389,51 @@ describe("archive generations and supplemental clicks", () => {
     } finally { clock.mockRestore(); sql.mockRestore(); }
   });
 
+  it.each([{ age: 89, hotDays: "90" }, { age: 50, hotDays: "7" }])(
+    "refreshes a day-$age snapshot published between fallback spend planning and commit",
+    async ({ age, hotDays }) => {
+      const s = await seedOwnerAndCampaign("spend-publish");
+      const now = Date.UTC(2026, 11, 12, 12);
+      const at = now - age * 86_400_000;
+      const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae", CLICK_HOT_DAYS: hotDays,
+        CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+      await ensureWaeCutoverAt(env.DB, at - 1);
+      await env.DB.prepare("INSERT INTO clicks(id, program_id, affiliate_id, created_at, cost_cents) VALUES ('fallback', ?, ?, ?, 5)")
+        .bind(s.programId, s.affId, at).run();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
+      let editing = false;
+      let published = false;
+      const db = new Proxy(env.DB, {
+        get(target, prop) {
+          if (prop === "prepare") return (query: string) => {
+            if (query.includes("UPDATE clicks SET cost_cents")) editing = true;
+            return target.prepare(query);
+          };
+          if (prop === "batch") return async (statements: D1PreparedStatement[]) => {
+            if (editing && !published) {
+              expect((await archiveWaeDaysToR2(storage, { now })).archivedDays).toBe(1);
+              published = true;
+            }
+            return target.batch(statements);
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      try {
+        await expect(applyCostUpdate(db, {
+          userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 70,
+        }, storage)).resolves.toMatchObject({ clicks_updated: 1 });
+        expect(published).toBe(true);
+        expect((await archiveWaeDaysToR2(storage, { now: now + 600_000 })).archivedDays).toBe(1);
+        const key = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
+          .bind(s.programId).first<string>("rollup_key");
+        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total.click_cost_cents).toBe(70);
+      } finally { clock.mockRestore(); sql.mockRestore(); }
+    },
+  );
+
   it("shares the raw archive read limit across campaigns and days", async () => {
     const day = "2026-01-01";
     const at = utcDayStartMs(day) + 1000;

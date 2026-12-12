@@ -510,7 +510,7 @@ async function applyCostUpdateLocked(
               }
               if (d1Stmts.length > 0) {
                 if (plan.mode === "wae") {
-                  d1Stmts.push(...fallbackSpendInvalidations(db, d1Slices, fullEnv, now));
+                  d1Stmts.push(...fallbackSpendInvalidations(db, d1Slices, now));
                 }
                 await db.batch(d1Stmts);
               }

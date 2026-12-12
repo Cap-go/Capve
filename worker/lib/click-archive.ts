@@ -2036,13 +2036,11 @@ export async function lookupArchivedLegacyClickById(
 export function fallbackSpendInvalidations(
   db: D1Database,
   slices: { pid: string; from: number; to: number }[],
-  env: Env,
   now: number,
 ): D1PreparedStatement[] {
-  // Stop in-flight exports for the full snapshot window, even when reports
-  // switch to R2 earlier. Only schedule new rebuilds for still-hot days.
+  // A snapshot can publish after planning but before this batch. Cover the
+  // same days whether publication is still in flight or has just finished.
   const oldest = earliestSnapshotDay(now);
-  const hot = utcDayString(now - Math.max(1, hotRetentionDays(env) - 2) * DAY_MS);
   const ranges = slices.filter(s => utcDayString(s.to) >= oldest)
     .map(s => [s.pid, utcDayString(s.from), utcDayString(s.to)]);
   const statements: D1PreparedStatement[] = [];
@@ -2056,7 +2054,7 @@ export function fallbackSpendInvalidations(
         .bind(chunk, oldest),
       db.prepare(`UPDATE click_archive_days SET needs_refresh = 1
         FROM (${affected}) WHERE program_id = pid AND day BETWEEN start_day AND end_day AND day >= ? AND source = 'wae'`)
-        .bind(chunk, hot),
+        .bind(chunk, oldest),
     );
   }
   return statements;
