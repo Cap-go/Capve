@@ -31,28 +31,28 @@ The same admin authorization applies to `GET /api/admin/stripe` and MCP `get_str
 
 | Plan | USD/month | Click allowance per UTC calendar month |
 | --- | --- | --- |
-| Test | $19 | 1,000,000 |
-| Starter | $49 | 5,000,000 |
-| Pro | $149.50 | 60,000,000 |
+| Test | $29 | 250,000 |
+| Starter | $79 | 3,000,000 |
+| Pro | $149.50 | 15,000,000 |
 
 Every feature is included on every plan. Flagged bot clicks (`is_bot = 1`) are excluded from the monthly click allowance (`migrations/0046_billing_exclude_bots.sql`), while still visible in reports and click logs for zone blocking. LP clicks, postbacks, and conversions are free. The allowance resets on the first of each month UTC, independently of the Stripe invoice date. There are no overage charges or traffic interruptions. Checkout is monthly only.
 
 ### Stripe prices in `wrangler.toml` and what to change before checkout
 
-These ids are already in the live Worker from the December 11, 2026 price update. Checkout refuses every one that does not match Test $19, Starter $49, or Pro $149.50. Webhooks still map them so existing subscribers keep their plan.
+Checkout uses env var Price IDs (`STRIPE_PRICE_*`), not inline `price_data`. Checkout refuses every id that does not match Test $29, Starter $79, or Pro $149.50 — and also refuses the legacy $29/$79 Price ids that remain webhook-mapped to Starter/Pro for existing subscribers. Create **new** Stripe Prices for Test and Starter rather than reusing those legacy ids.
 
 | Env var | Current id | Action |
 | --- | --- | --- |
-| `STRIPE_PRICE_TEST` | not set | Create a licensed USD 19.00/month Price and set this var. It is not in `wrangler.toml` until that price exists. |
-| `STRIPE_PRICE_STARTER` | `price_1UlSbgPth1byRSsbuyKd1V3E` (USD 29.00/month) | Replace with a licensed USD 49.00/month Price. |
-| `STRIPE_PRICE_PRO` | `price_1UlSbiPth1byRSsblnLlteth` (USD 79.00/month) | Replace with the USD 149.50/month Price `price_1UUFcCPth1byRSsbOwrw6lvS`, or a new USD 149.50 monthly Price. |
+| `STRIPE_PRICE_TEST` | not set | Create a **new** licensed USD 29.00/month Price and set this var. Do not reuse `price_1UlSbgPth1byRSsbuyKd1V3E`. |
+| `STRIPE_PRICE_STARTER` | `price_1UlSbgPth1byRSsbuyKd1V3E` (USD 29.00/month, blocked) | Replace with a **new** licensed USD 79.00/month Price. Do not reuse `price_1UlSbiPth1byRSsblnLlteth`. |
+| `STRIPE_PRICE_PRO` | `price_1UUFcCPth1byRSsbOwrw6lvS` (USD 149.50/month) | Already the correct Pro amount. Leave as-is (or keep pointing at this id). |
 | `STRIPE_PRICE_STARTER_ANNUAL` | `price_1UlSbhPth1byRSsbRTeL48dw` | Leave in place. Checkout does not offer annual billing. Webhooks map it to Starter. |
 | `STRIPE_PRICE_PRO_ANNUAL` | `price_1UlSbjPth1byRSsbFkWSVtLg` | Leave in place. Checkout does not offer annual billing. Webhooks map it to Pro. |
 | `STRIPE_PRICE_STARTER_LEGACY` | `price_1UUFc0Pth1byRSsbw73wF7yf` (USD 74.50/month) | Leave in place. Webhooks map it to Starter. |
-| `STRIPE_PRICE_PRO_LEGACY` | `price_1UUFcCPth1byRSsbOwrw6lvS` (USD 149.50/month) | Leave in place. This is the correct Pro amount. Webhooks map it to Pro. |
-| `STRIPE_PORTAL_CONFIGURATION` | `bpc_1UUFeHPth1byRSsb0svtijZb` | Update the portal so plan changes offer Test, the USD 49 Starter price, and the USD 149.50 Pro price. |
+| `STRIPE_PRICE_PRO_LEGACY` | `price_1UUFcCPth1byRSsbOwrw6lvS` (USD 149.50/month) | Leave in place. Webhooks map it to Pro. |
+| `STRIPE_PORTAL_CONFIGURATION` | `bpc_1UUFeHPth1byRSsb0svtijZb` | Update the portal so plan changes offer Test ($29), Starter ($79), and Pro ($149.50). |
 
-Until `STRIPE_PRICE_TEST` is set and `STRIPE_PRICE_STARTER` / `STRIPE_PRICE_PRO` are the USD 49 and USD 149.50 prices, in-app checkout stays unavailable. Subscribers on the USD 29, USD 79, annual, or USD 74.50 prices keep their plan and the new click allowance. They keep paying the price already on their subscription until it is moved in Stripe. The Founding 25 coupon `lrLWsHq5` and code `FOUNDING50` (`promo_1UlSbmPth1byRSsbep8uctYs`) stay available at Checkout once the new monthly prices are wired. Webhooks for an unknown price still set `unrecognized_price` and do not grant access.
+Until `STRIPE_PRICE_TEST` is a new USD 29 Price and `STRIPE_PRICE_STARTER` is a new USD 79 Price, in-app checkout stays unavailable (`checkoutReady` false). Pro already points at the USD 149.50 Price. Subscribers on the legacy USD 29, USD 79, annual, or USD 74.50 prices keep their **current plan mapping** (Starter/Pro) and receive the **new click allowances** for those plans. They keep paying the price already on their subscription until it is moved in Stripe. No Cloudflare Worker secrets need changing for this catalog update — only `wrangler.toml` Price vars (and the Stripe Dashboard portal configuration) after the new Prices exist. The Founding 25 coupon `lrLWsHq5` and code `FOUNDING50` (`promo_1UlSbmPth1byRSsbep8uctYs`) stay available at Checkout once the new monthly prices are wired. Webhooks for an unknown price still set `unrecognized_price` and do not grant access.
 
 New accounts get 14 days from registration. Existing accounts get 14 days from migration. Choosing Test, Starter or Pro at signup starts the trial on that plan's allowance. A trial does not require a card. Checkout during a trial preserves the remaining trial in Stripe. Stripe requires at least 48 hours for Checkout subscription trials, so checking out in the last two days grants up to 48 extra hours. Stripe trialing access uses the confirmed trial end. D1 courtesy trials longer than Stripe's 730-day maximum stay in D1; those users can subscribe closer to expiry.
 

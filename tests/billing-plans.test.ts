@@ -17,9 +17,9 @@ beforeAll(async () => {
 describe("billing plan migration", () => {
   it("keeps Test, Starter and Pro prices and allowances", () => {
     expect(PLANS.map((plan) => ({ id: plan.id, monthlyCents: plan.monthlyCents, clicks: plan.clicks }))).toEqual([
-      { id: "test", monthlyCents: 1900, clicks: 1_000_000 },
-      { id: "starter", monthlyCents: 4900, clicks: 5_000_000 },
-      { id: "pro", monthlyCents: 14950, clicks: 60_000_000 },
+      { id: "test", monthlyCents: 2900, clicks: 250_000 },
+      { id: "starter", monthlyCents: 7900, clicks: 3_000_000 },
+      { id: "pro", monthlyCents: 14950, clicks: 15_000_000 },
     ]);
   });
 

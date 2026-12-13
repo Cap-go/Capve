@@ -33,7 +33,7 @@ export const SOLUTIONS: Solution[] = [
     faqs: [
       { q: "Which traffic sources work with Capve?", a: "Any source that can pass tracking URL parameters. The featured templates cover Adcash, PropellerAds, RichAds, Zeropark and TrafficStars. Check each template’s macros before sending traffic." },
       { q: "Can I send only FTDs back to my traffic source?", a: "Yes. Limit an outgoing traffic-source postback to the ftd event. It fires when the conversion is approved, subject to the source’s configured postback share." },
-      { q: "How many clicks are included?", a: "Starter includes 1 million clicks per month and Pro includes 60 million. Tracking keeps running at the limit; reports pause until the allowance resets or you upgrade." },
+      { q: "How many clicks are included?", a: "Test includes 250,000 clicks per month, Starter includes 3 million, and Pro includes 15 million. Tracking keeps running at the limit; reports pause until the allowance resets or you upgrade." },
     ],
   },
   {

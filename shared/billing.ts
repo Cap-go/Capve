@@ -1,7 +1,7 @@
 export const PLANS = [
-  { id: "test", name: "Test", monthlyCents: 1900, clicks: 1_000_000 },
-  { id: "starter", name: "Starter", monthlyCents: 4900, clicks: 5_000_000 },
-  { id: "pro", name: "Pro", monthlyCents: 14950, clicks: 60_000_000 },
+  { id: "test", name: "Test", monthlyCents: 2900, clicks: 250_000 },
+  { id: "starter", name: "Starter", monthlyCents: 7900, clicks: 3_000_000 },
+  { id: "pro", name: "Pro", monthlyCents: 14950, clicks: 15_000_000 },
 ] as const;
 export type PlanId = (typeof PLANS)[number]["id"];
 export function isPlanId(value: unknown): value is PlanId {
@@ -13,7 +13,7 @@ export function formatMonthlyDollars(cents: number): string {
   return Number.isInteger(dollars) ? String(dollars) : dollars.toFixed(2);
 }
 /** Concise Capve entry price for comparison tables. */
-export const ENTRY_PRICE_SUMMARY = "$19/month, 1M clicks; Starter $49/month, 5M clicks";
+export const ENTRY_PRICE_SUMMARY = "$29/month, 250K clicks; Starter $79/month, 3M clicks";
 export type BillingStatus = {
   enabled: boolean;
   plan: PlanId;

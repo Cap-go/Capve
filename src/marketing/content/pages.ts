@@ -19,7 +19,7 @@ export const HOME_FAQS: Faq[] = [
   },
   {
     q: "How is Capve different from Binom?",
-    a: `Same postback model, no VPS to rent or maintain. Capve starts at $19/month for 1M clicks (Starter $49/month for 5M, Pro $149.50/month for 60M), includes unlimited team seats, and ships with an in-console AI copilot (Ask Capve), direct ad-network controls, and a ${MCP_TOOL_COUNT}-tool MCP server. See [Capve vs Binom](/compare/binom).`,
+    a: `Same postback model, no VPS to rent or maintain. Capve starts at $29/month for 250K clicks (Starter $79/month for 3M, Pro $149.50/month for 15M), includes unlimited team seats, and ships with an in-console AI copilot (Ask Capve), direct ad-network controls, and a ${MCP_TOOL_COUNT}-tool MCP server. See [Capve vs Binom](/compare/binom).`,
   },
   {
     q: "Is there a free trial?",
@@ -89,15 +89,15 @@ export const PRICING_FAQS: Faq[] = [
     a: "As many as you need. Team members use the owner's plan and click allowance, with no per-seat price.",
   },
   {
-    q: "I need more than 60 million clicks a month.",
+    q: "I need more than 15 million clicks a month.",
     a: `Email [${SUPPORT_EMAIL}](mailto:${SUPPORT_EMAIL}) with your volume and we'll work it out.`,
   },
   {
     q: "How does the Founding 25 offer work?",
-    a: "Our first 25 paying teams get 50% off for life with code FOUNDING50 at checkout (Test $9.50/month, Starter $24.50/month, or Pro $74.75/month), plus free 1-on-1 campaign migration and a 30-day money-back guarantee.",
+    a: "Our first 25 paying teams get 50% off for life with code FOUNDING50 at checkout (Test $14.50/month, Starter $39.50/month, or Pro $74.75/month), plus free 1-on-1 campaign migration and a 30-day money-back guarantee.",
   },
   {
     q: "Is self-hosting free?",
-    a: "The source code is public on GitHub under AGPL-3.0. If you self-host, you run upgrades, email delivery, hosting and support yourself; hosted plans start at $19/month so you don't have to manage infrastructure.",
+    a: "The source code is public on GitHub under AGPL-3.0. If you self-host, you run upgrades, email delivery, hosting and support yourself; hosted plans start at $29/month so you don't have to manage infrastructure.",
   },
 ];

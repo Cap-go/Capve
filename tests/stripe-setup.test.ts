@@ -30,7 +30,7 @@ function mockStripe(options: { webhookEnabled?: boolean; wrongPrice?: boolean; f
     if (url.pathname.startsWith("/v1/prices/")) {
       if (options.failPrices) return Response.json({ error: { type: "invalid_request_error", message: "Do not expose sk_test_private whsec_private", code: "resource_missing" } }, { status: 404 });
       const id = url.pathname.split("/").pop()!;
-      const amounts: Record<string, number> = { price_test: 1900, price_starter: 4900, price_pro: 14950 };
+      const amounts: Record<string, number> = { price_test: 2900, price_starter: 7900, price_pro: 14950 };
       return Response.json({ id, active: true, currency: options.wrongPrice ? "eur" : "usd", unit_amount: options.wrongPrice ? 1 : amounts[id],
         recurring: { interval: "month", interval_count: 1, usage_type: "licensed" }, product: { id: `prod_${id}`, active: true } });
     }
