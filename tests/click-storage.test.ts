@@ -5188,5 +5188,18 @@ describe("late LP delivery and archive retention", () => {
     );
     expect(rawPlan.byProgram.get(s.programId)?.r2Days).toEqual([]);
     expect(rawPlan.byProgram.get(s.programId)?.d1Ranges).toHaveLength(1);
+
+    // Partial-day cost update on a pre-archived unpruned D1 day still updates BOTH R2 and D1.
+    await applyCostUpdate(env.DB, {
+      userId: s.userId,
+      programId: s.programId,
+      from: twoDaysAgo - 60_000,
+      to: twoDaysAgo + 60_000,
+      totalCents: 180,
+    }, storage);
+    expect(await env.DB.prepare("SELECT cost_cents FROM clicks WHERE id = 'clk_pre_1'").first("cost_cents")).toBe(180);
+    const rollupKey = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<string>("rollup_key");
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollupKey!))?.total.click_cost_cents).toBe(180);
   });
 });

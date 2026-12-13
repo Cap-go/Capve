@@ -118,7 +118,14 @@ export async function loadTieredClickPlan(
   env: Env | undefined,
   programIds: string[],
   programBounds: Map<string, TimeInterval | null>,
-  opts: { from?: number; to?: number; now?: number; preferD1ForUnprunedRaw?: boolean } = {},
+  opts: {
+    from?: number;
+    to?: number;
+    now?: number;
+    preferD1ForUnprunedRaw?: boolean;
+    /** Read-only callers may route partial-day bounds on unpruned pre-archived days to D1; write callers (cost updates) must NOT skip R2. */
+    allowUnprunedD1PartialRead?: boolean;
+  } = {},
 ): Promise<TieredClickPlan> {
   const mode = env ? resolveClickStorageMode(env) : "d1";
   const now = opts.now ?? Date.now();
@@ -291,11 +298,16 @@ export async function loadTieredClickPlan(
       if (de < effectiveRange.from || ds > effectiveRange.to) continue;
       if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
         // When a D1 day was pre-archived before `hotDays` (`pruned_at IS NULL && day >= hotCutoffDay`),
-        // its raw rows are guaranteed still 100% intact in D1. Keep raw-only queries (multi-dim drilldown,
-        // ip/user_agent/external_id, click logs, sub-day partial ranges) on indexed D1 while routing
-        // all rollup-capable reports to compact R2 daily rollups (~15 KB, zero D1 scan).
+        // its raw rows are guaranteed still 100% intact in D1. Read-only callers can keep raw-only
+        // queries (multi-dim drilldown, ip/user_agent/external_id, click logs, sub-day partial ranges)
+        // on indexed D1 while routing rollup-capable reports to compact R2 daily rollups. Write callers
+        // (such as applyCostUpdateLocked) leave both flags unset so R2 and D1 always stay synchronized.
         const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
-        if (dayRow.pruned_at == null && dayRow.day >= hotCutoffDay && (opts.preferD1ForUnprunedRaw || partialDay)) {
+        if (
+          dayRow.pruned_at == null &&
+          dayRow.day >= hotCutoffDay &&
+          (opts.preferD1ForUnprunedRaw || (opts.allowUnprunedD1PartialRead && partialDay))
+        ) {
           continue;
         }
         r2Days.push(dayRow);

@@ -153,8 +153,12 @@ export async function getDrilldownReport(
 ): Promise<DrilldownNode[]> {
   if (dimensions.length === 0) return [];
 
-  // Share one D1QueryBudget across the deepest click scan and per-level FX queries so combined
+  // Share one D1QueryBudget across the click scan(s) and per-level FX queries so combined
   // calls stay strictly under Cloudflare D1's 1,000-query invocation limit.
+  // When a secondary level is a time dimension (e.g. `date,hour`), one click's postbacks can
+  // span multiple child buckets so DISTINCT conversion counts cannot be summed across children;
+  // fall back to exact per-level SQL queries for those rare time-split drilldowns.
+  const canRollUp = !dimensions.slice(1).some((d) => TIME_DIMENSIONS.has(d));
   const budget = options.query_budget ?? new D1QueryBudget();
   const deepOptions: GroupedReportOptions = {
     ...options,
@@ -162,35 +166,51 @@ export async function getDrilldownReport(
   };
   const ctx = await prepareGroupedReportContext(db, userId, deepOptions, budget, dimensions[0]);
   if (ctx.programIds.length === 0) return [];
-  budget.assertAvailable(ctx.perLevelCalls);
-
-  const deepRows = await getGroupedReport(db, userId, dimensions[0], {
-    ...deepOptions,
-    preloaded_program_ids: ctx.programIds,
-    preloaded_click_bounds: ctx.bounds,
-    preloaded_click_plan: ctx.clickPlan,
-    preloaded_cost_currencies: ctx.costCurrencies,
-    query_budget: budget,
-    defer_cross_currency_profit: true,
-  });
+  budget.assertAvailable((canRollUp ? 1 : dimensions.length) * ctx.perLevelCalls);
 
   const levels: GroupedReportRow[][] = [];
-  for (let depth = 0; depth < dimensions.length; depth++) {
-    const levelRows =
-      depth === dimensions.length - 1
-        ? deepRows
-        : rollUpLevel(deepRows, dimensions.length, depth + 1, dimensions[0]);
-    if (!options.defer_cross_currency_profit) {
-      await applyGroupedCrossCurrencyProfit(
-        db,
-        userId,
-        dimensions[0],
-        levelRows,
-        { ...options, then_by: dimensions.slice(1, depth + 1) },
-        budget,
+  if (canRollUp) {
+    const deepRows = await getGroupedReport(db, userId, dimensions[0], {
+      ...deepOptions,
+      preloaded_program_ids: ctx.programIds,
+      preloaded_click_bounds: ctx.bounds,
+      preloaded_click_plan: ctx.clickPlan,
+      preloaded_cost_currencies: ctx.costCurrencies,
+      query_budget: budget,
+      defer_cross_currency_profit: true,
+    });
+
+    for (let depth = 0; depth < dimensions.length; depth++) {
+      const levelRows =
+        depth === dimensions.length - 1
+          ? deepRows
+          : rollUpLevel(deepRows, dimensions.length, depth + 1, dimensions[0]);
+      if (!options.defer_cross_currency_profit) {
+        await applyGroupedCrossCurrencyProfit(
+          db,
+          userId,
+          dimensions[0],
+          levelRows,
+          { ...options, then_by: dimensions.slice(1, depth + 1) },
+          budget,
+        );
+      }
+      levels.push(levelRows);
+    }
+  } else {
+    for (let depth = 0; depth < dimensions.length; depth++) {
+      levels.push(
+        await getGroupedReport(db, userId, dimensions[0], {
+          ...options,
+          then_by: dimensions.slice(1, depth + 1),
+          preloaded_program_ids: ctx.programIds,
+          preloaded_click_bounds: ctx.bounds,
+          preloaded_click_plan: ctx.clickPlan,
+          preloaded_cost_currencies: ctx.costCurrencies,
+          query_budget: budget,
+        }),
       );
     }
-    levels.push(levelRows);
   }
 
   const roots: DrilldownNode[] = [];

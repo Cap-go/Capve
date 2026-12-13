@@ -1165,6 +1165,7 @@ export async function prepareGroupedReportContext(
       from: options.from,
       to: options.to,
       preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
+      allowUnprunedD1PartialRead: true,
     });
   }
   const clickWindowCount = clickPlan
@@ -1214,6 +1215,7 @@ export async function getGroupedReport(
       from: options.from,
       to: options.to,
       preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
+      allowUnprunedD1PartialRead: true,
     });
   }
 
@@ -1899,7 +1901,7 @@ export async function listCampaignReports(
         storageEnv!,
         programIds,
         new Map(bounds.map((b) => [b.programId, b.bounds])),
-        { from: filters.from, to: filters.to },
+        { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
       )
     : undefined;
 
@@ -2145,7 +2147,7 @@ export async function getCampaignTrendsWithCurrency(
             storageEnv,
             [programId],
             new Map([[programId, bounds[0]?.bounds ?? null]]),
-            { from: filters.from, to: filters.to },
+            { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
           );
         })()
       : undefined;
