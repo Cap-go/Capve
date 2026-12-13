@@ -162,11 +162,11 @@ export function DocsPostback() {
 
       <h2>Deals</h2>
       <p>
-        Open Offers. The list is one row per brand: the current FTD and registration amounts,
-        the offers on that brand, and the active campaigns that count this deal. New deal adds
-        a brand or sets new terms. Open a brand to change the amount, add an offer URL, or read
-        older versions. Every offer of that brand shares the deal. The amount is in USD or EUR.
-        Capve does not add those currencies together.
+        Open Offers. The list is one row per brand: the current FTD, registration, and revenue-share
+        terms, the offers on that brand, and the active campaigns that count this deal. New deal
+        adds a brand or sets new terms. Open a brand to change the amount or RS %, add an offer
+        URL, or read older versions. Every offer of that brand shares the deal. Fixed amounts are
+        in USD or EUR. Capve does not add those currencies together.
       </p>
       <p>
         A campaign that sends traffic straight to a destination URL uses the offer you select on
@@ -174,16 +174,29 @@ export function DocsPostback() {
         path for the brand deal to count.
       </p>
       <p>
-        <strong>Precedence:</strong> if the postback payout is above zero, that amount is the
-        revenue. If the payout is missing or zero, revenue is the brand deal for that event whose
-        dates cover the conversion's day in the account timezone. With no covering deal, revenue
-        stays zero. Outgoing postbacks still send the payout the network posted, including zero.
+        <strong>CPA (FTD or registration):</strong> if the postback payout is above zero, that
+        amount is the revenue. If the payout is missing or zero, revenue is the brand deal for that
+        event whose dates cover the conversion's day in the account timezone. With no covering
+        deal, revenue stays zero.
       </p>
       <p>
-        Changing a deal does not edit the old amount. The current version closes the day before
-        the new start date, and the new terms apply from that date. The first deal can start in
-        the past, so conversions already received pick up the terms that were in effect then.
-        Revenue share is not available yet.
+        <strong>Revenue Share (RS %):</strong> Capve multiplies the postback amount (deposit / NGR)
+        by the RS % for the day. The share stays in the postback currency. Use a separate{" "}
+        <code>event=deposit</code> (or similar) postback for recurring revenue when the network
+        sends one.
+      </p>
+      <p>
+        <strong>FTD + RS %:</strong> on an <code>event=ftd</code> conversion, Capve counts the
+        fixed FTD payout plus RS % of the postback amount when that amount is greater than zero and
+        the currencies match (an omitted currency is treated as USD). When the FTD postback sends
+        zero or no amount, or the currencies differ, only the fixed FTD counts. On later deposit /
+        revenue postbacks, Capve applies the same RS % to the postback amount.
+      </p>
+      <p>
+        Outgoing postbacks still send the payout the network posted, including zero. Changing a
+        deal does not edit the old amount. The current version closes the day before the new start
+        date, and the new terms apply from that date. The first deal can start in the past, so
+        conversions already received pick up the terms that were in effect then.
       </p>
 
       <h2>Outgoing postbacks (Capve → traffic source)</h2>

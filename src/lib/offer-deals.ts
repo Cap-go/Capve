@@ -34,12 +34,32 @@ export function campaignsForBrand(
   return programs.filter((program) => brandIdForCampaign(program, offers) === brandId);
 }
 
-export function openDeal(deals: Deal[], event: "ftd" | "registration"): Deal | null {
+export type DealKind = "ftd" | "registration" | "revshare" | "ftd_revshare";
+
+export function openDeal(deals: Deal[], event: "ftd" | "registration" | "revshare"): Deal | null {
   return deals.find((deal) => deal.event_type === event && deal.effective_to == null) ?? null;
 }
 
+/** Open FTD deal that also carries an RS % (hybrid). */
+export function openHybridDeal(deals: Deal[]): Deal | null {
+  const ftd = openDeal(deals, "ftd");
+  return ftd && ftd.revshare_bps != null ? ftd : null;
+}
+
 export function hasOpenDeal(deals: Deal[]): boolean {
-  return openDeal(deals, "ftd") != null || openDeal(deals, "registration") != null;
+  return (
+    openDeal(deals, "ftd") != null ||
+    openDeal(deals, "registration") != null ||
+    openDeal(deals, "revshare") != null
+  );
+}
+
+/** Form kind for an open deal row. Hybrid FTD + RS % is stored as event_type ftd. */
+export function dealKind(deal: Pick<Deal, "event_type" | "revshare_bps">): DealKind {
+  if (deal.event_type === "revshare") return "revshare";
+  if (deal.event_type === "registration") return "registration";
+  if (deal.event_type === "ftd" && deal.revshare_bps != null) return "ftd_revshare";
+  return "ftd";
 }
 
 /** Case-insensitive match on the trimmed name. Brands are unique per account that way. */
@@ -60,8 +80,34 @@ export function parseDealAmount(raw: string): number | null {
   return cents;
 }
 
+/**
+ * Percent typed in the deal form (e.g. "25" or "30.5") as basis points.
+ * Null when blank or out of range. 10000 bps = 100%.
+ */
+export function parseRevsharePercent(raw: string): number | null {
+  const trimmed = raw.trim().replace(/%$/, "");
+  if (trimmed === "") return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  const bps = Math.round(value * 100);
+  if (!Number.isSafeInteger(bps) || bps < 0 || bps > 10000) return null;
+  return bps;
+}
+
 export function centsToAmount(cents: number): string {
   return (cents / 100).toFixed(2);
+}
+
+/** Basis points to a short percent label without a trailing .0 when whole. */
+export function formatRevshareBps(bps: number): string {
+  const percent = bps / 100;
+  const text = Number.isInteger(percent) ? String(percent) : percent.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  return `${text}%`;
+}
+
+export function bpsToPercentInput(bps: number): string {
+  const percent = bps / 100;
+  return Number.isInteger(percent) ? String(percent) : String(percent);
 }
 
 /** Calendar day in an IANA timezone, YYYY-MM-DD. Falls back to UTC if the zone is unknown. */
@@ -82,10 +128,26 @@ export function dealPeriod(deal: Pick<Deal, "effective_from" | "effective_to">):
   return deal.effective_to ? `${deal.effective_from} – ${deal.effective_to}` : `${deal.effective_from} – current`;
 }
 
-export function eventLabel(event: string): string {
+export function eventLabel(event: string, revshareBps?: number | null): string {
+  if (event === "ftd" && revshareBps != null) return "FTD + RS %";
   if (event === "ftd") return "FTD";
   if (event === "registration") return "Registration";
+  if (event === "revshare") return "Revenue Share (RS %)";
   return event;
+}
+
+/** Fixed amount and/or RS % for tables and summaries. */
+export function formatDealPayout(
+  deal: Pick<Deal, "event_type" | "amount_cents" | "currency" | "revshare_bps">,
+  formatMoney: (cents: number, currency?: string) => string,
+): string {
+  const share = deal.revshare_bps != null ? `${formatRevshareBps(deal.revshare_bps)} RS` : null;
+  if (deal.event_type === "revshare") {
+    return share ?? "0% RS";
+  }
+  const money = `${formatMoney(deal.amount_cents, deal.currency)} ${deal.currency}`;
+  if (share) return `${money} + ${share}`;
+  return money;
 }
 
 /** First names, then a +N when the list is longer than `max`. */

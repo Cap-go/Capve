@@ -865,7 +865,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "list_brands",
     title: "List brands",
     description:
-      "Read brands and every version of their deals. A deal belongs to the brand, so every offer linked to it shares the same FTD and registration payout. Revenue share is reserved and not accepted yet.",
+      "Read brands and every version of their deals. A deal belongs to the brand, so every offer linked to it shares the same FTD, registration, and revenue-share terms.",
     inputSchema: schema({}),
     annotations: read,
     call: () => ({ method: "GET", path: "/api/entities/brands" }),
@@ -900,7 +900,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "list_deals",
     title: "List brand deals",
     description:
-      "Read every version of a brand's deals (FTD and registration payouts) via one of its offers. The current version has effective_to null. Revenue uses the version covering the conversion's account-timezone day when the postback payout is missing or zero. A postback payout above zero is kept. Currencies are never summed. The offer must already be linked to a brand.",
+      "Read every version of a brand's deals (FTD, registration, and revenue share) via one of its offers. The current version has effective_to null. For CPA, revenue uses the covering deal when the postback payout is missing or zero; a payout above zero is kept. For revshare or hybrid FTD + RS %, Capve applies revshare_bps to the postback amount. Currencies are never summed. The offer must already be linked to a brand.",
     inputSchema: schema({ offer_id: str("An offer of the brand whose deal history to read; take its id from list_offers.") }, ["offer_id"]),
     annotations: read,
     call: (a) => ({ method: "GET", path: `/api/entities/offers/${id(a, "offer_id")}/deals` }),
@@ -909,13 +909,14 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "change_deal",
     title: "Change brand deal",
     description:
-      "Set the payout for one brand event from a start date, using an offer of that brand. Every offer of the brand shares the deal. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. revshare is not accepted yet. Currency is USD or EUR.",
+      "Set brand deal terms from a start date, using an offer of that brand. Every offer of the brand shares the deal. This closes the current version the day before that date and inserts a new one. Amounts are never edited in place and history is kept. The first deal's start date can be in the past. event_type ftd or registration is CPA (amount_cents). event_type revshare is RS % only (revshare_bps required, amount_cents 0). Hybrid FTD + RS % uses event_type ftd with both amount_cents and revshare_bps. Currency is USD or EUR.",
     inputSchema: schema(
       {
         offer_id: str("An offer of the brand this deal pays for; take its id from list_offers. The offer must already be linked to a brand."),
-        event_type: enumOf(["ftd", "registration"], "Event this amount pays for. ftd is a first-time deposit. registration is a signup. revshare is not available yet."),
-        amount_cents: { ...int("Payout in cents for one approved event, such as 1500 for $15."), minimum: 0 },
+        event_type: enumOf(["ftd", "registration", "revshare"], "ftd is first-time deposit CPA (optional revshare_bps for hybrid). registration is signup CPA. revshare is RS % only."),
+        amount_cents: { ...int("Fixed payout in cents for CPA / hybrid FTD, such as 1500 for $15. Must be 0 for revshare."), minimum: 0 },
         currency: enumOf(["USD", "EUR"], "Currency of amount_cents. Capve does not convert it or add it to another currency."),
+        revshare_bps: { ...int("Revenue share in basis points (2500 = 25%). Required for revshare. Optional on ftd for hybrid FTD + RS %. Omit or null for CPA-only."), minimum: 0, maximum: 10000 },
         effective_from: str("First account-timezone day this version applies, YYYY-MM-DD. Can be in the past. Must be after the current version's start when one exists."),
         note: str("Optional note stored on this version, up to 500 characters."),
       },
@@ -925,7 +926,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: `/api/entities/offers/${id(a, "offer_id")}/deals`,
-      body: pick(a, ["event_type", "amount_cents", "currency", "effective_from", "note"]),
+      body: pick(a, ["event_type", "amount_cents", "currency", "revshare_bps", "effective_from", "note"]),
     }),
   },
 

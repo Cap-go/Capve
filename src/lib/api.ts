@@ -213,15 +213,26 @@ export type Brand = {
 export type Deal = {
   id: string;
   brand_id: string;
-  event_type: "ftd" | "registration" | string;
+  event_type: "ftd" | "registration" | "revshare" | string;
   amount_cents: number;
   currency: string;
+  /** Basis points of revenue share (2500 = 25%). Null on CPA-only deals. */
+  revshare_bps: number | null;
   effective_from: string;
   effective_to: string | null;
   note: string | null;
   created_at: number;
   created_by: string;
   created_by_label: string;
+};
+
+export type DealChangeInput = {
+  event_type: "ftd" | "registration" | "revshare";
+  amount_cents: number;
+  currency: "USD" | "EUR";
+  effective_from: string;
+  note?: string;
+  revshare_bps?: number | null;
 };
 
 export type Group = {
@@ -886,16 +897,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/entities/brands/${brandId}`, { method: "DELETE" }),
   brandDeals: (brandId: string) =>
     request<{ timezone: string; deals: Deal[] }>(`/api/entities/brands/${brandId}/deals`),
-  changeBrandDeal: (
-    brandId: string,
-    data: {
-      event_type: "ftd" | "registration";
-      amount_cents: number;
-      currency: "USD" | "EUR";
-      effective_from: string;
-      note?: string;
-    },
-  ) =>
+  changeBrandDeal: (brandId: string, data: DealChangeInput) =>
     request<{ deal: Deal; closed: Deal | null }>(`/api/entities/brands/${brandId}/deals`, {
       method: "POST",
       body: JSON.stringify(data),
@@ -912,16 +914,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/entities/offers/${offerId}`, { method: "DELETE" }),
   deals: (offerId: string) =>
     request<{ timezone: string; deals: Deal[] }>(`/api/entities/offers/${offerId}/deals`),
-  changeDeal: (
-    offerId: string,
-    data: {
-      event_type: "ftd" | "registration";
-      amount_cents: number;
-      currency: "USD" | "EUR";
-      effective_from: string;
-      note?: string;
-    },
-  ) =>
+  changeDeal: (offerId: string, data: DealChangeInput) =>
     request<{ deal: Deal; closed: Deal | null }>(`/api/entities/offers/${offerId}/deals`, {
       method: "POST",
       body: JSON.stringify(data),

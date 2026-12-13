@@ -1,6 +1,6 @@
 -- Brands share one payout deal across every offer of that advertiser.
 -- Deals keep the dated history from 0041. event_type 'revshare' and revshare_bps
--- are reserved for a future revenue-share percent; the API does not accept them yet.
+-- store revenue-share percent (basis points); hybrid FTD + RS % sets revshare_bps on ftd.
 -- This migration links YesPlay offers to a YesPlay brand. It does not insert a payout.
 
 CREATE TABLE brands (

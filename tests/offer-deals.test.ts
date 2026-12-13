@@ -4,10 +4,16 @@ import {
   brandIdForCampaign,
   calendarDay,
   campaignsForBrand,
+  dealKind,
+  eventLabel,
   findBrandByName,
+  formatDealPayout,
+  formatRevshareBps,
   hasOpenDeal,
   openDeal,
+  openHybridDeal,
   parseDealAmount,
+  parseRevsharePercent,
   summarizeNames,
 } from "../src/lib/offer-deals";
 import type { Deal } from "../src/lib/api";
@@ -50,6 +56,7 @@ function deal(partial: Partial<Deal> & Pick<Deal, "id" | "event_type" | "effecti
     brand_id: "brd",
     amount_cents: 15000,
     currency: "USD",
+    revshare_bps: null,
     note: null,
     created_at: 0,
     created_by: "usr",
@@ -132,6 +139,17 @@ describe("deal form helpers", () => {
     expect(parseDealAmount("nope")).toBeNull();
   });
 
+  it("parses RS % into basis points", () => {
+    expect(parseRevsharePercent("25")).toBe(2500);
+    expect(parseRevsharePercent("30.5%")).toBe(3050);
+    expect(parseRevsharePercent("0")).toBe(0);
+    expect(parseRevsharePercent("100")).toBe(10000);
+    expect(parseRevsharePercent("")).toBeNull();
+    expect(parseRevsharePercent("101")).toBeNull();
+    expect(formatRevshareBps(2500)).toBe("25%");
+    expect(formatRevshareBps(3050)).toBe("30.5%");
+  });
+
   it("keeps the open deal and ignores a closed version of the same event", () => {
     const deals = [
       deal({ id: "old", event_type: "ftd", effective_from: "2026-01-01", effective_to: "2026-03-31", amount_cents: 10000 }),
@@ -140,6 +158,31 @@ describe("deal form helpers", () => {
     expect(openDeal(deals, "ftd")?.id).toBe("now");
     expect(openDeal(deals, "registration")).toBeNull();
     expect(hasOpenDeal(deals)).toBe(true);
+  });
+
+  it("labels hybrid FTD + RS % and formats the payout line", () => {
+    const hybrid = deal({
+      id: "hyb",
+      event_type: "ftd",
+      effective_from: "2026-04-01",
+      effective_to: null,
+      amount_cents: 15000,
+      revshare_bps: 2500,
+    });
+    const rs = deal({
+      id: "rs",
+      event_type: "revshare",
+      effective_from: "2026-04-01",
+      effective_to: null,
+      amount_cents: 0,
+      revshare_bps: 3000,
+    });
+    expect(dealKind(hybrid)).toBe("ftd_revshare");
+    expect(dealKind(rs)).toBe("revshare");
+    expect(eventLabel("ftd", 2500)).toBe("FTD + RS %");
+    expect(openHybridDeal([hybrid])?.id).toBe("hyb");
+    expect(formatDealPayout(hybrid, (cents) => (cents / 100).toFixed(2))).toBe("150.00 USD + 25% RS");
+    expect(formatDealPayout(rs, (cents) => (cents / 100).toFixed(2))).toBe("30% RS");
   });
 
   it("formats a calendar day in the account timezone", () => {

@@ -369,16 +369,11 @@ entities.post("/offers/:id/deals", async (c) => {
     currency?: string;
     effective_from?: string;
     note?: string | null;
+    revshare_bps?: number | null;
   }>().catch(() => null);
   if (!body) return c.json({ error: "Expected a JSON body" }, 400);
   try {
-    const result = await changeDeal(c.env.DB, session.account_id, session.id, brand.brandId, {
-      event_type: body.event_type ?? "",
-      amount_cents: body.amount_cents ?? Number.NaN,
-      currency: body.currency ?? "",
-      effective_from: body.effective_from ?? "",
-      note: body.note,
-    });
+    const result = await changeDeal(c.env.DB, session.account_id, session.id, brand.brandId, dealBody(body));
     return c.json(result, 201);
   } catch (error) {
     if (error instanceof DealError) return c.json({ error: error.message }, error.status);
@@ -392,6 +387,7 @@ function dealBody(body: {
   currency?: string;
   effective_from?: string;
   note?: string | null;
+  revshare_bps?: number | null;
 }) {
   return {
     event_type: body.event_type ?? "",
@@ -399,6 +395,7 @@ function dealBody(body: {
     currency: body.currency ?? "",
     effective_from: body.effective_from ?? "",
     note: body.note,
+    revshare_bps: body.revshare_bps,
   };
 }
 
@@ -465,6 +462,7 @@ entities.post("/brands/:id/deals", async (c) => {
     currency?: string;
     effective_from?: string;
     note?: string | null;
+    revshare_bps?: number | null;
   }>().catch(() => null);
   if (!body) return c.json({ error: "Expected a JSON body" }, 400);
   try {
