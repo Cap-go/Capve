@@ -71,7 +71,6 @@ export async function syncSourceCost(
   const days = options.days ?? [utcDate(now - DAY_MS), utcDate(now)];
   const sorted = [...days].sort();
   const mappings = await listCampaignMappings(env.DB, settings.traffic_source_id);
-  const programByExternalId = new Map(mappings.map(m => [m.external_campaign_id, m.program_id]));
   const linkedIds = [...new Set(mappings.map((mapping) => mapping.external_campaign_id.trim()).filter((id) => /^\d+$/.test(id)))];
   if (mappings.length > 0 && linkedIds.length === 0) {
     return {
@@ -96,6 +95,10 @@ export async function syncSourceCost(
     },
     options.fetchFn,
   );
+  // Reload mappings after the provider fetch so campaigns linked while the HTTP
+  // request was in flight are classified as mapped instead of unmapped click spend.
+  const currentMappings = await listCampaignMappings(env.DB, settings.traffic_source_id);
+  const programByExternalId = new Map(currentMappings.map(m => [m.external_campaign_id, m.program_id]));
 
   let tokens: SourceToken[] = [];
   try {
@@ -353,13 +356,18 @@ export async function runCostWork(env: Env) {
         userId: job.account_id, trafficSourceId: job.source_id, from, to: from + DAY_MS - 1,
         filters: JSON.parse(job.filters), totalCents: job.cents, origin: "api", jobId: job.id,
       }, env, budget);
-      const removed = await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id).run();
-      if (removed.meta.changes) progressed = true;
+      // applyCostUpdate deletes source_cost_jobs atomically with its committed plan/audit log;
+      // this DELETE is a fallback no-op for non-transactional callers.
+      await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(job.id).run();
+      progressed = true;
     } catch (error) {
       console.error("[cost-sync] Deferred group failed", job.id, error);
       const retry = await env.DB.prepare("UPDATE source_cost_jobs SET retry_at = ?, delayed = 1 WHERE id = ?")
         .bind(now + 60_000, job.id).run();
-      if (retry.meta.changes) deferred = true;
+      if (retry.meta.changes || await env.DB.prepare("SELECT 1 FROM wae_cost_plans WHERE account_id = ?")
+        .bind(job.account_id).first()) {
+        deferred = true;
+      }
     }
   }
   // Initial signals can all arrive while an earlier group blocks its successors.

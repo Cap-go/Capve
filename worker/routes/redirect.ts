@@ -623,7 +623,7 @@ lp.get("/:clickId", async (c) => {
       writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
     }
     const queued = await queueVisit(payload.program_id, payload.created_at, now, alreadyLpClicked, lpEvent);
-    if (queued && resolveClickStorageMode(c.env) !== "wae") {
+    if (resolveClickStorageMode(c.env) !== "wae") {
       backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
     }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
@@ -865,7 +865,7 @@ lp.get("/:clickId", async (c) => {
   const queued = await queueVisit(click.program_id, click.created_at, now,
     click.lp_clicked_at != null || hasCookie, lpEvent);
   if (click.lp_clicked_at == null) {
-    if (queued) backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
+    backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
     if (c.env.CLICKS_AE && !hasCookie) writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);

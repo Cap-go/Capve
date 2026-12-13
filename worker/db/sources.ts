@@ -19,6 +19,7 @@ import {
 } from "../lib/click-archive";
 import { hasTieredClickStorage, loadTieredClickPlan, type TimeInterval } from "../lib/click-query";
 import {
+  DEFAULT_HOT_DAYS,
   MAX_WAE_COST_WRITES_PER_INVOCATION,
   costSlices,
   queryWaeCostGroupsForAdjustment,
@@ -209,6 +210,7 @@ export type CostFilter = { dim: CostFilterDim; value: string };
 
 export type CostUpdate = {
   pending_adjustments?: number;
+  incomplete_adjustments?: number;
   id: string;
   user_id: string;
   program_id: string | null;
@@ -513,8 +515,8 @@ async function applyCostUpdateLocked(
             // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
             // D1 (single atomic db.batch across all slices) -> durable WAE batches.
             if (r2Humans > 0) {
-              await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents, undefined,
-                lease ? () => costFence(db, input.userId, lease, input.jobId).run() : undefined);
+              await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents, undefined, undefined,
+                lease ? () => costFence(db, input.userId, lease, input.jobId) : undefined);
             }
 
             if (d1Count > 0) {
@@ -566,11 +568,16 @@ async function applyCostUpdateLocked(
 
             if (waeHumans && fullEnv.CLICKS_AE) {
               const scope = { ...input, updateId };
+              const jobCleanup = input.jobId
+                ? [db.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(input.jobId)]
+                : [];
               if (pages.length) {
                 if (!lease) throw new Error("Missing spend lease");
                 const allocation = { scope, pages, waeTargetTotalCents, waeHumans, shares: [...shares.values()] };
                 // The journal owns all pages once this batch commits. A lost
                 // response must never cause finally to delete recoverable data.
+                // Deleting source_cost_jobs in the same batch prevents a retry
+                // from allocating the same job twice if finishAllocation fails.
                 journaled = true;
                 await db.batch([
                   costFence(db, input.userId, lease, input.jobId),
@@ -578,12 +585,16 @@ async function applyCostUpdateLocked(
                   db.prepare("INSERT INTO wae_cost_plans(account_id, update_id, allocation) VALUES (?, ?, ?)")
                     .bind(input.userId, updateId, JSON.stringify(allocation)),
                   db.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(pages[0]),
+                  ...jobCleanup,
                 ]);
                 logged = true;
                 pending = await finishAllocation(fullEnv, allocation, lease, budget, 0);
               } else {
                 pending = await enqueueAdjustments(fullEnv, { ...scope, lease },
-                  allocatePage(buffer, waeTargetTotalCents, waeHumans), budget, [insertCostLog(db, auditRow())]);
+                  allocatePage(buffer, waeTargetTotalCents, waeHumans), budget, [
+                    insertCostLog(db, auditRow()),
+                    ...jobCleanup,
+                  ]);
                 logged = true;
               }
             }
@@ -635,7 +646,17 @@ async function applyCostUpdateLocked(
   }
 
   const log = auditRow();
-  if (!logged) await insertCostLog(db, log).run();
+  if (!logged) {
+    if (input.jobId) {
+      await db.batch([
+        ...(lease ? [costFence(db, input.userId, lease, input.jobId)] : []),
+        insertCostLog(db, log),
+        db.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(input.jobId),
+      ]);
+    } else {
+      await insertCostLog(db, log).run();
+    }
+  }
   return pending ? { ...log, pending_adjustments: pending } : log;
 }
 
@@ -759,10 +780,11 @@ async function finishAllocation(env: Env, plan: Allocation, lease: string, budge
 // An expired plan can no longer be reconciled by the live snapshot cron.
 // Retry one partition at a time without blocking unrelated campaigns or days.
 export async function resumeArchivedAllocation(env: Env) {
+  const now = Date.now();
   const repair = await env.DB.prepare(`SELECT r.*, u.user_id, u.from_ms, u.to_ms FROM wae_cost_archive_repairs r
-    JOIN cost_updates u ON u.id = r.update_id WHERE r.retry_at <= ?
+    JOIN cost_updates u ON u.id = r.update_id WHERE r.terminal_reason IS NULL AND r.retry_at <= ?
     AND NOT EXISTS (SELECT 1 FROM wae_cost_leases l WHERE l.account_id = u.user_id AND l.expires_at > ?)
-    ORDER BY r.retry_at LIMIT 1`).bind(Date.now(), Date.now()).first<{
+    ORDER BY r.retry_at LIMIT 1`).bind(now, now).first<{
       user_id: string; program_id: string; day: string; update_id: string; from_ms: number; to_ms: number;
       filters: string; cents: number;
     }>();
@@ -772,21 +794,49 @@ export async function resumeArchivedAllocation(env: Env) {
     await withCostLease(env.DB, repair.user_id, async lease => {
       const row = await env.DB.prepare(`SELECT a.* FROM click_archive_days a
         JOIN wae_cost_archive_repairs r ON a.program_id = r.program_id AND a.day = r.day
-        WHERE r.update_id = ? AND r.program_id = ? AND r.day = ? AND a.source = 'wae'`)
+        WHERE r.update_id = ? AND r.program_id = ? AND r.day = ? AND r.terminal_reason IS NULL AND a.source = 'wae'`)
         .bind(...key).first<ArchiveDayRow>();
-      if (!row) throw new Error("Missing expired spend archive");
+      if (!row) {
+        // Past the 90-day retention window + 1-day final-snapshot grace period, no archive can ever appear.
+        // Mark terminal so newer spend edits are not blocked indefinitely by 409.
+        if (Date.now() >= utcDayStartMs(repair.day) + (DEFAULT_HOT_DAYS + 1) * 86_400_000) {
+          await env.DB.batch([
+            costFence(env.DB, repair.user_id, lease),
+            env.DB.prepare(
+              "UPDATE wae_cost_archive_repairs SET terminal_reason = 'missing_archive' WHERE update_id = ? AND program_id = ? AND day = ?",
+            ).bind(...key),
+          ]);
+          console.warn("[cost] Expired allocation marked incomplete (missing_archive)", key);
+          return;
+        }
+        throw new Error("Missing expired spend archive");
+      }
       const matches = await loadArchivedR2CostMatches(env, [row], repair.from_ms, repair.to_ms,
         JSON.parse(repair.filters), true);
-      if (!matches.totalMatched) throw new Error("No matching archived signed clicks");
-      await applyArchivedR2CostUpdate(env, matches.days, repair.cents, undefined,
-        () => costFence(env.DB, repair.user_id, lease).run());
+      if (!matches.totalMatched) {
+        // A finalized archive past the refresh window with zero signed observations for a sampled cohort
+        // cannot gain observations on retry. Mark terminal so future replacements can proceed.
+        if (!row.needs_refresh && repair.day < firstRefreshableWaeDay(Date.now())) {
+          await env.DB.batch([
+            costFence(env.DB, repair.user_id, lease),
+            env.DB.prepare(
+              "UPDATE wae_cost_archive_repairs SET terminal_reason = 'no_matching_clicks' WHERE update_id = ? AND program_id = ? AND day = ?",
+            ).bind(...key),
+          ]);
+          console.warn("[cost] Expired allocation marked incomplete (no_matching_clicks)", key);
+          return;
+        }
+        throw new Error("No matching archived signed clicks");
+      }
+      await applyArchivedR2CostUpdate(env, matches.days, repair.cents, undefined, undefined,
+        () => costFence(env.DB, repair.user_id, lease));
       await env.DB.batch([
         costFence(env.DB, repair.user_id, lease),
         env.DB.prepare("DELETE FROM wae_cost_archive_repairs WHERE update_id = ? AND program_id = ? AND day = ?").bind(...key),
       ]);
     }, true);
   } catch (error) {
-    await env.DB.prepare("UPDATE wae_cost_archive_repairs SET retry_at = ? WHERE update_id = ? AND program_id = ? AND day = ?")
+    await env.DB.prepare("UPDATE wae_cost_archive_repairs SET retry_at = ? WHERE update_id = ? AND program_id = ? AND day = ? AND terminal_reason IS NULL")
       .bind(Date.now() + 3_600_000, ...key).run();
     console.error("[cost] Expired allocation repair deferred", key, error);
   }
@@ -825,8 +875,10 @@ export async function listCostUpdates(
             AND NOT EXISTS (SELECT 1 FROM wae_cost_owners o WHERE o.batch_id = b.id)
           UNION ALL SELECT points FROM wae_cost_owners WHERE update_id = u.id
           UNION ALL SELECT 1 FROM wae_cost_plans WHERE update_id = u.id
-          UNION ALL SELECT 1 FROM wae_cost_archive_repairs WHERE update_id = u.id
-        )) AS pending_adjustments FROM cost_updates u
+          UNION ALL SELECT 1 FROM wae_cost_archive_repairs WHERE update_id = u.id AND terminal_reason IS NULL
+        )) AS pending_adjustments,
+        (SELECT COUNT(*) FROM wae_cost_archive_repairs WHERE update_id = u.id AND terminal_reason IS NOT NULL) AS incomplete_adjustments
+       FROM cost_updates u
        WHERE user_id = ? AND (program_id = ? OR (program_id IS NULL AND traffic_source_id = ?))
        ORDER BY created_at DESC LIMIT ?`,
     )

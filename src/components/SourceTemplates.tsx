@@ -945,31 +945,36 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const revision = useRef(0);
+  const mountRev = useRef(0);
+  const writeSeq = useRef(0);
+  const pollSeq = useRef(0);
   const submitting = useRef(false);
 
-  async function reload(version: number) {
+  async function reload(mVer: number, wVer: number) {
     const [l, u] = await Promise.all([
       sourcesApi.sourceLink(programId),
       sourcesApi.costUpdates(programId),
     ]);
-    if (version !== revision.current) return;
+    if (mVer !== mountRev.current) return;
     setLink(l);
-    setUpdates(u.cost_updates);
+    if (wVer === writeSeq.current) setUpdates(u.cost_updates);
   }
 
   useEffect(() => {
     setError("");
-    const version = ++revision.current;
+    const mVer = ++mountRev.current;
+    const wVer = ++writeSeq.current;
+    pollSeq.current++;
     submitting.current = false;
     setBusy(false);
-    reload(version).catch((err) => { if (version === revision.current) setError(message(err)); });
-    return () => { revision.current++; };
+    reload(mVer, wVer).catch((err) => { if (mVer === mountRev.current) setError(message(err)); });
+    return () => { mountRev.current++; };
   }, [programId]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
-    const version = ++revision.current;
+    const mVer = mountRev.current;
+    pollSeq.current++;
     submitting.current = true;
     setBusy(true);
     setError("");
@@ -980,16 +985,17 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
         total_cents: Math.round(Number(total) * 100),
         ...(filterDim && filterValue.trim() ? { filter_dim: filterDim, filter_value: filterValue.trim() } : {}),
       });
-      if (version !== revision.current) return;
+      if (mVer !== mountRev.current) return;
+      const wVer = ++writeSeq.current;
       setTotal("");
       if (cost_update.pending_adjustments) {
         setUpdates(rows => [cost_update, ...rows.filter(row => row.id !== cost_update.id)]);
       }
-      await reload(version);
+      await reload(mVer, wVer);
     } catch (err) {
-      if (version === revision.current) setError(message(err));
+      if (mVer === mountRev.current) setError(message(err));
     } finally {
-      if (version === revision.current) {
+      if (mVer === mountRev.current) {
         submitting.current = false;
         setBusy(false);
       }
@@ -1004,9 +1010,9 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
     const timer = window.setInterval(() => {
       if (submitting.current || polling) return;
       polling = true;
-      const version = revision.current;
+      const pVer = pollSeq.current;
       sourcesApi.costUpdates(programId).then(result => {
-        if (!cancelled && version === revision.current) setUpdates(result.cost_updates);
+        if (!cancelled && pVer === pollSeq.current) setUpdates(result.cost_updates);
       }).catch(() => { /* Keep the last known state and retry. */ }).finally(() => { polling = false; });
     }, 10_000);
     return () => { cancelled = true; window.clearInterval(timer); };

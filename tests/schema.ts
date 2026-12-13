@@ -826,6 +826,7 @@ CREATE TABLE IF NOT EXISTS wae_cost_archive_repairs (
   filters TEXT NOT NULL,
   cents REAL NOT NULL,
   retry_at INTEGER NOT NULL DEFAULT 0,
+  terminal_reason TEXT,
   PRIMARY KEY (update_id, program_id, day)
 );
 CREATE INDEX IF NOT EXISTS idx_cost_repair_due ON wae_cost_archive_repairs(retry_at);

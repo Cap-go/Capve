@@ -1812,7 +1812,13 @@ export async function forEachWaeRawClicksPageForDay(
         if ((at < startMs && !clickIds.has(id) && !signedBoundary) || at >= endMs || !(weight > 0)) continue;
 
         if (clickIds.has(id)) lpMap.set(id, { at, weight });
-        else unmatched.set(id, { ...decode(row, id, at, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
+        else {
+          // Keep the supplemental record's effective created_at inside [startMs, endMs) so
+          // post-cutover raw-archive queries do not drop a boundary-admitted LP event, while
+          // preserving the exact observation timestamp on lp_clicked_at.
+          const effectiveCreatedAt = signedBoundary && at < startMs ? startMs : at;
+          unmatched.set(id, { ...decode(row, id, effectiveCreatedAt, { at, weight }), lp_only: true, is_unique: Number(row.double10) > 0 });
+        }
       }
       if (opts.lateVisitDay) {
         // Cover exactly this LP page's ID interval, including the gap after
@@ -1840,9 +1846,12 @@ export async function forEachWaeRawClicksPageForDay(
             }
             if (clickIds.has(id)) lpMap.set(id, { at: visit.visited_at, weight: 1 });
             else if (visit.attribution) {
+              const visitSignedBoundary = visit.created_at === Math.floor(startMs / 1000) * 1000 && isSignedClickId(id);
+              if (visit.created_at < startMs && !visitSignedBoundary) continue;
               unmatched.delete(id);
               supplemental.push({
-                ...JSON.parse(visit.attribution), id, program_id: programId, created_at: visit.created_at,
+                ...JSON.parse(visit.attribution), id, program_id: programId,
+                created_at: visitSignedBoundary && visit.created_at < startMs ? startMs : visit.created_at,
                 lp_clicked_at: visit.visited_at, lp_weight: 1, lp_only: true,
               });
             }

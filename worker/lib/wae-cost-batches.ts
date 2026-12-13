@@ -26,9 +26,9 @@ export async function wakeCostWorkers(env: Env, invocations: number, delaySecond
 export async function serializeCostUpdate<T>(env: Env, scope: CostScope, run: (lease: string) => Promise<T>): Promise<T> {
   return withCostLease(env.DB, scope.userId, async lease => {
     if (await env.DB.prepare("SELECT 1 FROM wae_cost_plans WHERE account_id = ?").bind(scope.userId).first()) spendBusy();
-    // Do not let an older archive repair overwrite a newer replacement.
+    // Do not let an older pending archive repair overwrite a newer replacement.
     if (await env.DB.prepare(`SELECT 1 FROM wae_cost_archive_repairs r JOIN programs p ON p.id = r.program_id
-      WHERE p.user_id = ? AND r.day BETWEEN ? AND ? AND (? IS NULL OR p.id = ?)
+      WHERE p.user_id = ? AND r.terminal_reason IS NULL AND r.day BETWEEN ? AND ? AND (? IS NULL OR p.id = ?)
         AND (? IS NULL OR p.traffic_source_id = ?) LIMIT 1`)
       .bind(scope.userId, utcDayString(scope.from), utcDayString(scope.to), scope.programId ?? null,
         scope.programId ?? null, scope.programId ? null : scope.trafficSourceId ?? null,
@@ -260,7 +260,17 @@ export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
   // Allow the SQL index time to catch up before checking an interrupted attempt.
   const retryBefore = Date.now() - 5 * 60_000;
   const pending = await env.DB.prepare(
-    "SELECT DISTINCT account_id FROM wae_cost_batches WHERE sent_at IS NULL AND (attempted_at IS NULL OR attempted_at <= ?) LIMIT 10",
+    `SELECT b.account_id
+     FROM wae_cost_batches b
+     JOIN (
+       SELECT account_id, MIN(rowid) AS head_rowid
+       FROM wae_cost_batches
+       WHERE sent_at IS NULL
+       GROUP BY account_id
+     ) h ON b.rowid = h.head_rowid
+     WHERE b.attempted_at IS NULL OR b.attempted_at <= ?
+     ORDER BY b.rowid
+     LIMIT 10`,
   ).bind(retryBefore).all<{ account_id: string }>();
   for (const { account_id } of pending.results) {
     if (!budget.remaining) break;

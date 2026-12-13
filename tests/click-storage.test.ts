@@ -46,7 +46,7 @@ import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTiere
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
 import { sealSecret } from "../worker/lib/secret-box";
-import { applyCostUpdate, listCostUpdates, getSourceSettingsRow, publicSettings } from "../worker/db/sources";
+import { applyCostUpdate, listCostUpdates, getSourceSettingsRow, publicSettings, resumeArchivedAllocation } from "../worker/db/sources";
 import { analyzeBidding } from "../worker/db/bidding";
 import { onboardingStatus } from "../worker/lib/onboarding";
 import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "../worker/cron/archive-clicks";
@@ -3481,8 +3481,13 @@ describe("archive generations and supplemental clicks", () => {
         await expect(applyCostUpdate(env.DB, {
           userId: s.userId, programId: s.programId, from: at, to: at + 1, totalCents: 200,
         }, storage)).resolves.toMatchObject({ clicks_updated: 1 });
-        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
+        const nextKey = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
+          .bind(s.programId).first<string>("rollup_key");
+        expect(nextKey).not.toBe(key);
+        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, nextKey!))?.total)
           .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 200 });
+        expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, key!))?.total)
+          .toMatchObject({ clicks: 1, lp_clicks: 1, click_cost_cents: 100 });
       } finally { clock.mockRestore(); }
     } finally { sql.mockRestore(); }
   });
@@ -4817,6 +4822,10 @@ describe("late LP delivery and archive retention", () => {
     const first = await visit();
     expect(first.status).toBe(302);
     expect(await env.CLICKS_ARCHIVE.head(rollup)).toBeNull();
+    if (live) {
+      expect(await env.DB.prepare("SELECT lp_clicked_at FROM clicks WHERE id = ?").bind(clickId).first("lp_clicked_at"))
+        .not.toBeNull();
+    }
     await env.DB.prepare("DROP TRIGGER fail_enqueue").run();
     const second = await visit(first.headers.get("set-cookie")?.split(";")[0]);
     expect(second.status).toBe(302);
@@ -4847,9 +4856,12 @@ describe("late LP delivery and archive retention", () => {
     });
     try {
       expect((await archiveWaeDaysToR2(storage)).archivedDays).toBe(1);
-      const row = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ?")
-        .bind(s.programId).first<string>("rollup_key");
-      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!))?.total).toMatchObject({ clicks: 0, lp_clicks: 5 });
+      const row = await env.DB.prepare("SELECT rollup_key, raw_keys_json FROM click_archive_days WHERE program_id = ?")
+        .bind(s.programId).first<{ rollup_key: string; raw_keys_json: string }>();
+      expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, row!.rollup_key))?.total).toMatchObject({ clicks: 0, lp_clicks: 5 });
+      const raw = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, (JSON.parse(row!.raw_keys_json) as string[])[0]!, true);
+      expect(raw).toHaveLength(1);
+      expect(raw[0]).toMatchObject({ id: "clk_w_signed", created_at: at + 900, lp_clicked_at: at, lp_only: true });
     } finally { sql.mockRestore(); }
   });
 
@@ -4871,5 +4883,156 @@ describe("late LP delivery and archive retention", () => {
     expect(await env.DB.prepare("SELECT 1 FROM wae_generation_cleanup WHERE rollup_key = 'old/50'").first()).toBeNull();
     await archiveWaeDaysToR2(storage, { now: now + 3_600_000 });
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_generation_cleanup").first("n")).toBe(0);
+  });
+
+  it("blocks superseded archived cost publish at manifest fence and keeps live prices unchanged", async () => {
+    const s = await seedOwnerAndCampaign("fence-manifest");
+    const day = "2026-01-05";
+    const start = utcDayStartMs(day);
+    const key = rawPartKeyFor(s.programId, day, 0);
+    const rollup = rollupKeyFor(s.programId, day);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    await putGzipNdjson(env.CLICKS_ARCHIVE, key, [JSON.stringify({
+      id: "clk_w_1", program_id: s.programId, affiliate_id: s.affId, created_at: start,
+      is_bot: false, cost_cents: 10,
+    })]);
+    const initialRollup = { ...await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollup) };
+    await env.DB.prepare(`INSERT INTO click_archive_days
+      (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+      VALUES (?, ?, 'wae', 1, 1, ?, ?, ?, ?)`).bind(s.programId, day, rollup, JSON.stringify([key]), start, start).run();
+    const row = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<ArchiveDayRow>();
+    const loaded = await loadArchivedR2CostMatches(storage, [row!], start, start, []);
+    await applyArchivedR2CostUpdate(storage, loaded.days, 10);
+    await env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, created_at) VALUES ('src_f', ?, 'S', ?)")
+      .bind(s.userId, start).run();
+    await env.DB.prepare("INSERT INTO source_cost_jobs (id, account_id, source_id, day, filters, cents) VALUES ('job_1', ?, 'src_f', ?, '[]', 250)")
+      .bind(s.userId, day).run();
+    // Simulate job retired after staging completes, right before manifest commit.
+    await env.DB.prepare("INSERT INTO wae_cost_leases (account_id, token, expires_at) VALUES (?, 'lease_1', ?)")
+      .bind(s.userId, Date.now() + 60_000).run();
+    let retired = false;
+    const bucket = new Proxy(env.CLICKS_ARCHIVE, { get(target, prop) {
+      if (prop === "head") return async (k: string) => {
+        if (!retired && k.includes("/cost-")) {
+          retired = true;
+          await env.DB.prepare("DELETE FROM source_cost_jobs WHERE id = 'job_1'").run();
+        }
+        return target.head(k);
+      };
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    await expect(applyArchivedR2CostUpdate(
+      { ...storage, CLICKS_ARCHIVE: bucket },
+      loaded.days,
+      250,
+      undefined,
+      undefined,
+      () => env.DB.prepare(`INSERT INTO wae_cost_fence(stale) SELECT 1 WHERE NOT EXISTS (
+        SELECT 1 FROM wae_cost_leases WHERE account_id = ? AND token = 'lease_1'
+      ) OR NOT EXISTS (SELECT 1 FROM source_cost_jobs WHERE id = 'job_1')`).bind(s.userId),
+    )).rejects.toThrow(/CHECK/);
+    const after = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<string>("rollup_key");
+    expect(after).toBe(rollup);
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, after!))?.total.click_cost_cents).toBe(10);
+    expect(initialRollup).toBeDefined();
+  });
+
+  it("marks permanently missing or unmatchable expired archive repairs terminal and unblocks spend edits", async () => {
+    const s = await seedOwnerAndCampaign("terminal-repair");
+    const dayMissing = "2026-01-01";
+    const dayEmpty = "2026-01-02";
+    const now = utcDayStartMs(dayMissing) + 95 * 86_400_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    try {
+      await env.DB.prepare(`INSERT INTO cost_updates
+        (id, user_id, program_id, traffic_source_id, from_ms, to_ms, filter_dim, filter_value, total_cents, clicks_updated, origin, created_at)
+        VALUES ('cst_miss', ?, ?, NULL, ?, ?, NULL, NULL, 500, 1, 'manual', ?),
+               ('cst_empty', ?, ?, NULL, ?, ?, 'sub1', 'sampled-out', 500, 1, 'manual', ?)`)
+        .bind(s.userId, s.programId, utcDayStartMs(dayMissing), utcDayStartMs(dayMissing) + 1000, now - 1000,
+          s.userId, s.programId, utcDayStartMs(dayEmpty), utcDayStartMs(dayEmpty) + 1000, now - 1000).run();
+      await env.DB.prepare(`INSERT INTO wae_cost_archive_repairs (update_id, program_id, day, filters, cents, retry_at)
+        VALUES ('cst_miss', ?, ?, '[]', 500, 0),
+               ('cst_empty', ?, ?, '[{"dim":"sub1","value":"sampled-out"}]', 500, 0)`)
+        .bind(s.programId, dayMissing, s.programId, dayEmpty).run();
+      const emptyKey = rawPartKeyFor(s.programId, dayEmpty, 0);
+      const emptyRollup = rollupKeyFor(s.programId, dayEmpty);
+      await putGzipNdjson(env.CLICKS_ARCHIVE, emptyKey, [JSON.stringify({
+        id: "clk_w_other", program_id: s.programId, affiliate_id: s.affId, created_at: utcDayStartMs(dayEmpty) + 100,
+        sub1: "other", is_bot: false, cost_cents: 10,
+      })]);
+      await env.DB.prepare(`INSERT INTO click_archive_days
+        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+        VALUES (?, ?, 'wae', 1, 1, ?, ?, ?, ?, 0)`)
+        .bind(s.programId, dayEmpty, emptyRollup, JSON.stringify([emptyKey]), now - 10_000, now - 10_000).run();
+
+      await resumeArchivedAllocation(storage);
+      await resumeArchivedAllocation(storage);
+
+      const rows = await env.DB.prepare("SELECT update_id, terminal_reason FROM wae_cost_archive_repairs ORDER BY update_id")
+        .all<{ update_id: string; terminal_reason: string | null }>();
+      expect(rows.results).toEqual([
+        { update_id: "cst_empty", terminal_reason: "no_matching_clicks" },
+        { update_id: "cst_miss", terminal_reason: "missing_archive" },
+      ]);
+      // Subsequent edits are no longer permanently blocked with 409.
+      await expect(serializeCostUpdate(storage, {
+        userId: s.userId, programId: s.programId, from: utcDayStartMs(dayMissing), to: utcDayStartMs(dayEmpty) + 1000,
+      }, async () => "ok")).resolves.toBe("ok");
+      const listed = await listCostUpdates(env.DB, s.userId, s.programId, null);
+      expect(listed.every(u => !u.pending_adjustments && u.incomplete_adjustments === 1)).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("bulk-inserts 999 mapped daily rows plus queue delete under D1's 1,000-statement limit", async () => {
+    const s = await seedOwnerAndCampaign("bulk-999");
+    await env.DB.prepare("INSERT INTO traffic_sources (id, user_id, name, created_at) VALUES ('src_999', ?, 'S', ?)")
+      .bind(s.userId, Date.now()).run();
+    const { replaceSourceDailyStats } = await import("../worker/db/traffic-source-stats");
+    const rows = Array.from({ length: 999 }, (_, i) => ({
+      programId: s.programId, date: "2026-06-01", externalCampaignId: String(i + 1),
+      impressions: 10, spendCents: 1, currency: "USD",
+    }));
+    await replaceSourceDailyStats(env.DB, {
+      userId: s.userId, trafficSourceId: "src_999", dates: ["2026-06-01"], rows,
+      replaceJobs: day => [env.DB.prepare("DELETE FROM source_cost_jobs WHERE source_id = 'src_999' AND day = ?").bind(day)],
+    });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM traffic_source_daily_stats WHERE traffic_source_id = 'src_999'").first("n")).toBe(999);
+  });
+
+  it("selects an 11th ready recovery account even when 10 earlier accounts have blocked heads", async () => {
+    await env.DB.prepare("DELETE FROM wae_cost_batches").run();
+    const now = Date.now();
+    const accounts: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const uid = `usr_rec_${i}`;
+      accounts.push(uid);
+      await env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)")
+        .bind(uid, `rec${i}@example.com`, now).run();
+      if (i < 10) {
+        // Blocked head (attempted 10s ago) + untouched tail (attempted_at IS NULL).
+        await env.DB.prepare(`INSERT INTO wae_cost_batches
+          (id, account_id, from_ms, to_ms, filters, payload, points, attempted_at, sent_at)
+          VALUES (?, ?, ?, ?, '[]', '[]', 1, ?, NULL), (?, ?, ?, ?, '[]', '[]', 1, NULL, NULL)`)
+          .bind(`b_head_${i}`, uid, now, now, now - 10_000, `b_tail_${i}`, uid, now, now).run();
+      } else {
+        // 11th account has a ready head (attempted_at IS NULL).
+        await env.DB.prepare(`INSERT INTO wae_cost_batches
+          (id, account_id, from_ms, to_ms, filters, payload, points, attempted_at, sent_at)
+          VALUES ('b_ready_10', ?, ?, ?, '[]', '[]', 0, NULL, NULL)`)
+          .bind(uid, now, now).run();
+      }
+    }
+    const storage: Env = { ...env, APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    const { resumeCostBatches } = await import("../worker/lib/wae-cost-batches");
+    await resumeCostBatches(storage, { remaining: 200 });
+    expect(await env.DB.prepare("SELECT 1 FROM wae_cost_batches WHERE id = 'b_ready_10'").first()).toBeNull();
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM wae_cost_batches WHERE id LIKE 'b_head_%'").first("n")).toBe(10);
   });
 });

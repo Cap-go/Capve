@@ -2621,6 +2621,149 @@ async function rewriteCostPart(
   throw new Error(`Concurrent update conflict on archived part ${part.key} after 3 retries`);
 }
 
+async function applyFencedArchivedCostDay(
+  env: Env,
+  day: LoadedR2CostDay,
+  base: number,
+  cutoff: string | null,
+  maxKeysPerDim: number,
+  fenceStmt: () => D1PreparedStatement,
+): Promise<void> {
+  const bucket = env.CLICKS_ARCHIVE!;
+  const current = await env.DB.prepare(
+    "SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?",
+  ).bind(day.row.program_id, day.row.day).first<ArchiveDayRow>();
+  if (!current || current.rollup_key !== day.row.rollup_key) {
+    throw new Error(`Archived manifest changed for ${day.row.program_id}/${day.row.day}`);
+  }
+  const gen = crypto.randomUUID().slice(0, 12);
+  const newRollupKey = `rollups/${day.row.program_id}/${day.row.day}/cost-${gen}.json.gz`;
+  const stagedPartKeys: string[] = [];
+  const replacedOldPartKeys: string[] = [];
+  const newRawKeys: string[] = [];
+  const partPlan = day.parts.map((part, idx) => {
+    if (!part.count) {
+      newRawKeys.push(part.key);
+      return { part, newKey: null as string | null };
+    }
+    const newKey = `raw/${day.row.program_id}/${day.row.day}/cost-${gen}-p${idx}.ndjson.gz`;
+    stagedPartKeys.push(newKey);
+    replacedOldPartKeys.push(part.key);
+    newRawKeys.push(newKey);
+    return { part, newKey };
+  });
+  if (!stagedPartKeys.length) return;
+
+  const now = Date.now();
+  // Register staged objects for GC before writing so a crash or fence abort never leaks R2 keys.
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at) VALUES (?, ?, ?)",
+  ).bind(newRollupKey, JSON.stringify(stagedPartKeys), now + DAY_MS).run();
+
+  try {
+    const rollup = createEmptyRollup(current.program_id, current.day, current.source);
+    const legacyMoves: Array<{ newKey: string; ids: string[] }> = [];
+    const d1ByPrice = new Map<number, string[]>();
+
+    for (const { part, newKey } of partPlan) {
+      const { items } = await costPart(bucket, part.key);
+      if (newKey) {
+        let count = 0;
+        let weight = 0;
+        const legacyIds: string[] = [];
+        for (const click of items) {
+          if (!click.id.startsWith("clk_w_")) legacyIds.push(click.id);
+          if (matchesCost(click, day)) {
+            count++;
+            weight += clickSampleWeight(click);
+            delete click.unknown_cost_weight;
+            click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
+            if (current.pruned_at == null && !click.id.startsWith("clk_w_")) {
+              const price = Math.round(click.cost_cents);
+              const ids = d1ByPrice.get(price) ?? [];
+              ids.push(click.id);
+              d1ByPrice.set(price, ids);
+            }
+          }
+          addClickToRollup(rollup, click, maxKeysPerDim);
+        }
+        if (count !== part.count || weight !== part.weight) {
+          throw new Error(`Archived cost matches changed in ${part.key}`);
+        }
+        await putGzipNdjson(bucket, newKey, items.map(c => JSON.stringify(c)));
+        if (legacyIds.length) legacyMoves.push({ newKey, ids: legacyIds });
+      } else {
+        for (const click of items) addClickToRollup(rollup, click, maxKeysPerDim);
+      }
+    }
+
+    await putGzipJson(bucket, newRollupKey, rollup);
+    for (const key of [newRollupKey, ...stagedPartKeys]) {
+      if (!(await bucket.head(key))) throw new Error("Missing staged cost object " + key);
+    }
+
+    // Fence ownership and switch the live manifest atomically in one D1 transaction.
+    // A superseded job aborts here before any reader can observe the staged prices.
+    const commitAt = Date.now();
+    const batch: D1PreparedStatement[] = [
+      fenceStmt(),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at)
+         SELECT rollup_key, ?, ? FROM click_archive_days
+         WHERE program_id = ? AND day = ? AND rollup_key = ?`,
+      ).bind(JSON.stringify(replacedOldPartKeys), commitAt + DAY_MS, current.program_id, current.day, current.rollup_key),
+      env.DB.prepare(
+        `UPDATE click_archive_days SET rollup_key = ?, raw_keys_json = ?, archived_at = ?
+         WHERE program_id = ? AND day = ? AND rollup_key = ?`,
+      ).bind(newRollupKey, JSON.stringify(newRawKeys), commitAt, current.program_id, current.day, current.rollup_key),
+    ];
+    for (const move of legacyMoves) {
+      for (let i = 0; i < move.ids.length; i += 5000) {
+        batch.push(
+          env.DB.prepare(
+            `UPDATE legacy_click_parts SET part_key = ?
+             WHERE click_id IN (SELECT value FROM json_each(?)) AND program_id = ?
+               AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+          ).bind(move.newKey, JSON.stringify(move.ids.slice(i, i + 5000)), current.program_id,
+            current.program_id, current.day, newRollupKey),
+        );
+      }
+    }
+    for (const [price, ids] of d1ByPrice) {
+      for (let i = 0; i < ids.length; i += 5000) {
+        batch.push(
+          env.DB.prepare(
+            `UPDATE clicks SET cost_cents = ?
+             WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?
+               AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+          ).bind(price, JSON.stringify(ids.slice(i, i + 5000)), current.program_id,
+            current.program_id, current.day, newRollupKey),
+        );
+      }
+    }
+    batch.push(
+      env.DB.prepare(
+        `DELETE FROM wae_generation_cleanup WHERE rollup_key = ?
+         AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+      ).bind(newRollupKey, current.program_id, current.day, newRollupKey),
+    );
+    const results = await env.DB.batch(batch);
+    const switched = results[2];
+    if (!switched?.meta?.changes) {
+      throw new Error(`Concurrent archive manifest update for ${current.program_id}/${current.day}`);
+    }
+  } catch (error) {
+    try {
+      const staged = [newRollupKey, ...stagedPartKeys];
+      for (let i = 0; i < staged.length; i += 1000) await bucket.delete(staged.slice(i, i + 1000));
+      await env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(newRollupKey).run();
+    } catch {
+      console.warn("[cost] Staged archive cleanup deferred", newRollupKey);
+    }
+    throw error;
+  }
+}
+
 /** Re-read one part per CAS attempt so unrelated concurrent edits are preserved. */
 export async function applyArchivedR2CostUpdate(
   env: Env,
@@ -2628,6 +2771,7 @@ export async function applyArchivedR2CostUpdate(
   targetCents: number,
   maxKeysPerDim = MAX_ROLLUP_KEYS_PER_DIM,
   checkOwner?: () => Promise<unknown>,
+  fenceStmt?: () => D1PreparedStatement,
 ): Promise<void> {
   if (!env.CLICKS_ARCHIVE || !days.length) return;
   const parts = days.flatMap(day => day.parts);
@@ -2639,6 +2783,10 @@ export async function applyArchivedR2CostUpdate(
   const remainder = sampled ? 0 : targetCents - base * weight;
   const cutoff = remainder ? await remainderCutoff(env.CLICKS_ARCHIVE, days, remainder) : null;
   for (const day of days) {
+    if (fenceStmt) {
+      await applyFencedArchivedCostDay(env, day, base, cutoff, maxKeysPerDim, fenceStmt);
+      continue;
+    }
     // A superseded job has no retry. Stop changing prices immediately on
     // ownership loss, but publish the actual committed parts before returning.
     let repairToken: string | undefined;
