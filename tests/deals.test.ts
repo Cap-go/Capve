@@ -212,6 +212,19 @@ describe("offer deals", () => {
       effective_from: "2026-02-01",
     });
     expect(sameStart.status).toBe(409);
+    expect(await json<{ error: string }>(sameStart)).toMatchObject({
+      error: "Start date must be after the current deal's start (2026-02-01). The first deal can start in the past; a later change keeps that history.",
+    });
+    const sameTerms = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 2000,
+      currency: "USD",
+      effective_from: "2026-02-01",
+    });
+    expect(sameTerms.status).toBe(409);
+    expect(await json<{ error: string }>(sameTerms)).toEqual({
+      error: "This deal is already active from 2026-02-01",
+    });
     const earlier = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
       event_type: "ftd",
       amount_cents: 2500,
@@ -566,6 +579,17 @@ describe("offer deals", () => {
       revshare_bps: 2500,
       effective_from: "2026-01-01",
       note: "25% RS",
+    });
+    const sameRs = await api("POST", `/api/entities/offers/${rsOnly.offer.id}/deals`, {
+      event_type: "revshare",
+      amount_cents: 0,
+      currency: "USD",
+      revshare_bps: 2500,
+      effective_from: "2026-01-01",
+    });
+    expect(sameRs.status).toBe(409);
+    expect(await json<{ error: string }>(sameRs)).toEqual({
+      error: "This deal is already active from 2026-01-01",
     });
     const depositClick = await click(rsOnly.affiliate.code, "rs-banner");
     expect((await postback(`cnv_id=${depositClick}&event=deposit&payout=100`)).conversion.amount_cents).toBe(10000);

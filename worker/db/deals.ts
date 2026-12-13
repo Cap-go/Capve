@@ -196,8 +196,14 @@ export async function changeDeal(
   const existing = results ?? [];
   const open = existing.find((deal) => deal.effective_to == null) ?? null;
   if (open && effectiveFrom <= open.effective_from) {
+    const sameTerms =
+      open.amount_cents === amountCents &&
+      open.currency === currency &&
+      (open.revshare_bps ?? null) === (revshareBps ?? null);
     throw new DealError(
-      `Start date must be after the current deal's start (${open.effective_from}). The first deal can start in the past; a later change keeps that history.`,
+      sameTerms
+        ? `This deal is already active from ${open.effective_from}`
+        : `Start date must be after the current deal's start (${open.effective_from}). The first deal can start in the past; a later change keeps that history.`,
       409,
     );
   }
