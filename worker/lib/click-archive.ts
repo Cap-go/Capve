@@ -130,7 +130,12 @@ export type ArchiveDayRow = {
   archived_at: number;
   pruned_at: number | null;
   needs_refresh?: number;
+  overflow_dims_json?: string | null;
 };
+
+function serializeOverflowDims(rollup: DailyClickRollup): string | null {
+  return rollup.overflowDims?.length ? JSON.stringify(rollup.overflowDims) : null;
+}
 
 export type StorageState = {
   cutover_at: number | null;
@@ -524,10 +529,17 @@ async function indexLegacyPart(db: D1Database, programId: string, key: string, l
   ).bind(programId, key, JSON.stringify(ids)).run();
 }
 
+export function d1ArchiveAfterDays(env: Env): number {
+  const hot = hotRetentionDays(env);
+  const raw = Number(env.D1_ARCHIVE_AFTER_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return hot;
+  return Math.min(hot, Math.floor(raw));
+}
+
 /**
- * Archives completed UTC days in D1 `clicks` older than `hotDays` to R2 (both daily rollup and
- * lossless gzipped raw NDJSON), verifying R2 persistence before recording `click_archive_days`.
- * Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`).
+ * Archives completed UTC days in D1 `clicks` older than `D1_ARCHIVE_AFTER_DAYS` (default `hotDays`)
+ * to R2 (both daily rollup and lossless gzipped raw NDJSON), verifying R2 persistence before recording
+ * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces `hotDays`).
  */
 export async function archiveD1ClicksToR2(
   env: Env,
@@ -535,10 +547,10 @@ export async function archiveD1ClicksToR2(
 ): Promise<{ archivedDays: number; archivedClicks: number }> {
   if (!env.CLICKS_ARCHIVE) return { archivedDays: 0, archivedClicks: 0 };
   const now = opts.now ?? Date.now();
-  const hotDays = opts.hotDays ?? hotRetentionDays(env);
+  const archiveAfterDays = opts.hotDays ?? d1ArchiveAfterDays(env);
   const maxDays = opts.maxDaysPerRun ?? 14;
-  // Never archive today's incomplete UTC day; cutoff is start of UTC day `hotDays` ago.
-  const cutoffDay = utcDayString(now - hotDays * DAY_MS);
+  // Never archive today's incomplete UTC day; cutoff is start of UTC day `archiveAfterDays` ago.
+  const cutoffDay = utcDayString(now - archiveAfterDays * DAY_MS);
   const cutover = resolveClickStorageMode(env) === "wae" ? (await getClickStorageState(env.DB)).cutover_at : null;
   // A mixed day must be published by the WAE collector, never by D1 alone.
   const cutoffMs = Math.min(utcDayStartMs(cutoffDay), cutover == null ? Infinity : utcDayStartMs(utcDayString(cutover)));
@@ -558,7 +570,7 @@ export async function archiveD1ClicksToR2(
   await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
   let archivedDays = 0;
   let archivedClicks = 0;
-  const budget = { pages: opts.maxPagesPerRun ?? 100, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
+  const budget = { pages: opts.maxPagesPerRun ?? 40, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
 
   for (const { user_id: accountId, program_id: programId, day } of candidates.results) {
     if (budget.pages <= 0) break;
@@ -738,17 +750,32 @@ async function archiveGuardedDay(
 
   // Both checks must be atomic with publication. A racing writer either dirties this
   // snapshot first or sees the published R2 day when it plans its update.
-  const published = await env.DB.prepare(
-    `INSERT INTO click_archive_days
-       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-     SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
-     WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
-       AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
-     ON CONFLICT (program_id, day) DO NOTHING`,
-  ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
-    token, Date.now(), programId, day, exportToken).run();
-  if (published.meta.changes && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
-  return published.meta.changes ? totalClicks : null;
+  // Mark `d1_click_days.last_attempt = -2` atomically with publication to prove this
+  // day was archived under intact-tracking (distinguishing it from legacy pre-change
+  // archives whose pruning history is unknown, which have `last_attempt >= 0`).
+  const [published] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
+       SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0, ?
+       WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
+         AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
+       ON CONFLICT (program_id, day) DO NOTHING`,
+    ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
+      serializeOverflowDims(rollup), token, Date.now(), programId, day, exportToken),
+    env.DB.prepare(
+      `UPDATE d1_click_days SET last_attempt = -2
+       WHERE program_id = ? AND day = ? AND last_attempt >= 0 AND export_token = ?
+         AND EXISTS (
+           SELECT 1 FROM click_archive_days
+           WHERE program_id = ? AND day = ? AND source = 'd1' AND rollup_key = ?
+             AND archived_at = ? AND pruned_at IS NULL
+         )`,
+    ).bind(programId, day, exportToken, programId, day, rKey, now),
+  ]);
+  const inserted = published!.meta.changes;
+  if (inserted && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
+  return inserted ? totalClicks : null;
 }
 
 /**
@@ -821,25 +848,35 @@ export async function pruneArchivedD1Clicks(
     while (batchesUsed < maxBatches) {
       batchesUsed++;
       // A spend edit or LP visit can invalidate the day during the R2 checks.
-      // Prune only the verified generation, rechecking inside each write.
-      const res = await env.DB.prepare(
-        `DELETE FROM clicks WHERE id IN (
-           SELECT c.id FROM clicks c
-           WHERE c.program_id = ?
-             AND c.created_at >= ? AND c.created_at < ?
-             AND substr(c.id, 1, 9) != 'clk_test_'
-             AND substr(c.id, 1, 6) != 'clk_w_'
-             AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
-             AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
-           LIMIT ?
-         ) AND EXISTS (
-           SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
-             AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
-         )`,
-      )
-        .bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key)
-        .run();
-      const deleted = res.meta?.changes ?? 0;
+      // Atomically mark `d1_click_days.last_attempt = -1` alongside the first deletion
+      // (untouched by triggers) so read planners have durable proof that D1 pruning has
+      // started even if `pruned_at` stays NULL after a partial prune and `CLICK_HOT_DAYS` increases.
+      const [, res] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE d1_click_days SET last_attempt = -1
+           WHERE program_id = ? AND day = ? AND last_attempt != -1
+             AND EXISTS (
+               SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+                 AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
+             )`,
+        ).bind(row.program_id, row.day, row.program_id, row.day, row.rollup_key),
+        env.DB.prepare(
+          `DELETE FROM clicks WHERE id IN (
+             SELECT c.id FROM clicks c
+             WHERE c.program_id = ?
+               AND c.created_at >= ? AND c.created_at < ?
+               AND substr(c.id, 1, 9) != 'clk_test_'
+               AND substr(c.id, 1, 6) != 'clk_w_'
+               AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+               AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
+             LIMIT ?
+           ) AND EXISTS (
+             SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+               AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
+           )`,
+        ).bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key),
+      ]);
+      const deleted = res!.meta?.changes ?? 0;
       prunedClicks += deleted;
       if (deleted < batchSize) {
         dayDone = true;
@@ -1328,16 +1365,18 @@ export async function archiveWaeDaysToR2(
           AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
         .bind(now + DAY_MS, programId, day, programId, day, snapshot.version),
       env.DB.prepare(`INSERT INTO click_archive_days
-        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0 FROM wae_snapshot_versions
+        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
+        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ? FROM wae_snapshot_versions
         WHERE program_id = ? AND day = ? AND version = ?
         ON CONFLICT (program_id, day) DO UPDATE SET
           clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
           rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
-          archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0
+          archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
+          overflow_dims_json = excluded.overflow_dims_json
         WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
         .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, programId, day, snapshot.version),
+          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, serializeOverflowDims(rollup),
+          programId, day, snapshot.version),
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
           AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`)
@@ -2749,11 +2788,11 @@ async function applyFencedArchivedCostDay(
           current.rollup_key, current.archived_at),
         env.DB.prepare(
           `UPDATE click_archive_days
-           SET rollup_key = ?, raw_keys_json = ?,
+           SET rollup_key = ?, raw_keys_json = ?, overflow_dims_json = ?,
                archived_at = CASE WHEN archived_at >= ? THEN archived_at + 1 ELSE ? END
            WHERE program_id = ? AND day = ? AND rollup_key = ? AND archived_at = ?`,
-        ).bind(newRollupKey, JSON.stringify(newRawKeys), commitAt, commitAt, current.program_id, current.day,
-          current.rollup_key, current.archived_at),
+        ).bind(newRollupKey, JSON.stringify(newRawKeys), serializeOverflowDims(rollup), commitAt, commitAt,
+          current.program_id, current.day, current.rollup_key, current.archived_at),
       ];
       for (const move of legacyMoves) {
         for (let i = 0; i < move.ids.length; i += 5000) {

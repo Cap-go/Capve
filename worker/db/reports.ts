@@ -451,6 +451,11 @@ export type GroupedReportOptions = ReportFilters & {
   /** Shared per-invocation D1 query budget (keeps total calls strictly below D1's 1,000-query limit). */
   query_budget?: D1QueryBudget;
   /**
+   * Optional collector populated with unrounded per-currency cost totals keyed by `row.key ?? "\u0000"`.
+   * Used by single-pass drilldown rollups so fractional CPM costs sum cleanly before rounding each level.
+   */
+  raw_cost_totals?: Map<string, Record<string, number>>;
+  /**
    * Caller replaces profit itself (campaign list uses accounting cost, trends
    * attach profit per day). Skips the extra revenue-by-day scan.
    */
@@ -840,7 +845,7 @@ function addCost(acc: { cost_by_currency: Record<string, number> }, currency: st
 }
 
 /** Profit is always EUR. `metrics.cost_cents` stays the click-cost total in the source currency. */
-function withProfit(
+export function withProfit(
   metrics: CampaignMetrics,
   revenueBy: Record<string, number>,
   accountingBy: Record<string, number>,
@@ -1080,6 +1085,48 @@ async function programCostCurrencies(db: D1Database, programIds: string[]): Prom
   }
   return map;
 }
+
+export function isRawOnlyGroupedQuery(
+  by?: GroupDimension,
+  thenBy?: GroupDimension[],
+  tzOffsetMinutes?: number,
+): boolean {
+  if (thenBy && thenBy.length > 0) return true;
+  if (!by) return false;
+  if (["ip", "ip_range", "user_agent", "external_id"].includes(by)) return true;
+  if (TIME_DIMENSIONS.has(by) && Math.trunc(Number(tzOffsetMinutes) || 0) % 60 !== 0) return true;
+  return false;
+}
+
+export async function applyGroupedCrossCurrencyProfit(
+  db: D1Database,
+  userId: string,
+  by: GroupDimension,
+  rows: GroupedReportRow[],
+  options: GroupedReportOptions,
+  budget: D1QueryBudget,
+): Promise<void> {
+  const dims = [by, ...(options.then_by ?? [])].map((d) =>
+    dimensionSql(d, options.tz_offset_minutes),
+  );
+  const dim = dims.length === 1 ? dims[0] : combinedDimensionSql(dims);
+  const where = programWhere(userId, options, "p", Boolean(options.campaign_id));
+  const campaignSql = options.campaign_id ? " AND p.id = ?" : "";
+  const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
+  const convTime = conversionTimeClause(options, "cv");
+  await fillCrossCurrencyProfit(db, rows, {
+    by,
+    dim,
+    where,
+    campaignSql,
+    campaignBinds,
+    convTime,
+    tzOffsetMinutes: options.tz_offset_minutes,
+    budget,
+    thenBy: options.then_by,
+  });
+}
+
 /**
  * Preload shared campaign IDs, click bounds, and cost currencies once for multi-level callers
  * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
@@ -1090,6 +1137,7 @@ export async function prepareGroupedReportContext(
   userId: string,
   options: GroupedReportOptions,
   budget: D1QueryBudget,
+  by?: GroupDimension,
 ): Promise<{
   programIds: string[];
   bounds: ProgramClickBound[];
@@ -1119,9 +1167,13 @@ export async function prepareGroupedReportContext(
   if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
     budget.reserve(1);
     const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    const rawOnly = isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes);
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
+      preferD1ForUnprunedRaw: rawOnly,
+      allowUnprunedD1PartialRead: true,
+      rollupDim: rawOnly ? undefined : by === "network" ? "offer" : by,
     });
   }
   const clickWindowCount = clickPlan
@@ -1167,9 +1219,13 @@ export async function getGroupedReport(
   if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
     budget.reserve(1);
     const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    const rawOnly = isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes);
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
+      preferD1ForUnprunedRaw: rawOnly,
+      allowUnprunedD1PartialRead: true,
+      rollupDim: rawOnly ? undefined : by === "network" ? "offer" : by,
     });
   }
 
@@ -1384,6 +1440,9 @@ export async function getGroupedReport(
   const currency = primaryCurrency(currencyCounts);
 
   const rows = [...groups.values()].map((acc) => {
+    if (options.raw_cost_totals) {
+      options.raw_cost_totals.set(acc.key ?? "\u0000", { ...acc.cost_by_currency });
+    }
     const cost = finalizeCost(acc.cost_by_currency);
     const base = computeMetrics({
       clicks: acc.clicks,
@@ -1855,9 +1914,27 @@ export async function listCampaignReports(
         storageEnv!,
         programIds,
         new Map(bounds.map((b) => [b.programId, b.bounds])),
-        { from: filters.from, to: filters.to },
+        { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
       )
     : undefined;
+  // Imported-spend day matching groups by local `date`; fractional-hour timezones (+5:30/+5:45)
+  // cannot use hourly R2 rollups, so keep intact pre-archived days on D1 while campaign totals still use rollups.
+  const needsImportedRawPlan =
+    needsTieredPlan &&
+    isRawOnlyGroupedQuery("date", undefined, filters.tz_offset_minutes) &&
+    [...dailyStatsMap.values()].some((stats) => stats.dates.size > 0);
+  if (needsImportedRawPlan) {
+    budget.assertAvailable(1);
+    budget.reserve(1);
+  }
+  const importedClickPlan = needsImportedRawPlan
+    ? await loadTieredClickPlan(
+        storageEnv!,
+        programIds,
+        new Map(bounds.map((b) => [b.programId, b.bounds])),
+        { from: filters.from, to: filters.to, preferD1ForUnprunedRaw: true, allowUnprunedD1PartialRead: true },
+      )
+    : clickPlan;
 
   const groupedClickWindowCount = clickPlan
     ? [...clickPlan.byProgram.values()].reduce(
@@ -1871,7 +1948,7 @@ export async function listCampaignReports(
       );
   const groupedCalls =
     groupedClickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
-  const importedPlan = planImportedClickCost(dailyStatsMap, filters, clickPlan);
+  const importedPlan = planImportedClickCost(dailyStatsMap, filters, importedClickPlan);
   const rateDates = new Set<string>();
   for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.add(date);
   const fxCalls = maxFxRateD1Calls(rateDates.size);
@@ -1900,7 +1977,7 @@ export async function listCampaignReports(
   }
   budget.reserve(importedPlan.d1Calls + fxCalls);
   const [replacedClickCost, fxRates] = await Promise.all([
-    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, clickPlan, datesByProgram),
+    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, importedClickPlan, datesByProgram),
     rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
   ]);
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
@@ -2101,7 +2178,12 @@ export async function getCampaignTrendsWithCurrency(
             storageEnv,
             [programId],
             new Map([[programId, bounds[0]?.bounds ?? null]]),
-            { from: filters.from, to: filters.to },
+            {
+              from: filters.from,
+              to: filters.to,
+              preferD1ForUnprunedRaw: isRawOnlyGroupedQuery("date", undefined, filters.tz_offset_minutes),
+              allowUnprunedD1PartialRead: true,
+            },
           );
         })()
       : undefined;

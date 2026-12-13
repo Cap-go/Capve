@@ -22,7 +22,7 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
    - Before issuing a signed click, Capve retains each selected offer and lander in `archived_click_refs` once per campaign. A bounded isolate cache avoids repeated writes. This protects signed links even when sampling omits their clicks. If that check fails, capture falls back to D1.
    - Conversion postbacks (`/click?cnv_id=...` and `POST /api/v1/convert`) verify the HMAC signature, best-effort enrich full click context from WAE or R2, and materialize the single converted click row into D1 `clicks` (`INSERT OR IGNORE`). Even if WAE sampled out the click or a conversion arrives >90 days later, attribution never drops.
 2. **Archive-first, verify-before-prune**:
-   - The resumable archive cron (`5,15,25,35,45,55 * * * *`, every 10 minutes in its own Worker invocation, `worker/cron/archive-clicks.ts`) archives completed UTC days from D1 (> `CLICK_HOT_DAYS`, default `90`) and WAE into R2 (rollup + raw NDJSON, up to 25 campaign-days per batch = 3,600 campaign-days/day), verifies every raw part and rollup object via `R2.head()`, and records each partition in `click_archive_days`.
+   - The resumable archive cron (`5,15,25,35,45,55 * * * *`, every 10 minutes in its own Worker invocation, `worker/cron/archive-clicks.ts`) archives completed UTC days from D1 (> `D1_ARCHIVE_AFTER_DAYS`, which defaults to `CLICK_HOT_DAYS = 90` and can be lowered to e.g. `1` to pre-build compact R2 rollups) and WAE into R2 (rollup + raw NDJSON, up to 25 campaign-days per batch = 3,600 campaign-days/day), verifies every raw part and rollup object via `R2.head()`, and records each partition in `click_archive_days` (along with any overflowed rollup dimensions in `overflow_dims_json`).
    - For WAE days, the daily rollup is derived directly from the same cost-reconciled raw click stream written to R2, so raw parts and rollups always publish consistent spend.
    - `pruneArchivedD1Clicks` only deletes **non-converted** D1 rows on days whose rollup and every raw part are verified in R2 and past a short grace window so in-flight D1 report scans finish cleanly. Converted clicks remain in D1 forever.
    - When `CLICKS_ARCHIVE` is bound, `runRetention` never deletes unarchived raw clicks.
@@ -36,13 +36,13 @@ Every D1 `INSERT INTO clicks` writes the table row plus 7 secondary indexes plus
 
 | Mode | Behavior |
 | --- | --- |
-| `d1` (default when `CLICKS_AE` is unbound) | Writes & reads clicks from D1. If `CLICKS_ARCHIVE` is bound, days older than `CLICK_HOT_DAYS` are archived to R2 and read seamlessly from R2. |
+| `d1` (default when `CLICKS_AE` is unbound) | Writes & reads clicks from D1. If `CLICKS_ARCHIVE` is bound, completed days older than `D1_ARCHIVE_AFTER_DAYS` (default `CLICK_HOT_DAYS`) are archived to R2 rollups, while D1 pruning still strictly waits for `CLICK_HOT_DAYS`. |
 | `hybrid` | Dual-writes clicks to D1 and WAE (`CLICKS_AE`), reads from D1 + R2. Safe warm-up mode. |
 | `wae` | No routine D1 raw click inserts after cutover. First use persists campaign target references (writes to WAE, signs `clk_w_...` and `/lp?t=...`, reads WAE for last 90d + R2 for >90d + unpruned pre-cutover D1, syncs monthly `billing_usage` from WAE every 15 min). **Automatically degrades to `hybrid`** if `CF_ANALYTICS_API_TOKEN` or `CF_ACCOUNT_ID` is missing so deployments never break before secrets are set. |
 
 ## Production Activation Steps (capve.app)
 
-`wrangler.toml` `[env.production]` already binds `CLICKS_AE` (`capve_clicks`), `CLICKS_ARCHIVE` (`capve-clicks-archive`), and sets `CLICK_STORAGE_MODE = "wae"`, `CF_ACCOUNT_ID`, `CLICKS_AE_DATASET`, and `CLICK_HOT_DAYS = "90"`. The deploy workflow creates `capve-clicks-archive` if it does not exist yet and runs migration `0048`.
+`wrangler.toml` `[env.production]` already binds `CLICKS_AE` (`capve_clicks`), `CLICKS_ARCHIVE` (`capve-clicks-archive`), and sets `CLICK_STORAGE_MODE = "wae"`, `CF_ACCOUNT_ID`, `CLICKS_AE_DATASET`, `CLICK_HOT_DAYS = "90"`, and `D1_ARCHIVE_AFTER_DAYS = "1"` (pre-archiving completed D1 days to compact R2 rollups while keeping D1 rows unpruned for 90 days). The deploy workflow creates `capve-clicks-archive` if it does not exist yet and runs migrations `0048` and `0049`.
 
 Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `hybrid` mode** (dual-writing to D1 + WAE, reading D1 + R2). To activate **full `wae` mode**:
 

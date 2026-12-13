@@ -1040,10 +1040,19 @@ describe("dashboard performance, caching & telemetry", () => {
     expect((ddSingle.body as { rows: unknown[] }).rows).toHaveLength(10);
     expect(ddSingle.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
 
-    // 2-level all-time exceeds combined budget (~1,060 scans > 850) -> fails fast with 400 before any click scan
+    // Single-pass 2-level all-time drilldown scans clicks ONCE (~530 scans <= 850) -> 200
+    const ddAllTime = await apiFetch("/api/reports/drilldown?by=campaign,country", {
+      cacheTtl: "0",
+      cookieOverride: ddCookie,
+    });
+    expect(ddAllTime.res.status).toBe(200);
+    expect(ddAllTime.metrics.rpcCalls).toBeLessThanOrEqual(MAX_REPORT_D1_QUERIES);
+
+    // When a drilldown exceeds the invocation query budget, it still fails fast with 400 before any click scan
     const ddOversized = await apiFetch("/api/reports/drilldown?by=campaign,country", {
       cacheTtl: "0",
       cookieOverride: ddCookie,
+      maxD1Queries: "400",
     });
     expect(ddOversized.res.status).toBe(400);
     expect((ddOversized.body as { error: string }).error).toMatch(/Narrow the date range/i);

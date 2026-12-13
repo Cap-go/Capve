@@ -110,6 +110,16 @@ function intersectInterval(a: TimeInterval, b: TimeInterval): TimeInterval | nul
   return to >= from ? { from, to } : null;
 }
 
+function parseOverflowDims(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Loads `click_storage_state` + `click_archive_days` for `programIds` and partitions
  * each program's click range into strictly disjoint D1, WAE, and R2 slices.
@@ -118,7 +128,16 @@ export async function loadTieredClickPlan(
   env: Env | undefined,
   programIds: string[],
   programBounds: Map<string, TimeInterval | null>,
-  opts: { from?: number; to?: number; now?: number } = {},
+  opts: {
+    from?: number;
+    to?: number;
+    now?: number;
+    preferD1ForUnprunedRaw?: boolean;
+    /** Read-only callers may route partial-day bounds on unpruned pre-archived days to D1; write callers (cost updates) must NOT skip R2. */
+    allowUnprunedD1PartialRead?: boolean;
+    /** Single rollup dimension requested by a read-only caller; if a day overflowed this dimension, stay on intact unpruned D1 instead of scanning raw R2 parts. */
+    rollupDim?: string;
+  } = {},
 ): Promise<TieredClickPlan> {
   const mode = env ? resolveClickStorageMode(env) : "d1";
   const now = opts.now ?? Date.now();
@@ -150,7 +169,7 @@ export async function loadTieredClickPlan(
   let state: StorageState = emptyState;
   const samples = new Map<string, TimeInterval>();
   const fallback = new Map<string, TimeInterval>();
-  const archivedByProgram = new Map<string, ArchiveDayRow[]>();
+  const archivedByProgram = new Map<string, Array<ArchiveDayRow & { d1_intact?: number }>>();
   try {
     const chunks: string[][] = [];
     for (let i = 0; i < programIds.length; i += 80) chunks.push(programIds.slice(i, i + 80));
@@ -158,20 +177,23 @@ export async function loadTieredClickPlan(
       env.DB.prepare("SELECT cutover_at, wae_billing_synced_at FROM click_storage_state WHERE id = 1"),
     ];
     for (const chunk of chunks) {
-      const conds = [`program_id IN (${chunk.map(() => "?").join(",")})`];
+      const conds = [`a.program_id IN (${chunk.map(() => "?").join(",")})`];
       const binds: unknown[] = [...chunk];
       if (opts.from != null) {
-        conds.push("day >= ?");
+        conds.push("a.day >= ?");
         binds.push(new Date(opts.from - DAY_MS).toISOString().slice(0, 10));
       }
       if (opts.to != null) {
-        conds.push("day <= ?");
+        conds.push("a.day <= ?");
         binds.push(new Date(opts.to + DAY_MS).toISOString().slice(0, 10));
       }
       stmts.push(
-        env.DB.prepare(`SELECT * FROM click_archive_days WHERE ${conds.join(" AND ")} ORDER BY day ASC`).bind(
-          ...binds,
-        ),
+        env.DB.prepare(
+          `SELECT a.*, CASE WHEN d.last_attempt = -2 THEN 1 ELSE 0 END AS d1_intact
+           FROM click_archive_days a
+           LEFT JOIN d1_click_days d ON d.program_id = a.program_id AND d.day = a.day
+           WHERE ${conds.join(" AND ")} ORDER BY a.day ASC`,
+        ).bind(...binds),
       );
     }
     // Seek the two endpoints in each partial index instead of scanning click
@@ -204,7 +226,7 @@ export async function loadTieredClickPlan(
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
-      for (const row of (responses[i]?.results ?? []) as ArchiveDayRow[]) {
+      for (const row of (responses[i]?.results ?? []) as Array<ArchiveDayRow & { d1_intact?: number }>) {
         const list = archivedByProgram.get(row.program_id);
         if (list) list.push(row);
         else archivedByProgram.set(row.program_id, [row]);
@@ -220,6 +242,9 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
+  // Keep a 1-day safety margin before the pruning boundary so a long-running D1 export
+  // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
+  const safeHotCutoffDay = utcDayString(now - Math.max(0, hotDays - 1) * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
@@ -289,6 +314,25 @@ export async function loadTieredClickPlan(
       const de = utcDayEndMs(dayRow.day);
       if (de < effectiveRange.from || ds > effectiveRange.to) continue;
       if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
+        // When a D1 day was pre-archived before `hotDays`, require durable proof that pruning has
+        // never started (`d1_intact === 1` and `pruned_at == null`) plus a 1-day margin before the
+        // pruning cutoff so even an export crossing UTC midnight cannot race with pruning.
+        const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
+        const dimOverflowed = Boolean(
+          opts.rollupDim &&
+            dayRow.overflow_dims_json &&
+            parseOverflowDims(dayRow.overflow_dims_json).includes(opts.rollupDim),
+        );
+        if (
+          dayRow.pruned_at == null &&
+          dayRow.d1_intact === 1 &&
+          dayRow.day >= safeHotCutoffDay &&
+          (opts.preferD1ForUnprunedRaw ||
+            dimOverflowed ||
+            (opts.allowUnprunedD1PartialRead && partialDay))
+        ) {
+          continue;
+        }
         r2Days.push(dayRow);
         r2ExcludedIntervals.push({ from: ds, to: de });
       } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
@@ -739,7 +783,9 @@ export async function queryTieredAffiliateTotals(
   const d1Bound =
     boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
 
-  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]));
+  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
+    rollupDim: "affiliate",
+  });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) {
     return {
@@ -803,6 +849,9 @@ export async function queryTieredCreativeClicks(
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: range.from,
     to: range.to,
+    preferD1ForUnprunedRaw: slot != null,
+    allowUnprunedD1PartialRead: true,
+    rollupDim: slot == null ? "creative_id" : undefined,
   });
   const part = plan.byProgram.get(programId);
   if (!part) {
@@ -1089,6 +1138,7 @@ export async function queryTieredClickLog(
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: page.from,
     to: page.to,
+    preferD1ForUnprunedRaw: true,
   });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) return null;
@@ -1331,6 +1381,8 @@ export async function exportTieredClickLogCsvPages(
   const d1Bound =
     boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
 
+  // Always read archived days from immutable R2 during streaming CSV exports so a slow
+  // stream crossing one or more UTC midnights can never lose rows to `pruneArchivedD1Clicks`.
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: filters.from,
     to: filters.to,
