@@ -538,4 +538,39 @@ describe("drilldown, timezone, automation, tracking domains", () => {
       (await SELF.fetch(`http://track.example.com/c/${program.campaign_key}`, { redirect: "manual" })).status,
     ).toBe(404);
   });
+
+  it("DrilldownRequestTracker distinguishes canceled requests across A -> B -> A while deferred and reuses loaded queries", async () => {
+    const { DrilldownRequestTracker } = await import("../src/lib/drilldown-load");
+    const tracker = new DrilldownRequestTracker();
+
+    // Initial deferred mount waits for parent, then fetches once parent finishes.
+    expect(tracker.plan("A", true)).toBe("defer");
+    expect(tracker.plan("A", false)).toBe("fetch");
+    const reqA1 = tracker.start("A");
+
+    // Toggling parent defer while A is still in flight does not defer or cancel A.
+    expect(tracker.shouldDefer("A", true)).toBe(false);
+
+    // Switching A -> B while parent is deferred cancels A immediately; switching back to A
+    // while still deferred must defer instead of starting a second A request early.
+    expect(tracker.shouldDefer("B", true)).toBe(true);
+    tracker.cancel(reqA1);
+    expect(tracker.shouldDefer("A", true)).toBe(true);
+    expect(tracker.plan("A", true)).toBe("defer");
+
+    // Once deferral ends, A starts a fresh request; settling stale reqA1 cannot clobber reqA2.
+    expect(tracker.plan("A", false)).toBe("fetch");
+    const reqA2 = tracker.start("A");
+    tracker.finish(reqA1);
+    expect(tracker.shouldDefer("A", true)).toBe(false);
+    tracker.complete(reqA2, "A");
+
+    // Loaded A stays reusable across defer toggles and after switching A -> B (failed) -> A.
+    expect(tracker.plan("A", true)).toBe("reuse");
+    expect(tracker.plan("B", false)).toBe("fetch");
+    const reqB = tracker.start("B");
+    tracker.finish(reqB); // B failed without completing
+    expect(tracker.plan("A", false)).toBe("reuse");
+    expect(tracker.plan("A", true)).toBe("reuse");
+  });
 });

@@ -745,17 +745,32 @@ async function archiveGuardedDay(
 
   // Both checks must be atomic with publication. A racing writer either dirties this
   // snapshot first or sees the published R2 day when it plans its update.
-  const published = await env.DB.prepare(
-    `INSERT INTO click_archive_days
-       (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-     SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
-     WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
-       AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
-     ON CONFLICT (program_id, day) DO NOTHING`,
-  ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
-    token, Date.now(), programId, day, exportToken).run();
-  if (published.meta.changes && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
-  return published.meta.changes ? totalClicks : null;
+  // Mark `d1_click_days.last_attempt = -2` atomically with publication to prove this
+  // day was archived under intact-tracking (distinguishing it from legacy pre-change
+  // archives whose pruning history is unknown, which have `last_attempt >= 0`).
+  const [published] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+       SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
+       WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
+         AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
+       ON CONFLICT (program_id, day) DO NOTHING`,
+    ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
+      token, Date.now(), programId, day, exportToken),
+    env.DB.prepare(
+      `UPDATE d1_click_days SET last_attempt = -2
+       WHERE program_id = ? AND day = ? AND last_attempt >= 0 AND export_token = ?
+         AND EXISTS (
+           SELECT 1 FROM click_archive_days
+           WHERE program_id = ? AND day = ? AND source = 'd1' AND rollup_key = ?
+             AND archived_at = ? AND pruned_at IS NULL
+         )`,
+    ).bind(programId, day, exportToken, programId, day, rKey, now),
+  ]);
+  const inserted = published!.meta.changes;
+  if (inserted && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
+  return inserted ? totalClicks : null;
 }
 
 /**
@@ -834,7 +849,7 @@ export async function pruneArchivedD1Clicks(
       const [, res] = await env.DB.batch([
         env.DB.prepare(
           `UPDATE d1_click_days SET last_attempt = -1
-           WHERE program_id = ? AND day = ? AND last_attempt >= 0
+           WHERE program_id = ? AND day = ? AND last_attempt != -1
              AND EXISTS (
                SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
                  AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL

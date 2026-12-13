@@ -4,6 +4,7 @@ import { automationApi, type DrilldownNode } from "../lib/api-automation";
 import { eventLabel, sortEvents } from "../lib/events";
 import { ErrorBox } from "./ui";
 import { REPORT_DIMENSIONS, dimensionLabel, groupOptions } from "../lib/report-dimensions";
+import { DrilldownRequestTracker } from "../lib/drilldown-load";
 
 const MAX_LEVELS = 4;
 
@@ -37,21 +38,27 @@ export function DrilldownPanel({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const loadedQueryKey = useRef("");
-  const activeQueryKey = useRef("");
+  const tracker = useRef<DrilldownRequestTracker | null>(null);
+  if (!tracker.current) tracker.current = new DrilldownRequestTracker();
   const events = useMemo(() => sortEvents([...collectEvents(rows)]), [rows]);
   const queryKey = `${levels.join(",")}|${campaignId ?? ""}|${from ?? ""}|${to ?? ""}`;
   // Only defer when we have not already loaded or started this exact query key.
-  const waitingForParent = defer && loadedQueryKey.current !== queryKey && activeQueryKey.current !== queryKey;
+  const waitingForParent = tracker.current.shouldDefer(queryKey, defer);
 
   useEffect(() => {
-    if (waitingForParent) {
+    const t = tracker.current!;
+    const action = t.plan(queryKey, waitingForParent);
+    if (action === "defer") {
       setLoading(true);
       return;
     }
-    if (loadedQueryKey.current === queryKey) return;
+    if (action === "reuse") {
+      setLoading(false);
+      setError("");
+      return;
+    }
     let cancelled = false;
-    activeQueryKey.current = queryKey;
+    const requestId = t.start(queryKey);
     setLoading(true);
     setError("");
     const load = async () => {
@@ -71,7 +78,7 @@ export function DrilldownPanel({
     load()
       .then((data) => {
         if (cancelled) return;
-        loadedQueryKey.current = queryKey;
+        t.complete(requestId, queryKey);
         setRows(data.rows);
         setTimezone(data.timezone);
         setExpanded(new Set());
@@ -80,11 +87,12 @@ export function DrilldownPanel({
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load drilldown");
       })
       .finally(() => {
-        if (activeQueryKey.current === queryKey) activeQueryKey.current = "";
+        t.finish(requestId);
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
+      t.cancel(requestId);
     };
   }, [queryKey, waitingForParent]);
 

@@ -177,7 +177,7 @@ export async function loadTieredClickPlan(
       }
       stmts.push(
         env.DB.prepare(
-          `SELECT a.*, CASE WHEN d.day IS NOT NULL AND d.last_attempt >= 0 THEN 1 ELSE 0 END AS d1_intact
+          `SELECT a.*, CASE WHEN d.last_attempt = -2 THEN 1 ELSE 0 END AS d1_intact
            FROM click_archive_days a
            LEFT JOIN d1_click_days d ON d.program_id = a.program_id AND d.day = a.day
            WHERE ${conds.join(" AND ")} ORDER BY a.day ASC`,
@@ -828,6 +828,8 @@ export async function queryTieredCreativeClicks(
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: range.from,
     to: range.to,
+    preferD1ForUnprunedRaw: slot != null,
+    allowUnprunedD1PartialRead: true,
   });
   const part = plan.byProgram.get(programId);
   if (!part) {
@@ -1357,10 +1359,11 @@ export async function exportTieredClickLogCsvPages(
   const d1Bound =
     boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
 
+  // Always read archived days from immutable R2 during streaming CSV exports so a slow
+  // stream crossing one or more UTC midnights can never lose rows to `pruneArchivedD1Clicks`.
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: filters.from,
     to: filters.to,
-    preferD1ForUnprunedRaw: true,
   });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) return null;

@@ -5203,7 +5203,7 @@ describe("late LP delivery and archive retention", () => {
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollupKey!))?.total.click_cost_cents).toBe(180);
 
     // If a day is partially pruned under a lower CLICK_HOT_DAYS and CLICK_HOT_DAYS is later raised,
-    // `d1_click_days.export_token = '__pruning__'` ensures raw queries still route to R2 instead of incomplete D1.
+    // `d1_click_days.last_attempt = -1` ensures raw queries still route to R2 instead of incomplete D1.
     await env.DB.prepare(
       `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
        VALUES ('clk_pre_2', ?, ?, 'ZA', 'z2', 25, 0, 1, ?)`,
@@ -5218,5 +5218,119 @@ describe("late LP delivery and archive retention", () => {
     );
     expect(afterPartial.byProgram.get(s.programId)?.r2Days).toHaveLength(1);
     expect(afterPartial.byProgram.get(s.programId)?.d1Ranges).toEqual([]);
+  });
+
+  it("routes legacy archived days with unknown pruning history (pre-change partial prune) to R2 instead of D1", async () => {
+    const s = await seedOwnerAndCampaign("legacy-partial-prune");
+    const now = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const twoDaysAgo = Date.UTC(2026, 11, 11, 10, 0, 0);
+    const day = utcDayString(twoDaysAgo);
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_leg_1', ?, ?, 'ZA', 'z1', 25, 0, 1, ?),
+              ('clk_leg_2', ?, ?, 'ZA', 'z2', 25, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo, s.programId, s.affId, twoDaysAgo + 1000).run();
+    const storage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    expect((await archiveD1ClicksToR2(storage, { now })).archivedDays).toBe(1);
+
+    // Simulate a legacy base-revision partial prune: one click deleted, pruned_at still NULL,
+    // and d1_click_days.last_attempt left at its positive archive timestamp (never marked -2 or -1).
+    await env.DB.prepare("DELETE FROM clicks WHERE id = 'clk_leg_1'").run();
+    await env.DB.prepare(
+      "UPDATE d1_click_days SET last_attempt = ? WHERE program_id = ? AND day = ?",
+    ).bind(now - 60_000, s.programId, day).run();
+
+    const { loadTieredClickPlan } = await import("../worker/lib/click-query");
+    const plan = await loadTieredClickPlan(
+      storage,
+      [s.programId],
+      new Map([[s.programId, { from: twoDaysAgo + 1000, to: twoDaysAgo + 1000 }]]),
+      { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1, now, preferD1ForUnprunedRaw: true },
+    );
+    expect(plan.byProgram.get(s.programId)?.r2Days).toHaveLength(1);
+    expect(plan.byProgram.get(s.programId)?.d1Ranges).toEqual([]);
+  });
+
+  it("preserves all rows in exportTieredClickLogCsvPages when D1 pruning runs between pages across multiple UTC midnights", async () => {
+    const s = await seedOwnerAndCampaign("csv-export-pruned-midnights");
+    const startNow = Date.now();
+    const archivedDayTs = utcDayStartMs(utcDayString(startNow - 2 * 86_400_000)) + 12 * 3600_000;
+    const day = utcDayString(archivedDayTs);
+    for (let i = 0; i < 4; i++) {
+      await env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+         VALUES (?, ?, ?, 'US', ?, 10, 0, 1, ?)`,
+      ).bind(`clk_csv_${i}`, s.programId, s.affId, `s${i}`, archivedDayTs + i * 1000).run();
+    }
+    const storage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "3",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    expect((await archiveD1ClicksToR2(storage, { now: startNow })).archivedDays).toBe(1);
+
+    const { exportTieredClickLogCsvPages } = await import("../worker/lib/click-query");
+    const gen = await exportTieredClickLogCsvPages(
+      storage,
+      s.programId,
+      { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1 },
+      { pageSize: 2, maxRows: 10 },
+    );
+    expect(gen).not.toBeNull();
+
+    const firstPage = await gen!.next();
+    expect(firstPage.done).toBe(false);
+    expect(firstPage.value).toHaveLength(2);
+
+    // Advance past TWO UTC midnights and prune all D1 rows before reading the remaining pages.
+    const afterTwoMidnights = startNow + 2 * 86_400_000 + 600_000;
+    const pruned = await pruneArchivedD1Clicks(storage, { now: afterTwoMidnights, hotDays: 3 });
+    expect(pruned.prunedClicks).toBe(4);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?").bind(s.programId).first("n")).toBe(0);
+
+    const rows: Array<Array<string | number>> = [...firstPage.value!];
+    for await (const page of gen!) rows.push(...page);
+    expect(rows).toHaveLength(4);
+    expect(rows.map((r) => r[0]).sort()).toEqual(["clk_csv_0", "clk_csv_1", "clk_csv_2", "clk_csv_3"]);
+  });
+
+  it("keeps queryTieredCreativeClicks with a custom slot on intact unpruned D1 while slot=null uses R2 rollups", async () => {
+    const s = await seedOwnerAndCampaign("creative-slot-pre-archived");
+    const now = Date.now();
+    const twoDaysAgo = utcDayStartMs(utcDayString(now - 2 * 86_400_000)) + 10 * 3600_000;
+    const day = utcDayString(twoDaysAgo);
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, creative_id, sub2, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_cr_1', ?, ?, 'cre_1', 'ad_42', 50, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo).run();
+    const storage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    expect((await archiveD1ClicksToR2(storage, { now })).archivedDays).toBe(1);
+
+    const { queryTieredCreativeClicks } = await import("../worker/lib/click-query");
+    const range = { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1 };
+
+    // With a custom slot (`sub2`), intact pre-archived days stay on grouped D1 (no R2 raw scan).
+    const withSlot = await queryTieredCreativeClicks(storage, s.programId, "sub2", { from: twoDaysAgo, to: twoDaysAgo }, range);
+    expect(withSlot.d1Ranges).toHaveLength(1);
+    expect(withSlot.extraRows).toEqual([]);
+
+    // Without a custom slot (`null`), full pre-archived days use the compact R2 rollup directly.
+    const withoutSlot = await queryTieredCreativeClicks(storage, s.programId, null, { from: twoDaysAgo, to: twoDaysAgo }, range);
+    expect(withoutSlot.d1Ranges).toEqual([]);
+    expect(withoutSlot.extraRows).toEqual([{ k: "cre_1", clicks: 1, bot_clicks: 0, cost: 50 }]);
   });
 });
