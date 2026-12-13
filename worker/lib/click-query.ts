@@ -157,7 +157,7 @@ export async function loadTieredClickPlan(
   let state: StorageState = emptyState;
   const samples = new Map<string, TimeInterval>();
   const fallback = new Map<string, TimeInterval>();
-  const archivedByProgram = new Map<string, ArchiveDayRow[]>();
+  const archivedByProgram = new Map<string, Array<ArchiveDayRow & { d1_intact?: number }>>();
   try {
     const chunks: string[][] = [];
     for (let i = 0; i < programIds.length; i += 80) chunks.push(programIds.slice(i, i + 80));
@@ -165,20 +165,23 @@ export async function loadTieredClickPlan(
       env.DB.prepare("SELECT cutover_at, wae_billing_synced_at FROM click_storage_state WHERE id = 1"),
     ];
     for (const chunk of chunks) {
-      const conds = [`program_id IN (${chunk.map(() => "?").join(",")})`];
+      const conds = [`a.program_id IN (${chunk.map(() => "?").join(",")})`];
       const binds: unknown[] = [...chunk];
       if (opts.from != null) {
-        conds.push("day >= ?");
+        conds.push("a.day >= ?");
         binds.push(new Date(opts.from - DAY_MS).toISOString().slice(0, 10));
       }
       if (opts.to != null) {
-        conds.push("day <= ?");
+        conds.push("a.day <= ?");
         binds.push(new Date(opts.to + DAY_MS).toISOString().slice(0, 10));
       }
       stmts.push(
-        env.DB.prepare(`SELECT * FROM click_archive_days WHERE ${conds.join(" AND ")} ORDER BY day ASC`).bind(
-          ...binds,
-        ),
+        env.DB.prepare(
+          `SELECT a.*, CASE WHEN d.day IS NOT NULL AND d.last_attempt >= 0 THEN 1 ELSE 0 END AS d1_intact
+           FROM click_archive_days a
+           LEFT JOIN d1_click_days d ON d.program_id = a.program_id AND d.day = a.day
+           WHERE ${conds.join(" AND ")} ORDER BY a.day ASC`,
+        ).bind(...binds),
       );
     }
     // Seek the two endpoints in each partial index instead of scanning click
@@ -211,7 +214,7 @@ export async function loadTieredClickPlan(
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
-      for (const row of (responses[i]?.results ?? []) as ArchiveDayRow[]) {
+      for (const row of (responses[i]?.results ?? []) as Array<ArchiveDayRow & { d1_intact?: number }>) {
         const list = archivedByProgram.get(row.program_id);
         if (list) list.push(row);
         else archivedByProgram.set(row.program_id, [row]);
@@ -227,7 +230,9 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
-  const hotCutoffDay = utcDayString(now - hotDays * DAY_MS);
+  // Keep a 1-day safety margin before the pruning boundary so a long-running D1 export
+  // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
+  const safeHotCutoffDay = utcDayString(now - Math.max(0, hotDays - 1) * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
@@ -297,15 +302,14 @@ export async function loadTieredClickPlan(
       const de = utcDayEndMs(dayRow.day);
       if (de < effectiveRange.from || ds > effectiveRange.to) continue;
       if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
-        // When a D1 day was pre-archived before `hotDays` (`pruned_at IS NULL && day >= hotCutoffDay`),
-        // its raw rows are guaranteed still 100% intact in D1. Read-only callers can keep raw-only
-        // queries (multi-dim drilldown, ip/user_agent/external_id, click logs, sub-day partial ranges)
-        // on indexed D1 while routing rollup-capable reports to compact R2 daily rollups. Write callers
-        // (such as applyCostUpdateLocked) leave both flags unset so R2 and D1 always stay synchronized.
+        // When a D1 day was pre-archived before `hotDays`, require durable proof that pruning has
+        // never started (`d1_intact === 1` and `pruned_at == null`) plus a 1-day margin before the
+        // pruning cutoff so even an export crossing UTC midnight cannot race with pruning.
         const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
         if (
           dayRow.pruned_at == null &&
-          dayRow.day >= hotCutoffDay &&
+          dayRow.d1_intact === 1 &&
+          dayRow.day >= safeHotCutoffDay &&
           (opts.preferD1ForUnprunedRaw || (opts.allowUnprunedD1PartialRead && partialDay))
         ) {
           continue;

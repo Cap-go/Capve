@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatMoneyTotals, formatPercent, formatProfit } from "../lib/api";
 import { automationApi, type DrilldownNode } from "../lib/api-automation";
 import { eventLabel, sortEvents } from "../lib/events";
@@ -37,14 +37,21 @@ export function DrilldownPanel({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const loadedQueryKey = useRef("");
+  const activeQueryKey = useRef("");
   const events = useMemo(() => sortEvents([...collectEvents(rows)]), [rows]);
+  const queryKey = `${levels.join(",")}|${campaignId ?? ""}|${from ?? ""}|${to ?? ""}`;
+  // Only defer when we have not already loaded or started this exact query key.
+  const waitingForParent = defer && loadedQueryKey.current !== queryKey && activeQueryKey.current !== queryKey;
 
   useEffect(() => {
-    if (defer) {
+    if (waitingForParent) {
       setLoading(true);
       return;
     }
+    if (loadedQueryKey.current === queryKey) return;
     let cancelled = false;
+    activeQueryKey.current = queryKey;
     setLoading(true);
     setError("");
     const load = async () => {
@@ -64,6 +71,7 @@ export function DrilldownPanel({
     load()
       .then((data) => {
         if (cancelled) return;
+        loadedQueryKey.current = queryKey;
         setRows(data.rows);
         setTimezone(data.timezone);
         setExpanded(new Set());
@@ -72,12 +80,13 @@ export function DrilldownPanel({
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load drilldown");
       })
       .finally(() => {
+        if (activeQueryKey.current === queryKey) activeQueryKey.current = "";
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [levels.join(","), campaignId, from, to, defer]);
+  }, [queryKey, waitingForParent]);
 
   function setLevel(index: number, value: string) {
     setCustomLevels((prev) => {

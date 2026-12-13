@@ -5201,5 +5201,22 @@ describe("late LP delivery and archive retention", () => {
     const rollupKey = await env.DB.prepare("SELECT rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?")
       .bind(s.programId, day).first<string>("rollup_key");
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, rollupKey!))?.total.click_cost_cents).toBe(180);
+
+    // If a day is partially pruned under a lower CLICK_HOT_DAYS and CLICK_HOT_DAYS is later raised,
+    // `d1_click_days.export_token = '__pruning__'` ensures raw queries still route to R2 instead of incomplete D1.
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_pre_2', ?, ?, 'ZA', 'z2', 25, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo + 1000).run();
+    const partialPrune = await pruneArchivedD1Clicks(storage, { now, hotDays: 1, batchSize: 1, maxBatches: 1 });
+    expect(partialPrune.prunedClicks).toBe(1);
+    const afterPartial = await loadTieredClickPlan(
+      storage,
+      [s.programId],
+      new Map([[s.programId, { from: twoDaysAgo, to: twoDaysAgo + 1000 }]]),
+      { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1, now, preferD1ForUnprunedRaw: true },
+    );
+    expect(afterPartial.byProgram.get(s.programId)?.r2Days).toHaveLength(1);
+    expect(afterPartial.byProgram.get(s.programId)?.d1Ranges).toEqual([]);
   });
 });

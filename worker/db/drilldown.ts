@@ -44,6 +44,7 @@ function serializeTuple(values: Array<string | null>): string | null {
  */
 function rollUpLevel(
   deepRows: GroupedReportRow[],
+  rawCostTotals: ReadonlyMap<string, Record<string, number>>,
   deepSize: number,
   targetSize: number,
   rootDimension: GroupDimension,
@@ -93,7 +94,7 @@ function rollUpLevel(
     for (const [cur, cents] of Object.entries(row.revenue_by_currency)) {
       acc.revenue_by_currency[cur] = (acc.revenue_by_currency[cur] ?? 0) + cents;
     }
-    for (const [cur, cents] of Object.entries(row.cost_by_currency)) {
+    for (const [cur, cents] of Object.entries(rawCostTotals.get(row.key ?? "\u0000") ?? row.cost_by_currency)) {
       acc.cost_by_currency[cur] = (acc.cost_by_currency[cur] ?? 0) + cents;
     }
     for (const [ev, em] of Object.entries(row.event_metrics)) {
@@ -170,6 +171,7 @@ export async function getDrilldownReport(
 
   const levels: GroupedReportRow[][] = [];
   if (canRollUp) {
+    const rawCostTotals = new Map<string, Record<string, number>>();
     const deepRows = await getGroupedReport(db, userId, dimensions[0], {
       ...deepOptions,
       preloaded_program_ids: ctx.programIds,
@@ -177,6 +179,7 @@ export async function getDrilldownReport(
       preloaded_click_plan: ctx.clickPlan,
       preloaded_cost_currencies: ctx.costCurrencies,
       query_budget: budget,
+      raw_cost_totals: rawCostTotals,
       defer_cross_currency_profit: true,
     });
 
@@ -184,7 +187,7 @@ export async function getDrilldownReport(
       const levelRows =
         depth === dimensions.length - 1
           ? deepRows
-          : rollUpLevel(deepRows, dimensions.length, depth + 1, dimensions[0]);
+          : rollUpLevel(deepRows, rawCostTotals, dimensions.length, depth + 1, dimensions[0]);
       if (!options.defer_cross_currency_profit) {
         await applyGroupedCrossCurrencyProfit(
           db,

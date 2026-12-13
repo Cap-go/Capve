@@ -451,6 +451,11 @@ export type GroupedReportOptions = ReportFilters & {
   /** Shared per-invocation D1 query budget (keeps total calls strictly below D1's 1,000-query limit). */
   query_budget?: D1QueryBudget;
   /**
+   * Optional collector populated with unrounded per-currency cost totals keyed by `row.key ?? "\u0000"`.
+   * Used by single-pass drilldown rollups so fractional CPM costs sum cleanly before rounding each level.
+   */
+  raw_cost_totals?: Map<string, Record<string, number>>;
+  /**
    * Caller replaces profit itself (campaign list uses accounting cost, trends
    * attach profit per day). Skips the extra revenue-by-day scan.
    */
@@ -1430,6 +1435,9 @@ export async function getGroupedReport(
   const currency = primaryCurrency(currencyCounts);
 
   const rows = [...groups.values()].map((acc) => {
+    if (options.raw_cost_totals) {
+      options.raw_cost_totals.set(acc.key ?? "\u0000", { ...acc.cost_by_currency });
+    }
     const cost = finalizeCost(acc.cost_by_currency);
     const base = computeMetrics({
       clicks: acc.clicks,

@@ -828,25 +828,35 @@ export async function pruneArchivedD1Clicks(
     while (batchesUsed < maxBatches) {
       batchesUsed++;
       // A spend edit or LP visit can invalidate the day during the R2 checks.
-      // Prune only the verified generation, rechecking inside each write.
-      const res = await env.DB.prepare(
-        `DELETE FROM clicks WHERE id IN (
-           SELECT c.id FROM clicks c
-           WHERE c.program_id = ?
-             AND c.created_at >= ? AND c.created_at < ?
-             AND substr(c.id, 1, 9) != 'clk_test_'
-             AND substr(c.id, 1, 6) != 'clk_w_'
-             AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
-             AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
-           LIMIT ?
-         ) AND EXISTS (
-           SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
-             AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
-         )`,
-      )
-        .bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key)
-        .run();
-      const deleted = res.meta?.changes ?? 0;
+      // Atomically mark `d1_click_days.last_attempt = -1` alongside the first deletion
+      // (untouched by triggers) so read planners have durable proof that D1 pruning has
+      // started even if `pruned_at` stays NULL after a partial prune and `CLICK_HOT_DAYS` increases.
+      const [, res] = await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE d1_click_days SET last_attempt = -1
+           WHERE program_id = ? AND day = ? AND last_attempt >= 0
+             AND EXISTS (
+               SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+                 AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
+             )`,
+        ).bind(row.program_id, row.day, row.program_id, row.day, row.rollup_key),
+        env.DB.prepare(
+          `DELETE FROM clicks WHERE id IN (
+             SELECT c.id FROM clicks c
+             WHERE c.program_id = ?
+               AND c.created_at >= ? AND c.created_at < ?
+               AND substr(c.id, 1, 9) != 'clk_test_'
+               AND substr(c.id, 1, 6) != 'clk_w_'
+               AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+               AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
+             LIMIT ?
+           ) AND EXISTS (
+             SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
+               AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
+           )`,
+        ).bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key),
+      ]);
+      const deleted = res!.meta?.changes ?? 0;
       prunedClicks += deleted;
       if (deleted < batchSize) {
         dayDone = true;
