@@ -57,7 +57,7 @@ simple = { limit = 5, period = 60 }
 # At minutes 2,17,32,47: bounded billing-email scans, with a persisted continuation cursor.
 # Hourly ("17 * * * *"): pull traffic source spend (Adcash, ...) into click costs, and retry deleting
 # Cloudflare custom hostnames left without a tracking domain.
-# Every 10 min ("5,15,25,35,45,55 * * * *"): resumable R2 click archiving (D1 >90d & WAE) and verified D1 pruning.
+# Every 10 min ("5,15,25,35,45,55 * * * *"): resumable R2 click archiving (D1 >D1_ARCHIVE_AFTER_DAYS & WAE) and verified D1 pruning (>CLICK_HOT_DAYS).
 # Daily ("17 3 * * *"): data retention — prunes the postback delivery log (30 days) and,
 # only when RAW_CLICK_RETENTION_DAYS is set, raw clicks without conversions.
 # Daily ("41 5 * * *"): read linked Adcash and PropellerAds campaign status and set the

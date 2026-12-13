@@ -73,8 +73,8 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "cost-sync", run: (env) => syncAllSourceCosts(env) },
     { name: "tracking-domain-cleanup", run: (env) => retryHostnameCleanup(env) },
   ],
-  // Every 10 minutes (own invocation): archive completed D1 (>90d) and WAE days to R2 in
-  // resumable oldest-first batches and prune verified archived non-converted D1 rows.
+  // Every 10 minutes (own invocation): archive completed D1 (>D1_ARCHIVE_AFTER_DAYS) and WAE days to R2 in
+  // resumable oldest-first batches and prune verified archived non-converted D1 rows (>CLICK_HOT_DAYS).
   [CLICK_ARCHIVE_CRON]: [{ name: "archive-clicks", run: (env) => runClickArchiveCron(env) }],
   // Daily: postback delivery log pruning and OAuth token cleanup.
   "17 3 * * *": [
