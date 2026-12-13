@@ -738,8 +738,6 @@ CREATE TABLE IF NOT EXISTS archived_click_refs (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_archived_entity ON archived_click_refs(kind, entity_id, program_id);
 
-CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at, id)
-  WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
 

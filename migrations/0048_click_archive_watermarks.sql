@@ -95,10 +95,27 @@ CREATE TABLE IF NOT EXISTS d1_click_days (
   export_token TEXT,
   PRIMARY KEY(day, program_id)
 ) WITHOUT ROWID;
+-- Populate existing (day, program_id) pairs via idx_clicks_program_created(program_id, created_at)
+-- instead of full-scanning the clicks table so multi-million-row D1 databases migrate in milliseconds.
+WITH RECURSIVE
+  progs(pid) AS (SELECT id FROM programs),
+  days(pid, day_start) AS (
+    SELECT p.pid, (SELECT (MIN(created_at) / 86400000) * 86400000 FROM clicks WHERE program_id = p.pid)
+    FROM progs p
+    WHERE EXISTS (SELECT 1 FROM clicks WHERE program_id = p.pid)
+    UNION ALL
+    SELECT d.pid, (
+      SELECT (MIN(created_at) / 86400000) * 86400000
+      FROM clicks
+      WHERE program_id = d.pid AND created_at >= d.day_start + 86400000
+    )
+    FROM days d
+    WHERE d.day_start IS NOT NULL
+  )
 INSERT OR IGNORE INTO d1_click_days(day, program_id)
-SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch'), program_id FROM clicks
-WHERE substr(id, 1, 6) != 'clk_w_' AND substr(id, 1, 9) != 'clk_test_'
-  AND COALESCE(user_agent, '') != 'Capve Funnel Test';
+SELECT strftime('%Y-%m-%d', day_start / 1000, 'unixepoch'), pid
+FROM days
+WHERE day_start IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS d1_click_day_insert AFTER INSERT ON clicks
 WHEN substr(NEW.id, 1, 6) != 'clk_w_' AND substr(NEW.id, 1, 9) != 'clk_test_'
   AND COALESCE(NEW.user_agent, '') != 'Capve Funnel Test'
@@ -108,8 +125,6 @@ BEGIN
   ON CONFLICT(day, program_id) DO UPDATE SET export_token = NULL WHERE export_token IS NOT NULL;
 END;
 
-CREATE INDEX IF NOT EXISTS idx_d1_owned_clicks ON clicks(program_id, created_at, id)
-  WHERE substr(id, 1, 6) != 'clk_w_';
 CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
   WHERE user_agent = 'Capve Funnel Test';
 
