@@ -81,31 +81,31 @@ describe("hosted billing", () => {
     const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, month).first<{ clicks: number }>();
     expect(usage?.clicks).toBe(1);
     await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'test' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 1000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
-    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(1_000_000);
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 250000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(250_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     // Flagged bot clicks must not consume monthly click allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: { "User-Agent": "Googlebot/2.1" } });
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_000);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(250_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     // Real human click pushes usage over the Test allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const locked = await billingStatus(billingEnv, accountId);
     expect(locked.reason).toBe("traffic_limit");
-    expect(locked.clicks).toBe(1_000_001);
+    expect(locked.clicks).toBe(250_001);
     await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(1_000_001);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(250_001);
     await env.DB.prepare("UPDATE account_billing SET plan = 'starter' WHERE account_id = ?").bind(accountId).run();
-    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(5_000_000);
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(3_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 5000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 3000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
     await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
-    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(60_000_000);
+    expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(15_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 60000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("UPDATE billing_usage SET clicks = 15000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
@@ -1079,15 +1079,15 @@ describe("hosted billing", () => {
     const configured = { ...billingEnv, STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_WEBHOOK_SECRET: "whsec_test",
       STRIPE_PRICE_TEST: "price_test", STRIPE_PRICE_STARTER: "price_starter_49", STRIPE_PRICE_PRO: "price_pro" };
     const cases = [
-      ["price_test", "test", 1_000_000],
-      ["price_starter_49", "starter", 5_000_000],
-      ["price_pro", "pro", 60_000_000],
-      ["price_1UUFc0Pth1byRSsbw73wF7yf", "starter", 5_000_000],
-      ["price_1UlSbgPth1byRSsbuyKd1V3E", "starter", 5_000_000],
-      ["price_1UlSbhPth1byRSsbRTeL48dw", "starter", 5_000_000],
-      ["price_1UlSbiPth1byRSsblnLlteth", "pro", 60_000_000],
-      ["price_1UlSbjPth1byRSsbFkWSVtLg", "pro", 60_000_000],
-      ["price_1UUFcCPth1byRSsbOwrw6lvS", "pro", 60_000_000],
+      ["price_test", "test", 250_000],
+      ["price_starter_49", "starter", 3_000_000],
+      ["price_pro", "pro", 15_000_000],
+      ["price_1UUFc0Pth1byRSsbw73wF7yf", "starter", 3_000_000],
+      ["price_1UlSbgPth1byRSsbuyKd1V3E", "starter", 3_000_000],
+      ["price_1UlSbhPth1byRSsbRTeL48dw", "starter", 3_000_000],
+      ["price_1UlSbiPth1byRSsblnLlteth", "pro", 15_000_000],
+      ["price_1UlSbjPth1byRSsbFkWSVtLg", "pro", 15_000_000],
+      ["price_1UUFcCPth1byRSsbOwrw6lvS", "pro", 15_000_000],
     ] as const;
     let created = 1000;
     for (const [priceId, plan, limit] of cases) {

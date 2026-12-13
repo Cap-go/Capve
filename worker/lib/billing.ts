@@ -4,14 +4,16 @@ import type { Env } from "../types";
 import { requireUser } from "./access";
 
 /**
- * Live prices that do not match Test $19, Starter $49, or Pro $149.50.
+ * Live prices that must not be used for new Checkout.
  * Checkout refuses them. Webhooks still map them so current subscribers keep access.
+ * Test $29 / Starter $79 need NEW Stripe Price ids — do not reuse the legacy $29/$79 ids below
+ * (those remain webhook-mapped to Starter/Pro for existing subscribers).
  */
 const BLOCKED_CHECKOUT_PRICES: Record<string, string> = {
-  "price_1UUFc0Pth1byRSsbw73wF7yf": "the retired USD 74.50 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
-  "price_1UlSbgPth1byRSsbuyKd1V3E": "the USD 29.00 Starter price. Create a USD 49.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UUFc0Pth1byRSsbw73wF7yf": "the retired USD 74.50 Starter price. Create a USD 79.00 monthly price and set STRIPE_PRICE_STARTER to it.",
+  "price_1UlSbgPth1byRSsbuyKd1V3E": "the existing USD 29.00 price still mapped to Starter for legacy subscribers. Create a new USD 29.00 Test price and set STRIPE_PRICE_TEST to it (do not reuse this id).",
   "price_1UlSbhPth1byRSsbRTeL48dw": "the Starter annual price. Checkout is monthly only.",
-  "price_1UlSbiPth1byRSsblnLlteth": "the USD 79.00 Pro price. Set STRIPE_PRICE_PRO to the USD 149.50 monthly price.",
+  "price_1UlSbiPth1byRSsblnLlteth": "the existing USD 79.00 price still mapped to Pro for legacy subscribers. Create a new USD 79.00 Starter price and set STRIPE_PRICE_STARTER to it (do not reuse this id).",
   "price_1UlSbjPth1byRSsbFkWSVtLg": "the Pro annual price. Checkout is monthly only.",
 };
 

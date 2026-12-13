@@ -38,7 +38,7 @@ const FLOW = [
 ];
 
 const PROOF = [
-  { value: "$19/mo", label: "all features, unlimited team seats" },
+  { value: "$29/mo", label: "all features, unlimited team seats" },
   { value: "0", label: "overage fees, bot taxes or VPS ops" },
   { value: "4", label: "ad networks controlled directly" },
   { value: String(MCP_TOOL_COUNT), label: "MCP tools + ChatGPT copilot" },
