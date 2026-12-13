@@ -1,5 +1,5 @@
 import { onboardingEmails } from "./onboarding-emails";
-import { billingEmails, BILLING_EMAIL_QUERY_BUDGET } from "./billing-emails";
+import { billingEmails, BILLING_EMAIL_MIN_QUERIES, BILLING_EMAIL_QUERY_BUDGET } from "./billing-emails";
 import {
   STRIPE_CUSTOMER_SYNC_BATCH_SIZE,
   STRIPE_CUSTOMER_SYNC_QUERY_BUDGET,
@@ -9,9 +9,12 @@ import { purgeOAuth } from "../lib/oauth";
 import type { Env } from "../types";
 import { runRetention } from "../lib/retention";
 import { automationJob } from "./alerts";
-import { syncAllSourceCosts } from "./cost-sync";
+import { runCostWork, syncAllSourceCosts } from "./cost-sync";
 import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
+import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "./archive-clicks";
+import { syncWaeBillingUsage } from "../lib/click-archive";
+import { resolveClickStorageMode } from "../lib/wae-clicks";
 
 /** One unit of scheduled work. */
 export type ScheduledJob = {
@@ -42,10 +45,23 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
     console.error("[cron] stripe-customers failed", err);
     queriesUsed = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET;
   }
+  if (resolveClickStorageMode(env) === "wae") {
+    const waeBudget = Math.max(0, Math.min(15, BILLING_EMAIL_QUERY_BUDGET - queriesUsed - BILLING_EMAIL_MIN_QUERIES));
+    if (waeBudget > 0) {
+      try {
+        const wae = await syncWaeBillingUsage(env, now, { maxQueries: waeBudget });
+        queriesUsed += wae.queriesUsed;
+      } catch (err) {
+        console.error("[cron] wae-billing-usage failed", err);
+        queriesUsed += waeBudget;
+      }
+    }
+  }
   await billingEmails(env, now, Math.max(0, BILLING_EMAIL_QUERY_BUDGET - queriesUsed));
 }
 
 export const CRON_JOBS: Record<string, ScheduledJob[]> = {
+  "* * * * *": [{ name: "cost-work-recovery", run: runCostWork }],
   // Every 15 minutes: automation rules (zone blacklist, ROI/spend alerts).
   "*/15 * * * *": [automationJob],
   "7,22,37,52 * * * *": [{ name: "onboarding-emails", run: (env) => onboardingEmails(env) }],
@@ -57,7 +73,10 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "cost-sync", run: (env) => syncAllSourceCosts(env) },
     { name: "tracking-domain-cleanup", run: (env) => retryHostnameCleanup(env) },
   ],
-  // Daily: postback delivery log pruning and optional raw click retention.
+  // Every 10 minutes (own invocation): archive completed D1 (>90d) and WAE days to R2 in
+  // resumable oldest-first batches and prune verified archived non-converted D1 rows.
+  [CLICK_ARCHIVE_CRON]: [{ name: "archive-clicks", run: (env) => runClickArchiveCron(env) }],
+  // Daily: postback delivery log pruning and OAuth token cleanup.
   "17 3 * * *": [
     { name: "retention", run: (env) => runRetention(env) },
     { name: "oauth-retention", run: (env) => purgeOAuth(env.DB) },

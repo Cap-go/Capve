@@ -119,4 +119,5 @@ export type ResolvedDestination = {
   path_id: string | null;
   lander_id: string | null;
   offer_id: string | null;
+  offer_url?: string | null;
 };

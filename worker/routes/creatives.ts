@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { getProgram } from "../db/queries";
 import {
   createCampaignCreative,
-  creativeHasClicks,
+  creativeClickHint,
   getCampaignCreative,
   listCampaignCreatives,
   updateCampaignCreative,
@@ -54,8 +54,8 @@ creatives.get("/:id/creatives", async (c) => {
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
-  const [{ creatives: rows, history, clicks }, base] = await Promise.all([
-    listCampaignCreatives(c.env.DB, program.id),
+  const [{ creatives: rows, history, clicks, unavailable }, base] = await Promise.all([
+    listCampaignCreatives(c.env.DB, program.id, c.env),
     trackingBase(c.env.DB, c.env.APP_URL, program),
   ]);
   return c.json({
@@ -63,6 +63,7 @@ creatives.get("/:id/creatives", async (c) => {
     creatives: rows.map((row) => ({
       ...row,
       has_clicks: (clicks.get(row.id) ?? 0) > 0,
+      ...(unavailable.has(row.id) ? { history_unavailable: true } : {}),
       tracking_url: base ? withCreativeParam(base, row.id) : null,
       history: history.filter((entry) => entry.creative_id === row.id),
     })),
@@ -120,15 +121,15 @@ creatives.patch("/:id/creatives/:creativeId", async (c) => {
     }
     patch.status = body.status as CreativeStatus;
   }
-  const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
-  const [base, hasClicks] = await Promise.all([
+  const [base, hint] = await Promise.all([
     trackingBase(c.env.DB, c.env.APP_URL, program),
-    creativeHasClicks(c.env.DB, program.id, creative.id),
+    creativeClickHint(c.env.DB, program.id, current.id, c.env),
   ]);
+  const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
   return c.json({
     creative: {
       ...creative,
-      has_clicks: hasClicks,
+      ...hint,
       tracking_url: base ? withCreativeParam(base, creative.id) : null,
     },
   });

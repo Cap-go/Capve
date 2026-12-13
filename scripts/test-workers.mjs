@@ -1,11 +1,15 @@
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const vitest = fileURLToPath(new URL("../node_modules/vitest/vitest.mjs", import.meta.url));
 const args = process.argv.slice(2);
 
 function runVitest(args, capture = false) {
+  const loadSuite = args.length === 2 && args[0] === "run"
+    && resolve(args[1]) === fileURLToPath(new URL("../tests/click-storage-load.test.ts", import.meta.url));
   const result = spawnSync(process.execPath, [vitest, ...args], {
+    env: { ...process.env, CAPVE_SPEND_LOAD_SUITE: loadSuite ? "1" : "0" },
     stdio: capture ? ["inherit", "pipe", "inherit"] : "inherit",
     encoding: "utf8",
   });
@@ -20,7 +24,7 @@ if (args.length > 0) {
 } else {
   // This pool version either starts every file's runtime concurrently or shares
   // one runtime for the whole suite. Fresh sequential processes bound resource
-  // use without disabling storage isolation or relaxing test timeouts.
+  // use and isolate the single-case spend load suite at process level.
   const files = JSON.parse(runVitest(["list", "--filesOnly", "--json"], true));
   if (files.length === 0) throw new Error("No Workers test files found");
   for (const [index, { file }] of files.entries()) {

@@ -251,7 +251,7 @@ entities.delete("/landers/:id", async (c) => {
   if (session instanceof Response) return session;
   return deleteResponse(
     c,
-    await deleteEntity(c.env.DB, "lander", c.req.param("id"), session.account_id),
+    await deleteEntity(c.env.DB, "lander", c.req.param("id"), session.account_id, c.env),
   );
 });
 
@@ -481,7 +481,7 @@ entities.delete("/offers/:id", async (c) => {
   if (session instanceof Response) return session;
   return deleteResponse(
     c,
-    await deleteEntity(c.env.DB, "offer", c.req.param("id"), session.account_id),
+    await deleteEntity(c.env.DB, "offer", c.req.param("id"), session.account_id, c.env),
   );
 });
 

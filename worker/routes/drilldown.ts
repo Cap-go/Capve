@@ -48,6 +48,7 @@ drilldown.get("/", async (c) => {
       ...filters,
       campaign_id: c.req.query("campaign_id")?.trim() || undefined,
       query_budget: getReportQueryBudget(c.env),
+      storage_env: c.env,
     },
     limit,
   );

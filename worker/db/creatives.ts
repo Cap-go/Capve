@@ -1,6 +1,9 @@
+import { queryWaeCreativeClicks, resolveClickStorageMode } from "../lib/wae-clicks";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedConversionBrandIdSql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
+import type { Env } from "../types";
+import { hasTieredClickStorage, queryTieredCreativeClicks } from "../lib/click-query";
 import { id } from "../lib/utils";
 import {
   chunkWindows,
@@ -54,7 +57,30 @@ export async function listCreativeCatalog(db: D1Database, programId: string) {
   return results ?? [];
 }
 
-export async function listCampaignCreatives(db: D1Database, programId: string) {
+async function creativeReferences(env: Env, programId: string, ids: string[]) {
+  const found = new Set<string>();
+  const unavailable = new Set<string>();
+  try {
+    const refs = await env.DB.prepare(
+      "SELECT entity_id FROM archived_click_refs WHERE program_id = ? AND kind = 'creative' AND entity_id IN (SELECT value FROM json_each(?))",
+    ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
+    for (const row of refs.results) found.add(row.entity_id);
+    if (found.size === ids.length || !await env.DB.prepare(
+      "SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL",
+    ).first()) return { found, unavailable };
+    if (resolveClickStorageMode(env) === "wae") {
+      const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
+      for (const id of ids) if (live.get(id)?.clicks) found.add(id);
+    }
+  } catch {
+    console.warn("[creatives] Click history unavailable");
+  }
+  // After cutover, sampling can hide the only click even when SQL succeeds.
+  for (const id of ids) if (!found.has(id)) unavailable.add(id);
+  return { found, unavailable };
+}
+
+export async function listCampaignCreatives(db: D1Database, programId: string, env?: Env) {
   const { results } = await db
     .prepare(
       `SELECT id, program_id, name, destination_url, status, created_at, updated_at
@@ -64,7 +90,8 @@ export async function listCampaignCreatives(db: D1Database, programId: string) {
     .bind(programId)
     .all<CreativeRow>();
   const creatives = results ?? [];
-  if (creatives.length === 0) return { creatives, history: [] as CreativeHistoryRow[], clicks: new Map<string, number>() };
+  const unavailable = new Set<string>();
+  if (creatives.length === 0) return { creatives, unavailable, history: [] as CreativeHistoryRow[], clicks: new Map<string, number>() };
 
   const ids = creatives.map((row) => row.id);
   const marks = ids.map(() => "?").join(",");
@@ -83,7 +110,16 @@ export async function listCampaignCreatives(db: D1Database, programId: string) {
   ]);
   const clicks = new Map<string, number>();
   for (const row of clickResult.results ?? []) clicks.set(row.id, row.n);
-  return { creatives, history: historyResult.results ?? [], clicks };
+  if (env && ids.some(id => !clicks.get(id))) {
+    const missing = ids.filter(id => !clicks.get(id));
+    const refs = await creativeReferences(env, programId, missing);
+    for (const id of refs.found) clicks.set(id, 1);
+    for (const id of refs.unavailable) {
+      clicks.set(id, 1);
+      unavailable.add(id);
+    }
+  }
+  return { creatives, unavailable, history: historyResult.results ?? [], clicks };
 }
 
 export async function getCampaignCreative(db: D1Database, programId: string, creativeId: string) {
@@ -166,10 +202,18 @@ export async function updateCampaignCreative(
   return next;
 }
 
-export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string) {
+export async function creativeClickHint(db: D1Database, programId: string, creativeId: string, env?: Env) {
   const lookup = creativeIdLookupQuery(programId, creativeId);
   const row = await db.prepare(lookup.sql).bind(...lookup.binds).first<{ hit: number }>();
-  return Boolean(row);
+  if (row || !env) return { has_clicks: Boolean(row) };
+  const refs = await creativeReferences(env, programId, [creativeId]);
+  return refs.unavailable.has(creativeId)
+    ? { has_clicks: true, history_unavailable: true }
+    : { has_clicks: refs.found.has(creativeId) };
+}
+
+export async function creativeHasClicks(db: D1Database, programId: string, creativeId: string, env?: Env) {
+  return (await creativeClickHint(db, programId, creativeId, env)).has_clicks;
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */
@@ -252,7 +296,14 @@ export function creativeClickCountQuery(programId: string, creativeIds: string[]
  * Clicks that stored a Capve creative id, for one time window.
  * Reads only columns in idx_clicks_creative_stats. Exported so tests explain this SQL.
  */
-export function creativeIdClickQuery(programId: string, from: number, to: number) {
+export function creativeIdClickQuery(
+  programId: string,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+  samplesOnly = false,
+) {
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT c.creative_id AS k,
            COUNT(*) AS clicks,
@@ -261,7 +312,7 @@ export function creativeIdClickQuery(programId: string, from: number, to: number
          FROM clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
-           AND ${CREATIVE_SET}
+           AND ${CREATIVE_SET}${waeFilter}
          GROUP BY c.creative_id`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -272,9 +323,17 @@ export function creativeIdClickQuery(programId: string, from: number, to: number
  * Does not read creative_id or cpa_cost_cents. With no slot the key is null and
  * the aggregate stays on idx_clicks_program_created_stats.
  */
-export function networkCreativeClickQuery(programId: string, slot: string | null, from: number, to: number) {
+export function networkCreativeClickQuery(
+  programId: string,
+  slot: string | null,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+  samplesOnly = false,
+) {
   const chosen = safeSlot(slot);
   const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT ${key} AS k,
            COUNT(*) AS clicks,
@@ -282,7 +341,7 @@ export function networkCreativeClickQuery(programId: string, slot: string | null
            COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
          FROM clicks c
          WHERE c.program_id = ?
-           AND c.created_at >= ? AND c.created_at <= ?
+           AND c.created_at >= ? AND c.created_at <= ?${waeFilter}
          GROUP BY k`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -293,9 +352,17 @@ export function networkCreativeClickQuery(programId: string, slot: string | null
  * Subtracting these from networkCreativeClickQuery counts each click once.
  * The slot columns are in idx_clicks_creative_stats, and the predicate matches it.
  */
-export function creativeShadowClickQuery(programId: string, slot: string, from: number, to: number) {
+export function creativeShadowClickQuery(
+  programId: string,
+  slot: string,
+  from: number,
+  to: number,
+  excludeMaterializedWae = false,
+  samplesOnly = false,
+) {
   const chosen = safeSlot(slot);
   if (!chosen) throw new Error("invalid creative slot");
+  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
            COUNT(*) AS clicks,
@@ -304,7 +371,7 @@ export function creativeShadowClickQuery(programId: string, slot: string, from: 
          FROM clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
-           AND ${CREATIVE_SET}
+           AND ${CREATIVE_SET}${waeFilter}
          GROUP BY k`,
     binds: [programId, from, to] as Array<string | number>,
   };
@@ -401,7 +468,7 @@ export async function creativeClickStats(
   db: D1Database,
   programId: string,
   slot: string | null,
-  range: { from?: number; to?: number; tz_offset_minutes?: number; query_budget?: D1QueryBudget },
+  range: { from?: number; to?: number; tz_offset_minutes?: number; query_budget?: D1QueryBudget; storage_env?: Env },
 ): Promise<{ rows: CreativeClickStat[]; currency: string }> {
   const chosen = safeSlot(slot);
   const budget = range.query_budget ?? new D1QueryBudget();
@@ -425,15 +492,26 @@ export async function creativeClickStats(
     programTimeBounds(db, "conversions", programId, {}),
   ]);
 
+  const tiered =
+    range.storage_env && hasTieredClickStorage(range.storage_env)
+      ? await queryTieredCreativeClicks({ ...range.storage_env, DB: db }, programId, chosen, clickBounds, range)
+      : null;
+
   const groups = new Map<string, CreativeClickStat>();
-  const clickWindows = clickBounds ? chunkWindows(clickBounds.from, clickBounds.to) : [];
+  const effectiveClickBounds = tiered ? tiered.effectiveRange : clickBounds;
+  const clickWindows = tiered
+    ? tiered.d1Ranges.flatMap((r) => r.samplesOnly ? [r] : chunkWindows(r.from, r.to))
+    : clickBounds
+      ? chunkWindows(clickBounds.from, clickBounds.to)
+      : [];
+  const excludeWae = Boolean(tiered?.excludeMaterializedWae);
   const convWindows = convBounds ? chunkWindows(convBounds.from, convBounds.to) : [];
   const cpaFrom = convExtent
     ? range.from != null
       ? Math.min(range.from, convExtent.from)
       : convExtent.from
     : null;
-  const cpaWindows = clickBounds && cpaFrom != null && convExtent
+  const cpaWindows = effectiveClickBounds && cpaFrom != null && convExtent
     ? chunkWindows(cpaFrom, convExtent.to)
     : [];
   // Reserve all click, event, and CPA scan calls up front before launching any scans.
@@ -441,11 +519,12 @@ export async function creativeClickStats(
   // Chunks run REPORT_QUERY_CONCURRENCY at a time. Each chunk's statements are
   // sequential so a window never stacks extra scans on top of that limit.
   const clickParts = await mapPool(clickWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
-    const owned = creativeIdClickQuery(programId, window.from, window.to);
+    const samplesOnly = "samplesOnly" in window && Boolean(window.samplesOnly);
+    const owned = creativeIdClickQuery(programId, window.from, window.to, excludeWae, samplesOnly);
     const ownedRows = await db.prepare(owned.sql).bind(...owned.binds).all<ClickAggregate>();
-    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to);
+    const network = networkCreativeClickQuery(programId, chosen, window.from, window.to, excludeWae, samplesOnly);
     const networkRows = await db.prepare(network.sql).bind(...network.binds).all<ClickAggregate>();
-    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to) : null;
+    const shadowQuery = chosen ? creativeShadowClickQuery(programId, chosen, window.from, window.to, excludeWae, samplesOnly) : null;
     const shadow = shadowQuery
       ? await db.prepare(shadowQuery.sql).bind(...shadowQuery.binds).all<ClickAggregate>()
       : null;
@@ -467,6 +546,9 @@ export async function creativeClickStats(
       }
       if (clicks || bot_clicks || cost) applyClicks(groups, [{ k: null, clicks, bot_clicks, cost }], -1);
     }
+  }
+  if (tiered && tiered.extraRows.length > 0) {
+    applyClicks(groups, tiered.extraRows, 1);
   }
 
   const eventParts = await mapPool(convWindows, REPORT_QUERY_CONCURRENCY, async (window) => {
@@ -500,8 +582,8 @@ export async function creativeClickStats(
       chosen,
       window.from,
       window.to,
-      clickBounds!.from,
-      clickBounds!.to,
+      effectiveClickBounds!.from,
+      effectiveClickBounds!.to,
     );
     const result = await db
       .prepare(query.sql)

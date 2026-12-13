@@ -4,9 +4,15 @@ import type {
   Click,
   ClickLogRow,
   ConversionLogRow,
+  Env,
   Program,
   ProgramStats,
 } from "../types";
+import {
+  hasTieredClickStorage,
+  queryTieredAffiliateTotals,
+  queryTieredClickLog,
+} from "../lib/click-query";
 import { campaignKeyFromName } from "./entities";
 import { affiliateCode, id, isUniqueConstraintError } from "../lib/utils";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedBrandIdSql } from "../lib/deal-revenue";
@@ -277,13 +283,14 @@ export async function createAffiliateWithUniqueCode(
   throw new Error("Could not generate unique affiliate code");
 }
 
-export async function getClickById(db: D1Database, clickId: string): Promise<Click | null> {
+export async function getClickById(db: D1Database, clickId: string) {
   return db
     .prepare(
-      "SELECT id, program_id, affiliate_id, ip, user_agent, created_at FROM clicks WHERE id = ?",
+      "SELECT * FROM clicks WHERE id = ?",
     )
     .bind(clickId)
-    .first<Click>();
+    .first<Click & { is_bot: number; is_unique: number; offer_id: string | null; traffic_source_id: string | null;
+      lp_clicked_at: number | null; country: string | null; device_type: string | null }>();
 }
 
 const CLICK_CONTEXT_COLUMNS = [
@@ -362,7 +369,7 @@ export async function recordClick(
   const uniqueBinds = uniqueInline
     ? [click.program_id, click.visitor_hash ?? null, click.unique_since!]
     : [click.is_unique === false ? 0 : 1];
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO clicks (
         id, program_id, affiliate_id, ip, user_agent,
@@ -373,7 +380,7 @@ export async function recordClick(
         (SELECT traffic_source_id FROM programs WHERE id = ?),
         CASE WHEN ? IS NULL THEN (SELECT CASE WHEN ts.cost_type = 'cpa' THEN ts.default_cost_cents END
           ${CLICK_SOURCE_SQL}) END,
-        ${uniqueSql}, ?, ?)`,
+        ${uniqueSql}, ?, ?) RETURNING is_unique`,
     )
     .bind(
       click.id,
@@ -395,7 +402,8 @@ export async function recordClick(
       click.is_bot ? 1 : 0,
       click.created_at,
     )
-    .run();
+    .first<{ is_unique: number }>();
+  return Boolean(row?.is_unique);
 }
 
 /** Unique = no click from the same ip+UA hash on this campaign within the window. */
@@ -491,6 +499,7 @@ export async function recordConversion(
   db: D1Database,
   conversion: ConversionInput,
   update?: { status?: string; status2?: string | null; amount_cents?: number },
+  preStatements?: D1PreparedStatement[],
 ): Promise<{ status: ConversionRecordStatus; conversion: StoredConversion; previous_status?: string }> {
   const inserted: StoredConversion = {
     id: conversion.id,
@@ -504,7 +513,7 @@ export async function recordConversion(
     warning_flags: conversion.warning_flags ?? null,
   };
   try {
-    await db
+    const insertStmt = db
       .prepare(
         `INSERT INTO conversions (
           id, program_id, affiliate_id, click_id, order_id,
@@ -524,8 +533,12 @@ export async function recordConversion(
         inserted.currency,
         inserted.warning_flags,
         conversion.created_at,
-      )
-      .run();
+      );
+    if (preStatements && preStatements.length > 0) {
+      await db.batch([...preStatements, insertStmt]);
+    } else {
+      await insertStmt.run();
+    }
     return { status: "created", conversion: inserted };
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;
@@ -539,9 +552,14 @@ export async function recordConversion(
     .bind(conversion.program_id, conversion.order_id)
     .first<StoredConversion>();
   if (!existing) return { status: "duplicate", conversion: inserted };
-  if (!update || existing.click_id !== (conversion.click_id ?? null)) {
+  if (existing.click_id !== inserted.click_id) {
     return { status: "duplicate", conversion: existing };
   }
+
+  // A duplicate insert rolled back click enrichment too. Replay it only
+  // after verifying the existing order belongs to this click.
+  if (existing.click_id && preStatements?.length) await db.batch(preStatements);
+  if (!update) return { status: "duplicate", conversion: existing };
 
   const next: StoredConversion = {
     ...existing,
@@ -586,7 +604,12 @@ export async function listClickLog(
   db: D1Database,
   programId: string,
   page: LogPage = {},
+  storageEnv?: Env,
 ): Promise<ClickLogRow[]> {
+  if (storageEnv && hasTieredClickStorage(storageEnv)) {
+    const tiered = await queryTieredClickLog({ ...storageEnv, DB: db }, programId, page);
+    if (tiered) return tiered;
+  }
   const { where, params } = logWindow("c", programId, page);
   const { results } = await db
     .prepare(
@@ -661,9 +684,17 @@ export async function listConversionLog(
   return results ?? [];
 }
 
-export async function getProgramStats(db: D1Database, program: Program): Promise<ProgramStats> {
+export async function getProgramStats(
+  db: D1Database,
+  program: Program,
+  storageEnv?: Env,
+): Promise<ProgramStats> {
+  const tiered = storageEnv && hasTieredClickStorage(storageEnv)
+    ? await queryTieredAffiliateTotals({ ...storageEnv, DB: db }, program.id)
+    : null;
+  const scanAll = !tiered || (tiered.d1Ranges === "all" && !tiered.excludeMaterializedWae);
   // Batch the independent reads (affiliates, account timezone, click totals, converted counts) into 1 D1 round trip.
-  const [affiliatesRes, tzRes, clickRes, convertedRes] = await db.batch([
+  const [affiliatesRes, tzRes, convertedRes, clickRes] = await db.batch([
     db
       .prepare(
         "SELECT id, program_id, name, code, created_at FROM affiliates WHERE program_id = ? ORDER BY created_at DESC",
@@ -672,23 +703,72 @@ export async function getProgramStats(db: D1Database, program: Program): Promise
     db.prepare("SELECT timezone FROM account_settings WHERE user_id = ?").bind(program.user_id),
     db
       .prepare(
-        `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
-         FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
-      )
-      .bind(program.id),
-    db
-      .prepare(
         `SELECT cv.affiliate_id, COUNT(DISTINCT cv.click_id) AS count
          FROM conversions cv
          WHERE cv.program_id = ? AND cv.click_id IS NOT NULL AND ${approvedStatusSql("cv")}
          GROUP BY cv.affiliate_id`,
       )
       .bind(program.id),
+    ...(scanAll ? [db.prepare(
+      `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+       FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
+    ).bind(program.id)] : []),
   ]);
   const affiliates = (affiliatesRes.results ?? []) as Affiliate[];
   const tzRow = (tzRes.results?.[0] as { timezone?: string } | undefined) ?? null;
-  const clickRows = { results: (clickRes.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
+  let clickRows = { results: (clickRes?.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
   const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
+
+  // Merge WAE hot clicks + R2 archived days when tiered storage has data for this campaign.
+  if (tiered) {
+    if (tiered.d1Ranges !== "all" || tiered.excludeMaterializedWae || tiered.extraByAffiliate.size > 0) {
+      const merged = new Map<string, { count: number; bots: number }>();
+      const addAff = (affId: string, count: number, bots: number) => {
+        const cur = merged.get(affId) ?? { count: 0, bots: 0 };
+        cur.count += count;
+        cur.bots += bots;
+        merged.set(affId, cur);
+      };
+      const waeFilter = tiered.excludeMaterializedWae ? " AND substr(id, 1, 6) != 'clk_w_'" : "";
+      if (tiered.d1Ranges === "all") {
+        if (tiered.excludeMaterializedWae) {
+          const filtered = await db
+            .prepare(
+              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+               FROM clicks WHERE program_id = ?${waeFilter} GROUP BY affiliate_id`,
+            )
+            .bind(program.id)
+            .all<{ affiliate_id: string; count: number; bots: number }>();
+          for (const r of filtered.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
+        } else {
+          for (const r of clickRows.results) addAff(r.affiliate_id, r.count, r.bots);
+        }
+      } else {
+        for (const range of tiered.d1Ranges) {
+          const res = await db
+            .prepare(
+              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+               FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at <= ?${waeFilter}
+                 ${range.samplesOnly ? "AND user_agent = 'Capve Funnel Test'" : ""}
+               GROUP BY affiliate_id`,
+            )
+            .bind(program.id, range.from, range.to)
+            .all<{ affiliate_id: string; count: number; bots: number }>();
+          for (const r of res.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
+        }
+      }
+      for (const [affId, extra] of tiered.extraByAffiliate) {
+        addAff(affId, extra.clicks, extra.bots);
+      }
+      clickRows = {
+        results: [...merged.entries()].map(([affiliate_id, v]) => ({
+          affiliate_id,
+          count: v.count,
+          bots: v.bots,
+        })),
+      };
+    }
+  }
   const offset = timeZoneOffsetMinutes(tzRow?.timezone || "UTC", Date.now());
   const revenueCents = effectiveRevenueCentsSql(offset, "cv", joinedBrandIdSql("c", "p"));
   const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", joinedBrandIdSql("c", "p"));

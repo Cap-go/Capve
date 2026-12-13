@@ -459,7 +459,10 @@ export function SourceSettingsPanel({
         setApiProvider(fresh.api_provider ?? "");
         const spendCurrency = providerSpendCurrency(fresh.api_provider) ?? currency;
         const summary = `Synced ${formatMoney(result.total_cents, spendCurrency)} for ${result.days?.length ? result.days[0] + (result.days.length > 1 ? ` – ${result.days[result.days.length - 1]}` : "") : "the requested days"} (${result.daily_stats_created} daily rows, ${result.clicks_updated} clicks updated).`;
-        setNotice(result.warning ? `${summary} ${result.warning}` : summary);
+        const queued = result.queued_groups
+          ? `${result.queued_groups} spend ${result.queued_groups === 1 ? "group is" : "groups are"} queued. Reports will update as processing finishes.`
+          : "";
+        setNotice([summary, queued, result.warning].filter(Boolean).join(" "));
       } catch (err) {
         const fresh = await sourcesApi.settings(sourceId).catch(() => null);
         if (fresh) {
@@ -942,39 +945,78 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function reload() {
+  const mountRev = useRef(0);
+  const writeSeq = useRef(0);
+  const pollSeq = useRef(0);
+  const submitting = useRef(false);
+
+  async function reload(mVer: number, wVer: number) {
     const [l, u] = await Promise.all([
       sourcesApi.sourceLink(programId),
       sourcesApi.costUpdates(programId),
     ]);
+    if (mVer !== mountRev.current) return;
     setLink(l);
-    setUpdates(u.cost_updates);
+    if (wVer === writeSeq.current) setUpdates(u.cost_updates);
   }
 
   useEffect(() => {
     setError("");
-    reload().catch((err) => setError(message(err)));
+    const mVer = ++mountRev.current;
+    const wVer = ++writeSeq.current;
+    pollSeq.current++;
+    submitting.current = false;
+    setBusy(false);
+    reload(mVer, wVer).catch((err) => { if (mVer === mountRev.current) setError(message(err)); });
+    return () => { mountRev.current++; };
   }, [programId]);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
+    const mVer = mountRev.current;
+    pollSeq.current++;
+    submitting.current = true;
     setBusy(true);
     setError("");
     try {
-      await sourcesApi.updateCost(programId, {
+      const { cost_update } = await sourcesApi.updateCost(programId, {
         from,
         to,
         total_cents: Math.round(Number(total) * 100),
         ...(filterDim && filterValue.trim() ? { filter_dim: filterDim, filter_value: filterValue.trim() } : {}),
       });
+      if (mVer !== mountRev.current) return;
+      const wVer = ++writeSeq.current;
       setTotal("");
-      await reload();
+      if (cost_update.pending_adjustments) {
+        setUpdates(rows => [cost_update, ...rows.filter(row => row.id !== cost_update.id)]);
+      }
+      await reload(mVer, wVer);
     } catch (err) {
-      setError(message(err));
+      if (mVer === mountRev.current) setError(message(err));
     } finally {
-      setBusy(false);
+      if (mVer === mountRev.current) {
+        submitting.current = false;
+        setBusy(false);
+      }
     }
   }
+
+  const pending = updates.some(update => update.pending_adjustments);
+  useEffect(() => {
+    if (!pending || busy) return;
+    let cancelled = false;
+    let polling = false;
+    const timer = window.setInterval(() => {
+      if (submitting.current || polling) return;
+      polling = true;
+      const pVer = pollSeq.current;
+      sourcesApi.costUpdates(programId).then(result => {
+        if (!cancelled && pVer === pollSeq.current) setUpdates(result.cost_updates);
+      }).catch(() => { /* Keep the last known state and retry. */ }).finally(() => { polling = false; });
+    }, 10_000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [programId, pending, busy]);
 
   // A source token can be named like a built-in filter (e.g. Adcash `country`): keep the first.
   const filterOptions = [
@@ -1065,7 +1107,19 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
                     <td className="mono text-xs">
                       {u.filter_dim ? `${u.filter_dim}=${u.filter_value}` : "all"}
                     </td>
-                    <td>{formatMoney(u.total_cents)}</td>
+                    <td>{formatMoney(u.total_cents)}
+                      {!!u.pending_adjustments && (
+                        <div role="status" className="text-xs text-[var(--velo-muted)]">
+                          Updating reports · {u.pending_adjustments} pending
+                        </div>
+                      )}
+                      {!u.pending_adjustments && !!u.incomplete_adjustments && (
+                        <div role="status" className="text-xs text-[var(--velo-muted)]">
+                          Incomplete · {u.incomplete_adjustments} expired archive{" "}
+                          {u.incomplete_adjustments === 1 ? "day" : "days"}
+                        </div>
+                      )}
+                    </td>
                     <td>{u.clicks_updated}</td>
                     <td>{u.origin === "api" ? "API sync" : "Manual"}</td>
                   </tr>

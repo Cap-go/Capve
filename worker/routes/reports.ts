@@ -109,6 +109,7 @@ reports.get("/campaigns", async (c) => {
   const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
     ...filters,
     query_budget: getReportQueryBudget(c.env),
+    storage_env: c.env,
   });
   return c.json({ campaigns });
 });
@@ -122,6 +123,7 @@ reports.get("/campaigns.csv", async (c) => {
   const campaigns = await listCampaignReports(c.env.DB, session.account_id, {
     ...filters,
     query_budget: getReportQueryBudget(c.env),
+    storage_env: c.env,
   });
   const extra = extraColumns(campaigns);
   const rows = campaigns.map((row) => [
@@ -208,6 +210,7 @@ async function groupedReport(c: Context<{ Bindings: Env }>) {
     ...filters,
     campaign_id: campaignId,
     query_budget: getReportQueryBudget(c.env),
+    storage_env: c.env,
   });
   return { by, rows };
 }
@@ -286,6 +289,7 @@ reports.get("/creatives", async (c) => {
     creativeClickStats(c.env.DB, campaignId, slot, {
       ...filters,
       query_budget: getReportQueryBudget(c.env),
+      storage_env: c.env,
     }),
     listCreativeCatalog(c.env.DB, campaignId),
   ]);
@@ -347,6 +351,7 @@ reports.get("/campaigns/:id/trends", async (c) => {
   const result = await getCampaignTrendsWithCurrency(c.env.DB, c.req.param("id"), session.account_id, {
     ...filters,
     query_budget: getReportQueryBudget(c.env),
+    storage_env: c.env,
   });
   return c.json(result);
 });
@@ -374,7 +379,7 @@ reports.get("/clicks.csv", async (c) => {
       "path_id",
       "converted",
     ],
-    exportClickLogCsv(c.env.DB, programId, session.account_id, filters),
+    exportClickLogCsv(c.env.DB, programId, session.account_id, { ...filters, storage_env: c.env }),
     "clicklog.csv",
   );
 });

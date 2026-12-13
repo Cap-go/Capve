@@ -73,6 +73,20 @@ describe("campaign creatives", () => {
     ({ authHeaders } = await registerTestUser());
   });
 
+  it("keeps a saved edit and its catalog available when archived references cannot be read", async () => {
+    const { program } = await api<{ program: { id: string } }>(
+      "POST", "/api/programs", { name: "Creative hints", destination_url: MERCHANT }, 201,
+    );
+    const creative = await addCreative(program.id, "Original", MERCHANT);
+    await env.DB.prepare("DROP TABLE archived_click_refs").run();
+    const result = await api<{ creative: Creative }>(
+      "PATCH", `/api/campaigns/${program.id}/creatives/${creative.id}`, { name: "Saved" },
+    );
+    const expected = { id: creative.id, name: "Saved", has_clicks: true, history_unavailable: true };
+    expect(result.creative).toMatchObject(expected);
+    expect((await listed(program.id)).creatives[0]).toMatchObject(expected);
+  });
+
   it("sends an active creative to its URL and falls back without losing the id", async () => {
     const { traffic_source } = await api<{ traffic_source: { id: string } }>(
       "POST",

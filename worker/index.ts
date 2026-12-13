@@ -1,3 +1,4 @@
+import { runCostWork } from "./cron/cost-sync";
 import { onboarding } from "./routes/onboarding";
 import { assistant } from "./routes/assistant";
 import platforms from "./routes/platforms";
@@ -352,4 +353,5 @@ export default {
   },
   /** Cron triggers (wrangler.toml [triggers]) dispatched by worker/cron/index.ts. */
   scheduled: runScheduled,
+  async queue(_batch: MessageBatch, env: Env) { await runCostWork(env); },
 };

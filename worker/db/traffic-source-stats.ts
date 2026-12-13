@@ -175,6 +175,7 @@ export async function replaceSourceDailyStats(
     trafficSourceId: string;
     dates: string[];
     rows: DailyStatsReplacement[];
+    replaceJobs?: (date: string) => D1PreparedStatement[];
     origin?: string;
   },
 ): Promise<void> {
@@ -197,32 +198,34 @@ export async function replaceSourceDailyStats(
         )
         .bind(input.trafficSourceId, date),
     ];
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i += 100) {
+      const chunk = rows.slice(i, i + 100).map((row) => ({
+        id: id("tss"),
+        programId: row.programId,
+        date: row.date,
+        externalCampaignId: row.externalCampaignId ?? null,
+        externalZoneId: row.externalZoneId ?? null,
+        impressions: row.impressions,
+        spendCents: row.spendCents,
+        currency: row.currency,
+      }));
       statements.push(
         db
           .prepare(
             `INSERT INTO traffic_source_daily_stats
              (id, user_id, program_id, traffic_source_id, date, external_campaign_id, external_zone_id,
               impressions, spend_cents, currency, origin, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             SELECT json_extract(value, '$.id'), ?, json_extract(value, '$.programId'), ?,
+                    json_extract(value, '$.date'), json_extract(value, '$.externalCampaignId'),
+                    json_extract(value, '$.externalZoneId'), json_extract(value, '$.impressions'),
+                    json_extract(value, '$.spendCents'), json_extract(value, '$.currency'),
+                    ?, ?, ?
+             FROM json_each(?)`,
           )
-          .bind(
-            id("tss"),
-            input.userId,
-            row.programId,
-            input.trafficSourceId,
-            row.date,
-            row.externalCampaignId ?? null,
-            row.externalZoneId ?? null,
-            row.impressions,
-            row.spendCents,
-            row.currency,
-            origin,
-            now,
-            now,
-          ),
+          .bind(input.userId, input.trafficSourceId, origin, now, now, JSON.stringify(chunk)),
       );
     }
+    if (input.replaceJobs) statements.push(...input.replaceJobs(date));
     groups.push(statements);
   }
   for (const batch of packStatementGroups(groups)) {

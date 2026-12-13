@@ -17,7 +17,7 @@ admin.get("/overview", async (c) => {
   const session = await requirePlatformAdmin(c);
   if (session instanceof Response) return session;
 
-  const overview = await getPlatformOverview(c.env.DB);
+  const overview = await getPlatformOverview(c.env.DB, c.env);
   return c.json({ overview });
 });
 

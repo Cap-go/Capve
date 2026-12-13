@@ -72,6 +72,7 @@ export type CampaignMapping = {
 };
 
 export type CostSyncResult = {
+  queued_groups?: number;
   days?: string[];
   updates: number;
   clicks_updated: number;
@@ -82,6 +83,8 @@ export type CostSyncResult = {
 };
 
 export type CostUpdate = {
+  pending_adjustments?: number | null;
+  incomplete_adjustments?: number | null;
   id: string;
   program_id: string | null;
   from_ms: number;

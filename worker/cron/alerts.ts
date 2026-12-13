@@ -118,7 +118,10 @@ export async function evaluateAutomationRule(
 
   if (rule.kind === "zone_blacklist" && rule.dimension) {
     const minClicks = Math.max(rule.min_clicks ?? 1, 1);
-    const rows = await getGroupedReport(env.DB, rule.user_id, rule.dimension, window);
+    const rows = await getGroupedReport(env.DB, rule.user_id, rule.dimension, {
+      ...window,
+      storage_env: env,
+    });
     const losers = rows.filter((row) => {
       if (row.key == null || row.key === "" || row.metrics.clicks < minClicks) return false;
       const conversions = rule.event ? (row.events[rule.event] ?? 0) : row.metrics.leads;
@@ -144,7 +147,10 @@ export async function evaluateAutomationRule(
     }
   } else if (rule.kind === "alert") {
     const cooling = rule.last_fired_at != null && now - rule.last_fired_at < rule.window_hours * HOUR_MS;
-    const [row] = await getGroupedReport(env.DB, rule.user_id, "campaign", window);
+    const [row] = await getGroupedReport(env.DB, rule.user_id, "campaign", {
+      ...window,
+      storage_env: env,
+    });
     const metrics =
       row?.metrics ?? computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
     const conditions: boolean[] = [];
