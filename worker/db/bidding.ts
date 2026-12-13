@@ -41,6 +41,8 @@ async function loadTieredBiddingCohort(
         from,
         to: to - 1,
         now,
+        allowUnprunedD1PartialRead: true,
+        rollupDim: config.dimension,
       })
     : null;
   const part = plan?.byProgram.get(campaignId);

@@ -5333,4 +5333,161 @@ describe("late LP delivery and archive retention", () => {
     expect(withoutSlot.d1Ranges).toEqual([]);
     expect(withoutSlot.extraRows).toEqual([{ k: "cre_1", clicks: 1, bot_clicks: 0, cost: 50 }]);
   });
+
+  it("keeps fractional-hour timezone trends and imported-spend reconciliation off raw R2 on intact pre-archived days", async () => {
+    const s = await seedOwnerAndCampaign("fractional-tz-pre-archived");
+    const now = Date.now();
+    const twoDaysAgo = utcDayStartMs(utcDayString(now - 2 * 86_400_000)) + 10 * 3600_000;
+    const day = utcDayString(twoDaysAgo);
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_tz_1', ?, ?, 'IN', 'z1', 40, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo).run();
+    const baseStorage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    expect((await archiveD1ClicksToR2(baseStorage, { now })).archivedDays).toBe(1);
+
+    const r2Reads: string[] = [];
+    const trackedBucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return (key: string, options?: R2GetOptions) => {
+            r2Reads.push(key);
+            return target.get(key, options);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const storage: Env = { ...baseStorage, CLICKS_ARCHIVE: trackedBucket };
+    const range = { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1 };
+
+    const { getCampaignTrendsWithCurrency, listCampaignReports } = await import("../worker/db/reports");
+
+    // Offset +330 (India +5:30): trends cannot use hourly rollups -> stays on intact D1 (0 R2 reads).
+    r2Reads.length = 0;
+    const indiaTrends = await getCampaignTrendsWithCurrency(env.DB, s.programId, s.userId, {
+      ...range,
+      tz_offset_minutes: 330,
+      storage_env: storage,
+    });
+    expect(indiaTrends.trends.reduce((sum, t) => sum + t.clicks, 0)).toBe(1);
+    expect(r2Reads).toEqual([]);
+
+    // Offset 0 (UTC): trends use the compact R2 rollup (0 raw part reads).
+    r2Reads.length = 0;
+    const utcTrends = await getCampaignTrendsWithCurrency(env.DB, s.programId, s.userId, {
+      ...range,
+      tz_offset_minutes: 0,
+      storage_env: storage,
+    });
+    expect(utcTrends.trends.reduce((sum, t) => sum + t.clicks, 0)).toBe(1);
+    expect(r2Reads.filter((k) => k.startsWith("rollups/"))).toHaveLength(1);
+    expect(r2Reads.filter((k) => k.startsWith("raw/"))).toEqual([]);
+
+    // listCampaignReports with imported daily spend and offset +330: campaign totals use rollup,
+    // imported spend uses intact D1 -> ZERO raw R2 reads.
+    const localDate = new Date(twoDaysAgo + 330 * 60_000).toISOString().slice(0, 10);
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.1, ?, ?)`,
+    ).bind(localDate, localDate, now).run();
+    await env.DB.prepare(
+      `INSERT INTO traffic_sources (id, user_id, name, created_at) VALUES ('src_tz_1', ?, 'TZ Source', ?)`,
+    ).bind(s.userId, now).run();
+    await env.DB.prepare(
+      `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, external_campaign_id, date, spend_cents, currency, created_at, updated_at)
+       VALUES ('tsds_tz_1', ?, 'src_tz_1', ?, 'ext_1', ?, 250, 'USD', ?, ?)`,
+    ).bind(s.userId, s.programId, localDate, now, now).run();
+    r2Reads.length = 0;
+    const campaigns = await listCampaignReports(env.DB, s.userId, {
+      ...range,
+      tz_offset_minutes: 330,
+      storage_env: storage,
+    });
+    const camp = campaigns.find((c) => c.id === s.programId);
+    expect(camp?.metrics.clicks).toBe(1);
+    expect(camp?.imported_spend_cents).toBe(250);
+    // Click cost (40) was replaced by imported spend (250 USD / 1.1 EURUSD = 227 EUR); without replacement it would be -264.
+    expect(camp?.metrics.profit_cents).toBe(-227);
+    expect(r2Reads.filter((k) => k.startsWith("rollups/"))).toHaveLength(1);
+    expect(r2Reads.filter((k) => k.startsWith("raw/"))).toEqual([]);
+  });
+
+  it("keeps overflowed high-cardinality dimensions on intact D1 while non-overflowed dimensions use R2 rollups", async () => {
+    const s = await seedOwnerAndCampaign("overflow-dim-pre-archived");
+    const now = Date.now();
+    const twoDaysAgo = utcDayStartMs(utcDayString(now - 2 * 86_400_000)) + 10 * 3600_000;
+    const day = utcDayString(twoDaysAgo);
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_ov_1', ?, ?, 'ZA', 'z1', 10, 0, 1, ?),
+              ('clk_ov_2', ?, ?, 'ZA', 'z2', 20, 0, 1, ?),
+              ('clk_ov_3', ?, ?, 'ZA', 'z3', 30, 0, 1, ?)`,
+    ).bind(
+      s.programId, s.affId, twoDaysAgo,
+      s.programId, s.affId, twoDaysAgo + 1000,
+      s.programId, s.affId, twoDaysAgo + 2000,
+    ).run();
+    const baseStorage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    expect((await archiveD1ClicksToR2(baseStorage, { now, maxKeysPerDim: 2 })).archivedDays).toBe(1);
+
+    const overflowJson = await env.DB.prepare(
+      "SELECT overflow_dims_json FROM click_archive_days WHERE program_id = ? AND day = ?",
+    ).bind(s.programId, day).first<string | null>("overflow_dims_json");
+    expect(JSON.parse(overflowJson ?? "[]")).toContain("sub1");
+    expect(JSON.parse(overflowJson ?? "[]")).not.toContain("country");
+
+    const r2Reads: string[] = [];
+    const trackedBucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return (key: string, options?: R2GetOptions) => {
+            r2Reads.push(key);
+            return target.get(key, options);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const storage: Env = { ...baseStorage, CLICKS_ARCHIVE: trackedBucket };
+    const range = { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1 };
+
+    const { getGroupedReport } = await import("../worker/db/reports");
+
+    // sub1 overflowed maxKeysPerDim=2 -> planner keeps intact day on D1 (0 R2 reads).
+    r2Reads.length = 0;
+    const bySub1 = await getGroupedReport(env.DB, s.userId, "sub1", {
+      ...range,
+      campaign_id: s.programId,
+      storage_env: storage,
+    });
+    expect(bySub1.map((r) => r.key).sort()).toEqual(["z1", "z2", "z3"]);
+    expect(r2Reads).toEqual([]);
+
+    // country did NOT overflow -> planner uses the compact R2 rollup (1 rollup read, 0 raw reads).
+    r2Reads.length = 0;
+    const byCountry = await getGroupedReport(env.DB, s.userId, "country", {
+      ...range,
+      campaign_id: s.programId,
+      storage_env: storage,
+    });
+    expect(byCountry).toHaveLength(1);
+    expect(byCountry[0]).toMatchObject({ key: "ZA" });
+    expect(byCountry[0]!.metrics.clicks).toBe(3);
+    expect(r2Reads.filter((k) => k.startsWith("rollups/"))).toHaveLength(1);
+    expect(r2Reads.filter((k) => k.startsWith("raw/"))).toEqual([]);
+  });
 });

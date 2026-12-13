@@ -1166,11 +1166,13 @@ export async function prepareGroupedReportContext(
   if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
     budget.reserve(1);
     const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    const rawOnly = isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes);
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
-      preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
+      preferD1ForUnprunedRaw: rawOnly,
       allowUnprunedD1PartialRead: true,
+      rollupDim: rawOnly ? undefined : by === "network" ? "offer" : by,
     });
   }
   const clickWindowCount = clickPlan
@@ -1216,11 +1218,13 @@ export async function getGroupedReport(
   if (!clickPlan && storageEnv && hasTieredClickStorage(storageEnv)) {
     budget.reserve(1);
     const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    const rawOnly = isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes);
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
-      preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
+      preferD1ForUnprunedRaw: rawOnly,
       allowUnprunedD1PartialRead: true,
+      rollupDim: rawOnly ? undefined : by === "network" ? "offer" : by,
     });
   }
 
@@ -1912,6 +1916,24 @@ export async function listCampaignReports(
         { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
       )
     : undefined;
+  // Imported-spend day matching groups by local `date`; fractional-hour timezones (+5:30/+5:45)
+  // cannot use hourly R2 rollups, so keep intact pre-archived days on D1 while campaign totals still use rollups.
+  const needsImportedRawPlan =
+    needsTieredPlan &&
+    isRawOnlyGroupedQuery("date", undefined, filters.tz_offset_minutes) &&
+    [...dailyStatsMap.values()].some((stats) => stats.dates.size > 0);
+  if (needsImportedRawPlan) {
+    budget.assertAvailable(1);
+    budget.reserve(1);
+  }
+  const importedClickPlan = needsImportedRawPlan
+    ? await loadTieredClickPlan(
+        storageEnv!,
+        programIds,
+        new Map(bounds.map((b) => [b.programId, b.bounds])),
+        { from: filters.from, to: filters.to, preferD1ForUnprunedRaw: true, allowUnprunedD1PartialRead: true },
+      )
+    : clickPlan;
 
   const groupedClickWindowCount = clickPlan
     ? [...clickPlan.byProgram.values()].reduce(
@@ -1925,7 +1947,7 @@ export async function listCampaignReports(
       );
   const groupedCalls =
     groupedClickWindowCount + Math.ceil(programIds.length / D1_META_BATCH_SIZE) + 1;
-  const importedPlan = planImportedClickCost(dailyStatsMap, filters, clickPlan);
+  const importedPlan = planImportedClickCost(dailyStatsMap, filters, importedClickPlan);
   const rateDates = new Set<string>();
   for (const stats of dailyStatsMap.values()) for (const date of stats.dates) rateDates.add(date);
   const fxCalls = maxFxRateD1Calls(rateDates.size);
@@ -1954,7 +1976,7 @@ export async function listCampaignReports(
   }
   budget.reserve(importedPlan.d1Calls + fxCalls);
   const [replacedClickCost, fxRates] = await Promise.all([
-    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, clickPlan, datesByProgram),
+    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, importedClickPlan, datesByProgram),
     rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
   ]);
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
@@ -2155,7 +2177,12 @@ export async function getCampaignTrendsWithCurrency(
             storageEnv,
             [programId],
             new Map([[programId, bounds[0]?.bounds ?? null]]),
-            { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
+            {
+              from: filters.from,
+              to: filters.to,
+              preferD1ForUnprunedRaw: isRawOnlyGroupedQuery("date", undefined, filters.tz_offset_minutes),
+              allowUnprunedD1PartialRead: true,
+            },
           );
         })()
       : undefined;

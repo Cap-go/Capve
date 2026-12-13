@@ -130,7 +130,12 @@ export type ArchiveDayRow = {
   archived_at: number;
   pruned_at: number | null;
   needs_refresh?: number;
+  overflow_dims_json?: string | null;
 };
+
+function serializeOverflowDims(rollup: DailyClickRollup): string | null {
+  return rollup.overflowDims?.length ? JSON.stringify(rollup.overflowDims) : null;
+}
 
 export type StorageState = {
   cutover_at: number | null;
@@ -751,13 +756,13 @@ async function archiveGuardedDay(
   const [published] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO click_archive_days
-         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-       SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
+       SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0, ?
        WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
          AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
        ON CONFLICT (program_id, day) DO NOTHING`,
     ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
-      token, Date.now(), programId, day, exportToken),
+      serializeOverflowDims(rollup), token, Date.now(), programId, day, exportToken),
     env.DB.prepare(
       `UPDATE d1_click_days SET last_attempt = -2
        WHERE program_id = ? AND day = ? AND last_attempt >= 0 AND export_token = ?
@@ -1360,16 +1365,18 @@ export async function archiveWaeDaysToR2(
           AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
         .bind(now + DAY_MS, programId, day, programId, day, snapshot.version),
       env.DB.prepare(`INSERT INTO click_archive_days
-        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
-        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0 FROM wae_snapshot_versions
+        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
+        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ? FROM wae_snapshot_versions
         WHERE program_id = ? AND day = ? AND version = ?
         ON CONFLICT (program_id, day) DO UPDATE SET
           clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
           rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
-          archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0
+          archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
+          overflow_dims_json = excluded.overflow_dims_json
         WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
         .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, programId, day, snapshot.version),
+          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, serializeOverflowDims(rollup),
+          programId, day, snapshot.version),
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
           AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`)
@@ -2781,11 +2788,11 @@ async function applyFencedArchivedCostDay(
           current.rollup_key, current.archived_at),
         env.DB.prepare(
           `UPDATE click_archive_days
-           SET rollup_key = ?, raw_keys_json = ?,
+           SET rollup_key = ?, raw_keys_json = ?, overflow_dims_json = ?,
                archived_at = CASE WHEN archived_at >= ? THEN archived_at + 1 ELSE ? END
            WHERE program_id = ? AND day = ? AND rollup_key = ? AND archived_at = ?`,
-        ).bind(newRollupKey, JSON.stringify(newRawKeys), commitAt, commitAt, current.program_id, current.day,
-          current.rollup_key, current.archived_at),
+        ).bind(newRollupKey, JSON.stringify(newRawKeys), serializeOverflowDims(rollup), commitAt, commitAt,
+          current.program_id, current.day, current.rollup_key, current.archived_at),
       ];
       for (const move of legacyMoves) {
         for (let i = 0; i < move.ids.length; i += 5000) {

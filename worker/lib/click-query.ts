@@ -114,6 +114,16 @@ function intersectInterval(a: TimeInterval, b: TimeInterval): TimeInterval | nul
  * Loads `click_storage_state` + `click_archive_days` for `programIds` and partitions
  * each program's click range into strictly disjoint D1, WAE, and R2 slices.
  */
+function parseOverflowDims(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function loadTieredClickPlan(
   env: Env | undefined,
   programIds: string[],
@@ -125,6 +135,8 @@ export async function loadTieredClickPlan(
     preferD1ForUnprunedRaw?: boolean;
     /** Read-only callers may route partial-day bounds on unpruned pre-archived days to D1; write callers (cost updates) must NOT skip R2. */
     allowUnprunedD1PartialRead?: boolean;
+    /** Single rollup dimension requested by a read-only caller; if a day overflowed this dimension, stay on intact unpruned D1 instead of scanning raw R2 parts. */
+    rollupDim?: string;
   } = {},
 ): Promise<TieredClickPlan> {
   const mode = env ? resolveClickStorageMode(env) : "d1";
@@ -306,11 +318,18 @@ export async function loadTieredClickPlan(
         // never started (`d1_intact === 1` and `pruned_at == null`) plus a 1-day margin before the
         // pruning cutoff so even an export crossing UTC midnight cannot race with pruning.
         const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
+        const dimOverflowed = Boolean(
+          opts.rollupDim &&
+            dayRow.overflow_dims_json &&
+            parseOverflowDims(dayRow.overflow_dims_json).includes(opts.rollupDim),
+        );
         if (
           dayRow.pruned_at == null &&
           dayRow.d1_intact === 1 &&
           dayRow.day >= safeHotCutoffDay &&
-          (opts.preferD1ForUnprunedRaw || (opts.allowUnprunedD1PartialRead && partialDay))
+          (opts.preferD1ForUnprunedRaw ||
+            dimOverflowed ||
+            (opts.allowUnprunedD1PartialRead && partialDay))
         ) {
           continue;
         }
@@ -764,7 +783,9 @@ export async function queryTieredAffiliateTotals(
   const d1Bound =
     boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
 
-  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]));
+  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
+    rollupDim: "affiliate",
+  });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) {
     return {
@@ -830,6 +851,7 @@ export async function queryTieredCreativeClicks(
     to: range.to,
     preferD1ForUnprunedRaw: slot != null,
     allowUnprunedD1PartialRead: true,
+    rollupDim: slot == null ? "creative_id" : undefined,
   });
   const part = plan.byProgram.get(programId);
   if (!part) {
