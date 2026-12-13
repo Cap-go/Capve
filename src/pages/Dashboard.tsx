@@ -11,6 +11,7 @@ import { BiddingPanel } from "../components/BiddingPanel";
 import { AutomationPanel } from "../components/AutomationPanel";
 import { CampaignReportPanel } from "../components/CampaignReport";
 import { EntityPanel } from "../components/EntityPanel";
+import { OffersPanel } from "../components/OffersPanel";
 import { PathEditor } from "../components/PathEditor";
 import { PostbackList } from "../components/PostbackList";
 import { RoutingRules } from "../components/RoutingRules";
@@ -105,7 +106,7 @@ const PAGE_COPY: Record<DashboardView, { title: string; description: string }> =
   reports: { title: "Reports", description: "Compare campaigns, drill into dimensions, and export data." },
   sources: { title: "Traffic sources", description: "Where clicks come from, their tokens, cost model, and postbacks." },
   networks: { title: "Affiliate networks", description: "Networks that send conversions back to Capve." },
-  offers: { title: "Offers", description: "Destinations that pay out when a click converts." },
+  offers: { title: "Offers", description: "Deals per brand. Active campaigns count this payout when a postback sends no amount." },
   landers: { title: "Landers", description: "Pre-sell pages shown before the offer." },
   groups: { title: "Groups", description: "Organize campaigns for filtering and reports." },
   settings: { title: "Settings", description: "Account, team, tracking domains, and operations." },
@@ -676,6 +677,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
           </div>
         ) : page === "mcp" ? (
           <McpPanel />
+        ) : page === "offers" ? (
+          <OffersPanel canWrite={canWrite} />
         ) : (
           <EntityPanel kind={page} canWrite={canWrite} />
         )

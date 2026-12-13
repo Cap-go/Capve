@@ -162,9 +162,11 @@ export function DocsPostback() {
 
       <h2>Deals</h2>
       <p>
-        Open Offers. Each brand shows its deal on the page. The deal is what the advertiser pays
-        per registration or per FTD, and every offer of that brand shares it. The amount is in
-        USD or EUR. Capve does not add those currencies together.
+        Open Offers. The list is one row per brand: the current FTD and registration amounts,
+        the offers on that brand, and the active campaigns that count this deal. New deal adds
+        a brand or sets new terms. Open a brand to change the amount, add an offer URL, or read
+        older versions. Every offer of that brand shares the deal. The amount is in USD or EUR.
+        Capve does not add those currencies together.
       </p>
       <p>
         A campaign that sends traffic straight to a destination URL uses the offer you select on
