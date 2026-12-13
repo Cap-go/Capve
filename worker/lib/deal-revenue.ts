@@ -24,6 +24,9 @@
  * Days use the same fixed UTC offset as report date buckets
  * (worker/lib/timezone.ts): the offset at the start of the report range, or
  * at "now" when the range is open. EUR and USD are never added together.
+ *
+ * Covering deals are read in one correlated subquery (at most one open row per
+ * event type for a day) so report SQL stays small enough for workerd.
  */
 
 function tzModifier(offsetMinutes: number | undefined): string {
@@ -118,26 +121,32 @@ export function campaignListBrandIdSql(programAlias = "p"): string {
   )`;
 }
 
-function coveringDealFieldSql(
-  daySql: string,
-  brandIdSql: string,
-  eventType: "ftd" | "registration" | "revshare",
-  field: string,
-): string {
-  return `(
-    SELECT d2.${field} FROM deals d2
-    WHERE d2.brand_id = ${brandIdSql}
-      AND d2.event_type = '${eventType}'
-      AND d2.effective_from <= ${daySql}
-      AND (d2.effective_to IS NULL OR d2.effective_to >= ${daySql})
-    ORDER BY d2.effective_from DESC
-    LIMIT 1
-  )`;
-}
-
 /** Share of postback cents: integer basis points (2500 = 25%). */
 export function revshareCentsSql(amountExpr: string, bpsExpr: string): string {
   return `((${amountExpr}) * (${bpsExpr})) / 10000`;
+}
+
+/**
+ * One covering-deal scan for the conversion day. At most one open deal exists per
+ * event type, so MAX(CASE …) picks that row's fields without nested brand lookups.
+ */
+function coveringDealsSelectSql(
+  daySql: string,
+  brandIdSql: string,
+  selectExpr: string,
+): string {
+  return `(
+    SELECT ${selectExpr}
+    FROM deals d2
+    WHERE d2.brand_id = ${brandIdSql}
+      AND d2.event_type IN ('ftd', 'registration', 'revshare')
+      AND d2.effective_from <= ${daySql}
+      AND (d2.effective_to IS NULL OR d2.effective_to >= ${daySql})
+  )`;
+}
+
+function dealFieldMaxSql(eventType: "ftd" | "registration" | "revshare", field: string): string {
+  return `MAX(CASE WHEN d2.event_type = '${eventType}' THEN d2.${field} END)`;
 }
 
 /**
@@ -150,22 +159,21 @@ export function effectiveRevenueCentsSql(
   brandIdSql = conversionBrandIdSql(alias),
 ): string {
   const day = conversionDaySql(offsetMinutes, alias);
-  const ftdAmount = coveringDealFieldSql(day, brandIdSql, "ftd", "amount_cents");
-  const ftdCurrency = coveringDealFieldSql(day, brandIdSql, "ftd", "currency");
-  const ftdRs = coveringDealFieldSql(day, brandIdSql, "ftd", "revshare_bps");
-  const regAmount = coveringDealFieldSql(day, brandIdSql, "registration", "amount_cents");
-  const pureRs = coveringDealFieldSql(day, brandIdSql, "revshare", "revshare_bps");
-  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
   const posted = `${alias}.amount_cents`;
   const postedCur = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
-  const dealCur = `UPPER(${ftdCurrency})`;
+  const ftdAmount = dealFieldMaxSql("ftd", "amount_cents");
+  const ftdCurrency = dealFieldMaxSql("ftd", "currency");
+  const ftdRs = dealFieldMaxSql("ftd", "revshare_bps");
+  const regAmount = dealFieldMaxSql("registration", "amount_cents");
+  const pureRs = dealFieldMaxSql("revshare", "revshare_bps");
+  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
   const share = revshareCentsSql(posted, ftdRs);
   const anyShare = revshareCentsSql(posted, rsBps);
 
-  return `CASE
+  return `COALESCE(${coveringDealsSelectSql(day, brandIdSql, `CASE
     WHEN ${alias}.event = 'ftd' AND ${ftdRs} IS NOT NULL THEN
       CASE
-        WHEN ${posted} > 0 AND ${postedCur} = ${dealCur} THEN ${ftdAmount} + ${share}
+        WHEN ${posted} > 0 AND ${postedCur} = UPPER(${ftdCurrency}) THEN ${ftdAmount} + ${share}
         ELSE COALESCE(${ftdAmount}, 0)
       END
     WHEN ${alias}.event = 'registration' THEN
@@ -180,7 +188,7 @@ export function effectiveRevenueCentsSql(
       END
     WHEN ${posted} > 0 AND ${rsBps} IS NOT NULL THEN ${anyShare}
     ELSE ${posted}
-  END`;
+  END`)}, ${posted})`;
 }
 
 /** Currency of effectiveRevenueCentsSql. */
@@ -190,16 +198,16 @@ export function effectiveRevenueCurrencySql(
   brandIdSql = conversionBrandIdSql(alias),
 ): string {
   const day = conversionDaySql(offsetMinutes, alias);
-  const ftdAmount = coveringDealFieldSql(day, brandIdSql, "ftd", "amount_cents");
-  const ftdCurrency = coveringDealFieldSql(day, brandIdSql, "ftd", "currency");
-  const ftdRs = coveringDealFieldSql(day, brandIdSql, "ftd", "revshare_bps");
-  const regCurrency = coveringDealFieldSql(day, brandIdSql, "registration", "currency");
-  const pureRs = coveringDealFieldSql(day, brandIdSql, "revshare", "revshare_bps");
-  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
   const posted = `${alias}.amount_cents`;
   const postedCur = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
+  const ftdAmount = dealFieldMaxSql("ftd", "amount_cents");
+  const ftdCurrency = dealFieldMaxSql("ftd", "currency");
+  const ftdRs = dealFieldMaxSql("ftd", "revshare_bps");
+  const regCurrency = dealFieldMaxSql("registration", "currency");
+  const pureRs = dealFieldMaxSql("revshare", "revshare_bps");
+  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
 
-  return `CASE
+  return `COALESCE(${coveringDealsSelectSql(day, brandIdSql, `CASE
     WHEN ${alias}.event = 'ftd' AND ${ftdRs} IS NOT NULL THEN
       COALESCE(UPPER(${ftdCurrency}), ${postedCur})
     WHEN ${alias}.event = 'registration' THEN
@@ -214,5 +222,5 @@ export function effectiveRevenueCurrencySql(
       END
     WHEN ${posted} > 0 AND ${rsBps} IS NOT NULL THEN ${postedCur}
     ELSE ${postedCur}
-  END`;
+  END`)}, ${postedCur})`;
 }
