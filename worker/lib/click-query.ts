@@ -110,10 +110,6 @@ function intersectInterval(a: TimeInterval, b: TimeInterval): TimeInterval | nul
   return to >= from ? { from, to } : null;
 }
 
-/**
- * Loads `click_storage_state` + `click_archive_days` for `programIds` and partitions
- * each program's click range into strictly disjoint D1, WAE, and R2 slices.
- */
 function parseOverflowDims(raw: string | null | undefined): string[] {
   if (!raw) return [];
   try {
@@ -124,6 +120,10 @@ function parseOverflowDims(raw: string | null | undefined): string[] {
   }
 }
 
+/**
+ * Loads `click_storage_state` + `click_archive_days` for `programIds` and partitions
+ * each program's click range into strictly disjoint D1, WAE, and R2 slices.
+ */
 export async function loadTieredClickPlan(
   env: Env | undefined,
   programIds: string[],
