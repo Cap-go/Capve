@@ -1113,6 +1113,12 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
                           Updating reports · {u.pending_adjustments} pending
                         </div>
                       )}
+                      {!u.pending_adjustments && !!u.incomplete_adjustments && (
+                        <div role="status" className="text-xs text-[var(--velo-muted)]">
+                          Incomplete · {u.incomplete_adjustments} expired archive{" "}
+                          {u.incomplete_adjustments === 1 ? "day" : "days"}
+                        </div>
+                      )}
                     </td>
                     <td>{u.clicks_updated}</td>
                     <td>{u.origin === "api" ? "API sync" : "Manual"}</td>

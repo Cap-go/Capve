@@ -2172,8 +2172,10 @@ async function finishLateLpRepair(env: Env, programId: string, at: number, now: 
       )`).bind(retryAt, id, programId, day).run();
     if (deferred.meta.changes) return;
   }
-  await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
-  await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL").bind(id).run();
+  const handled = await invalidateArchivedDayForLateLp(env.DB, programId, at, env, now, id, visitedAt);
+  if (!handled) {
+    await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day IS NULL").bind(id).run();
+  }
 }
 
 function earliestSnapshotDay(now: number, days = DEFAULT_HOT_DAYS) {
@@ -2320,11 +2322,11 @@ export async function invalidateArchivedDayForLateLp(
   now = Date.now(),
   clickId?: string,
   visitedAt = now,
-): Promise<void> {
-  if (!Number.isFinite(clickCreatedAtMs) || clickCreatedAtMs <= 0) return;
+): Promise<boolean> {
+  if (!Number.isFinite(clickCreatedAtMs) || clickCreatedAtMs <= 0) return false;
   const clickDay = utcDayString(clickCreatedAtMs);
   const todayDay = utcDayString(now);
-  if (clickDay >= todayDay) return;
+  if (clickDay >= todayDay) return false;
 
   const hotDays = hotRetentionDays((env ?? {}) as Env);
   const minRefreshableDay = utcDayString(now - Math.max(1, hotDays - 2) * DAY_MS);
@@ -2359,14 +2361,14 @@ export async function invalidateArchivedDayForLateLp(
       db.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ? AND day = ? AND source = 'wae'")
         .bind(programId, clickDay),
     ]);
-    return;
+    return false;
   }
 
   if (!existing) {
     if (signed) throw new Error("Signed LP visit awaiting an archive manifest");
-    return;
+    return false;
   }
-  if (!clickId || !env?.CLICKS_ARCHIVE) return;
+  if (!clickId || !env?.CLICKS_ARCHIVE) return false;
   const partKeys: string[] = JSON.parse(existing.raw_keys_json);
   if (!Array.isArray(partKeys) || !partKeys.length || partKeys.some(k => typeof k !== "string" || !k)) {
     throw new Error("Invalid LP archive manifest");
@@ -2383,29 +2385,46 @@ export async function invalidateArchivedDayForLateLp(
   }
   const publishLp = async () => {
     await rebuildAndPublishRollupCas(env.CLICKS_ARCHIVE!, existing, partKeys);
-    if (!signed || existing.source !== "wae" || clickDay < firstRefreshableWaeDay(now)) return;
-    // Retain exact visits even on a clean cold manifest until its last possible
-    // rebuild. If another manifest won, leave the job retryable against that one.
-    const [retained] = await db.batch([
-      db.prepare(`UPDATE pending_lp_repairs SET snapshot_day = ?
-        WHERE click_id = ? AND program_id = ? AND EXISTS (
-          SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ? AND needs_refresh = 0
-        )`).bind(clickDay, clickId, programId, programId, clickDay, existing.rollup_key),
-      db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
-        WHERE program_id = ? AND day = ? AND EXISTS (
-          SELECT 1 FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day = ?
-        )`).bind(programId, clickDay, clickId, clickDay),
+    const bumpAt = Date.now();
+    const keepForRefresh = signed && existing.source === "wae" && clickDay >= firstRefreshableWaeDay(now);
+    // Atomically bump archived_at (to fence any concurrent archived-cost generation
+    // switch that read pre-LP parts) and finalize pending_lp_repairs only if this
+    // manifest is still active. If a cost generation already switched rollup_key,
+    // retain pending_lp_repairs and throw so the repair retries against the new generation.
+    const [bumped, settled] = await db.batch([
+      db.prepare(`UPDATE click_archive_days
+        SET archived_at = CASE WHEN archived_at >= ? THEN archived_at + 1 ELSE ? END
+        WHERE program_id = ? AND day = ? AND rollup_key = ?`)
+        .bind(bumpAt, bumpAt, programId, clickDay, existing.rollup_key),
+      keepForRefresh
+        ? db.prepare(`UPDATE pending_lp_repairs SET snapshot_day = ?
+            WHERE click_id = ? AND program_id = ? AND EXISTS (
+              SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ? AND needs_refresh = 0
+            )`).bind(clickDay, clickId, programId, programId, clickDay, existing.rollup_key)
+        : db.prepare(`DELETE FROM pending_lp_repairs
+            WHERE click_id = ? AND snapshot_day IS NULL AND EXISTS (
+              SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?
+            )`).bind(clickId, programId, clickDay, existing.rollup_key),
+      ...(keepForRefresh ? [
+        db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
+          WHERE program_id = ? AND day = ? AND EXISTS (
+            SELECT 1 FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day = ?
+          )`).bind(programId, clickDay, clickId, clickDay),
+      ] : []),
     ]);
-    if (!retained!.meta.changes && await db.prepare("SELECT 1 FROM pending_lp_repairs WHERE click_id = ?")
-      .bind(clickId).first()) throw new Error("LP archive changed during repair");
+    if (!bumped!.meta.changes || (keepForRefresh && !settled!.meta.changes && await db.prepare(
+      "SELECT 1 FROM pending_lp_repairs WHERE click_id = ?",
+    ).bind(clickId).first())) {
+      throw new Error("LP archive changed during repair");
+    }
   };
   for (const key of candidates) {
     if (!await patchLpPart(env.CLICKS_ARCHIVE, key, clickId, visitedAt)) continue;
     // Rebuild even on a retry after the raw write succeeded but publication failed.
     await publishLp();
-    return;
+    return true;
   }
-  if (!signed) return;
+  if (!signed) return false;
 
   // A signed click can be missing from a sampled archive. Re-read the same
   // part on every CAS attempt so concurrent visits cannot append twice.
@@ -2420,6 +2439,7 @@ export async function invalidateArchivedDayForLateLp(
   await indexArchiveRefs(db, programId, [JSON.stringify(visit)]);
   await patchLpPart(env.CLICKS_ARCHIVE, partKeys[partKeys.length - 1]!, clickId, pending.visited_at, visit);
   await publishLp();
+  return true;
 }
 
 async function patchLpPart(
@@ -2630,138 +2650,157 @@ async function applyFencedArchivedCostDay(
   fenceStmt: () => D1PreparedStatement,
 ): Promise<void> {
   const bucket = env.CLICKS_ARCHIVE!;
-  const current = await env.DB.prepare(
-    "SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?",
-  ).bind(day.row.program_id, day.row.day).first<ArchiveDayRow>();
-  if (!current || current.rollup_key !== day.row.rollup_key) {
-    throw new Error(`Archived manifest changed for ${day.row.program_id}/${day.row.day}`);
-  }
-  const gen = crypto.randomUUID().slice(0, 12);
-  const newRollupKey = `rollups/${day.row.program_id}/${day.row.day}/cost-${gen}.json.gz`;
-  const stagedPartKeys: string[] = [];
-  const replacedOldPartKeys: string[] = [];
-  const newRawKeys: string[] = [];
-  const partPlan = day.parts.map((part, idx) => {
-    if (!part.count) {
-      newRawKeys.push(part.key);
-      return { part, newKey: null as string | null };
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const current = await env.DB.prepare(
+      "SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?",
+    ).bind(day.row.program_id, day.row.day).first<ArchiveDayRow>();
+    if (!current || current.rollup_key !== day.row.rollup_key) {
+      throw new Error(`Archived manifest changed for ${day.row.program_id}/${day.row.day}`);
     }
-    const newKey = `raw/${day.row.program_id}/${day.row.day}/cost-${gen}-p${idx}.ndjson.gz`;
-    stagedPartKeys.push(newKey);
-    replacedOldPartKeys.push(part.key);
-    newRawKeys.push(newKey);
-    return { part, newKey };
-  });
-  if (!stagedPartKeys.length) return;
-
-  const now = Date.now();
-  // Register staged objects for GC before writing so a crash or fence abort never leaks R2 keys.
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at) VALUES (?, ?, ?)",
-  ).bind(newRollupKey, JSON.stringify(stagedPartKeys), now + DAY_MS).run();
-
-  try {
-    const rollup = createEmptyRollup(current.program_id, current.day, current.source);
-    const legacyMoves: Array<{ newKey: string; ids: string[] }> = [];
-    const d1ByPrice = new Map<number, string[]>();
-
-    for (const { part, newKey } of partPlan) {
-      const { items } = await costPart(bucket, part.key);
-      if (newKey) {
-        let count = 0;
-        let weight = 0;
-        const legacyIds: string[] = [];
-        for (const click of items) {
-          if (!click.id.startsWith("clk_w_")) legacyIds.push(click.id);
-          if (matchesCost(click, day)) {
-            count++;
-            weight += clickSampleWeight(click);
-            delete click.unknown_cost_weight;
-            click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
-            if (current.pruned_at == null && !click.id.startsWith("clk_w_")) {
-              const price = Math.round(click.cost_cents);
-              const ids = d1ByPrice.get(price) ?? [];
-              ids.push(click.id);
-              d1ByPrice.set(price, ids);
-            }
-          }
-          addClickToRollup(rollup, click, maxKeysPerDim);
-        }
-        if (count !== part.count || weight !== part.weight) {
-          throw new Error(`Archived cost matches changed in ${part.key}`);
-        }
-        await putGzipNdjson(bucket, newKey, items.map(c => JSON.stringify(c)));
-        if (legacyIds.length) legacyMoves.push({ newKey, ids: legacyIds });
-      } else {
-        for (const click of items) addClickToRollup(rollup, click, maxKeysPerDim);
+    const gen = crypto.randomUUID().slice(0, 12);
+    const newRollupKey = `rollups/v1/${day.row.program_id}/${day.row.day}/cost-${gen}.json.gz`;
+    const stagedPartKeys: string[] = [];
+    const replacedOldPartKeys: string[] = [];
+    const newRawKeys: string[] = [];
+    const partPlan = day.parts.map((part, idx) => {
+      if (!part.count) {
+        newRawKeys.push(part.key);
+        return { part, newKey: null as string | null };
       }
-    }
+      const newKey = `raw/v1/${day.row.program_id}/${day.row.day}/cost-${gen}-p${idx}.ndjson.gz`;
+      stagedPartKeys.push(newKey);
+      replacedOldPartKeys.push(part.key);
+      newRawKeys.push(newKey);
+      return { part, newKey };
+    });
+    if (!stagedPartKeys.length) return;
 
-    await putGzipJson(bucket, newRollupKey, rollup);
-    for (const key of [newRollupKey, ...stagedPartKeys]) {
-      if (!(await bucket.head(key))) throw new Error("Missing staged cost object " + key);
-    }
+    const cleanupStaged = async () => {
+      try {
+        const staged = [newRollupKey, ...stagedPartKeys];
+        for (let i = 0; i < staged.length; i += 1000) await bucket.delete(staged.slice(i, i + 1000));
+        await env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(newRollupKey).run();
+      } catch {
+        console.warn("[cost] Staged archive cleanup deferred", newRollupKey);
+      }
+    };
 
-    // Fence ownership and switch the live manifest atomically in one D1 transaction.
-    // A superseded job aborts here before any reader can observe the staged prices.
-    const commitAt = Date.now();
-    const batch: D1PreparedStatement[] = [
-      fenceStmt(),
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at)
-         SELECT rollup_key, ?, ? FROM click_archive_days
-         WHERE program_id = ? AND day = ? AND rollup_key = ?`,
-      ).bind(JSON.stringify(replacedOldPartKeys), commitAt + DAY_MS, current.program_id, current.day, current.rollup_key),
-      env.DB.prepare(
-        `UPDATE click_archive_days SET rollup_key = ?, raw_keys_json = ?, archived_at = ?
-         WHERE program_id = ? AND day = ? AND rollup_key = ?`,
-      ).bind(newRollupKey, JSON.stringify(newRawKeys), commitAt, current.program_id, current.day, current.rollup_key),
-    ];
-    for (const move of legacyMoves) {
-      for (let i = 0; i < move.ids.length; i += 5000) {
-        batch.push(
-          env.DB.prepare(
-            `UPDATE legacy_click_parts SET part_key = ?
-             WHERE click_id IN (SELECT value FROM json_each(?)) AND program_id = ?
-               AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
-          ).bind(move.newKey, JSON.stringify(move.ids.slice(i, i + 5000)), current.program_id,
-            current.program_id, current.day, newRollupKey),
-        );
-      }
-    }
-    for (const [price, ids] of d1ByPrice) {
-      for (let i = 0; i < ids.length; i += 5000) {
-        batch.push(
-          env.DB.prepare(
-            `UPDATE clicks SET cost_cents = ?
-             WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?
-               AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
-          ).bind(price, JSON.stringify(ids.slice(i, i + 5000)), current.program_id,
-            current.program_id, current.day, newRollupKey),
-        );
-      }
-    }
-    batch.push(
-      env.DB.prepare(
-        `DELETE FROM wae_generation_cleanup WHERE rollup_key = ?
-         AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
-      ).bind(newRollupKey, current.program_id, current.day, newRollupKey),
-    );
-    const results = await env.DB.batch(batch);
-    const switched = results[2];
-    if (!switched?.meta?.changes) {
-      throw new Error(`Concurrent archive manifest update for ${current.program_id}/${current.day}`);
-    }
-  } catch (error) {
+    const now = Date.now();
+    // Register staged objects for GC before writing so a crash or fence abort never leaks R2 keys.
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at) VALUES (?, ?, ?)",
+    ).bind(newRollupKey, JSON.stringify(stagedPartKeys), now + DAY_MS).run();
+
+    let batchSent = false;
     try {
-      const staged = [newRollupKey, ...stagedPartKeys];
-      for (let i = 0; i < staged.length; i += 1000) await bucket.delete(staged.slice(i, i + 1000));
-      await env.DB.prepare("DELETE FROM wae_generation_cleanup WHERE rollup_key = ?").bind(newRollupKey).run();
-    } catch {
-      console.warn("[cost] Staged archive cleanup deferred", newRollupKey);
+      const rollup = createEmptyRollup(current.program_id, current.day, current.source);
+      const legacyMoves: Array<{ newKey: string; ids: string[] }> = [];
+      const d1ByPrice = new Map<number, string[]>();
+
+      for (const { part, newKey } of partPlan) {
+        const { items } = await costPart(bucket, part.key);
+        if (newKey) {
+          let count = 0;
+          let weight = 0;
+          const legacyIds: string[] = [];
+          for (const click of items) {
+            if (!click.id.startsWith("clk_w_")) legacyIds.push(click.id);
+            if (matchesCost(click, day)) {
+              count++;
+              weight += clickSampleWeight(click);
+              delete click.unknown_cost_weight;
+              click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
+              if (current.pruned_at == null && !click.id.startsWith("clk_w_")) {
+                const price = Math.round(click.cost_cents);
+                const ids = d1ByPrice.get(price) ?? [];
+                ids.push(click.id);
+                d1ByPrice.set(price, ids);
+              }
+            }
+            addClickToRollup(rollup, click, maxKeysPerDim);
+          }
+          if (count !== part.count || weight !== part.weight) {
+            throw new Error(`Archived cost matches changed in ${part.key}`);
+          }
+          await putGzipNdjson(bucket, newKey, items.map(c => JSON.stringify(c)));
+          if (legacyIds.length) legacyMoves.push({ newKey, ids: legacyIds });
+        } else {
+          for (const click of items) addClickToRollup(rollup, click, maxKeysPerDim);
+        }
+      }
+
+      await putGzipJson(bucket, newRollupKey, rollup);
+      for (const key of [newRollupKey, ...stagedPartKeys]) {
+        if (!(await bucket.head(key))) throw new Error("Missing staged cost object " + key);
+      }
+
+      // Fence ownership + manifest version (rollup_key AND archived_at) in one D1 transaction.
+      // A superseded job aborts at fenceStmt(), and a concurrent late LP repair bumps archived_at
+      // so we detect the conflict, reload the updated parts, and preserve both mutations.
+      const commitAt = Date.now();
+      const batch: D1PreparedStatement[] = [
+        fenceStmt(),
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO wae_generation_cleanup (rollup_key, raw_keys_json, expires_at)
+           SELECT rollup_key, ?, ? FROM click_archive_days
+           WHERE program_id = ? AND day = ? AND rollup_key = ? AND archived_at = ?`,
+        ).bind(JSON.stringify(replacedOldPartKeys), commitAt + DAY_MS, current.program_id, current.day,
+          current.rollup_key, current.archived_at),
+        env.DB.prepare(
+          `UPDATE click_archive_days
+           SET rollup_key = ?, raw_keys_json = ?,
+               archived_at = CASE WHEN archived_at >= ? THEN archived_at + 1 ELSE ? END
+           WHERE program_id = ? AND day = ? AND rollup_key = ? AND archived_at = ?`,
+        ).bind(newRollupKey, JSON.stringify(newRawKeys), commitAt, commitAt, current.program_id, current.day,
+          current.rollup_key, current.archived_at),
+      ];
+      for (const move of legacyMoves) {
+        for (let i = 0; i < move.ids.length; i += 5000) {
+          batch.push(
+            env.DB.prepare(
+              `UPDATE legacy_click_parts SET part_key = ?
+               WHERE click_id IN (SELECT value FROM json_each(?)) AND program_id = ?
+                 AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+            ).bind(move.newKey, JSON.stringify(move.ids.slice(i, i + 5000)), current.program_id,
+              current.program_id, current.day, newRollupKey),
+          );
+        }
+      }
+      for (const [price, ids] of d1ByPrice) {
+        for (let i = 0; i < ids.length; i += 5000) {
+          batch.push(
+            env.DB.prepare(
+              `UPDATE clicks SET cost_cents = ?
+               WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?
+                 AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+            ).bind(price, JSON.stringify(ids.slice(i, i + 5000)), current.program_id,
+              current.program_id, current.day, newRollupKey),
+          );
+        }
+      }
+      batch.push(
+        env.DB.prepare(
+          `DELETE FROM wae_generation_cleanup WHERE rollup_key = ?
+           AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+        ).bind(newRollupKey, current.program_id, current.day, newRollupKey),
+      );
+      // Once D1 receives the batch, never delete staged objects on a transport error:
+      // the commit may have succeeded while the response was lost. Uncommitted orphans
+      // stay registered in wae_generation_cleanup and are swept after the grace period.
+      batchSent = true;
+      const results = await env.DB.batch(batch);
+      const switched = results[2];
+      if (switched?.meta?.changes) return;
+      // D1 responded definitively with 0 changes (e.g., concurrent late LP bumped archived_at).
+      // Safe to delete unused staged objects and retry from the updated archive parts.
+      await cleanupStaged();
+    } catch (error) {
+      if (!batchSent) await cleanupStaged();
+      throw error;
     }
-    throw error;
   }
+  throw new Error(`Concurrent archive manifest update for ${day.row.program_id}/${day.row.day} after ${maxAttempts} retries`);
 }
 
 /** Re-read one part per CAS attempt so unrelated concurrent edits are preserved. */
