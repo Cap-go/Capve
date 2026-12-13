@@ -90,6 +90,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
   const [dealFormKey, setDealFormKey] = useState(0);
   const [openBrandId, setOpenBrandId] = useState<string | null>(null);
   const [promptOffer, setPromptOffer] = useState(false);
+  const [notice, setNotice] = useState("");
   const [unlinkedOpen, setUnlinkedOpen] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
@@ -140,12 +141,14 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
 
   function selectBrand(id: string) {
     setCreating(false);
+    setNotice("");
     if (id !== openBrandId) setPromptOffer(false);
     setOpenBrandId(id);
   }
 
   function toggleCreate() {
     setFormError("");
+    setNotice("");
     if (creating) {
       setCreating(false);
       return;
@@ -193,10 +196,9 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
       await reload();
       setCreating(false);
       setDealFormKey((key) => key + 1);
-      if (created) {
-        setOpenBrandId(brandId);
-        setPromptOffer(true);
-      }
+      setOpenBrandId(null);
+      setPromptOffer(false);
+      setNotice(`Saved ${name}.`);
     } catch (err) {
       setFormError(message(err, "Could not save the deal"));
     } finally {
@@ -251,6 +253,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
         </div>
       </div>
       {loadError ? <p className="campaign-refresh-error" role="alert">{loadError}</p> : null}
+      {notice ? <p className="offer-save-notice" role="status">{notice}</p> : null}
       {showCreate && (
         <DealForm
           key={dealFormKey}
@@ -571,6 +574,7 @@ function BrandDialog({
   const [busy, setBusy] = useState(false);
   const [offerMode, setOfferMode] = useState<"new" | string | null>(promptAddOffer ? "new" : null);
   const [dealKey, setDealKey] = useState(0);
+  const [showChange, setShowChange] = useState(() => !hasOpenDeal(brand.deals));
   const promptRef = useRef(promptAddOffer);
   promptRef.current = promptAddOffer;
   const campaigns = campaignsForBrand(brand.id, programs, allOffers);
@@ -582,6 +586,7 @@ function BrandDialog({
     setError("");
     setOfferMode(promptRef.current ? "new" : null);
     setDealKey((key) => key + 1);
+    setShowChange(!hasOpenDeal(brand.deals));
   }, [brand.id]);
 
   async function run(action: () => Promise<void>, fallback: string) {
@@ -618,6 +623,7 @@ function BrandDialog({
         note: values.note.trim() || undefined,
       });
       setDealKey((key) => key + 1);
+      setShowChange(false);
       await onChanged();
     }, "Could not change the deal");
   }
@@ -703,6 +709,11 @@ function BrandDialog({
         )}
         <section className="offer-section">
           <h3>Current deal</h3>
+          <p className="hint">
+            {hasOpenDeal(brand.deals)
+              ? "Saved. These terms are in effect for every offer of this brand."
+              : "No terms saved yet."}
+          </p>
           <dl className="offer-terms">
             <div>
               <dt>{openHybridDeal(brand.deals) ? "FTD + RS %" : "FTD"}</dt>
@@ -720,19 +731,38 @@ function BrandDialog({
         </section>
         {canWrite && (
           <section className="offer-section">
-            <h3>Change deal</h3>
-            <p className="hint">The current version closes the day before the new start date. Older conversions keep that amount.</p>
-            <DealForm
-              key={dealKey}
-              askBrand={false}
-              intro={false}
-              timezone={timezone}
-              brands={brands}
-              submitLabel="Save new terms"
-              busy={busy}
-              error=""
-              onSubmit={saveDeal}
-            />
+            <div className="offer-section-head">
+              <h3>Change deal</h3>
+              <button
+                className="btn btn-secondary text-sm"
+                type="button"
+                aria-expanded={showChange}
+                onClick={() => setShowChange((open) => !open)}
+              >
+                {showChange ? "Cancel" : "Change deal"}
+              </button>
+            </div>
+            {showChange ? (
+              <>
+                <p className="hint">
+                  Optional. The current version closes the day before the new start date. Older conversions keep
+                  those terms.
+                </p>
+                <DealForm
+                  key={dealKey}
+                  askBrand={false}
+                  intro={false}
+                  timezone={timezone}
+                  brands={brands}
+                  submitLabel="Save new terms"
+                  busy={busy}
+                  error=""
+                  onSubmit={saveDeal}
+                />
+              </>
+            ) : (
+              <p className="hint">Optional. Current terms stay until you save new ones.</p>
+            )}
           </section>
         )}
         <section className="offer-section">

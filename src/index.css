@@ -2036,6 +2036,12 @@ a.campaign-item {
   color: var(--velo-negative);
   font-size: 13px;
 }
+.offer-save-notice {
+  margin: 0 16px 10px;
+  color: var(--velo-ink);
+  font-size: 13px;
+  font-weight: 650;
+}
 .campaign-create {
   /* Line the form up with the toolbar's 16px inset. */
   padding: 4px 16px 16px;
