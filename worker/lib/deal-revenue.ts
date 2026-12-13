@@ -1,11 +1,20 @@
 /**
  * Revenue for one conversion.
  *
- * Precedence (one rule): a postback payout greater than zero is the revenue,
- * in the postback currency. When that payout is missing or zero, revenue is
- * the brand deal for the conversion's event (ftd or registration) whose period
- * covers the conversion's account-timezone day, in the deal currency. With no
- * covering deal, revenue stays zero in the postback currency.
+ * CPA (FTD or registration, no RS %): a postback payout greater than zero is
+ * the revenue, in the postback currency. When that payout is missing or zero,
+ * revenue is the brand deal for that event whose period covers the conversion's
+ * account-timezone day, in the deal currency.
+ *
+ * Revenue Share % (event_type revshare, or RS % on an FTD deal): apply RS % to
+ * the postback amount (deposit / NGR) in the postback currency. A pure RS deal
+ * covers any event that is not priced by CPA rules above. Hybrid FTD + RS %
+ * stores the fixed FTD and the RS % on the ftd deal: on an ftd conversion,
+ * revenue is the fixed FTD plus RS % of the postback amount when the amount is
+ * greater than zero and the currencies match (omitted postback currency is
+ * USD). When the amount is missing or zero, or the currencies differ, only the
+ * fixed FTD counts, in the deal currency. On other events with an amount,
+ * hybrid RS % behaves like a pure RS deal.
  *
  * The brand is the click's offer when a path recorded one, otherwise the
  * campaign's selected offer. A destination-URL token matches only when the
@@ -15,10 +24,7 @@
  * Days use the same fixed UTC offset as report date buckets
  * (worker/lib/timezone.ts): the offset at the start of the report range, or
  * at "now" when the range is open. EUR and USD are never added together.
- * revshare_bps is reserved and is not read here.
  */
-
-const DEAL_EVENTS_SQL = "'ftd', 'registration'";
 
 function tzModifier(offsetMinutes: number | undefined): string {
   const minutes = Math.trunc(Number(offsetMinutes) || 0);
@@ -112,47 +118,101 @@ export function campaignListBrandIdSql(programAlias = "p"): string {
   )`;
 }
 
-function dealMatchSql(daySql: string, alias: string, brandIdSql: string): string {
-  return `d2.brand_id = ${brandIdSql}
-    AND d2.event_type = ${alias}.event
-    AND ${alias}.event IN (${DEAL_EVENTS_SQL})
-    AND d2.effective_from <= ${daySql}
-    AND (d2.effective_to IS NULL OR d2.effective_to >= ${daySql})`;
+function coveringDealFieldSql(
+  daySql: string,
+  brandIdSql: string,
+  eventType: "ftd" | "registration" | "revshare",
+  field: string,
+): string {
+  return `(
+    SELECT d2.${field} FROM deals d2
+    WHERE d2.brand_id = ${brandIdSql}
+      AND d2.event_type = '${eventType}'
+      AND d2.effective_from <= ${daySql}
+      AND (d2.effective_to IS NULL OR d2.effective_to >= ${daySql})
+    ORDER BY d2.effective_from DESC
+    LIMIT 1
+  )`;
 }
 
-/** Cents: postback payout when it is greater than zero, otherwise the covering brand deal. */
+/** Share of postback cents: integer basis points (2500 = 25%). */
+export function revshareCentsSql(amountExpr: string, bpsExpr: string): string {
+  return `((${amountExpr}) * (${bpsExpr})) / 10000`;
+}
+
+/**
+ * Cents of report revenue for one conversion.
+ * See file header for CPA, RS %, and hybrid FTD + RS % precedence.
+ */
 export function effectiveRevenueCentsSql(
   offsetMinutes: number | undefined,
   alias = "cv",
   brandIdSql = conversionBrandIdSql(alias),
 ): string {
   const day = conversionDaySql(offsetMinutes, alias);
+  const ftdAmount = coveringDealFieldSql(day, brandIdSql, "ftd", "amount_cents");
+  const ftdCurrency = coveringDealFieldSql(day, brandIdSql, "ftd", "currency");
+  const ftdRs = coveringDealFieldSql(day, brandIdSql, "ftd", "revshare_bps");
+  const regAmount = coveringDealFieldSql(day, brandIdSql, "registration", "amount_cents");
+  const pureRs = coveringDealFieldSql(day, brandIdSql, "revshare", "revshare_bps");
+  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
+  const posted = `${alias}.amount_cents`;
+  const postedCur = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
+  const dealCur = `UPPER(${ftdCurrency})`;
+  const share = revshareCentsSql(posted, ftdRs);
+  const anyShare = revshareCentsSql(posted, rsBps);
+
   return `CASE
-    WHEN ${alias}.amount_cents > 0 THEN ${alias}.amount_cents
-    ELSE COALESCE((
-      SELECT d2.amount_cents FROM deals d2
-      WHERE ${dealMatchSql(day, alias, brandIdSql)}
-      ORDER BY d2.effective_from DESC
-      LIMIT 1
-    ), ${alias}.amount_cents)
+    WHEN ${alias}.event = 'ftd' AND ${ftdRs} IS NOT NULL THEN
+      CASE
+        WHEN ${posted} > 0 AND ${postedCur} = ${dealCur} THEN ${ftdAmount} + ${share}
+        ELSE COALESCE(${ftdAmount}, 0)
+      END
+    WHEN ${alias}.event = 'registration' THEN
+      CASE
+        WHEN ${posted} > 0 THEN ${posted}
+        ELSE COALESCE(${regAmount}, ${posted})
+      END
+    WHEN ${alias}.event = 'ftd' AND ${ftdAmount} IS NOT NULL THEN
+      CASE
+        WHEN ${posted} > 0 THEN ${posted}
+        ELSE ${ftdAmount}
+      END
+    WHEN ${posted} > 0 AND ${rsBps} IS NOT NULL THEN ${anyShare}
+    ELSE ${posted}
   END`;
 }
 
-/** Currency of effectiveRevenueCentsSql. Deal currency only when the deal fills a zero payout. */
+/** Currency of effectiveRevenueCentsSql. */
 export function effectiveRevenueCurrencySql(
   offsetMinutes: number | undefined,
   alias = "cv",
   brandIdSql = conversionBrandIdSql(alias),
 ): string {
   const day = conversionDaySql(offsetMinutes, alias);
-  const posted = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
+  const ftdAmount = coveringDealFieldSql(day, brandIdSql, "ftd", "amount_cents");
+  const ftdCurrency = coveringDealFieldSql(day, brandIdSql, "ftd", "currency");
+  const ftdRs = coveringDealFieldSql(day, brandIdSql, "ftd", "revshare_bps");
+  const regCurrency = coveringDealFieldSql(day, brandIdSql, "registration", "currency");
+  const pureRs = coveringDealFieldSql(day, brandIdSql, "revshare", "revshare_bps");
+  const rsBps = `COALESCE(${pureRs}, ${ftdRs})`;
+  const posted = `${alias}.amount_cents`;
+  const postedCur = `UPPER(COALESCE(NULLIF(TRIM(${alias}.currency), ''), 'USD'))`;
+
   return `CASE
-    WHEN ${alias}.amount_cents > 0 THEN ${posted}
-    ELSE COALESCE((
-      SELECT UPPER(d2.currency) FROM deals d2
-      WHERE ${dealMatchSql(day, alias, brandIdSql)}
-      ORDER BY d2.effective_from DESC
-      LIMIT 1
-    ), ${posted})
+    WHEN ${alias}.event = 'ftd' AND ${ftdRs} IS NOT NULL THEN
+      COALESCE(UPPER(${ftdCurrency}), ${postedCur})
+    WHEN ${alias}.event = 'registration' THEN
+      CASE
+        WHEN ${posted} > 0 THEN ${postedCur}
+        ELSE COALESCE(UPPER(${regCurrency}), ${postedCur})
+      END
+    WHEN ${alias}.event = 'ftd' AND ${ftdAmount} IS NOT NULL THEN
+      CASE
+        WHEN ${posted} > 0 THEN ${postedCur}
+        ELSE COALESCE(UPPER(${ftdCurrency}), ${postedCur})
+      END
+    WHEN ${posted} > 0 AND ${rsBps} IS NOT NULL THEN ${postedCur}
+    ELSE ${postedCur}
   END`;
 }

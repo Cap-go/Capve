@@ -5,6 +5,7 @@ const text: Schema = { type: "string" };
 const nullableText: Schema = { anyOf: [{ type: "string" }, { type: "null" }] };
 const number: Schema = { type: "number" };
 const integer: Schema = { type: "integer" };
+const nullableInteger: Schema = { anyOf: [{ type: "integer" }, { type: "null" }] };
 const nullableNumber: Schema = { anyOf: [{ type: "number" }, { type: "null" }] };
 const boolean: Schema = { type: "boolean" };
 const timestamp: Schema = { type: "integer", description: "Unix timestamp in milliseconds." };
@@ -47,16 +48,17 @@ const lander = describe(object({ ...entityFields, url: describe(text, "Landing-p
 const deal = describe(object({
   id: describe(text, "Deal version id."),
   brand_id: describe(text, "Brand this payout agreement belongs to. Every offer of the brand shares it."),
-  event_type: describe(text, "Conversion event this amount pays for: ftd or registration. revshare is reserved and not accepted yet."),
-  amount_cents: describe(integer, "Payout in cents for one approved event during this period."),
+  event_type: describe(text, "Deal kind: ftd (CPA or hybrid with revshare_bps), registration (CPA), or revshare (RS % only)."),
+  amount_cents: describe(integer, "Fixed payout in cents for CPA / hybrid FTD. Zero on pure revshare deals."),
   currency: describe(text, "USD or EUR. Revenue in this currency is never added to another currency."),
+  revshare_bps: describe(nullableInteger, "Revenue share in basis points (2500 = 25%). Null on CPA-only deals. Set on revshare and hybrid FTD + RS %."),
   effective_from: describe(text, "First account-timezone day this version applies, YYYY-MM-DD, inclusive."),
   effective_to: describe(nullableText, "Last account-timezone day this version applies, inclusive. Null while it is the current deal."),
   note: describe(nullableText, "Optional note stored with this version."),
   created_at: describe(timestamp, "When this version was saved, in Unix milliseconds."),
   created_by: describe(text, "User id that saved this version."),
   created_by_label: describe(text, "Name or email of the user that saved this version."),
-}), "One version of a brand deal. Changing a deal closes this row and inserts another. Revenue share is reserved and not accepted yet.");
+}), "One version of a brand deal. Changing a deal closes this row and inserts another.");
 const offer = describe(object({
   ...entityFields, network_id: describe(nullableText, "Affiliate network grouping this offer, or null when unassigned."),
   brand_id: describe(nullableText, "Brand whose deal prices this offer. Null when the offer is not linked to a brand."),

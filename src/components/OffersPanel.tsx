@@ -17,10 +17,14 @@ import {
   dealPeriod,
   eventLabel,
   findBrandByName,
+  formatDealPayout,
   hasOpenDeal,
   openDeal,
+  openHybridDeal,
   parseDealAmount,
+  parseRevsharePercent,
   summarizeNames,
+  type DealKind,
 } from "../lib/offer-deals";
 import { Icon } from "./Icon";
 import { ErrorBox, Field, SelectField, confirmDelete } from "./ui";
@@ -28,6 +32,8 @@ import { ErrorBox, Field, SelectField, confirmDelete } from "./ui";
 const EVENTS = [
   { value: "ftd", label: "FTD" },
   { value: "registration", label: "Registration" },
+  { value: "revshare", label: "Revenue Share (RS %)" },
+  { value: "ftd_revshare", label: "FTD + RS %" },
 ] as const;
 
 const CURRENCIES = [
@@ -35,13 +41,13 @@ const CURRENCIES = [
   { value: "EUR", label: "EUR" },
 ];
 
-type DealEvent = "ftd" | "registration";
 type DealCurrency = "USD" | "EUR";
 
 type DealValues = {
   brandName: string;
-  eventType: DealEvent;
+  kind: DealKind;
   amount: string;
+  revsharePercent: string;
   currency: DealCurrency;
   effectiveFrom: string;
   note: string;
@@ -150,9 +156,9 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
   }
 
   async function saveNewDeal(values: DealValues) {
-    const cents = parseDealAmount(values.amount);
-    if (cents == null) {
-      setFormError("Amount must be zero or more");
+    const payload = dealPayload(values);
+    if ("error" in payload) {
+      setFormError(payload.error);
       return;
     }
     const name = values.brandName.trim();
@@ -173,9 +179,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
       }
       try {
         await api.changeBrandDeal(brandId, {
-          event_type: values.eventType,
-          amount_cents: cents,
-          currency: values.currency,
+          ...payload,
           effective_from: values.effectiveFrom,
           note: values.note.trim() || undefined,
         });
@@ -265,9 +269,9 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
           <thead>
             <tr>
               <th>Brand</th>
-              <th title="Current FTD and registration payout. Currency is never added together.">Deal</th>
+              <th title="Current FTD, registration, and revenue-share terms. Currencies are never added together.">Deal</th>
               <th title="Offer URLs that use this deal">Offers</th>
-              <th title="Active campaigns that send traffic to this brand. A missing or zero postback payout uses this deal.">
+              <th title="Active campaigns that send traffic to this brand. CPA fills a missing or zero payout; RS % applies to the postback amount.">
                 Campaigns
               </th>
             </tr>
@@ -392,24 +396,47 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
 function DealSummary({ deals, warn }: { deals: Deal[]; warn: boolean }) {
   const ftd = openDeal(deals, "ftd");
   const registration = openDeal(deals, "registration");
-  if (!ftd && !registration) {
+  const revshare = openDeal(deals, "revshare");
+  if (!ftd && !registration && !revshare) {
     return warn ? <span className="revenue-hint">No deal</span> : <span className="text-[var(--velo-muted)]">No deal</span>;
   }
   return (
     <span className="offer-deal-lines">
-      {ftd && <DealLine event="FTD" deal={ftd} />}
-      {registration && <DealLine event="Registration" deal={registration} />}
+      {ftd && <DealLine deal={ftd} />}
+      {registration && <DealLine deal={registration} />}
+      {revshare && <DealLine deal={revshare} />}
     </span>
   );
 }
 
-function DealLine({ event, deal }: { event: string; deal: Deal }) {
+function DealLine({ deal }: { deal: Deal }) {
   return (
     <span>
-      {event} {formatMoney(deal.amount_cents, deal.currency)} {deal.currency}
+      {eventLabel(deal.event_type, deal.revshare_bps)} {formatDealPayout(deal, formatMoney)}
       <small>from {deal.effective_from}</small>
     </span>
   );
+}
+
+function dealPayload(values: DealValues):
+  | { error: string }
+  | { event_type: "ftd" | "registration" | "revshare"; amount_cents: number; currency: DealCurrency; revshare_bps?: number | null } {
+  const needsAmount = values.kind === "ftd" || values.kind === "registration" || values.kind === "ftd_revshare";
+  const needsShare = values.kind === "revshare" || values.kind === "ftd_revshare";
+  const cents = needsAmount ? parseDealAmount(values.amount) : 0;
+  if (needsAmount && cents == null) return { error: "Amount must be zero or more" };
+  const bps = needsShare ? parseRevsharePercent(values.revsharePercent) : null;
+  if (needsShare && bps == null) return { error: "RS % must be between 0 and 100" };
+  if (values.kind === "revshare") {
+    return { event_type: "revshare", amount_cents: 0, currency: values.currency, revshare_bps: bps };
+  }
+  if (values.kind === "ftd_revshare") {
+    return { event_type: "ftd", amount_cents: cents!, currency: values.currency, revshare_bps: bps };
+  }
+  if (values.kind === "ftd") {
+    return { event_type: "ftd", amount_cents: cents!, currency: values.currency, revshare_bps: null };
+  }
+  return { event_type: "registration", amount_cents: cents!, currency: values.currency, revshare_bps: null };
 }
 
 function DealForm({
@@ -432,15 +459,18 @@ function DealForm({
   onSubmit: (values: DealValues) => void;
 }) {
   const [brandName, setBrandName] = useState("");
-  const [eventType, setEventType] = useState<DealEvent>("ftd");
+  const [kind, setKind] = useState<DealKind>("ftd");
   const [amount, setAmount] = useState("");
+  const [revsharePercent, setRevsharePercent] = useState("");
   const [currency, setCurrency] = useState<DealCurrency>("USD");
   const [effectiveFrom, setEffectiveFrom] = useState(() => calendarDay(timezone));
   const [note, setNote] = useState("");
+  const needsAmount = kind === "ftd" || kind === "registration" || kind === "ftd_revshare";
+  const needsShare = kind === "revshare" || kind === "ftd_revshare";
 
   function onFormSubmit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({ brandName, eventType, amount, currency, effectiveFrom, note });
+    onSubmit({ brandName, kind, amount, revsharePercent, currency, effectiveFrom, note });
   }
 
   return (
@@ -467,17 +497,41 @@ function DealForm({
         </>
       )}
       <div className="grid gap-3 sm:grid-cols-2">
-        <SelectField label="Event" value={eventType} onChange={(value) => setEventType(value as DealEvent)} options={[...EVENTS]} />
+        <SelectField label="Event" value={kind} onChange={(value) => setKind(value as DealKind)} options={[...EVENTS]} />
         <SelectField label="Currency" value={currency} onChange={(value) => setCurrency(value as DealCurrency)} options={CURRENCIES} />
-        <Field label="Amount" type="number" min="0" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} required />
+        {needsAmount && (
+          <Field
+            label={kind === "ftd_revshare" ? "FTD amount" : "Amount"}
+            type="number"
+            min="0"
+            step="0.01"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
+            required
+          />
+        )}
+        {needsShare && (
+          <Field
+            label="RS %"
+            type="number"
+            min="0"
+            max="100"
+            step="0.01"
+            placeholder="e.g. 25"
+            value={revsharePercent}
+            onChange={(event) => setRevsharePercent(event.target.value)}
+            required
+          />
+        )}
         <Field label="Start date" type="date" value={effectiveFrom} onChange={(event) => setEffectiveFrom(event.target.value)} required />
       </div>
       <Field label="Note" value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} />
       {intro && (
         <p className="text-sm text-[var(--velo-muted)]">
-          Every offer of this brand shares the deal. Active campaigns count it when the postback payout is missing
-          or zero. Dates are days in {timezone}. A later change keeps the old amount for earlier days. Revenue share
-          is not available yet.
+          Every offer of this brand shares the deal. For CPA (FTD or registration), campaigns use it when the
+          postback payout is missing or zero. For RS %, Capve applies the share to the postback amount. FTD + RS %
+          adds the fixed FTD on an FTD event. Dates are days in {timezone}. A later change keeps the old terms for
+          earlier days.
         </p>
       )}
       <button className="btn btn-primary" disabled={busy} type="submit">
@@ -552,16 +606,14 @@ function BrandDialog({
   }
 
   function saveDeal(values: DealValues) {
-    const cents = parseDealAmount(values.amount);
-    if (cents == null) {
-      setError("Amount must be zero or more");
+    const payload = dealPayload(values);
+    if ("error" in payload) {
+      setError(payload.error);
       return;
     }
     return run(async () => {
       await api.changeBrandDeal(brand.id, {
-        event_type: values.eventType,
-        amount_cents: cents,
-        currency: values.currency,
+        ...payload,
         effective_from: values.effectiveFrom,
         note: values.note.trim() || undefined,
       });
@@ -653,7 +705,7 @@ function BrandDialog({
           <h3>Current deal</h3>
           <dl className="offer-terms">
             <div>
-              <dt>FTD</dt>
+              <dt>{openHybridDeal(brand.deals) ? "FTD + RS %" : "FTD"}</dt>
               <dd><Term deal={openDeal(brand.deals, "ftd")} /></dd>
             </div>
             <div>
@@ -661,8 +713,8 @@ function BrandDialog({
               <dd><Term deal={openDeal(brand.deals, "registration")} /></dd>
             </div>
             <div>
-              <dt>RevShare</dt>
-              <dd>Not available yet</dd>
+              <dt>Revenue Share (RS %)</dt>
+              <dd><Term deal={openDeal(brand.deals, "revshare")} /></dd>
             </div>
           </dl>
         </section>
@@ -758,7 +810,7 @@ function BrandDialog({
           ) : (
             <>
               {active.length > 0 && !hasOpenDeal(brand.deals) && (
-                <p className="hint">These campaigns are active. Revenue stays zero until this brand has an FTD or registration deal.</p>
+                <p className="hint">These campaigns are active. Revenue stays zero until this brand has an FTD, registration, or RS % deal.</p>
               )}
               <CampaignGroup label="Active" programs={active} />
               <CampaignGroup label="Paused" programs={paused} />
@@ -789,8 +841,8 @@ function BrandDialog({
                   {brand.deals.map((deal) => (
                     <tr key={deal.id}>
                       <td className="whitespace-nowrap">{dealPeriod(deal)}</td>
-                      <td>{eventLabel(deal.event_type)}</td>
-                      <td className="whitespace-nowrap">{formatMoney(deal.amount_cents, deal.currency)} {deal.currency}</td>
+                      <td>{eventLabel(deal.event_type, deal.revshare_bps)}</td>
+                      <td className="whitespace-nowrap">{formatDealPayout(deal, formatMoney)}</td>
                       <td>{deal.note || "—"}</td>
                       <td>{deal.created_by_label}</td>
                       <td className="whitespace-nowrap">{new Date(deal.created_at).toLocaleString()}</td>
@@ -818,7 +870,7 @@ function Term({ deal }: { deal: Deal | null }) {
   if (!deal) return <span className="text-[var(--velo-muted)]">No deal</span>;
   return (
     <>
-      {formatMoney(deal.amount_cents, deal.currency)} {deal.currency}
+      {formatDealPayout(deal, formatMoney)}
       <span className="hint"> from {deal.effective_from}</span>
     </>
   );

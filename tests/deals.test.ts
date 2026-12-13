@@ -219,13 +219,14 @@ describe("offer deals", () => {
       effective_from: "2026-01-15",
     });
     expect(earlier.status).toBe(409);
-    const revshare = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
+    const revshareBadAmount = await api("POST", `/api/entities/offers/${yes.offer.id}/deals`, {
       event_type: "revshare",
       amount_cents: 100,
       currency: "USD",
+      revshare_bps: 2500,
       effective_from: "2026-03-01",
     });
-    expect(revshare.status).toBe(400);
+    expect(revshareBadAmount.status).toBe(400);
 
     const history = await json<{
       timezone: string;
@@ -554,6 +555,106 @@ describe("offer deals", () => {
 
     const stillMatched = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
     expect(stillMatched.revenue_by_currency).toEqual({ USD: 1500 });
+  });
+
+  it("applies revenue share % and hybrid FTD + RS % without mixing currencies", async () => {
+    const rsOnly = await setup("RS Only");
+    await post(`/api/entities/offers/${rsOnly.offer.id}/deals`, {
+      event_type: "revshare",
+      amount_cents: 0,
+      currency: "USD",
+      revshare_bps: 2500,
+      effective_from: "2026-01-01",
+      note: "25% RS",
+    });
+    const depositClick = await click(rsOnly.affiliate.code, "rs-banner");
+    expect((await postback(`cnv_id=${depositClick}&event=deposit&payout=100`)).conversion.amount_cents).toBe(10000);
+    const zeroShare = await click(rsOnly.affiliate.code, "rs-banner");
+    expect((await postback(`cnv_id=${zeroShare}&event=deposit&payout=0`)).conversion.amount_cents).toBe(0);
+    const rsRow = await grouped(rsOnly.program.id, "&from=2026-01-01&to=2026-12-31");
+    expect(rsRow.revenue_by_currency).toEqual({ USD: 2500 });
+
+    const hybrid = await setup("Hybrid YesPlay");
+    await post(`/api/entities/offers/${hybrid.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      revshare_bps: 3000,
+      effective_from: "2026-01-01",
+      note: "$15 FTD + 30% RS",
+    });
+    const ftdWithAmount = await click(hybrid.affiliate.code, "hyb");
+    expect((await postback(`cnv_id=${ftdWithAmount}&event=ftd&payout=50`)).conversion.amount_cents).toBe(5000);
+    const ftdZero = await click(hybrid.affiliate.code, "hyb");
+    expect((await postback(`cnv_id=${ftdZero}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
+    const laterDeposit = await click(hybrid.affiliate.code, "hyb");
+    expect((await postback(`cnv_id=${laterDeposit}&event=deposit&payout=200`)).conversion.amount_cents).toBe(20000);
+    const mismatch = await click(hybrid.affiliate.code, "hyb");
+    expect(
+      (await postback(`cnv_id=${mismatch}&event=ftd&payout=40&cnv_currency=EUR`)).conversion.amount_cents,
+    ).toBe(4000);
+
+    const hybridRow = await grouped(hybrid.program.id, "&from=2026-01-01&to=2026-12-31");
+    // FTD $50 → $15 + 30%*$50 = $30; FTD $0 → $15; deposit $200 → 30% = $60; FTD EUR mismatch → $15 only.
+    expect(hybridRow.revenue_by_currency).toEqual({ USD: 3000 + 1500 + 6000 + 1500 });
+    expect(hybridRow.revenue_by_currency.EUR ?? 0).toBe(0);
+
+    const history = await json<{
+      deals: Array<{ event_type: string; amount_cents: number; revshare_bps: number | null }>;
+    }>(await api("GET", `/api/entities/offers/${hybrid.offer.id}/deals`));
+    expect(history.deals[0]).toMatchObject({
+      event_type: "ftd",
+      amount_cents: 1500,
+      revshare_bps: 3000,
+    });
+
+    const raised = await post<{
+      deal: { amount_cents: number; revshare_bps: number | null; effective_from: string };
+      closed: { effective_to: string | null; revshare_bps: number | null } | null;
+    }>(`/api/entities/offers/${hybrid.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 2000,
+      currency: "USD",
+      revshare_bps: 2500,
+      effective_from: "2026-06-01",
+    });
+    expect(raised.closed?.effective_to).toBe("2026-05-31");
+    expect(raised.closed?.revshare_bps).toBe(3000);
+    expect(raised.deal).toMatchObject({ amount_cents: 2000, revshare_bps: 2500, effective_from: "2026-06-01" });
+
+    const afterRaise = await click(hybrid.affiliate.code, "hyb");
+    await postback(`cnv_id=${afterRaise}&event=ftd&payout=0`);
+    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?")
+      .bind(at("2026-06-15T12:00:00Z"), afterRaise)
+      .run();
+    await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
+      .bind(at("2026-06-15T12:00:00Z"), afterRaise)
+      .run();
+    const june = await grouped(hybrid.program.id, "&from=2026-06-01&to=2026-06-30");
+    expect(june.revenue_by_currency).toEqual({ USD: 2000 });
+
+    const cpaOnly = await setup("CPA Still Wins");
+    await post(`/api/entities/offers/${cpaOnly.offer.id}/deals`, {
+      event_type: "ftd",
+      amount_cents: 1500,
+      currency: "USD",
+      effective_from: "2026-01-01",
+    });
+    const explicit = await click(cpaOnly.affiliate.code, "cpa");
+    expect((await postback(`cnv_id=${explicit}&event=ftd&payout=7`)).conversion.amount_cents).toBe(700);
+    const missing = await click(cpaOnly.affiliate.code, "cpa");
+    expect((await postback(`cnv_id=${missing}&event=ftd`)).conversion.amount_cents).toBe(0);
+    const cpaRow = await grouped(cpaOnly.program.id, "&from=2026-01-01&to=2026-12-31");
+    expect(cpaRow.revenue_by_currency).toEqual({ USD: 700 + 1500 });
+
+    const regBlocked = await api("POST", `/api/entities/offers/${cpaOnly.offer.id}/deals`, {
+      event_type: "registration",
+      amount_cents: 500,
+      currency: "USD",
+      revshare_bps: 1000,
+      effective_from: "2026-02-01",
+    });
+    expect(regBlocked.status).toBe(400);
   });
 
   it("looks up a conversion brand by click primary key and does not scan campaign clicks for the list hint", async () => {

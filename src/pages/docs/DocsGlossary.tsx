@@ -51,7 +51,7 @@ const TERMS: { term: string; definition: string; link?: { to: string; label: str
   {
     term: "Deal",
     definition:
-      "The agreed payout for an offer event (registration or FTD), in USD or EUR, with a start date. Reports use the version in effect on the conversion day when the postback payout is missing or zero. A payout above zero is kept. Currencies are not added together.",
+      "The agreed terms for a brand: CPA (registration or FTD in USD or EUR), Revenue Share %, or FTD + RS %. Reports use the version in effect on the conversion day. For CPA, a postback payout above zero is kept; otherwise the fixed deal fills in. For RS %, Capve applies the share to the postback amount. Currencies are not added together.",
     link: { to: "/docs/postback", label: "Postback URL" },
   },
   {

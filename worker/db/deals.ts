@@ -1,7 +1,7 @@
 import { getAccountTimezone } from "./settings";
 import { id } from "../lib/utils";
 
-export const DEAL_EVENTS = ["ftd", "registration"] as const;
+export const DEAL_EVENTS = ["ftd", "registration", "revshare"] as const;
 export type DealEvent = (typeof DEAL_EVENTS)[number];
 
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -28,10 +28,11 @@ export type Deal = {
   created_at: number;
   created_by: string;
   created_by_label: string;
+  revshare_bps: number | null;
 };
 
 const DEAL_SELECT = `d.id, d.brand_id, d.event_type, d.amount_cents, d.currency,
-  d.effective_from, d.effective_to, d.note, d.created_at, d.created_by,
+  d.effective_from, d.effective_to, d.note, d.created_at, d.created_by, d.revshare_bps,
   COALESCE(NULLIF(TRIM(u.name), ''), u.email, d.created_by) AS created_by_label`;
 
 export function isCalendarDate(value: string): boolean {
@@ -113,12 +114,28 @@ export type ChangeDealInput = {
   currency: string;
   effective_from: string;
   note?: string | null;
+  revshare_bps?: number | null;
 };
+
+function normalizeRevshareBps(raw: number | null | undefined, required: boolean): number | null {
+  if (raw == null || (typeof raw === "number" && Number.isNaN(raw))) {
+    if (required) throw new DealError("revshare_bps is required for revenue share deals");
+    return null;
+  }
+  if (!Number.isSafeInteger(raw) || raw < 0 || raw > 10000) {
+    throw new DealError("revshare_bps must be an integer from 0 to 10000 (10000 = 100%)");
+  }
+  return raw;
+}
 
 /**
  * Closes the open deal for this brand and event the day before `effective_from`,
  * then inserts the new version. Amounts already stored are not edited.
  * Every offer of the brand shares this history.
+ *
+ * - ftd / registration: fixed CPA in amount_cents. Optional revshare_bps on ftd
+ *   makes a hybrid FTD + RS % deal.
+ * - revshare: RS % only (revshare_bps required, amount_cents stored as 0).
  */
 export async function changeDeal(
   db: D1Database,
@@ -128,15 +145,10 @@ export async function changeDeal(
   input: ChangeDealInput,
 ): Promise<{ deal: Deal; closed: Deal | null }> {
   if (!(await brandOwned(db, brandId, accountId))) throw new DealError("Brand not found", 404);
-  if (input.event_type === "revshare") {
-    throw new DealError("revshare deals are not available yet");
-  }
   if (!(DEAL_EVENTS as readonly string[]).includes(input.event_type)) {
-    throw new DealError("event_type must be ftd or registration");
+    throw new DealError("event_type must be ftd, registration, or revshare");
   }
-  if (!Number.isSafeInteger(input.amount_cents) || input.amount_cents < 0) {
-    throw new DealError("amount_cents must be a non-negative integer");
-  }
+
   const currency = input.currency.trim().toUpperCase();
   if (!(CURRENCIES as readonly string[]).includes(currency)) {
     throw new DealError("currency must be USD or EUR");
@@ -145,6 +157,32 @@ export async function changeDeal(
   if (!isCalendarDate(effectiveFrom)) throw new DealError("effective_from must be YYYY-MM-DD");
   const note = input.note == null ? null : String(input.note).trim();
   if (note && note.length > 500) throw new DealError("note must be 500 characters or fewer");
+
+  let amountCents = input.amount_cents;
+  let revshareBps: number | null = null;
+
+  if (input.event_type === "revshare") {
+    revshareBps = normalizeRevshareBps(input.revshare_bps, true);
+    if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
+      amountCents = 0;
+    }
+    if (amountCents !== 0) {
+      throw new DealError("revshare deals store the share in revshare_bps; amount_cents must be 0");
+    }
+  } else if (input.event_type === "ftd") {
+    if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
+      throw new DealError("amount_cents must be a non-negative integer");
+    }
+    revshareBps = normalizeRevshareBps(input.revshare_bps, false);
+  } else {
+    if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
+      throw new DealError("amount_cents must be a non-negative integer");
+    }
+    if (input.revshare_bps != null && !Number.isNaN(input.revshare_bps as number)) {
+      throw new DealError("registration deals do not accept revshare_bps");
+    }
+    revshareBps = null;
+  }
 
   const { results } = await db
     .prepare(
@@ -194,19 +232,20 @@ export async function changeDeal(
     db
       .prepare(
         `INSERT INTO deals (
-          id, brand_id, event_type, amount_cents, currency, effective_from, effective_to, note, created_at, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          id, brand_id, event_type, amount_cents, currency, effective_from, effective_to, note, created_at, created_by, revshare_bps
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
       )
       .bind(
         dealId,
         brandId,
         input.event_type,
-        input.amount_cents,
+        amountCents,
         currency,
         effectiveFrom,
         note && note.length > 0 ? note : null,
         createdAt,
         actorId,
+        revshareBps,
       ),
   );
   await db.batch(statements);
