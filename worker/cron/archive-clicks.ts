@@ -2,9 +2,9 @@
  * Daily lossless click archive & pruning cron.
  *
  * Order of operations (strictly archive-first, zero data loss):
- * 1. Archive completed D1 `clicks` days older than `CLICK_HOT_DAYS` (default 90) into R2
- *    (daily rollups + gzipped raw NDJSON), verifying R2 persistence via `head()`.
- * 2. Prune non-converted D1 `clicks` rows ONLY for days already verified in R2.
+ * 1. Archive completed D1 `clicks` days older than `D1_ARCHIVE_AFTER_DAYS` (defaults to
+ *    `CLICK_HOT_DAYS`, 90) into R2 (daily rollups + gzipped raw NDJSON), verifying R2 persistence via `head()`.
+ * 2. Prune non-converted D1 `clicks` rows ONLY for days older than `CLICK_HOT_DAYS` already verified in R2.
  *    Converted clicks stay in D1 forever so conversion joins & FKs never break.
  * 3. Snapshot completed Workers Analytics Engine (WAE) days into R2 daily rollups
  *    before WAE's 90-day retention window expires.

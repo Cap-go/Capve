@@ -1085,11 +1085,7 @@ async function programCostCurrencies(db: D1Database, programIds: string[]): Prom
   }
   return map;
 }
-/**
- * Preload shared campaign IDs, click bounds, and cost currencies once for multi-level callers
- * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
- * per-level D1 call count so multi-level requests can fail fast before firing any click scans.
- */
+
 export function isRawOnlyGroupedQuery(
   by?: GroupDimension,
   thenBy?: GroupDimension[],
@@ -1131,6 +1127,11 @@ export async function applyGroupedCrossCurrencyProfit(
   });
 }
 
+/**
+ * Preload shared campaign IDs, click bounds, and cost currencies once for multi-level callers
+ * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
+ * per-level D1 call count so multi-level requests can fail fast before firing any click scans.
+ */
 export async function prepareGroupedReportContext(
   db: D1Database,
   userId: string,
