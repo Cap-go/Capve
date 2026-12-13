@@ -118,7 +118,7 @@ export async function loadTieredClickPlan(
   env: Env | undefined,
   programIds: string[],
   programBounds: Map<string, TimeInterval | null>,
-  opts: { from?: number; to?: number; now?: number } = {},
+  opts: { from?: number; to?: number; now?: number; preferD1ForUnprunedRaw?: boolean } = {},
 ): Promise<TieredClickPlan> {
   const mode = env ? resolveClickStorageMode(env) : "d1";
   const now = opts.now ?? Date.now();
@@ -220,6 +220,7 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
+  const hotCutoffDay = utcDayString(now - hotDays * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
@@ -289,6 +290,14 @@ export async function loadTieredClickPlan(
       const de = utcDayEndMs(dayRow.day);
       if (de < effectiveRange.from || ds > effectiveRange.to) continue;
       if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
+        // When a D1 day was pre-archived before `hotDays` (`pruned_at IS NULL && day >= hotCutoffDay`),
+        // its raw rows are guaranteed still 100% intact in D1. Keep raw-only queries (multi-dim drilldown,
+        // ip/user_agent/external_id, click logs, sub-day partial ranges) on indexed D1 while routing
+        // all rollup-capable reports to compact R2 daily rollups (~15 KB, zero D1 scan).
+        const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
+        if (dayRow.pruned_at == null && dayRow.day >= hotCutoffDay && (opts.preferD1ForUnprunedRaw || partialDay)) {
+          continue;
+        }
         r2Days.push(dayRow);
         r2ExcludedIntervals.push({ from: ds, to: de });
       } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
@@ -1089,6 +1098,7 @@ export async function queryTieredClickLog(
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: page.from,
     to: page.to,
+    preferD1ForUnprunedRaw: true,
   });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) return null;
@@ -1334,6 +1344,7 @@ export async function exportTieredClickLogCsvPages(
   const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
     from: filters.from,
     to: filters.to,
+    preferD1ForUnprunedRaw: true,
   });
   const part = plan.byProgram.get(programId);
   if (!part || !plan.hasNonD1Data) return null;

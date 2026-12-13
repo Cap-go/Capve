@@ -5144,4 +5144,49 @@ describe("late LP delivery and archive retention", () => {
     expect(raw[0]).toMatchObject({ id: "clk_w_race", cost_cents: 250, lp_clicked_at: now });
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs WHERE click_id = 'clk_w_race'").first("n")).toBe(0);
   });
+
+  it("pre-archives recent completed D1 days to R2 rollups via D1_ARCHIVE_AFTER_DAYS without pruning before CLICK_HOT_DAYS", async () => {
+    const s = await seedOwnerAndCampaign("pre-archive-1d");
+    const now = Date.UTC(2026, 11, 13, 12, 0, 0);
+    const twoDaysAgo = Date.UTC(2026, 11, 11, 10, 0, 0);
+    const day = utcDayString(twoDaysAgo);
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_pre_1', ?, ?, 'ZA', 'z1', 25, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo).run();
+    const storage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+    };
+    const archived = await archiveD1ClicksToR2(storage, { now });
+    expect(archived).toEqual({ archivedDays: 1, archivedClicks: 1 });
+    // Pruning still strictly obeys CLICK_HOT_DAYS=90: zero D1 rows deleted.
+    const pruned = await pruneArchivedD1Clicks(storage, { now });
+    expect(pruned).toEqual({ prunedClicks: 0, finalizedDays: 0 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE id = 'clk_pre_1'").first("n")).toBe(1);
+
+    // Rollup-capable single-dim report uses R2 rollup (zero D1 range left).
+    const { loadTieredClickPlan } = await import("../worker/lib/click-query");
+    const rollupPlan = await loadTieredClickPlan(
+      storage,
+      [s.programId],
+      new Map([[s.programId, { from: twoDaysAgo, to: twoDaysAgo }]]),
+      { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1, now },
+    );
+    expect(rollupPlan.byProgram.get(s.programId)?.r2Days).toHaveLength(1);
+    expect(rollupPlan.byProgram.get(s.programId)?.d1Ranges).toEqual([]);
+
+    // Raw-only multi-dim drilldown stays on unpruned D1 instead of streaming raw R2 NDJSON.
+    const rawPlan = await loadTieredClickPlan(
+      storage,
+      [s.programId],
+      new Map([[s.programId, { from: twoDaysAgo, to: twoDaysAgo }]]),
+      { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1, now, preferD1ForUnprunedRaw: true },
+    );
+    expect(rawPlan.byProgram.get(s.programId)?.r2Days).toEqual([]);
+    expect(rawPlan.byProgram.get(s.programId)?.d1Ranges).toHaveLength(1);
+  });
 });

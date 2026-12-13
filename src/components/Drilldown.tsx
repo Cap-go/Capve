@@ -20,13 +20,17 @@ export function DrilldownPanel({
   campaignId,
   from,
   to,
+  defer = false,
 }: {
   campaignId?: string;
   from?: number | string;
   to?: number | string;
+  defer?: boolean;
 }) {
-  const [levels, setLevels] = useState<string[]>(
-    campaignId ? ["sub1", "country"] : ["campaign", "sub1", "country"],
+  const [customLevels, setCustomLevels] = useState<string[] | null>(null);
+  const levels = useMemo(
+    () => customLevels ?? (campaignId ? ["sub1", "country"] : ["campaign", "sub1", "country"]),
+    [customLevels, campaignId],
   );
   const [rows, setRows] = useState<DrilldownNode[]>([]);
   const [timezone, setTimezone] = useState("");
@@ -36,11 +40,28 @@ export function DrilldownPanel({
   const events = useMemo(() => sortEvents([...collectEvents(rows)]), [rows]);
 
   useEffect(() => {
+    if (defer) {
+      setLoading(true);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError("");
-    automationApi
-      .drilldown({ by: levels, campaign_id: campaignId, from, to })
+    const load = async () => {
+      try {
+        return await automationApi.drilldown({ by: levels, campaign_id: campaignId, from, to });
+      } catch (err) {
+        if (cancelled) throw err;
+        if (err instanceof Error && err.message === "Request failed") {
+          await new Promise((r) => window.setTimeout(r, 1500));
+          if (!cancelled) {
+            return await automationApi.drilldown({ by: levels, campaign_id: campaignId, from, to });
+          }
+        }
+        throw err;
+      }
+    };
+    load()
       .then((data) => {
         if (cancelled) return;
         setRows(data.rows);
@@ -56,13 +77,14 @@ export function DrilldownPanel({
     return () => {
       cancelled = true;
     };
-  }, [levels.join(","), campaignId, from, to]);
+  }, [levels.join(","), campaignId, from, to, defer]);
 
   function setLevel(index: number, value: string) {
-    setLevels((prev) => {
-      const next = prev.slice(0, index);
-      if (value) next.push(value, ...prev.slice(index + 1).filter((v) => v !== value));
-      return next.length ? next : prev;
+    setCustomLevels((prev) => {
+      const base = prev ?? levels;
+      const next = base.slice(0, index);
+      if (value) next.push(value, ...base.slice(index + 1).filter((v) => v !== value));
+      return next.length ? next : base;
     });
   }
 

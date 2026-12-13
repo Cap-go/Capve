@@ -148,7 +148,9 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
   const [groups, setGroups] = useState<Group[]>([]);
   const [sources, setSources] = useState<TrafficSource[]>([]);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [doneTrendsKey, setDoneTrendsKey] = useState("");
+  const [doneGroupedKey, setDoneGroupedKey] = useState("");
   const [preset, setPreset] = useState<DatePreset>("30d");
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
@@ -186,6 +188,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
 
   useEffect(() => {
     let cancelled = false;
+    setError("");
     const accountId = getRequestAccount();
     const cacheKey = `/api/reports/campaigns${queryString(filters)}`;
     const cached = readCached<{ campaigns: CampaignReportRow[] }>(accountId, cacheKey);
@@ -200,8 +203,20 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
       setBusy(true);
     }
     const gen = cacheGeneration(accountId);
-    api
-      .campaignReports(filters)
+    const loadCampaigns = async () => {
+      try {
+        return await api.campaignReports(filters);
+      } catch (err) {
+        if (cancelled) throw err;
+        // Retry once after a short backoff if D1 hits transient contention.
+        if (err instanceof Error && err.message === "Request failed") {
+          await new Promise((r) => window.setTimeout(r, 1500));
+          if (!cancelled) return await api.campaignReports(filters);
+        }
+        throw err;
+      }
+    };
+    loadCampaigns()
       .then((payload) => {
         if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
@@ -220,6 +235,10 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     };
   }, [filters]);
 
+  const trendsKey = selectedId ? `${selectedId}|${filters.from ?? ""}|${filters.to ?? ""}` : "";
+  const groupedKey = selectedId ? `${selectedId}|${groupBy}|${filters.from ?? ""}|${filters.to ?? ""}` : "";
+  const detailPending = Boolean(selectedId) && (doneTrendsKey !== trendsKey || doneGroupedKey !== groupedKey);
+
   useEffect(() => {
     const forceFresh = trendsVersion !== lastTrendsVersion.current;
     lastTrendsVersion.current = trendsVersion;
@@ -233,7 +252,10 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     const cached = !forceFresh ? readCached<{ trends: TrendPoint[]; cost_currency: string }>(accountId, cacheKey) : null;
     if (cached) {
       setTrends(cached.data.trends);
-      if (cached.fresh) return;
+      if (cached.fresh) {
+        setDoneTrendsKey(trendsKey);
+        return;
+      }
     }
     const gen = cacheGeneration(accountId);
     let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
@@ -253,6 +275,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
         if (!cancelled && !cached) setTrends([]);
       })
       .finally(() => {
+        if (!cancelled) setDoneTrendsKey(trendsKey);
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = null;
@@ -265,7 +288,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
         unsubscribe = null;
       }
     };
-  }, [selectedId, filters.from, filters.to, trendsVersion]);
+  }, [selectedId, filters.from, filters.to, trendsVersion, trendsKey]);
 
   useEffect(() => {
     const forceFresh = groupedVersion !== lastGroupedVersion.current;
@@ -280,7 +303,10 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
     const cached = !forceFresh ? readCached<{ by: string; rows: GroupedReportRow[] }>(accountId, cacheKey) : null;
     if (cached) {
       setGroupedRows(cached.data.rows);
-      if (cached.fresh) return;
+      if (cached.fresh) {
+        setDoneGroupedKey(groupedKey);
+        return;
+      }
     }
     const gen = cacheGeneration(accountId);
     let unsubscribe: (() => void) | null = onCacheInvalidated((invalidated, reason) => {
@@ -300,6 +326,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
         if (!cancelled && !cached) setGroupedRows([]);
       })
       .finally(() => {
+        if (!cancelled) setDoneGroupedKey(groupedKey);
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = null;
@@ -312,7 +339,7 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
         unsubscribe = null;
       }
     };
-  }, [selectedId, groupBy, filters.from, filters.to, groupedVersion]);
+  }, [selectedId, groupBy, filters.from, filters.to, groupedVersion, groupedKey]);
 
   const rowActions = useReportRowActions({
     campaignId: selectedId,
@@ -604,7 +631,12 @@ export function CampaignReportPanel({ canWrite = true }: { canWrite?: boolean })
         </div>
       )}
 
-      <DrilldownPanel campaignId={selectedId || undefined} from={filters.from} to={filters.to} />
+      <DrilldownPanel
+        campaignId={selectedId || undefined}
+        defer={busy || detailPending}
+        from={filters.from}
+        to={filters.to}
+      />
     </div>
   );
 }

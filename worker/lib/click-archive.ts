@@ -524,10 +524,17 @@ async function indexLegacyPart(db: D1Database, programId: string, key: string, l
   ).bind(programId, key, JSON.stringify(ids)).run();
 }
 
+export function d1ArchiveAfterDays(env: Env): number {
+  const hot = hotRetentionDays(env);
+  const raw = Number(env.D1_ARCHIVE_AFTER_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return hot;
+  return Math.min(hot, Math.floor(raw));
+}
+
 /**
- * Archives completed UTC days in D1 `clicks` older than `hotDays` to R2 (both daily rollup and
- * lossless gzipped raw NDJSON), verifying R2 persistence before recording `click_archive_days`.
- * Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`).
+ * Archives completed UTC days in D1 `clicks` older than `D1_ARCHIVE_AFTER_DAYS` (default `hotDays`)
+ * to R2 (both daily rollup and lossless gzipped raw NDJSON), verifying R2 persistence before recording
+ * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces `hotDays`).
  */
 export async function archiveD1ClicksToR2(
   env: Env,
@@ -535,10 +542,10 @@ export async function archiveD1ClicksToR2(
 ): Promise<{ archivedDays: number; archivedClicks: number }> {
   if (!env.CLICKS_ARCHIVE) return { archivedDays: 0, archivedClicks: 0 };
   const now = opts.now ?? Date.now();
-  const hotDays = opts.hotDays ?? hotRetentionDays(env);
+  const archiveAfterDays = opts.hotDays ?? d1ArchiveAfterDays(env);
   const maxDays = opts.maxDaysPerRun ?? 14;
-  // Never archive today's incomplete UTC day; cutoff is start of UTC day `hotDays` ago.
-  const cutoffDay = utcDayString(now - hotDays * DAY_MS);
+  // Never archive today's incomplete UTC day; cutoff is start of UTC day `archiveAfterDays` ago.
+  const cutoffDay = utcDayString(now - archiveAfterDays * DAY_MS);
   const cutover = resolveClickStorageMode(env) === "wae" ? (await getClickStorageState(env.DB)).cutover_at : null;
   // A mixed day must be published by the WAE collector, never by D1 alone.
   const cutoffMs = Math.min(utcDayStartMs(cutoffDay), cutover == null ? Infinity : utcDayStartMs(utcDayString(cutover)));
@@ -558,7 +565,7 @@ export async function archiveD1ClicksToR2(
   await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
   let archivedDays = 0;
   let archivedClicks = 0;
-  const budget = { pages: opts.maxPagesPerRun ?? 100, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
+  const budget = { pages: opts.maxPagesPerRun ?? 40, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
 
   for (const { user_id: accountId, program_id: programId, day } of candidates.results) {
     if (budget.pages <= 0) break;

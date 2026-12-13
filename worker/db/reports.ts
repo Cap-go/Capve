@@ -840,7 +840,7 @@ function addCost(acc: { cost_by_currency: Record<string, number> }, currency: st
 }
 
 /** Profit is always EUR. `metrics.cost_cents` stays the click-cost total in the source currency. */
-function withProfit(
+export function withProfit(
   metrics: CampaignMetrics,
   revenueBy: Record<string, number>,
   accountingBy: Record<string, number>,
@@ -1085,11 +1085,53 @@ async function programCostCurrencies(db: D1Database, programIds: string[]): Prom
  * (such as `getDrilldownReport`), charging the shared `D1QueryBudget` and returning the exact
  * per-level D1 call count so multi-level requests can fail fast before firing any click scans.
  */
+export function isRawOnlyGroupedQuery(
+  by?: GroupDimension,
+  thenBy?: GroupDimension[],
+  tzOffsetMinutes?: number,
+): boolean {
+  if (thenBy && thenBy.length > 0) return true;
+  if (!by) return false;
+  if (["ip", "ip_range", "user_agent", "external_id"].includes(by)) return true;
+  if (TIME_DIMENSIONS.has(by) && Math.trunc(Number(tzOffsetMinutes) || 0) % 60 !== 0) return true;
+  return false;
+}
+
+export async function applyGroupedCrossCurrencyProfit(
+  db: D1Database,
+  userId: string,
+  by: GroupDimension,
+  rows: GroupedReportRow[],
+  options: GroupedReportOptions,
+  budget: D1QueryBudget,
+): Promise<void> {
+  const dims = [by, ...(options.then_by ?? [])].map((d) =>
+    dimensionSql(d, options.tz_offset_minutes),
+  );
+  const dim = dims.length === 1 ? dims[0] : combinedDimensionSql(dims);
+  const where = programWhere(userId, options, "p", Boolean(options.campaign_id));
+  const campaignSql = options.campaign_id ? " AND p.id = ?" : "";
+  const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
+  const convTime = conversionTimeClause(options, "cv");
+  await fillCrossCurrencyProfit(db, rows, {
+    by,
+    dim,
+    where,
+    campaignSql,
+    campaignBinds,
+    convTime,
+    tzOffsetMinutes: options.tz_offset_minutes,
+    budget,
+    thenBy: options.then_by,
+  });
+}
+
 export async function prepareGroupedReportContext(
   db: D1Database,
   userId: string,
   options: GroupedReportOptions,
   budget: D1QueryBudget,
+  by?: GroupDimension,
 ): Promise<{
   programIds: string[];
   bounds: ProgramClickBound[];
@@ -1122,6 +1164,7 @@ export async function prepareGroupedReportContext(
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
+      preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
     });
   }
   const clickWindowCount = clickPlan
@@ -1170,6 +1213,7 @@ export async function getGroupedReport(
     clickPlan = await loadTieredClickPlan(storageEnv, programIds, boundsMap, {
       from: options.from,
       to: options.to,
+      preferD1ForUnprunedRaw: isRawOnlyGroupedQuery(by, options.then_by, options.tz_offset_minutes),
     });
   }
 
