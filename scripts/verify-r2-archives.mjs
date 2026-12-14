@@ -6,18 +6,20 @@
  * and every part key in `raw_keys_json` across `click_archive_days` actually exists in the
  * target Cloudflare R2 bucket before `wrangler d1 migrations apply` drops `clicks`.
  *
- * Uses documented `GET` with `Range: bytes=0-0` (canceling response bodies immediately) and
- * exponential-backoff retries on 429/5xx/network errors. After verifying all objects with zero
- * manifest drift, writes the verified manifest snapshot into `_m0050_verified_archives` so
- * migration 0050 atomically aborts if any manifest changed between verification and `DROP TABLE clicks`.
+ * Uses documented `GET` with `Range: bytes=0-0` (canceling response bodies immediately), respects
+ * `Retry-After` headers with exponential backoff on 429/5xx/network errors, and publishes each
+ * verified snapshot under a unique `run_id` switched atomically via `_m0050_verified_meta` so
+ * concurrent deploys and empty snapshots never race or bypass migration 0050's drift check.
  */
+
+import { randomUUID } from "node:crypto";
 
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
 const apiToken = process.env.CLOUDFLARE_API_TOKEN;
 const dbId = process.env.D1_DATABASE_ID || "eb916c67-6e45-4798-a6d9-c0e47f99cb8d";
 const bucket = process.env.R2_BUCKET || "capve-clicks-archive";
 const concurrency = Math.max(1, Number(process.env.R2_VERIFY_CONCURRENCY || 12));
-const maxRetries = Math.max(1, Number(process.env.R2_VERIFY_RETRIES || 4));
+const maxRetries = Math.max(1, Number(process.env.R2_VERIFY_RETRIES || 6));
 const dryRun = process.argv.includes("--dry-run");
 
 if (!accountId || !apiToken) {
@@ -27,6 +29,21 @@ if (!accountId || !apiToken) {
 
 const headers = { Authorization: `Bearer ${apiToken}` };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function retryDelayMs(res, attempt) {
+  const retryAfter = res?.headers?.get("retry-after");
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(60_000, Math.max(500, Math.ceil(secs * 1000)));
+    }
+    const when = Date.parse(retryAfter);
+    if (Number.isFinite(when)) {
+      return Math.min(60_000, Math.max(500, when - Date.now()));
+    }
+  }
+  return Math.min(60_000, 1000 * 2 ** (attempt - 1));
+}
 
 async function queryD1(sql, params = []) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -40,7 +57,7 @@ async function queryD1(sql, params = []) {
         },
       );
       if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-        await sleep(300 * 2 ** (attempt - 1));
+        await sleep(retryDelayMs(res, attempt));
         continue;
       }
       if (!res.ok) {
@@ -53,7 +70,7 @@ async function queryD1(sql, params = []) {
       return json.result[0].results ?? [];
     } catch (err) {
       if (attempt < maxRetries) {
-        await sleep(300 * 2 ** (attempt - 1));
+        await sleep(retryDelayMs(null, attempt));
         continue;
       }
       throw err;
@@ -76,13 +93,13 @@ async function r2ObjectExists(key) {
       if (res.status === 200 || res.status === 206) return true;
       if (res.status === 404) return false;
       if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-        await sleep(300 * 2 ** (attempt - 1));
+        await sleep(retryDelayMs(res, attempt));
         continue;
       }
       throw new Error(`R2 GET ${key} failed (${res.status})`);
     } catch (err) {
       if (attempt < maxRetries) {
-        await sleep(300 * 2 ** (attempt - 1));
+        await sleep(retryDelayMs(null, attempt));
         continue;
       }
       throw err;
@@ -112,21 +129,31 @@ async function verifyKeysExist(keys) {
 }
 
 async function recordVerifiedManifests(manifests) {
+  const runId = randomUUID();
+  await queryD1(
+    `CREATE TABLE IF NOT EXISTS _m0050_verified_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      active_run_id TEXT NOT NULL
+    )`,
+  );
   await queryD1(
     `CREATE TABLE IF NOT EXISTS _m0050_verified_archives (
+      run_id TEXT NOT NULL,
       program_id TEXT NOT NULL,
       day TEXT NOT NULL,
       rollup_key TEXT NOT NULL,
       raw_keys_json TEXT NOT NULL,
       archived_at INTEGER NOT NULL,
-      PRIMARY KEY (program_id, day)
+      PRIMARY KEY (run_id, program_id, day)
     )`,
   );
-  await queryD1("DELETE FROM _m0050_verified_archives");
-  for (let i = 0; i < manifests.length; i += 20) {
-    const chunk = manifests.slice(i, i + 20);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
+  // Write all rows for this run_id BEFORE switching active_run_id so concurrent deploys
+  // never observe a partially cleared or partially populated snapshot.
+  for (let i = 0; i < manifests.length; i += 16) {
+    const chunk = manifests.slice(i, i + 16);
+    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ");
     const params = chunk.flatMap((r) => [
+      runId,
       r.program_id,
       r.day,
       r.rollup_key,
@@ -134,11 +161,21 @@ async function recordVerifiedManifests(manifests) {
       r.archived_at,
     ]);
     await queryD1(
-      `INSERT INTO _m0050_verified_archives (program_id, day, rollup_key, raw_keys_json, archived_at)
+      `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at)
        VALUES ${placeholders}`,
       params,
     );
   }
+  // Atomically publish this run_id (including when manifests.length === 0, representing an empty snapshot).
+  await queryD1(
+    `INSERT INTO _m0050_verified_meta (id, active_run_id) VALUES (1, ?)
+     ON CONFLICT(id) DO UPDATE SET active_run_id = excluded.active_run_id`,
+    [runId],
+  );
+  // Best-effort cleanup of older superseded runs (never deleting the active run).
+  await queryD1(
+    "DELETE FROM _m0050_verified_archives WHERE run_id != (SELECT active_run_id FROM _m0050_verified_meta WHERE id = 1)",
+  ).catch(() => {});
 }
 
 async function main() {
@@ -189,9 +226,9 @@ async function main() {
       "SELECT program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days ORDER BY day, program_id",
     );
     if (manifestSignature(afterManifests) === sigBefore) {
-      if (!dryRun && manifests.length > 0) {
-        // Persist the verified manifest snapshot so migration 0050 atomically aborts if
-        // any manifest changes between this check and `DROP TABLE clicks`.
+      if (!dryRun) {
+        // Persist the verified manifest snapshot (including empty snapshots) so migration 0050
+        // atomically aborts if any manifest changes between this check and `DROP TABLE clicks`.
         await recordVerifiedManifests(manifests);
       }
       console.log(
