@@ -691,23 +691,11 @@ export async function archiveD1ClicksToR2(
   const now = opts.now ?? Date.now();
   const archiveAfterDays = opts.hotDays ?? d1ArchiveAfterDays(env);
   const maxDays = opts.maxDaysPerRun ?? 14;
-  // Never archive an active D1 UTC day; cutoff is start of UTC day `archiveAfterDays` ago.
-  // When `archiveAfterDays === 0` in full WAE mode and cutover is at least 1 minute in the past,
-  // also archive the frozen pre-cutover D1 slice on the cutover day itself so D1 can drain to 0
-  // analytics clicks without waiting for the next UTC midnight.
+  // Never archive today's incomplete UTC day; cutoff is start of UTC day `archiveAfterDays` ago.
   const cutoffDay = utcDayString(now - archiveAfterDays * DAY_MS);
   const cutover = resolveClickStorageMode(env) === "wae" ? (await getClickStorageState(env.DB)).cutover_at : null;
-  const cutoverDay = cutover != null ? utcDayString(cutover) : null;
-  const allowCutoverDayD1 =
-    archiveAfterDays === 0 &&
-    cutover != null &&
-    cutoverDay != null &&
-    cutover > utcDayStartMs(cutoverDay) &&
-    now >= cutover + 60_000 &&
-    utcDayStartMs(cutoffDay) >= utcDayStartMs(cutoverDay);
-  const cutoffMs = allowCutoverDayD1
-    ? utcDayStartMs(cutoverDay) + DAY_MS
-    : Math.min(utcDayStartMs(cutoffDay), cutover == null ? Infinity : utcDayStartMs(cutoverDay!));
+  // A mixed day must be published by the WAE collector, never by D1 alone.
+  const cutoffMs = Math.min(utcDayStartMs(cutoffDay), cutover == null ? Infinity : utcDayStartMs(utcDayString(cutover)));
 
   // Find distinct (program_id, UTC day) pairs in D1 older than cutoff that are not yet archived.
   const candidates = await env.DB.prepare(
@@ -730,11 +718,7 @@ export async function archiveD1ClicksToR2(
     if (budget.pages <= 0) break;
     const archiveStartedAt = Date.now();
     const startMs = utcDayStartMs(day);
-    // On the cutover day, only [dayStart, cutover_at) is frozen; post-cutover fallback inserts
-    // remain owned by D1 until `archiveWaeDaysToR2` seals the full day after midnight.
-    const isCutoverPreSlice = allowCutoverDayD1 && cutover != null && day === cutoverDay;
-    const endMs = isCutoverPreSlice ? cutover : startMs + DAY_MS;
-    if (endMs <= startMs) continue;
+    const endMs = startMs + DAY_MS;
     const token = crypto.randomUUID();
     const guard = await env.DB.prepare(
       `INSERT INTO click_archive_guards (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
@@ -963,26 +947,16 @@ export async function pruneArchivedD1Clicks(
   const d1CutoffDay = utcDayString(now - d1PruneDays * DAY_MS);
   const waeCutoffDay = utcDayString(now - hotDays * DAY_MS);
   const maxArchivedAt = now - pruneGraceMs;
-  const cutover = d1PruneDays === 0 && resolveClickStorageMode(env) === "wae"
-    ? (await getClickStorageState(env.DB)).cutover_at
-    : null;
-  const cutoverDay = cutover != null && now >= cutover + 60_000 && cutover > utcDayStartMs(utcDayString(cutover))
-    ? utcDayString(cutover)
-    : null;
-  const effectiveD1CutoffDay =
-    cutoverDay != null && utcDayStartMs(d1CutoffDay) >= utcDayStartMs(cutoverDay)
-      ? utcDayString(utcDayStartMs(cutoverDay) + DAY_MS)
-      : d1CutoffDay;
 
   const pending = await env.DB.prepare(
-    `SELECT program_id, day, source, rollup_key, raw_keys_json FROM click_archive_days
+    `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
      WHERE pruned_at IS NULL AND needs_refresh = 0
        AND ((source = 'd1' AND day < ?) OR (source = 'wae' AND day < ?))
        AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
-    .bind(effectiveD1CutoffDay, waeCutoffDay, maxArchivedAt)
-    .all<{ program_id: string; day: string; source: "d1" | "wae"; rollup_key: string; raw_keys_json: string }>();
+    .bind(d1CutoffDay, waeCutoffDay, maxArchivedAt)
+    .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
 
   let prunedClicks = 0;
   let finalizedDays = 0;
@@ -1015,12 +989,7 @@ export async function pruneArchivedD1Clicks(
     if (!allRawPartsPresent) continue;
 
     const startMs = utcDayStartMs(row.day);
-    // On the cutover day, a `source = 'd1'` archive covers strictly [dayStart, cutover_at);
-    // never delete post-cutover fallback clicks before `archiveWaeDaysToR2` captures them.
-    const endMs =
-      row.source === "d1" && cutover != null && cutoverDay != null && row.day === cutoverDay
-        ? cutover
-        : startMs + DAY_MS;
+    const endMs = startMs + DAY_MS;
     let dayDone = false;
 
     while (batchesUsed < maxBatches) {
@@ -1283,18 +1252,17 @@ export async function archiveWaeDaysToR2(
   activePairs.sort((a, b) => a.day.localeCompare(b.day));
   if (activePairs.length === 0) return { archivedDays: 0, failedDays: 0 };
 
-  // 2. Exclude partitions already durably archived as 'wae' unless flagged `needs_refresh = 1`.
-  //    A cutover split day pre-archived as 'd1' still needs its unified 'wae' snapshot once complete.
+  // 2. Exclude partitions already durably archived in D1 `click_archive_days` unless flagged `needs_refresh = 1`.
   const windowStartDay = utcDayString(windowStartMs);
   const existingRes = await env.DB.prepare(
-    `SELECT program_id, day, source, COALESCE(needs_refresh, 0) AS needs_refresh
+    `SELECT program_id, day, COALESCE(needs_refresh, 0) AS needs_refresh
      FROM click_archive_days WHERE day >= ? AND day < ?`,
   )
     .bind(windowStartDay, endDay)
-    .all<{ program_id: string; day: string; source: string; needs_refresh: number }>();
+    .all<{ program_id: string; day: string; needs_refresh: number }>();
   const existingSet = new Set(
     existingRes.results
-      .filter((r) => r.source === "wae" && Number(r.needs_refresh ?? 0) === 0)
+      .filter((r) => Number(r.needs_refresh ?? 0) === 0)
       .map((r) => `${r.program_id}|${r.day}`),
   );
 
@@ -1367,9 +1335,8 @@ export async function archiveWaeDaysToR2(
     // Each generation starts with D1 rows in (created_at, id) order. Merge
     // the previous prefix with the live cursor, including partially pruned days.
     const previous = await env.DB.prepare(
-      `SELECT source, raw_keys_json, pruned_at FROM click_archive_days
-       WHERE program_id = ? AND day = ? AND (source = 'wae' OR (source = 'd1' AND ? = 1))`,
-    ).bind(programId, day, isCutoverSplitDay ? 1 : 0).first<{ source: string; raw_keys_json: string; pruned_at: number | null }>();
+      "SELECT raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae'",
+    ).bind(programId, day).first<{ raw_keys_json: string }>();
     async function* previousD1() {
       for (const key of JSON.parse(previous?.raw_keys_json ?? "[]") as string[]) {
         const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
@@ -1383,7 +1350,6 @@ export async function archiveWaeDaysToR2(
     const prior = previousD1();
     let old = (await prior.next()).value;
     let d1Count = 0;
-    let newLiveD1Count = 0;
     const emit = async (row: ArchivedRawClick) => {
       addClickToRollup(rollup, row, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
       await appendRawClick(row);
@@ -1398,8 +1364,6 @@ export async function archiveWaeDaysToR2(
       if (old && old.id === click.id) {
         click.lp_clicked_at ??= old.lp_clicked_at;
         old = (await prior.next()).value;
-      } else {
-        newLiveD1Count++;
       }
       await emit(click);
     });
@@ -1541,35 +1505,25 @@ export async function archiveWaeDaysToR2(
 
     // Switch the manifest and its legacy locators in one transaction. Retire the
     // previous generation after a grace period for readers holding its manifest.
-    const upgradeD1Cutover = isCutoverSplitDay ? 1 : 0;
-    const nextPrunedAt =
-      d1Count === 0
-        ? now
-        : previous?.pruned_at != null && newLiveD1Count === 0
-          ? previous.pruned_at
-          : null;
     const [, published] = await env.DB.batch([
       env.DB.prepare(`INSERT OR IGNORE INTO wae_generation_cleanup
         SELECT rollup_key, raw_keys_json, ? FROM click_archive_days
-        WHERE program_id = ? AND day = ?
-          AND ((source = 'wae' AND needs_refresh = 1) OR (source = 'd1' AND ? = 1))
+        WHERE program_id = ? AND day = ? AND source = 'wae' AND needs_refresh = 1
           AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
-        .bind(now + DAY_MS, programId, day, upgradeD1Cutover, programId, day, snapshot.version),
+        .bind(now + DAY_MS, programId, day, programId, day, snapshot.version),
       env.DB.prepare(`INSERT INTO click_archive_days
         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
         SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ? FROM wae_snapshot_versions
         WHERE program_id = ? AND day = ? AND version = ?
         ON CONFLICT (program_id, day) DO UPDATE SET
-          source = 'wae',
           clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
           rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
           archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
           overflow_dims_json = excluded.overflow_dims_json
-        WHERE (click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1)
-           OR (click_archive_days.source = 'd1' AND ? = 1)`)
+        WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
         .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, nextPrunedAt, serializeOverflowDims(rollup),
-          programId, day, snapshot.version, upgradeD1Cutover),
+          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, serializeOverflowDims(rollup),
+          programId, day, snapshot.version),
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
           AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`)
