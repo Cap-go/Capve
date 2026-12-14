@@ -3831,22 +3831,30 @@ describe("archive generations and supplemental clicks", () => {
     const recovered = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
     expect(recovered).toHaveLength(count);
 
-    // Direct handover keeps concurrency strictly <= limit even when new callers arrive during release.
+    // Direct handover keeps concurrency strictly <= limit even when a new caller arrives during release.
     const { createConcurrencyLimiter } = await import("../worker/lib/click-archive");
-    const lim = createConcurrencyLimiter(2);
-    let cur = 0;
-    let maxSeen = 0;
-    await Promise.all(
-      Array.from({ length: 20 }, (_, i) =>
+    for (let delay = 0; delay < 10; delay++) {
+      const lim = createConcurrencyLimiter(1);
+      let cur = 0;
+      let maxSeen = 0;
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      const task = (wait: () => Promise<void>) =>
         lim(async () => {
           maxSeen = Math.max(maxSeen, ++cur);
-          await Promise.resolve();
-          if (i % 3 === 0) await new Promise((r) => setTimeout(r, 1));
+          await wait();
           cur--;
-        }),
-      ),
-    );
-    expect(maxSeen).toBe(2);
+        });
+      const short = async () => {
+        for (let i = 0; i < 3; i++) await null;
+      };
+      const first = task(() => gate);
+      const queued = task(short);
+      open();
+      for (let i = 0; i < delay; i++) await null;
+      await Promise.all([first, queued, task(short)]);
+      expect(maxSeen).toBe(1);
+    }
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
