@@ -4277,4 +4277,133 @@ describe("late LP delivery and archive retention", () => {
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
   });
+
+  it("preserves archived post-cutover D1 fallback clicks in hot reads, interleaved logs, and spend updates without double-counting signed WAE clicks", async () => {
+    const seeded = await seedOwnerAndCampaign("post-cutover-fb");
+    const cutoverAt = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const fallbackDay = "2026-12-15";
+    const now = Date.UTC(2026, 11, 16, 12, 0, 0);
+
+    await env.DB.prepare(
+      "INSERT INTO click_storage_state (id, cutover_at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cutover_at = excluded.cutover_at",
+    ).bind(cutoverAt).run();
+
+    const mkClick = (clickId: string, country: string, createdAt: number, cost: number): ArchivedRawClick => ({
+      id: clickId,
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      path_id: null,
+      lander_id: null,
+      offer_id: null,
+      creative_id: null,
+      traffic_source_id: null,
+      country,
+      region: null,
+      device_type: null,
+      os: null,
+      browser: null,
+      sub1: null,
+      sub2: null,
+      sub3: null,
+      sub4: null,
+      sub5: null,
+      external_id: null,
+      cost_cents: cost,
+      cpa_cost_cents: null,
+      is_unique: true,
+      is_bot: false,
+      lp_clicked_at: null,
+      created_at: createdAt,
+    });
+
+    const earlyAt = Date.UTC(2026, 11, 15, 10, 0, 0);
+    const fallbackAt = Date.UTC(2026, 11, 15, 14, 0, 0);
+    const lateAt = Date.UTC(2026, 11, 15, 18, 0, 0);
+
+    const pKey = rawPartKeyFor(seeded.programId, fallbackDay, 0);
+    const rKey = rollupKeyFor(seeded.programId, fallbackDay);
+    const archivedRows = [
+      mkClick("clk_fb_dec15", "CA", fallbackAt, 15),
+      mkClick("clk_w_dec15_early", "GB", earlyAt, 30),
+      mkClick("clk_w_dec15_late", "GB", lateAt, 30),
+    ];
+    await putGzipNdjson(env.CLICKS_ARCHIVE, pKey, archivedRows.map((c) => JSON.stringify(c)));
+    const rollup = createEmptyRollup(seeded.programId, fallbackDay, "wae");
+    await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days
+        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, has_legacy_clicks)
+       VALUES (?, ?, 'wae', 3, 3, ?, ?, ?, ?, 0, 1)`,
+    ).bind(seeded.programId, fallbackDay, rKey, JSON.stringify([pKey]), now, now).run();
+
+    // Only the two signed clicks exist under index1 = program_id in live WAE; the ordinary
+    // fallback click was archived in R2 and never indexed under program_id in WAE.
+    seedWaeClick({
+      id: "clk_w_dec15_early",
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      country: "GB",
+      cost_cents: 30,
+      created_at: earlyAt,
+    });
+    seedWaeClick({
+      id: "clk_w_dec15_late",
+      program_id: seeded.programId,
+      affiliate_id: seeded.affId,
+      country: "GB",
+      cost_cents: 30,
+      created_at: lateAt,
+    });
+
+    const storageEnv: Env = { ...env, APP_URL: "https://capve.app", CLICK_HOT_DAYS: "90" };
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const dayFrom = Date.UTC(2026, 11, 15, 0, 0, 0);
+      const dayTo = Date.UTC(2026, 11, 15, 23, 59, 59, 999);
+
+      const grouped = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: dayFrom,
+        to: dayTo,
+        storage_env: storageEnv,
+      });
+      const byCountry = new Map(grouped.map((r) => [r.key, r.metrics]));
+      expect(byCountry.get("CA")).toMatchObject({ clicks: 1, cost_cents: 15 });
+      expect(byCountry.get("GB")).toMatchObject({ clicks: 2, cost_cents: 60 });
+
+      // Click log must interleave WAE signed clicks and the archived R2 fallback click chronologically.
+      const log = await listClickLog(env.DB, seeded.programId, { from: dayFrom, to: dayTo, limit: 10 }, storageEnv);
+      expect(log.map((r) => r.id)).toEqual([
+        "clk_w_dec15_late",
+        "clk_fb_dec15",
+        "clk_w_dec15_early",
+      ]);
+
+      // All-time affiliate totals include the fallback click + both signed clicks with no double-counting.
+      const affTotals = await queryTieredAffiliateTotals(storageEnv, seeded.programId);
+      expect(affTotals.extraByAffiliate.get(seeded.affId)?.clicks).toBe(3);
+
+      // Spend update across the post-cutover fallback day must split cleanly across both tiers
+      // (R2 for the ordinary fallback click, WAE for the signed clicks) totaling exactly 300c.
+      const update = await applyCostUpdate(
+        env.DB,
+        { userId: seeded.userId, programId: seeded.programId, from: dayFrom, to: dayTo, totalCents: 300 },
+        storageEnv,
+      );
+      expect(update.clicks_updated).toBe(3);
+
+      const afterCost = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: dayFrom,
+        to: dayTo,
+        storage_env: storageEnv,
+      });
+      const byCountryAfter = new Map(afterCost.map((r) => [r.key, r.metrics]));
+      expect(byCountryAfter.get("CA")).toMatchObject({ clicks: 1, cost_cents: 100 });
+      expect(byCountryAfter.get("GB")).toMatchObject({ clicks: 2, cost_cents: 200 });
+    } finally {
+      clock.mockRestore();
+      await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
+    }
+  });
 });

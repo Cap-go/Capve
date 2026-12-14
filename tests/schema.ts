@@ -687,6 +687,7 @@ CREATE TABLE IF NOT EXISTS click_archive_days (
   pruned_at INTEGER,
   needs_refresh INTEGER NOT NULL DEFAULT 0,
   overflow_dims_json TEXT,
+  has_legacy_clicks INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (program_id, day)
 );
 

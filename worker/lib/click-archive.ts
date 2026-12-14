@@ -158,8 +158,9 @@ export type ArchiveDayRow = {
   pruned_at: number | null;
   needs_refresh?: number;
   overflow_dims_json?: string | null;
-  /** Transient query-plan upper bound (inclusive ms) when reading only the pre-cutover slice of a mixed archive while its WAE half refreshes. */
-  readToMs?: number;
+  has_legacy_clicks?: number;
+  /** Transient query-plan filter: read only ordinary non-`clk_w_` rows (pre-cutover or D1 fallback) while live WAE serves signed `clk_w_` rows. */
+  legacyOnly?: boolean;
 };
 
 function serializeOverflowDims(rollup: DailyClickRollup): string | null {
@@ -998,17 +999,18 @@ export async function archiveWaeDaysToR2(
           AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
         .bind(now + DAY_MS, programId, day, programId, day, snapshot.version),
       env.DB.prepare(`INSERT INTO click_archive_days
-        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
-        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ? FROM wae_snapshot_versions
+        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json, has_legacy_clicks)
+        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ?, ? FROM wae_snapshot_versions
         WHERE program_id = ? AND day = ? AND version = ?
         ON CONFLICT (program_id, day) DO UPDATE SET
           clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
           rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
           archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
-          overflow_dims_json = excluded.overflow_dims_json
+          overflow_dims_json = excluded.overflow_dims_json,
+          has_legacy_clicks = MAX(click_archive_days.has_legacy_clicks, excluded.has_legacy_clicks)
         WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
         .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup),
+          rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup), d1Count > 0 ? 1 : 0,
           programId, day, snapshot.version),
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
@@ -1299,17 +1301,13 @@ export async function queryR2ArchivedGroupedClicks(
     async (row) => {
     const dayStart = utcDayStartMs(row.day);
     const dayEnd = dayStart + DAY_MS - 1;
-    const rowToMs = row.readToMs != null
-      ? (toMs != null ? Math.min(toMs, row.readToMs) : row.readToMs)
-      : toMs;
-    const boundedEnd = rowToMs != null ? Math.min(dayEnd, rowToMs) : dayEnd;
-    if (fromMs != null && boundedEnd < fromMs) return;
-    if (rowToMs != null && dayStart > rowToMs) return;
+    if (fromMs != null && dayEnd < fromMs) return;
+    if (toMs != null && dayStart > toMs) return;
 
     const fullDayInsideRange =
-      row.readToMs == null &&
+      !row.legacyOnly &&
       (fromMs == null || dayStart >= fromMs) &&
-      (rowToMs == null || dayEnd <= rowToMs);
+      (toMs == null || dayEnd <= toMs);
     const rawKeys: string[] = (() => {
       try {
         const parsed = JSON.parse(row.raw_keys_json);
@@ -1320,7 +1318,7 @@ export async function queryR2ArchivedGroupedClicks(
     })();
 
     // Fast path: read the compact daily rollup (~2-25 KB gzipped).
-    if (canUseRollup && (fullDayInsideRange || rawKeys.length === 0)) {
+    if (canUseRollup && !row.legacyOnly && (fullDayInsideRange || rawKeys.length === 0)) {
       const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
       if (!rollup) return;
 
@@ -1333,7 +1331,7 @@ export async function queryR2ArchivedGroupedClicks(
           for (const [hr, bucket] of Object.entries(rollup.byHour)) {
             const hrStart = dayStart + Number(hr) * 3_600_000;
             const hrEnd = hrStart + 3_599_999;
-            if ((fromMs != null && hrEnd < fromMs) || (rowToMs != null && hrStart > rowToMs)) continue;
+            if ((fromMs != null && hrEnd < fromMs) || (toMs != null && hrStart > toMs)) continue;
             const b = out.get(row.program_id) ?? emptyBucket();
             addBucket(b, bucket);
             out.set(row.program_id, b);
@@ -1346,7 +1344,7 @@ export async function queryR2ArchivedGroupedClicks(
         for (const [hr, bucket] of Object.entries(rollup.byHour)) {
           const hrStart = dayStart + Number(hr) * 3_600_000;
           const hrEnd = hrStart + 3_599_999;
-          if ((fromMs != null && hrEnd < fromMs) || (rowToMs != null && hrStart > rowToMs)) continue;
+          if ((fromMs != null && hrEnd < fromMs) || (toMs != null && hrStart > toMs)) continue;
           const k = localTimeKey(hrStart, dimension, tzOffsetMinutes);
           const b = out.get(k) ?? emptyBucket();
           addBucket(b, bucket);
@@ -1374,8 +1372,9 @@ export async function queryR2ArchivedGroupedClicks(
         env.CLICKS_ARCHIVE!,
         partKey,
         (click) => {
+          if (row.legacyOnly && (click.id.startsWith("clk_w_") || click.lp_only)) return;
           if (fromMs != null && click.created_at < fromMs) return;
-          if (rowToMs != null && click.created_at > rowToMs) return;
+          if (toMs != null && click.created_at > toMs) return;
           const key = isMultiDim
             ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
             : rawClickDimKey(click, dimension, tzOffsetMinutes);
@@ -1414,7 +1413,7 @@ export async function queryR2ArchivedAffiliateTotals(
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
   const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
-    if (row.readToMs == null) {
+    if (!row.legacyOnly) {
       const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
       if (rollup && !rollup.overflowDims?.includes("affiliate")) {
         for (const [affId, bucket] of Object.entries(rollup.byDim.affiliate ?? {})) {
@@ -1436,7 +1435,7 @@ export async function queryR2ArchivedAffiliateTotals(
     }
     for (const pk of rawKeys) {
       await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
-        if (row.readToMs != null && c.created_at > row.readToMs) return;
+        if (row.legacyOnly && (c.id.startsWith("clk_w_") || c.lp_only)) return;
         if (!c.affiliate_id) return;
         const w = clickSampleWeight(c);
         const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
@@ -1449,9 +1448,9 @@ export async function queryR2ArchivedAffiliateTotals(
   return out;
 }
 
-/** Counts archived clicks for one planned R2 day, honoring `readToMs` when reading a pre-cutover slice. */
+/** Counts archived clicks for one planned R2 day, honoring `legacyOnly` when reading ordinary non-`clk_w_` rows alongside live WAE. */
 export async function countR2ArchivedDayClicks(env: Env, row: ArchiveDayRow): Promise<number> {
-  if (row.readToMs == null) return row.clicks_count;
+  if (!row.legacyOnly) return row.clicks_count;
   if (!env.CLICKS_ARCHIVE) return 0;
   let rawKeys: string[] = [];
   try {
@@ -1463,7 +1462,7 @@ export async function countR2ArchivedDayClicks(env: Env, row: ArchiveDayRow): Pr
   let total = 0;
   for (const pk of rawKeys) {
     await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk, (c) => {
-      if (c.created_at <= row.readToMs!) total += clickSampleWeight(c);
+      if (!c.id.startsWith("clk_w_") && !c.lp_only) total += clickSampleWeight(c);
     });
   }
   return Math.round(total);
@@ -1504,9 +1503,8 @@ export async function queryR2ArchivedCreativeClicks(
     async (row) => {
       const dayStart = utcDayStartMs(row.day);
       const dayEnd = dayStart + DAY_MS - 1;
-      const rowToMs = row.readToMs != null ? Math.min(toMs, row.readToMs) : toMs;
-      if (Math.min(dayEnd, rowToMs) < fromMs || dayStart > rowToMs) return;
-      const isPartialDay = row.readToMs != null || fromMs > dayStart || rowToMs < dayEnd;
+      if (dayEnd < fromMs || dayStart > toMs) return;
+      const isPartialDay = Boolean(row.legacyOnly) || fromMs > dayStart || toMs < dayEnd;
       const rawKeys: string[] = (() => {
         try {
           const parsed = JSON.parse(row.raw_keys_json);
@@ -1536,7 +1534,8 @@ export async function queryR2ArchivedCreativeClicks(
       if (rawKeys.length > 0) {
         for (const pk of rawKeys) {
           await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
-            if (c.created_at < fromMs || c.created_at > rowToMs) return;
+            if (row.legacyOnly && (c.id.startsWith("clk_w_") || c.lp_only)) return;
+            if (c.created_at < fromMs || c.created_at > toMs) return;
             const explicit = (c.creative_id ?? "").trim();
             const fallback = creativeSubSlot
               ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
@@ -1589,12 +1588,9 @@ export async function queryR2ArchivedClickLog(
   for (const row of daysDesc) {
     if (out.length >= opts.limit) break;
     const dayStart = utcDayStartMs(row.day);
-    const dayEnd = row.readToMs != null ? Math.min(dayStart + DAY_MS - 1, row.readToMs) : dayStart + DAY_MS - 1;
-    const rowTo = row.readToMs != null
-      ? (opts.to != null ? Math.min(opts.to, row.readToMs) : row.readToMs)
-      : opts.to;
+    const dayEnd = dayStart + DAY_MS - 1;
     if (opts.from != null && dayEnd < opts.from) continue;
-    if (rowTo != null && dayStart > rowTo) continue;
+    if (opts.to != null && dayStart > opts.to) continue;
 
     let rawKeys: string[] = [];
     try {
@@ -1608,8 +1604,9 @@ export async function queryR2ArchivedClickLog(
       const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKeys[i]);
       for (let j = clicks.length - 1; j >= 0 && out.length < opts.limit; j--) {
         const c = clicks[j];
+        if (row.legacyOnly && (c.id.startsWith("clk_w_") || c.lp_only)) continue;
         if (opts.from != null && c.created_at < opts.from) continue;
-        if (rowTo != null && c.created_at > rowTo) continue;
+        if (opts.to != null && c.created_at > opts.to) continue;
         if (skipped < opts.offset) {
           skipped++;
           continue;
@@ -2104,10 +2101,12 @@ export type LoadedR2CostDay = {
   toMs: number;
   filters: Array<{ dim: string; value: string }>;
   signedOnly?: boolean;
+  legacyOnly?: boolean;
 };
 
 function matchesCost(click: ArchivedRawClick, day: LoadedR2CostDay): boolean {
   return (!day.signedOnly || click.id.startsWith("clk_w_"))
+    && (!day.legacyOnly || !click.id.startsWith("clk_w_"))
     && !click.lp_only && !click.is_bot && click.created_at >= day.fromMs && click.created_at <= day.toMs
     && day.filters.every(f => (click as Record<string, unknown>)[f.dim] === f.value);
 }
@@ -2155,9 +2154,15 @@ export async function loadArchivedR2CostMatches(
       || keys.some(k => typeof k !== "string" || !k)) {
       throw new Error(`Invalid archive manifest for ${row.program_id} on ${row.day}`);
     }
-    const rowToMs = row.readToMs != null ? Math.min(toMs, row.readToMs) : toMs;
-    if (rowToMs < fromMs) continue;
-    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs: rowToMs, filters, signedOnly };
+    const day: LoadedR2CostDay = {
+      row,
+      parts: [],
+      fromMs,
+      toMs,
+      filters,
+      signedOnly,
+      legacyOnly: Boolean(row.legacyOnly),
+    };
     for (const key of keys) {
       const part = await countCostPart(env.CLICKS_ARCHIVE, key, day);
       day.parts.push(part);

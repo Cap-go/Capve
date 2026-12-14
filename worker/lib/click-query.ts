@@ -309,25 +309,17 @@ export async function loadTieredClickPlan(
         const staleButInWae =
           waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs
           && dayRow.day >= firstRefreshableDay;
-        const sealedCutoverOrEarlier = cutoverDay != null && dayRow.day <= cutoverDay && !staleButInWae;
-        if (sealedCutoverOrEarlier || waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
+        const outsideWaeRead =
+          waeHotStartMs == null || waeRetentionFloorMs == null || de < waeRetentionFloorMs;
+        if (outsideWaeRead || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
           r2ExcludedIntervals.push({ from: ds, to: de });
-        } else if (
-          staleButInWae &&
-          cutoverDay != null &&
-          dayRow.day === cutoverDay &&
-          state.cutover_at != null &&
-          state.cutover_at > ds
-        ) {
-          // Mixed cutover day is refreshing its post-cutover WAE half: keep reading the
-          // archived pre-cutover slice [ds, cutover_at - 1] from R2 so those clicks stay visible
-          // without overlapping live WAE reads (>= cutover_at).
-          const preCutoverEnd = state.cutover_at - 1;
-          if (effectiveRange.from <= preCutoverEnd) {
-            r2Days.push({ ...dayRow, readToMs: preCutoverEnd });
-            r2ExcludedIntervals.push({ from: ds, to: preCutoverEnd });
-          }
+        } else if (dayRow.has_legacy_clicks === 1 || (cutoverDay != null && dayRow.day <= cutoverDay)) {
+          // Inside the WAE hot window (or while refreshing), read archived ordinary non-`clk_w_`
+          // clicks (pre-cutover and historical post-cutover D1 fallback clicks) from R2 while
+          // live WAE serves signed `clk_w_` clicks. This avoids both hiding fallback clicks and
+          // double-counting signed clicks, and keeps signed cost updates flowing through WAE.
+          r2Days.push({ ...dayRow, legacyOnly: true });
         }
       }
     }
@@ -697,7 +689,7 @@ export async function queryTieredImportedDayClickCosts(
     for (const day of part.r2Days) {
       // A UTC partition can cover two local dates, including fractional offsets.
       const from = Math.max(part.effectiveRange.from, utcDayStartMs(day.day));
-      const to = Math.min(part.effectiveRange.to, day.readToMs ?? utcDayEndMs(day.day));
+      const to = Math.min(part.effectiveRange.to, utcDayEndMs(day.day));
       if (from <= to && (dates.has(utcDayString(from + tz * 60_000)) ||
         dates.has(utcDayString(to + tz * 60_000)))) days.push(day);
     }
@@ -894,24 +886,48 @@ async function programAffiliateInfo(
  * preserving exact pagination (`limit` / `offset`) and `converted` flags.
  */
 type ClickLogSegment =
-  | { kind: "wae"; from: number; to: number }
+  | { kind: "wae"; from: number; to: number; legacyR2Day?: ArchiveDayRow }
   | { kind: "d1"; from: number; to: number }
   | { kind: "r2"; from: number; to: number; dayRow: ArchiveDayRow; isFullDay: boolean };
 
 function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
-  for (const wr of part.waeRanges) segments.push({ kind: "wae", ...wr });
+  const fullR2Days = part.r2Days.filter((d) => !d.legacyOnly);
+  const legacyR2Days = part.r2Days.filter((d) => d.legacyOnly);
+
+  // Split WAE ranges at any overlapping legacyOnly R2 day boundaries so each overlapping day
+  // is a single disjoint segment that merges WAE signed clicks and R2 ordinary clicks in order.
+  for (const wr of part.waeRanges) {
+    let remaining: TimeInterval[] = [{ from: wr.from, to: wr.to }];
+    for (const dayRow of legacyR2Days) {
+      const ds = utcDayStartMs(dayRow.day);
+      const de = utcDayEndMs(dayRow.day);
+      const nextRemaining: TimeInterval[] = [];
+      for (const piece of remaining) {
+        const overlap = intersectInterval(piece, { from: ds, to: de });
+        if (!overlap) {
+          nextRemaining.push(piece);
+          continue;
+        }
+        segments.push({ kind: "wae", from: overlap.from, to: overlap.to, legacyR2Day: dayRow });
+        nextRemaining.push(...subtractIntervals(piece, [overlap]));
+      }
+      remaining = nextRemaining;
+    }
+    for (const piece of remaining) segments.push({ kind: "wae", from: piece.from, to: piece.to });
+  }
+
   const coveredByRemote: TimeInterval[] = [
     ...part.waeRanges,
-    ...part.r2Days.map((d) => ({ from: utcDayStartMs(d.day), to: d.readToMs ?? utcDayEndMs(d.day) })),
+    ...part.r2Days.map((d) => ({ from: utcDayStartMs(d.day), to: utcDayEndMs(d.day) })),
   ];
   for (const r of part.d1Ranges) {
     for (const range of subtractIntervals(r, coveredByRemote)) segments.push({ kind: "d1", ...range });
   }
   if (part.effectiveRange) {
-    for (const dayRow of part.r2Days) {
+    for (const dayRow of fullR2Days) {
       const ds = utcDayStartMs(dayRow.day);
-      const de = dayRow.readToMs ?? utcDayEndMs(dayRow.day);
+      const de = utcDayEndMs(dayRow.day);
       const from = Math.max(part.effectiveRange.from, ds);
       const to = Math.min(part.effectiveRange.to, de);
       if (to >= from) {
@@ -920,7 +936,25 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
           from,
           to,
           dayRow,
-          isFullDay: dayRow.readToMs == null && from === ds && to === de,
+          isFullDay: from === ds && to === de,
+        });
+      }
+    }
+    // Any portion of a legacyOnly R2 day not covered by WAE (e.g., pre-cutover hours before
+    // cutover_at or a pre-cutover-only query) is emitted as a standalone R2 segment.
+    for (const dayRow of legacyR2Days) {
+      const ds = utcDayStartMs(dayRow.day);
+      const de = utcDayEndMs(dayRow.day);
+      const from = Math.max(part.effectiveRange.from, ds);
+      const to = Math.min(part.effectiveRange.to, de);
+      if (to < from) continue;
+      for (const piece of subtractIntervals({ from, to }, part.waeRanges)) {
+        segments.push({
+          kind: "r2",
+          from: piece.from,
+          to: piece.to,
+          dayRow,
+          isFullDay: false,
         });
       }
     }
@@ -965,8 +999,13 @@ async function* readR2DayClicksDesc(
     for (const part of parts) {
       if (part.newest && window.length === take && newestFirst(part.newest, window[take - 1]!) >= 0) break;
       const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, part.key);
-      const matches = rows.filter(c => c.created_at >= from && c.created_at <= to &&
-        (!cursor || newestFirst(c, cursor) > 0));
+      const matches = rows.filter(c =>
+        !c.lp_only &&
+        (!dayRow.legacyOnly || !c.id.startsWith("clk_w_")) &&
+        c.created_at >= from &&
+        c.created_at <= to &&
+        (!cursor || newestFirst(c, cursor) > 0),
+      );
       if (!matches.length) continue;
       matches.sort(newestFirst);
       const first = matches[0]!;
@@ -997,19 +1036,79 @@ function hasD1Overlap(part: ProgramClickPartition, seg: RemoteSegment) {
   return part.d1Ranges.some(range => range.from <= seg.to && range.to >= seg.from);
 }
 
-async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, requested: number, start = 0) {
-  if (seg.kind === "r2") {
-    yield* readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, requested);
-    return;
-  }
+async function* waeLogPages(env: Env, programId: string, from: number, to: number, requested: number, start = 0) {
   for (let offset = start; offset < start + requested;) {
     const limit = Math.min(2000, start + requested - offset);
-    const rows = await queryWaeClickLog(env, programId, { from: seg.from, to: seg.to, limit, offset });
+    const rows = await queryWaeClickLog(env, programId, { from, to, limit, offset });
     if (!rows.length) return;
     yield rows;
     offset += rows.length;
     if (rows.length < limit) return;
   }
+}
+
+async function* mergeLogStreams(
+  aGen: AsyncGenerator<ArchivedRawClick[]>,
+  bGen: AsyncGenerator<ArchivedRawClick[]>,
+  requested: number,
+): AsyncGenerator<ArchivedRawClick[]> {
+  let aBuf: ArchivedRawClick[] = [];
+  let bBuf: ArchivedRawClick[] = [];
+  let ai = 0;
+  let bi = 0;
+  let aDone = false;
+  let bDone = false;
+  const nextA = async () => {
+    while (ai >= aBuf.length && !aDone) {
+      const r = await aGen.next();
+      if (r.done) aDone = true;
+      else { aBuf = r.value; ai = 0; }
+    }
+    return ai < aBuf.length ? aBuf[ai] : undefined;
+  };
+  const nextB = async () => {
+    while (bi >= bBuf.length && !bDone) {
+      const r = await bGen.next();
+      if (r.done) bDone = true;
+      else { bBuf = r.value; bi = 0; }
+    }
+    return bi < bBuf.length ? bBuf[bi] : undefined;
+  };
+  let out: ArchivedRawClick[] = [];
+  while (requested > 0) {
+    const a = await nextA();
+    const b = await nextB();
+    if (!a && !b) break;
+    if (a && (!b || newestFirst(a, b) <= 0)) {
+      out.push(a);
+      ai++;
+    } else {
+      out.push(b!);
+      bi++;
+    }
+    requested--;
+    if (out.length === 1000) {
+      yield out;
+      out = [];
+    }
+  }
+  if (out.length) yield out;
+}
+
+async function* remoteLogPages(env: Env, programId: string, seg: RemoteSegment, requested: number, start = 0) {
+  if (seg.kind === "r2") {
+    yield* readR2DayClicksDesc(env, seg.dayRow, seg.from, seg.to, requested);
+    return;
+  }
+  if (seg.legacyR2Day) {
+    yield* mergeLogStreams(
+      waeLogPages(env, programId, seg.from, seg.to, requested, start),
+      readR2DayClicksDesc(env, seg.legacyR2Day, seg.from, seg.to, requested),
+      requested,
+    );
+    return;
+  }
+  yield* waeLogPages(env, programId, seg.from, seg.to, requested, start);
 }
 
 // Merge the sparse D1 side before applying either a log offset or an export cap.
@@ -1098,7 +1197,7 @@ export async function queryTieredClickLog(
     if (remainingLimit <= 0) break;
 
     const overlap = seg.kind !== "d1" && hasD1Overlap(part, seg);
-    if (seg.kind === "wae" && !overlap) {
+    if (seg.kind === "wae" && !overlap && !seg.legacyR2Day) {
       if (remainingOffset + remainingLimit <= 2_000) {
         const waeRows = await queryWaeClickLog(env, programId, {
           from: seg.from,
@@ -1235,7 +1334,7 @@ export async function queryTieredClickLog(
     }
     let start = 0;
     let localMaxRowId: number | undefined;
-    if (seg.kind === "wae" && overlap && remainingOffset >= 2000) {
+    if (seg.kind === "wae" && overlap && !seg.legacyR2Day && remainingOffset >= 2000) {
       // Even if every local row precedes the requested page, these remote
       // rows must be skipped. Merge the remaining window with all local rows.
       // Freeze the local insertion boundary with the count. A later funnel

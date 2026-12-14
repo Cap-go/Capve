@@ -188,10 +188,28 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
 
     // 3. Once every ordinary legacy D1 click has a verified archive manifest + committed locator
     //    (synthetic Capve Funnel Test rows require no archive entry), migration 0050 succeeds.
-    await env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'")
-      .bind(partKey)
-      .run();
+    //    Also add a pruned post-cutover D1-fallback day (recorded in d1_click_days) and a pure-WAE
+    //    day to verify `has_legacy_clicks` is backfilled accurately.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'").bind(partKey),
+      env.DB.prepare("INSERT INTO d1_click_days (program_id, day) VALUES ('p1', '2026-12-15')"),
+      env.DB.prepare(
+        `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+         VALUES ('p1', '2026-12-15', 'wae', 5, 5, 'rollups/v1/p1/2026-12-15.json.gz', '["raw/v1/p1/2026-12-15/part-0000.ndjson.gz"]', ?, ?),
+                ('p1', '2026-12-16', 'wae', 3, 3, 'rollups/v1/p1/2026-12-16.json.gz', '["raw/v1/p1/2026-12-16/part-0000.ndjson.gz"]', ?, ?)`,
+      ).bind(now, now, now, now),
+    ]);
     await runMigration();
+
+    const archiveFlags = await env.DB.prepare(
+      "SELECT day, has_legacy_clicks FROM click_archive_days WHERE program_id = 'p1' ORDER BY day",
+    ).all();
+    expect(archiveFlags.results).toEqual([
+      { day: "2026-12-14", has_legacy_clicks: 1 },
+      { day: "2026-12-15", has_legacy_clicks: 1 },
+      { day: "2026-12-16", has_legacy_clicks: 0 },
+    ]);
 
     // Legacy tables, triggers, and temporary safety gate table must be completely removed.
     const legacyObjects = await env.DB.prepare(

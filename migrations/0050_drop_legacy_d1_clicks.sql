@@ -173,6 +173,24 @@ CREATE INDEX IF NOT EXISTS idx_conversions_program_created ON conversions(progra
 CREATE INDEX IF NOT EXISTS idx_conversions_warning
   ON conversions(program_id, warning_flags) WHERE warning_flags IS NOT NULL;
 
+-- Track which archived campaign-days contain legacy/fallback non-`clk_w_` D1 clicks so
+-- hot WAE reads keep serving those archived ordinary clicks from R2 without double-counting
+-- signed WAE clicks, even on post-cutover days that recorded D1 fallback traffic.
+ALTER TABLE click_archive_days ADD COLUMN has_legacy_clicks INTEGER NOT NULL DEFAULT 0;
+UPDATE click_archive_days
+SET has_legacy_clicks = 1
+WHERE source = 'd1'
+   OR (program_id, day) IN (SELECT program_id, day FROM d1_click_days)
+   OR (program_id, day) IN (
+     SELECT DISTINCT
+       COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id)),
+       strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+     FROM clicks c
+     WHERE substr(c.id, 1, 6) != 'clk_w_'
+       AND substr(c.id, 1, 9) != 'clk_test_'
+       AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+   );
+
 -- Drop legacy D1 click triggers, raw `clicks` table, and `d1_click_days`.
 DROP TRIGGER IF EXISTS billing_count_click;
 DROP TRIGGER IF EXISTS d1_click_day_insert;
