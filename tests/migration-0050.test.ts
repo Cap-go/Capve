@@ -271,19 +271,53 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
       await env.DB.prepare("SELECT id, country, is_sample, local_only FROM converted_clicks WHERE id = 'clk_raw_1'").first(),
     ).toEqual({ id: "clk_raw_1", country: "US", is_sample: 0, local_only: 0 });
 
-    // 5b. Old Worker inserts a brand-new click into `clicks` (D1 fallback or WAE conversion materialization)
-    //     and then inserts a conversion -> trigger materializes it into `converted_clicks` cleanly!
+    // 5b. Old Worker inserts an intervening unsigned click into `clicks` (D1/hybrid fallback)
+    //     BEFORE the new Worker goes live -> IMMEDIATELY mirrored into `converted_clicks` with
+    //     `is_sample = 0, local_only = 1` so the new Worker can resolve postbacks and count it
+    //     in analytics even before any conversion arrives!
     await env.DB.prepare(
       `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
        VALUES ('clk_old_worker_new', 'p1', 'a1', 'CA', 20, ?)`,
     ).bind(now + 2000).run();
+    expect(
+      await env.DB.prepare("SELECT id, country, cost_cents, is_sample, local_only FROM converted_clicks WHERE id = 'clk_old_worker_new'").first(),
+    ).toEqual({ id: "clk_old_worker_new", country: "CA", cost_cents: 20, is_sample: 0, local_only: 1 });
     await env.DB.prepare(
       `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
        VALUES ('cv_old_worker', 'p1', 'a1', 'ord_old_worker', 1200, ?, 'clk_old_worker_new', 'approved', 'USD', 'lead')`,
     ).bind(now + 2500).run();
+
+    // If the old Worker's archive cron later commits that intervening day to `click_archive_days`,
+    // `local_only` clears automatically to `0` so the click is never double-counted against R2.
+    const latePartKey = "raw/v1/p1/2026-12-17/part-0000.ndjson.gz";
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_old_worker_new', 'p1', ?)").bind(latePartKey),
+      env.DB.prepare(
+        `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at)
+         VALUES ('p1', '2026-12-17', 'd1', 1, 1, 'rollups/v1/p1/2026-12-17.json.gz', ?, ?)`,
+      ).bind(JSON.stringify([latePartKey]), now + 2600),
+    ]);
     expect(
-      await env.DB.prepare("SELECT id, country, cost_cents, is_sample, local_only FROM converted_clicks WHERE id = 'clk_old_worker_new'").first(),
-    ).toEqual({ id: "clk_old_worker_new", country: "CA", cost_cents: 20, is_sample: 0, local_only: 0 });
+      await env.DB.prepare("SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_old_worker_new'").first(),
+    ).toEqual({ id: "clk_old_worker_new", is_sample: 0, local_only: 0 });
+
+    // A signed WAE click inserted into `clicks` by the old Worker during conversion materialization
+    // must NOT be marked `local_only = 1` (preventing double-counting against WAE).
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+       VALUES ('clk_w_old_worker_1', 'p1', 'a1', 'DE', 10, ?)`,
+    ).bind(now + 2700).run();
+    expect(
+      await env.DB.prepare("SELECT id FROM converted_clicks WHERE id = 'clk_w_old_worker_1'").first(),
+    ).toBeNull();
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
+       VALUES ('cv_old_worker_wae', 'p1', 'a1', 'ord_old_worker_wae', 1500, ?, 'clk_w_old_worker_1', 'approved', 'USD', 'lead')`,
+    ).bind(now + 2800).run();
+    expect(
+      await env.DB.prepare("SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_w_old_worker_1'").first(),
+    ).toEqual({ id: "clk_w_old_worker_1", is_sample: 0, local_only: 0 });
 
     // 5c. Old Worker updates `lp_clicked_at` on `clicks` -> synced to `converted_clicks`.
     await env.DB.prepare("UPDATE clicks SET lp_clicked_at = ? WHERE id = 'clk_old_worker_new'").bind(now + 3000).run();

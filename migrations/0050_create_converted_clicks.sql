@@ -222,9 +222,127 @@ WHERE source = 'd1'
    );
 
 -- Rollout compatibility triggers: while the previous Worker revision is still serving traffic
--- (before the new Worker deploys, or if Worker upload is retried), any conversion inserted or
--- updated against a click that lives only in `clicks` automatically materializes that click into
--- `converted_clicks` BEFORE SQLite checks `conversions.click_id REFERENCES converted_clicks(id)`.
+-- (before the new Worker deploys, or if Worker upload is retried):
+--   1. Any new unsigned click written into `clicks` (e.g., D1/hybrid fallback click during rollout)
+--      is immediately mirrored into `converted_clicks` with `local_only = 1` so the new Worker can
+--      both resolve delayed postbacks (`getClickById`) and count it in analytics without consulting
+--      `clicks`. If the old Worker's archive cron later commits that day to `click_archive_days`,
+--      `local_only` is cleared to `0` to prevent double-counting against R2.
+--   2. Any conversion inserted or updated against a click that lives only in `clicks` (such as a
+--      pre-existing unconverted click or a signed `clk_w_` click materialized by the old Worker)
+--      automatically materializes that click into `converted_clicks` BEFORE SQLite checks
+--      `conversions.click_id REFERENCES converted_clicks(id)`.
+CREATE TRIGGER IF NOT EXISTS compat_mirror_clicks_insert_to_converted
+AFTER INSERT ON clicks
+WHEN substr(NEW.id, 1, 6) != 'clk_w_'
+BEGIN
+  INSERT OR IGNORE INTO converted_clicks (
+    id, program_id, affiliate_id, ip, user_agent,
+    path_id, lander_id, offer_id, creative_id,
+    country, continent, region, city, device_type, os, browser,
+    isp, asn, language, connection, referrer_domain, external_id,
+    sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
+    cost_cents, traffic_source_id, cpa_cost_cents,
+    is_unique, is_bot, is_sample, local_only, lp_clicked_at, created_at
+  )
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.program_id, (SELECT a.program_id FROM affiliates a WHERE a.id = NEW.affiliate_id)),
+    NEW.affiliate_id,
+    NEW.ip,
+    NEW.user_agent,
+    (SELECT id FROM paths WHERE id = NEW.path_id),
+    (SELECT id FROM landers WHERE id = NEW.lander_id),
+    (SELECT id FROM offers WHERE id = NEW.offer_id),
+    NEW.creative_id,
+    NEW.country,
+    NEW.continent,
+    NEW.region,
+    NEW.city,
+    NEW.device_type,
+    NEW.os,
+    NEW.browser,
+    NEW.isp,
+    NEW.asn,
+    NEW.language,
+    NEW.connection,
+    NEW.referrer_domain,
+    NEW.external_id,
+    NEW.sub1,
+    NEW.sub2,
+    NEW.sub3,
+    NEW.sub4,
+    NEW.sub5,
+    NEW.sub6,
+    NEW.sub7,
+    NEW.sub8,
+    NEW.sub9,
+    NEW.sub10,
+    NEW.cost_cents,
+    NEW.traffic_source_id,
+    NEW.cpa_cost_cents,
+    NEW.is_unique,
+    NEW.is_bot,
+    CASE WHEN substr(NEW.id, 1, 9) = 'clk_test_' THEN 1 ELSE 0 END,
+    1,
+    NEW.lp_clicked_at,
+    NEW.created_at
+  );
+END;
+
+CREATE TRIGGER IF NOT EXISTS compat_mark_funnel_sample_on_conv_insert
+AFTER INSERT ON conversions
+WHEN NEW.click_id IS NOT NULL
+  AND NEW.event = 'test'
+  AND NEW.amount_cents = 0
+  AND NEW.order_id = 'test_' || NEW.click_id
+BEGIN
+  UPDATE converted_clicks
+  SET is_sample = 1, local_only = 1
+  WHERE id = NEW.click_id
+    AND is_sample = 0
+    AND COALESCE(user_agent, '') = 'Capve Funnel Test'
+    AND substr(id, 1, 6) != 'clk_w_'
+    AND ip IS NULL
+    AND offer_id IS NULL
+    AND lander_id IS NULL
+    AND path_id IS NULL;
+END;
+
+CREATE TRIGGER IF NOT EXISTS compat_clear_local_only_on_archive_insert
+AFTER INSERT ON click_archive_days
+WHEN NEW.archived_at IS NOT NULL
+BEGIN
+  UPDATE converted_clicks
+  SET local_only = 0
+  WHERE program_id = NEW.program_id
+    AND local_only = 1
+    AND is_sample = 0
+    AND id IN (
+      SELECT lp.click_id
+      FROM legacy_click_parts lp
+      WHERE lp.program_id = NEW.program_id
+        AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS compat_clear_local_only_on_archive_update
+AFTER UPDATE OF archived_at, raw_keys_json ON click_archive_days
+WHEN NEW.archived_at IS NOT NULL
+BEGIN
+  UPDATE converted_clicks
+  SET local_only = 0
+  WHERE program_id = NEW.program_id
+    AND local_only = 1
+    AND is_sample = 0
+    AND id IN (
+      SELECT lp.click_id
+      FROM legacy_click_parts lp
+      WHERE lp.program_id = NEW.program_id
+        AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
+    );
+END;
+
 CREATE TRIGGER IF NOT EXISTS compat_mirror_converted_click_before_conv_insert
 BEFORE INSERT ON conversions
 WHEN NEW.click_id IS NOT NULL
