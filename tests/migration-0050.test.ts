@@ -26,6 +26,25 @@ CREATE TABLE landers (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
 CREATE TABLE offers (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
 CREATE TABLE billing_usage (account_id TEXT NOT NULL, period TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, period));
 CREATE TABLE d1_click_days (program_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (program_id, day));
+CREATE TABLE click_archive_days (
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  day TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'd1',
+  clicks_count INTEGER NOT NULL DEFAULT 0,
+  real_clicks_count INTEGER NOT NULL DEFAULT 0,
+  rollup_key TEXT NOT NULL,
+  raw_keys_json TEXT NOT NULL DEFAULT '[]',
+  archived_at INTEGER NOT NULL,
+  pruned_at INTEGER,
+  needs_refresh INTEGER NOT NULL DEFAULT 0,
+  overflow_dims_json TEXT,
+  PRIMARY KEY (program_id, day)
+);
+CREATE TABLE legacy_click_parts (
+  click_id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  part_key TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE clicks (
   id TEXT PRIMARY KEY,
   program_id TEXT NOT NULL REFERENCES programs(id),
@@ -131,18 +150,53 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ]);
 
     // Execute the exact production migration SQL statement by statement (strip SQL line comments first).
-    const stripped = dropLegacyMigration
-      .split("\n")
-      .filter((line) => !line.trim().startsWith("--"))
-      .join("\n");
-    for (const stmt of stripped.split(";").map((s) => s.trim()).filter(Boolean)) {
-      await env.DB.prepare(stmt).run();
-    }
+    const runMigration = async () => {
+      const stripped = dropLegacyMigration
+        .split("\n")
+        .filter((line) => !line.trim().startsWith("--"))
+        .join("\n");
+      for (const stmt of stripped.split(";").map((s) => s.trim()).filter(Boolean)) {
+        await env.DB.prepare(stmt).run();
+      }
+    };
 
-    // Legacy tables and triggers must be completely removed.
+    // 1. Before archival: migration MUST abort at _m0050_archive_gate without dropping `clicks`.
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    expect(
+      await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks").first<number>("n"),
+    ).toBe(3);
+
+    // 2. Partial archival (click_archive_days exists, but legacy_click_parts locator points to an
+    //    uncommitted part key or misses a click): migration MUST still abort.
+    const day = "2026-12-14";
+    const partKey = `raw/v1/p1/${day}/part-0000.ndjson.gz`;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+         VALUES ('p1', ?, 'wae', 2, 2, ?, ?, ?, ?)`,
+      ).bind(day, `rollups/v1/p1/${day}.json.gz`, JSON.stringify([partKey]), now, now),
+      env.DB.prepare(
+        "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_conv_1', 'p1', ?)",
+      ).bind(partKey),
+      // Wrong part key for clk_raw_1 (not in raw_keys_json) -> still rejected.
+      env.DB.prepare(
+        "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_raw_1', 'p1', 'raw/v1/p1/stale.ndjson.gz')",
+      ),
+    ]);
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+
+    // 3. Once every ordinary legacy D1 click has a verified archive manifest + committed locator
+    //    (synthetic Capve Funnel Test rows require no archive entry), migration 0050 succeeds.
+    await env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'")
+      .bind(partKey)
+      .run();
+    await runMigration();
+
+    // Legacy tables, triggers, and temporary safety gate table must be completely removed.
     const legacyObjects = await env.DB.prepare(
       `SELECT type, name FROM sqlite_master
-       WHERE name IN ('clicks', 'd1_click_days', 'billing_count_click', 'd1_click_day_insert', 'invalidate_d1_export')`,
+       WHERE name IN ('clicks', 'd1_click_days', '_m0050_archive_gate', 'billing_count_click', 'd1_click_day_insert', 'invalidate_d1_export')`,
     ).all();
     expect(legacyObjects.results).toEqual([]);
 

@@ -3,6 +3,32 @@
 -- Preserves all converted clicks (and any active Capve Funnel Test samples) in a compact
 -- `converted_clicks` table so conversion attribution joins, brand deals, and FKs stay intact.
 
+-- Safety gate: abort migration atomically if any legacy D1 click has not yet been archived
+-- to R2 (verified in both `click_archive_days` and `legacy_click_parts` with its `part_key`
+-- present in the committed `raw_keys_json` manifest). Prevents accidental data loss if
+-- applied before the prior WAE archive-drain release finishes sealing all legacy D1 days.
+CREATE TABLE IF NOT EXISTS _m0050_archive_gate (
+  unarchived_clicks INTEGER NOT NULL CHECK (unarchived_clicks = 0)
+);
+INSERT INTO _m0050_archive_gate (unarchived_clicks)
+SELECT COUNT(*)
+FROM clicks c
+WHERE substr(c.id, 1, 6) != 'clk_w_'
+  AND substr(c.id, 1, 9) != 'clk_test_'
+  AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+  AND NOT EXISTS (
+    SELECT 1
+    FROM click_archive_days a
+    JOIN legacy_click_parts lp
+      ON lp.click_id = c.id
+     AND lp.program_id = a.program_id
+    WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+      AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+      AND a.archived_at IS NOT NULL
+      AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+  );
+DROP TABLE _m0050_archive_gate;
+
 CREATE TABLE IF NOT EXISTS converted_clicks (
   id TEXT PRIMARY KEY,
   program_id TEXT NOT NULL REFERENCES programs(id),
