@@ -4554,7 +4554,21 @@ describe("late LP delivery and archive retention", () => {
       ).first<{ id: string; is_sample: number; local_only: number }>();
       expect(spoofStillPresent).toEqual({ id: "clk_spoof_unarchived_1", is_sample: 0, local_only: 1 });
 
-      // Spend updates must also allocate a proportional share to real `local_only = 1, is_sample = 0` clicks!
+      // Spend updates must also allocate a proportional share to real `local_only = 1, is_sample = 0` clicks
+      // using a single set-based `json_each` batch (verified with >50 local clicks and penny remainder split!).
+      const bulkLocalSeed = [];
+      for (let i = 0; i < 60; i++) {
+        bulkLocalSeed.push(
+          env.DB.prepare(
+            `INSERT INTO converted_clicks
+             (id, program_id, affiliate_id, country, is_unique, is_bot, is_sample, local_only, created_at)
+             VALUES (?, ?, ?, 'JP', 1, 0, 0, 1, ?)`,
+          ).bind(`clk_local_bulk_${String(i).padStart(2, "0")}`, seeded.programId, seeded.affId, spoofedLegacyAt + 2_000 + i),
+        );
+      }
+      await env.DB.batch(bulkLocalSeed);
+      // 3 remote clicks (1 R2 + 2 WAE) + 61 local clicks (clk_spoof_unarchived_1 + 60 bulk) = 64 humans.
+      // totalCents = 6500 -> localTarget = round(6500 * 61 / 64) = 6195 -> 61 * 101 + 34 = 6195 (first 34 get 102, rest 101).
       const localSpendUpdate = await applyCostUpdate(
         env.DB,
         {
@@ -4562,15 +4576,17 @@ describe("late LP delivery and archive retention", () => {
           programId: seeded.programId,
           from: dayFrom,
           to: dayTo,
-          totalCents: 400,
+          totalCents: 6500,
         },
         storageEnv,
       );
-      expect(localSpendUpdate.clicks_updated).toBe(4);
-      const updatedSpoofCost = await env.DB.prepare(
-        "SELECT cost_cents FROM converted_clicks WHERE id = 'clk_spoof_unarchived_1'",
-      ).first<{ cost_cents: number }>();
-      expect(updatedSpoofCost?.cost_cents).toBe(100);
+      expect(localSpendUpdate.clicks_updated).toBe(64);
+      const localCosts = await env.DB.prepare(
+        `SELECT SUM(cost_cents) AS total_cost, MIN(cost_cents) AS min_cost, MAX(cost_cents) AS max_cost, COUNT(*) AS n
+         FROM converted_clicks
+         WHERE program_id = ? AND local_only = 1 AND is_sample = 0`,
+      ).bind(seeded.programId).first<{ total_cost: number; min_cost: number; max_cost: number; n: number }>();
+      expect(localCosts).toEqual({ total_cost: 6195, min_cost: 101, max_cost: 102, n: 61 });
 
       // Local WAE SQL emulator checks: reject unconsumed tokens + missing clause operands,
       // and evaluate positive and signed numeric constants on empty aggregate datasets.

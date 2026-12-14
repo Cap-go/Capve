@@ -465,22 +465,32 @@ async function applyCostUpdateLocked(
                 : 0;
             const waeTargetTotalCents = remainingCents - r2TargetCents;
 
-            // Apply writes in safest recoverable order: local D1 -> R2 (idempotent per-day rewrite
-            // with CAS) -> durable WAE batches.
+            // Apply writes in safest recoverable order: local D1 (single atomic fenced batch via
+            // json_each, at most two prices) -> R2 (idempotent per-day rewrite with CAS) -> durable
+            // WAE batches.
             if (localHumans > 0) {
               const baseCents = Math.floor(localTargetCents / localHumans);
               const remCents = localTargetCents - baseCents * localHumans;
-              for (let i = 0; i < localClickIds.length; i += 50) {
-                const stmts: D1PreparedStatement[] = [];
-                if (lease) stmts.push(costFence(db, input.userId, lease, input.jobId));
-                for (let j = i; j < Math.min(i + 50, localClickIds.length); j++) {
-                  const cents = baseCents + (j < remCents ? 1 : 0);
+              const plusOneIds = remCents > 0 ? localClickIds.slice(0, remCents) : [];
+              const baseIds = localClickIds.slice(remCents);
+              const LOCAL_COST_CHUNK = 5000;
+              const stmts: D1PreparedStatement[] = [];
+              if (lease) stmts.push(costFence(db, input.userId, lease, input.jobId));
+              for (const [cents, ids] of [
+                [baseCents + 1, plusOneIds],
+                [baseCents, baseIds],
+              ] as const) {
+                for (let i = 0; i < ids.length; i += LOCAL_COST_CHUNK) {
                   stmts.push(
-                    db.prepare("UPDATE converted_clicks SET cost_cents = ? WHERE id = ?").bind(cents, localClickIds[j]!),
+                    db
+                      .prepare(
+                        "UPDATE converted_clicks SET cost_cents = ? WHERE id IN (SELECT value FROM json_each(?))",
+                      )
+                      .bind(cents, JSON.stringify(ids.slice(i, i + LOCAL_COST_CHUNK))),
                   );
                 }
-                await db.batch(stmts);
               }
+              await db.batch(stmts);
             }
 
             if (r2Humans > 0) {

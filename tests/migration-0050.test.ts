@@ -280,7 +280,7 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
     ).all<{ name: string }>();
     expect(convIndexes.results.map((r) => r.name)).toEqual([
       "idx_conversions_affiliate",
-      "idx_conversions_click_id",
+      "idx_conversions_click",
       "idx_conversions_program_created",
       "idx_conversions_program_event",
       "idx_conversions_warning",

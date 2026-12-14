@@ -1,7 +1,7 @@
 -- Phase 2a (zero-downtime expand) of removing legacy D1 click analytics.
 -- Creates the compact `converted_clicks` table, backfills all converted clicks, synthetic
--- `Capve Funnel Test` samples, and unarchived legacy `Capve Funnel Test` rows, re-points
--- `conversions.click_id` to `converted_clicks(id)`, and adds `click_archive_days.has_legacy_clicks`.
+-- `Capve Funnel Test` samples, and any unarchived unsigned legacy clicks (`local_only = 1`),
+-- re-points `conversions.click_id` to `converted_clicks(id)`, and adds `click_archive_days.has_legacy_clicks`.
 --
 -- Legacy `clicks` and `d1_click_days` tables intentionally remain intact through this migration
 -- alongside compatibility triggers so the previous Worker revision can continue handling click-ID
@@ -206,7 +206,7 @@ ALTER TABLE conversions_new RENAME TO conversions;
 
 CREATE INDEX IF NOT EXISTS idx_conversions_program_created
   ON conversions(program_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_conversions_click_id
+CREATE INDEX IF NOT EXISTS idx_conversions_click
   ON conversions(click_id) WHERE click_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversions_affiliate
   ON conversions(affiliate_id);
@@ -328,6 +328,13 @@ END;
 CREATE TRIGGER IF NOT EXISTS compat_clear_local_only_on_archive_insert
 AFTER INSERT ON click_archive_days
 WHEN NEW.archived_at IS NOT NULL
+  AND (
+    (NEW.source = 'd1' AND NEW.has_legacy_clicks = 0)
+    OR EXISTS (
+      SELECT 1 FROM converted_clicks
+      WHERE program_id = NEW.program_id AND local_only = 1 AND is_sample = 0
+    )
+  )
 BEGIN
   UPDATE converted_clicks
   SET local_only = 0
@@ -345,20 +352,19 @@ BEGIN
   WHERE program_id = NEW.program_id
     AND day = NEW.day
     AND has_legacy_clicks = 0
-    AND (
-      NEW.source = 'd1'
-      OR EXISTS (
-        SELECT 1
-        FROM legacy_click_parts lp
-        WHERE lp.program_id = NEW.program_id
-          AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
-      )
-    );
+    AND NEW.source = 'd1';
 END;
 
 CREATE TRIGGER IF NOT EXISTS compat_clear_local_only_on_archive_update
 AFTER UPDATE OF archived_at, raw_keys_json ON click_archive_days
 WHEN NEW.archived_at IS NOT NULL
+  AND (
+    (NEW.source = 'd1' AND NEW.has_legacy_clicks = 0)
+    OR EXISTS (
+      SELECT 1 FROM converted_clicks
+      WHERE program_id = NEW.program_id AND local_only = 1 AND is_sample = 0
+    )
+  )
 BEGIN
   UPDATE converted_clicks
   SET local_only = 0
@@ -376,25 +382,20 @@ BEGIN
   WHERE program_id = NEW.program_id
     AND day = NEW.day
     AND has_legacy_clicks = 0
-    AND (
-      NEW.source = 'd1'
-      OR EXISTS (
-        SELECT 1
-        FROM legacy_click_parts lp
-        WHERE lp.program_id = NEW.program_id
-          AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
-      )
-    );
+    AND NEW.source = 'd1';
 END;
 
 -- `archiveWaeDaysToR2` writes `click_archive_days` BEFORE inserting/updating `legacy_click_parts`
--- in the same batch; these triggers cover that reverse order (both initial publish and refreshes).
+-- in the same batch; these triggers cover that reverse order (both initial publish and refreshes)
+-- using the UTC day embedded in `part_key` (`raw/v1/{program_id}/{YYYY-MM-DD}/...`) for an O(1)
+-- primary-key lookup on `click_archive_days(program_id, day)`.
 CREATE TRIGGER IF NOT EXISTS compat_sync_legacy_part_insert
 AFTER INSERT ON legacy_click_parts
 WHEN EXISTS (
   SELECT 1
   FROM click_archive_days a
   WHERE a.program_id = NEW.program_id
+    AND a.day = substr(NEW.part_key, length('raw/v1/' || NEW.program_id || '/') + 1, 10)
     AND a.archived_at IS NOT NULL
     AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = NEW.part_key)
 )
@@ -407,9 +408,9 @@ BEGIN
   UPDATE click_archive_days
   SET has_legacy_clicks = 1
   WHERE program_id = NEW.program_id
+    AND day = substr(NEW.part_key, length('raw/v1/' || NEW.program_id || '/') + 1, 10)
     AND archived_at IS NOT NULL
-    AND has_legacy_clicks = 0
-    AND EXISTS (SELECT 1 FROM json_each(raw_keys_json) je WHERE je.value = NEW.part_key);
+    AND has_legacy_clicks = 0;
 END;
 
 CREATE TRIGGER IF NOT EXISTS compat_sync_legacy_part_update
@@ -418,6 +419,7 @@ WHEN EXISTS (
   SELECT 1
   FROM click_archive_days a
   WHERE a.program_id = NEW.program_id
+    AND a.day = substr(NEW.part_key, length('raw/v1/' || NEW.program_id || '/') + 1, 10)
     AND a.archived_at IS NOT NULL
     AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = NEW.part_key)
 )
@@ -430,9 +432,9 @@ BEGIN
   UPDATE click_archive_days
   SET has_legacy_clicks = 1
   WHERE program_id = NEW.program_id
+    AND day = substr(NEW.part_key, length('raw/v1/' || NEW.program_id || '/') + 1, 10)
     AND archived_at IS NOT NULL
-    AND has_legacy_clicks = 0
-    AND EXISTS (SELECT 1 FROM json_each(raw_keys_json) je WHERE je.value = NEW.part_key);
+    AND has_legacy_clicks = 0;
 END;
 
 CREATE TRIGGER IF NOT EXISTS compat_mirror_converted_click_before_conv_insert
