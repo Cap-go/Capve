@@ -41,6 +41,7 @@ import {
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
+import { visiblePoints } from "../worker/lib/wae-cost-receipts";
 import { computeWaeLpClicks, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
@@ -5897,6 +5898,13 @@ describe("late LP delivery and archive retention", () => {
       });
       expect(capturedSql).toContain("ORDER BY created_at DESC, id DESC");
       expect(capturedSql).not.toContain("ORDER BY double1");
+
+      // Also verify visiblePoints uses its SELECT alias `point_id` in GROUP BY.
+      capturedSql = "";
+      const seen = await visiblePoints(waeEnv, { id: "b1", points: 2, sent_at: 1 });
+      expect(seen.size).toBe(0);
+      expect(capturedSql).toContain("GROUP BY point_id");
+      expect(capturedSql).not.toContain("GROUP BY blob17");
     } finally {
       fetchSpy.mockRestore();
     }
