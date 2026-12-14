@@ -25,7 +25,9 @@ WHERE substr(c.id, 1, 6) != 'clk_w_'
     WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
       AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
       AND a.archived_at IS NOT NULL
+      AND a.needs_refresh = 0
       AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+      AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.click_id = c.id)
   );
 DROP TABLE _m0050_archive_gate;
 

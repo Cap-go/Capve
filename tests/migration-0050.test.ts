@@ -45,6 +45,15 @@ CREATE TABLE legacy_click_parts (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   part_key TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE pending_lp_repairs (
+  click_id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  visited_at INTEGER NOT NULL,
+  retry_at INTEGER NOT NULL,
+  snapshot_day TEXT,
+  attribution TEXT
+);
 CREATE TABLE clicks (
   id TEXT PRIMARY KEY,
   program_id TEXT NOT NULL REFERENCES programs(id),
@@ -186,12 +195,27 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ]);
     await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
 
-    // 3. Once every ordinary legacy D1 click has a verified archive manifest + committed locator
-    //    (synthetic Capve Funnel Test rows require no archive entry), migration 0050 succeeds.
+    // 3. Stale archive (`needs_refresh = 1`) or pending LP repair for a legacy click MUST abort.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'").bind(partKey),
+      env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = 'p1' AND day = ?").bind(day),
+    ]);
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+
+    await env.DB.batch([
+      env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 0 WHERE program_id = 'p1' AND day = ?").bind(day),
+      env.DB.prepare(
+        "INSERT INTO pending_lp_repairs (click_id, program_id, created_at, visited_at, retry_at) VALUES ('clk_raw_1', 'p1', ?, ?, ?)",
+      ).bind(now - 1_800_000, now, now),
+    ]);
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+
+    // 4. Once every ordinary legacy D1 click has a clean (`needs_refresh = 0`) verified archive
+    //    manifest + committed locator + no pending LP repair, migration 0050 succeeds.
     //    Also add a pruned post-cutover D1-fallback day (recorded in d1_click_days) and a pure-WAE
     //    day to verify `has_legacy_clicks` is backfilled accurately.
     await env.DB.batch([
-      env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'").bind(partKey),
+      env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_raw_1'"),
       env.DB.prepare("INSERT INTO d1_click_days (program_id, day) VALUES ('p1', '2026-12-15')"),
       env.DB.prepare(
         `INSERT INTO click_archive_days
