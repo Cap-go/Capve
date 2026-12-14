@@ -130,6 +130,7 @@ async function verifyKeysExist(keys) {
 
 async function recordVerifiedManifests(manifests) {
   const runId = randomUUID();
+  const stagedAt = Date.now();
   await queryD1(
     `CREATE TABLE IF NOT EXISTS _m0050_verified_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -144,14 +145,19 @@ async function recordVerifiedManifests(manifests) {
       rollup_key TEXT NOT NULL,
       raw_keys_json TEXT NOT NULL,
       archived_at INTEGER NOT NULL,
+      staged_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (run_id, program_id, day)
     )`,
   );
+  // Upgrade any pre-existing staging table created before `staged_at` was introduced.
+  await queryD1(
+    "ALTER TABLE _m0050_verified_archives ADD COLUMN staged_at INTEGER NOT NULL DEFAULT 0",
+  ).catch(() => {});
   // Write all rows for this run_id BEFORE switching active_run_id so concurrent deploys
   // never observe a partially cleared or partially populated snapshot.
   for (let i = 0; i < manifests.length; i += 16) {
     const chunk = manifests.slice(i, i + 16);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?)").join(", ");
+    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(", ");
     const params = chunk.flatMap((r) => [
       runId,
       r.program_id,
@@ -159,9 +165,10 @@ async function recordVerifiedManifests(manifests) {
       r.rollup_key,
       r.raw_keys_json,
       r.archived_at,
+      stagedAt,
     ]);
     await queryD1(
-      `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at)
+      `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
        VALUES ${placeholders}`,
       params,
     );
@@ -172,9 +179,14 @@ async function recordVerifiedManifests(manifests) {
      ON CONFLICT(id) DO UPDATE SET active_run_id = excluded.active_run_id`,
     [runId],
   );
-  // Best-effort cleanup of older superseded runs (never deleting the active run).
+  // Best-effort cleanup of abandoned runs older than 1 hour so a concurrent deploy that is still
+  // staging its own run_id never has its in-progress rows deleted before publishing.
+  const staleBefore = stagedAt - 60 * 60 * 1000;
   await queryD1(
-    "DELETE FROM _m0050_verified_archives WHERE run_id != (SELECT active_run_id FROM _m0050_verified_meta WHERE id = 1)",
+    `DELETE FROM _m0050_verified_archives
+     WHERE run_id != (SELECT active_run_id FROM _m0050_verified_meta WHERE id = 1)
+       AND staged_at < ?`,
+    [staleBefore],
   ).catch(() => {});
 }
 

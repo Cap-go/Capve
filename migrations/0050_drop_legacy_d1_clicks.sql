@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS _m0050_verified_archives (
   rollup_key TEXT NOT NULL,
   raw_keys_json TEXT NOT NULL,
   archived_at INTEGER NOT NULL,
+  staged_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (run_id, program_id, day)
 );
 CREATE TABLE IF NOT EXISTS _m0050_archive_gate (
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS converted_clicks (
   is_unique INTEGER NOT NULL DEFAULT 1,
   is_bot INTEGER NOT NULL DEFAULT 0,
   is_sample INTEGER NOT NULL DEFAULT 0,
+  local_only INTEGER NOT NULL DEFAULT 0,
   lp_clicked_at INTEGER,
   created_at INTEGER NOT NULL
 );
@@ -122,7 +124,7 @@ INSERT OR IGNORE INTO converted_clicks (
   isp, asn, language, connection, referrer_domain, external_id,
   sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
   cost_cents, traffic_source_id, cpa_cost_cents,
-  is_unique, is_bot, is_sample, lp_clicked_at, created_at
+  is_unique, is_bot, is_sample, local_only, lp_clicked_at, created_at
 )
 SELECT
   c.id,
@@ -183,6 +185,26 @@ SELECT
     THEN 1
     ELSE 0
   END,
+  CASE
+    WHEN substr(c.id, 1, 9) = 'clk_test_'
+      OR (
+        COALESCE(c.user_agent, '') = 'Capve Funnel Test'
+        AND substr(c.id, 1, 6) != 'clk_w_'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM click_archive_days a
+          JOIN legacy_click_parts lp
+            ON lp.click_id = c.id
+           AND lp.program_id = a.program_id
+          WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+            AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+            AND a.archived_at IS NOT NULL
+            AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+        )
+      )
+    THEN 1
+    ELSE 0
+  END,
   c.lp_clicked_at,
   c.created_at
 FROM clicks c
@@ -200,6 +222,8 @@ CREATE INDEX IF NOT EXISTS idx_converted_clicks_lander
   ON converted_clicks(lander_id) WHERE lander_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_samples
   ON converted_clicks(program_id, created_at) WHERE is_sample = 1;
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_local_only
+  ON converted_clicks(program_id, created_at) WHERE local_only = 1;
 
 -- Re-point conversions.click_id FK from `clicks` to `converted_clicks`.
 CREATE TABLE conversions_new (

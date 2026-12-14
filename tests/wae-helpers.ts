@@ -13,6 +13,7 @@ export type SeedClickInput = Partial<WaeClickRecord> & {
   created_at: number;
   lp_clicked_at?: number | null;
   is_sample?: boolean;
+  local_only?: boolean;
 };
 
 function normalizeSeedClick(input: SeedClickInput): WaeClickRecord {
@@ -119,12 +120,12 @@ export async function seedConvertedClick(db: D1Database, click: SeedClickInput):
         id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id, creative_id,
         country, continent, region, city, device_type, os, browser, isp, asn, language, connection,
         referrer_domain, external_id, sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
-        cost_cents, traffic_source_id, cpa_cost_cents, is_unique, is_bot, is_sample, lp_clicked_at, created_at
+        cost_cents, traffic_source_id, cpa_cost_cents, is_unique, is_bot, is_sample, local_only, lp_clicked_at, created_at
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?
       )`,
     )
     .bind(
@@ -166,6 +167,7 @@ export async function seedConvertedClick(db: D1Database, click: SeedClickInput):
       click.is_unique === false ? 0 : 1,
       click.is_bot ? 1 : 0,
       click.is_sample ? 1 : 0,
+      (click.local_only ?? click.is_sample) ? 1 : 0,
       click.lp_clicked_at ?? null,
       click.created_at,
     )

@@ -4436,7 +4436,7 @@ describe("late LP delivery and archive retention", () => {
       expect(refreshedRollup?.total.clicks).toBe(3);
 
       // A real signed converted click that happens to carry `User-Agent: Capve Funnel Test`
-      // must NOT be double-counted as a local sample (is_sample = 0).
+      // must NOT be double-counted as a local-only row (is_sample = 0, local_only = 0).
       await seedConvertedClick(env.DB, {
         id: "clk_w_dec15_early",
         program_id: seeded.programId,
@@ -4444,8 +4444,25 @@ describe("late LP delivery and archive retention", () => {
         country: "GB",
         user_agent: "Capve Funnel Test",
         is_sample: false,
+        local_only: false,
         cost_cents: 100,
         created_at: earlyAt,
+      });
+      // An unarchived legacy unsigned click with spoofed `User-Agent: Capve Funnel Test`
+      // preserved by migration 0050 (`is_sample = 0, local_only = 1`) MUST be visible in
+      // grouped counts, click logs, CSV exports, program stats, and platform overview —
+      // while NOT being deleted when funnel-test samples (`is_sample = 1`) are cleared.
+      const spoofedLegacyAt = earlyAt + 5_000;
+      await seedConvertedClick(env.DB, {
+        id: "clk_spoof_unarchived_1",
+        program_id: seeded.programId,
+        affiliate_id: seeded.affId,
+        country: "JP",
+        user_agent: "Capve Funnel Test",
+        is_sample: false,
+        local_only: true,
+        cost_cents: 50,
+        created_at: spoofedLegacyAt,
       });
       const afterSpoofedUa = await getGroupedReport(env.DB, seeded.userId, "country", {
         campaign_id: seeded.programId,
@@ -4455,6 +4472,46 @@ describe("late LP delivery and archive retention", () => {
       });
       const byCountrySpoof = new Map(afterSpoofedUa.map((r) => [r.key, r.metrics]));
       expect(byCountrySpoof.get("GB")?.clicks).toBe(2);
+      expect(byCountrySpoof.get("JP")?.clicks).toBe(1);
+
+      const spoofLogs = await listClickLog(
+        env.DB,
+        seeded.programId,
+        { from: dayFrom, to: dayTo, limit: 20, offset: 0 },
+        storageEnv,
+      );
+      expect(spoofLogs.filter((r) => r.id === "clk_spoof_unarchived_1")).toHaveLength(1);
+      expect(spoofLogs.filter((r) => r.id === "clk_w_dec15_early")).toHaveLength(1);
+
+      const csvIds: string[] = [];
+      for await (const page of exportClickLogCsv(
+        env.DB,
+        seeded.programId,
+        seeded.userId,
+        { from: dayFrom, to: dayTo, storage_env: storageEnv },
+      )) {
+        for (const row of page) csvIds.push(String(row[0]));
+      }
+      expect(csvIds.filter((id) => id === "clk_spoof_unarchived_1")).toHaveLength(1);
+      expect(csvIds.filter((id) => id === "clk_w_dec15_early")).toHaveLength(1);
+
+      const programRow = await env.DB.prepare("SELECT * FROM programs WHERE id = ?")
+        .bind(seeded.programId)
+        .first<import("../worker/types").Program>();
+      const statsWithLocal = await getProgramStats(env.DB, programRow!, storageEnv);
+      expect(statsWithLocal.totals.clicks).toBe(4);
+
+      const overviewBeforeBreak = await getPlatformOverview(env.DB, storageEnv);
+      expect(overviewBeforeBreak.clicks).toBeGreaterThanOrEqual(4);
+
+      // Clearing funnel-test samples (`is_sample = 1`) must NOT delete `clk_spoof_unarchived_1`.
+      await env.DB.prepare(
+        "DELETE FROM converted_clicks WHERE program_id = ? AND is_sample = 1",
+      ).bind(seeded.programId).run();
+      const spoofStillPresent = await env.DB.prepare(
+        "SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_spoof_unarchived_1'",
+      ).first<{ id: string; is_sample: number; local_only: number }>();
+      expect(spoofStillPresent).toEqual({ id: "clk_spoof_unarchived_1", is_sample: 0, local_only: 1 });
 
       // Local WAE SQL emulator checks: reject unconsumed tokens and preserve numeric literals on empty aggregates.
       expect(() =>

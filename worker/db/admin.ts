@@ -20,9 +20,9 @@ async function platformClicks(env: Env): Promise<number | null> {
       live.set(key, group);
     }
   }
-  // Include synthetic funnel test samples stored in converted_clicks.
+  // Include local-only clicks (funnel samples + unarchived legacy rows) stored in converted_clicks.
   const samples = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM converted_clicks WHERE is_sample = 1",
+    "SELECT COUNT(*) AS n FROM converted_clicks WHERE local_only = 1",
   ).first<number>("n");
   total += samples ?? 0;
 

@@ -310,8 +310,8 @@ export async function recordSampleClick(
   await db
     .prepare(
       `INSERT INTO converted_clicks (
-        id, program_id, affiliate_id, user_agent, cost_cents, is_unique, is_bot, is_sample, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        id, program_id, affiliate_id, user_agent, cost_cents, is_unique, is_bot, is_sample, local_only, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`,
     )
     .bind(
       click.id,
@@ -616,7 +616,7 @@ export async function getProgramStats(
       .prepare(
         `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
          FROM converted_clicks
-         WHERE program_id = ? AND is_sample = 1
+         WHERE program_id = ? AND local_only = 1
          GROUP BY affiliate_id`,
       )
       .bind(program.id),

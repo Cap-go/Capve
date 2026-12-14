@@ -256,19 +256,46 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ]);
     await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
 
-    // 5b. Concurrent-deploy race: another deploy stages partial rows under 'run_concurrent' while
-    //     active_run_id points to a complete verified snapshot 'run_good' -> migration checks ONLY
-    //     active_run_id and succeeds cleanly!
+    // 5b. Concurrent-deploy interleaving:
+    //     - An abandoned run (`run_old`, staged > 1h ago) exists alongside an in-progress run
+    //       (`run_in_progress`, staged now).
+    //     - Another deploy (`run_good`, staged now) publishes `active_run_id = 'run_good'` and runs
+    //       the same stale-run cleanup as `scripts/verify-r2-archives.mjs` (`staged_at < now - 1h`).
+    //     - Verify `run_old` is pruned while `run_in_progress` is NOT deleted mid-staging, so when
+    //       `run_in_progress` finishes staging and publishes `active_run_id`, migration 0050 succeeds!
+    const oldStagedAt = now - 2 * 60 * 60 * 1000;
+    const staleBefore = now - 60 * 60 * 1000;
     await env.DB.batch([
       env.DB.prepare(
-        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at)
-         SELECT 'run_concurrent', program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days WHERE day = '2026-12-14'`,
-      ),
+        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
+         SELECT 'run_old', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days WHERE day = '2026-12-14'`,
+      ).bind(oldStagedAt),
       env.DB.prepare(
-        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at)
-         SELECT 'run_good', program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days`,
-      ),
+        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
+         SELECT 'run_in_progress', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days WHERE day = '2026-12-14'`,
+      ).bind(now),
+      env.DB.prepare(
+        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
+         SELECT 'run_good', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days`,
+      ).bind(now),
       env.DB.prepare("UPDATE _m0050_verified_meta SET active_run_id = 'run_good' WHERE id = 1"),
+      env.DB.prepare(
+        `DELETE FROM _m0050_verified_archives
+         WHERE run_id != (SELECT active_run_id FROM _m0050_verified_meta WHERE id = 1)
+           AND staged_at < ?`,
+      ).bind(staleBefore),
+    ]);
+    const remainingRuns = await env.DB.prepare(
+      "SELECT DISTINCT run_id FROM _m0050_verified_archives ORDER BY run_id",
+    ).all<{ run_id: string }>();
+    expect(remainingRuns.results.map((r) => r.run_id)).toEqual(["run_good", "run_in_progress"]);
+    // Now `run_in_progress` finishes staging the remaining manifest rows and switches `active_run_id`.
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO _m0050_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
+         SELECT 'run_in_progress', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days WHERE day != '2026-12-14'`,
+      ).bind(now),
+      env.DB.prepare("UPDATE _m0050_verified_meta SET active_run_id = 'run_in_progress' WHERE id = 1"),
     ]);
     await runMigration();
 
@@ -288,10 +315,13 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ).all();
     expect(legacyObjects.results).toEqual([]);
 
-    // converted_clicks preserves real converted clicks with is_sample = 0 (including clk_spoof_ua_1
-    // and clk_null_ua_1!) and genuine funnel-test samples (clk_funnel_1, clk_test_1) with is_sample = 1.
+    // converted_clicks preserves:
+    // - archived converted clicks with is_sample = 0, local_only = 0 (counted from R2, never duplicated),
+    // - unarchived legacy spoofed-UA clicks (clk_spoof_ua_1) with is_sample = 0, local_only = 1
+    //   (disjoint local analytics source, never deleted by DELETE /test-funnel), and
+    // - genuine funnel-test samples (clk_funnel_1, clk_test_1) with is_sample = 1, local_only = 1.
     const migratedClicks = await env.DB.prepare(
-      "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent, is_sample FROM converted_clicks ORDER BY id",
+      "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent, is_sample, local_only FROM converted_clicks ORDER BY id",
     ).all();
     expect(migratedClicks.results).toEqual([
       {
@@ -304,6 +334,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cpa_cost_cents: 40,
         user_agent: null,
         is_sample: 0,
+        local_only: 0,
       },
       {
         id: "clk_funnel_1",
@@ -315,6 +346,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cpa_cost_cents: null,
         user_agent: "Capve Funnel Test",
         is_sample: 1,
+        local_only: 1,
       },
       {
         id: "clk_null_ua_1",
@@ -326,6 +358,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cpa_cost_cents: null,
         user_agent: null,
         is_sample: 0,
+        local_only: 0,
       },
       {
         id: "clk_spoof_ua_1",
@@ -337,6 +370,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cpa_cost_cents: null,
         user_agent: "Capve Funnel Test",
         is_sample: 0,
+        local_only: 1,
       },
       {
         id: "clk_test_1",
@@ -348,6 +382,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cpa_cost_cents: null,
         user_agent: "Capve Funnel Test",
         is_sample: 1,
+        local_only: 1,
       },
     ]);
 
