@@ -48,6 +48,7 @@ const WAE_INDEXING_GRACE_MS = 3_600_000;
 const RAW_PART_MAX_ROWS = 25_000;
 const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
 export const R2_READ_CONCURRENCY = 12;
+const R2_RAW_READ_CONCURRENCY = 2;
 
 export const ROLLUP_DIMENSIONS = [
   "affiliate",
@@ -254,6 +255,62 @@ export async function readGzipNdjsonWithEtag<T>(
 export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLpOnly = false): Promise<T[]> {
   const res = await readGzipNdjsonWithEtag<T>(bucket, key);
   return res ? (includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only)) : [];
+}
+
+/**
+ * Streams a gzipped NDJSON R2 object line-by-line with O(1) memory overhead instead of
+ * buffering the whole decompressed file and parsed array in RAM. Returning `false` from
+ * `onItem` stops reading early and cancels the underlying stream.
+ */
+export async function forEachGzipNdjson<T>(
+  bucket: R2Bucket,
+  key: string,
+  onItem: (item: T) => boolean | void,
+  includeLpOnly = false,
+): Promise<void> {
+  const obj = await bucket.get(key);
+  if (!obj) return;
+  const ds = new DecompressionStream("gzip");
+  const textStream = obj.body
+    .pipeThrough(ds as unknown as ReadableWritablePair<Uint8Array, Uint8Array>)
+    .pipeThrough(new TextDecoderStream() as unknown as ReadableWritablePair<string, Uint8Array>);
+  const reader = textStream.getReader();
+  let remainder = "";
+  let stopped = false;
+  try {
+    while (!stopped) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = remainder ? remainder + value : value;
+      let start = 0;
+      let nl = chunk.indexOf("\n", start);
+      while (nl !== -1) {
+        if (nl > start) {
+          const item = JSON.parse(chunk.slice(start, nl)) as T;
+          if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
+            if (onItem(item) === false) {
+              stopped = true;
+              break;
+            }
+          }
+        }
+        start = nl + 1;
+        nl = chunk.indexOf("\n", start);
+      }
+      remainder = stopped ? "" : chunk.slice(start);
+    }
+    if (!stopped && remainder) {
+      const item = JSON.parse(remainder) as T;
+      if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
+        onItem(item);
+      }
+    }
+    if (stopped) {
+      await reader.cancel().catch(() => {});
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function mapConcurrent<T, R>(
@@ -1671,7 +1728,10 @@ export async function queryR2ArchivedGroupedClicks(
     !fractionalTzOffset &&
     (dimension === "campaign" || isTimeDim || ROLLUP_DIM_SET.has(rollupDim));
 
-  await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
+  await mapConcurrent(
+    archivedDays,
+    canUseRollup ? R2_READ_CONCURRENCY : R2_RAW_READ_CONCURRENCY,
+    async (row) => {
     const dayStart = utcDayStartMs(row.day);
     const dayEnd = dayStart + DAY_MS - 1;
     if (fromMs != null && dayEnd < fromMs) return;
@@ -1737,31 +1797,35 @@ export async function queryR2ArchivedGroupedClicks(
       }
     }
 
-    // Raw fallback path: stream compressed NDJSON parts for raw-only dims or exact sub-day boundaries.
+    // Raw fallback path: stream compressed NDJSON parts line-by-line (O(1) memory) for raw-only dims or exact sub-day boundaries.
     for (const partKey of rawKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, partKey, true);
-      for (const click of clicks) {
-        if (fromMs != null && click.created_at < fromMs) continue;
-        if (toMs != null && click.created_at > toMs) continue;
-        const key = isMultiDim
-          ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
-          : rawClickDimKey(click, dimension, tzOffsetMinutes);
-        const w = clickSampleWeight(click);
-        const isBot = click.is_bot ? 1 : 0;
-        const hasKnownCost =
-          typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
-        const unknownWeight = isBot ? 0 : click.unknown_cost_weight ?? (hasKnownCost ? 0 : w);
-        const b = out.get(key) ?? emptyBucket();
-        addBucket(b, {
-          clicks: w,
-          unique_clicks: (click.is_unique === false ? 0 : 1) * w,
-          bots: isBot * w,
-          lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * (click.lp_weight ?? w),
-          click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
-          ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
-        });
-        out.set(key, b);
-      }
+      await forEachGzipNdjson<ArchivedRawClick>(
+        env.CLICKS_ARCHIVE!,
+        partKey,
+        (click) => {
+          if (fromMs != null && click.created_at < fromMs) return;
+          if (toMs != null && click.created_at > toMs) return;
+          const key = isMultiDim
+            ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
+            : rawClickDimKey(click, dimension, tzOffsetMinutes);
+          const w = clickSampleWeight(click);
+          const isBot = click.is_bot ? 1 : 0;
+          const hasKnownCost =
+            typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
+          const unknownWeight = isBot ? 0 : click.unknown_cost_weight ?? (hasKnownCost ? 0 : w);
+          const b = out.get(key) ?? emptyBucket();
+          addBucket(b, {
+            clicks: w,
+            unique_clicks: (click.is_unique === false ? 0 : 1) * w,
+            bots: isBot * w,
+            lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * (click.lp_weight ?? w),
+            click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
+            ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
+          });
+          out.set(key, b);
+        },
+        true,
+      );
     }
   });
 
@@ -1795,15 +1859,14 @@ export async function queryR2ArchivedAffiliateTotals(
       rawKeys = [];
     }
     for (const pk of rawKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
-      for (const c of clicks) {
-        if (!c.affiliate_id) continue;
+      await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
+        if (!c.affiliate_id) return;
         const w = clickSampleWeight(c);
         const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
         prev.clicks += w;
         prev.bots += c.is_bot ? w : 0;
         out.set(c.affiliate_id, prev);
-      }
+      });
     }
   });
   return out;
@@ -1835,68 +1898,71 @@ export async function queryR2ArchivedCreativeClicks(
 ): Promise<Map<string, { clicks: number; bots: number; cost_cents: number }>> {
   const out = new Map<string, { clicks: number; bots: number; cost_cents: number }>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
-  await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
-    const dayStart = utcDayStartMs(row.day);
-    const dayEnd = dayStart + DAY_MS - 1;
-    if (dayEnd < fromMs || dayStart > toMs) return;
-    const isPartialDay = fromMs > dayStart || toMs < dayEnd;
-    const rawKeys: string[] = (() => {
-      try {
-        const parsed = JSON.parse(row.raw_keys_json);
-        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-      } catch {
-        return [];
+  await mapConcurrent(
+    archivedDays,
+    creativeSubSlot ? R2_RAW_READ_CONCURRENCY : R2_READ_CONCURRENCY,
+    async (row) => {
+      const dayStart = utcDayStartMs(row.day);
+      const dayEnd = dayStart + DAY_MS - 1;
+      if (dayEnd < fromMs || dayStart > toMs) return;
+      const isPartialDay = fromMs > dayStart || toMs < dayEnd;
+      const rawKeys: string[] = (() => {
+        try {
+          const parsed = JSON.parse(row.raw_keys_json);
+          return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+        } catch {
+          return [];
+        }
+      })();
+
+      const rollup =
+        !creativeSubSlot && !isPartialDay
+          ? await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key)
+          : null;
+      const rollupOverflowed = Boolean(rollup?.overflowDims?.includes("creative_id"));
+
+      if (rollup && !rollupOverflowed) {
+        for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+          const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+          prev.clicks += bucket.clicks;
+          prev.bots += bucket.bots;
+          prev.cost_cents += bucket.click_cost_cents;
+          out.set(cid, prev);
+        }
+        return;
       }
-    })();
 
-    const rollup =
-      !creativeSubSlot && !isPartialDay
-        ? await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key)
-        : null;
-    const rollupOverflowed = Boolean(rollup?.overflowDims?.includes("creative_id"));
+      if (rawKeys.length > 0) {
+        for (const pk of rawKeys) {
+          await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
+            if (c.created_at < fromMs || c.created_at > toMs) return;
+            const explicit = (c.creative_id ?? "").trim();
+            const fallback = creativeSubSlot
+              ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
+              : "";
+            const key = explicit || fallback;
+            const w = clickSampleWeight(c);
+            const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+            prev.clicks += w;
+            prev.bots += c.is_bot ? w : 0;
+            prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
+            out.set(key, prev);
+          });
+        }
+        return;
+      }
 
-    if (rollup && !rollupOverflowed) {
-      for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+      const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
+      if (!fallbackRollup) return;
+      for (const [cid, bucket] of Object.entries(fallbackRollup.byDim.creative_id ?? {})) {
         const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
         prev.clicks += bucket.clicks;
         prev.bots += bucket.bots;
         prev.cost_cents += bucket.click_cost_cents;
         out.set(cid, prev);
       }
-      return;
-    }
-
-    if (rawKeys.length > 0) {
-      for (const pk of rawKeys) {
-        const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
-        for (const c of clicks) {
-          if (c.created_at < fromMs || c.created_at > toMs) continue;
-          const explicit = (c.creative_id ?? "").trim();
-          const fallback = creativeSubSlot
-            ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
-            : "";
-          const key = explicit || fallback;
-          const w = clickSampleWeight(c);
-          const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
-          prev.clicks += w;
-          prev.bots += c.is_bot ? w : 0;
-          prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
-          out.set(key, prev);
-        }
-      }
-      return;
-    }
-
-    const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
-    if (!fallbackRollup) return;
-    for (const [cid, bucket] of Object.entries(fallbackRollup.byDim.creative_id ?? {})) {
-      const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
-      prev.clicks += bucket.clicks;
-      prev.bots += bucket.bots;
-      prev.cost_cents += bucket.click_cost_cents;
-      out.set(cid, prev);
-    }
-  });
+    },
+  );
   return out;
 }
 
@@ -1983,8 +2049,13 @@ export async function lookupR2ArchivedClickById(
     return null;
   }
   for (const pk of rawKeys) {
-    const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk);
-    const found = clicks.find((c) => c.id === clickId);
+    let found: ArchivedRawClick | null = null;
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk, (c) => {
+      if (c.id === clickId) {
+        found = c;
+        return false;
+      }
+    });
     if (found) return found;
   }
   return null;
@@ -2010,8 +2081,14 @@ export async function lookupArchivedLegacyClickById(
   ).bind(clickId).first<{ program_id: string; part_key: string }>();
   if (locator) {
     if (programId && locator.program_id !== programId) return null;
-    const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, locator.part_key);
-    return rows.find(row => row.id === clickId && row.program_id === locator.program_id) ?? null;
+    let found: ArchivedRawClick | null = null;
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, locator.part_key, (row) => {
+      if (row.id === clickId && row.program_id === locator.program_id) {
+        found = row;
+        return false;
+      }
+    });
+    return found;
   }
   // Compatibility scan for partitions written before the locator was introduced.
   const maxDays = Math.max(1, opts.maxDays ?? 60);
@@ -2074,19 +2151,19 @@ export async function lookupArchivedLegacyClickById(
       scannedParts += partKeys.length;
       let match: ArchivedRawClick | null = null;
       let cursor = 0;
-      const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
+      const workerCount = Math.min(R2_RAW_READ_CONCURRENCY, partKeys.length);
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (!match && cursor < partKeys.length) {
             const key = partKeys[cursor++]!;
             try {
-              const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-              if (match) return;
-              const found = clicks.find((c) => c.id === clickId);
-              if (found) {
-                match = found;
-                return;
-              }
+              await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key, (c) => {
+                if (match) return false;
+                if (c.id === clickId) {
+                  match = c;
+                  return false;
+                }
+              });
             } catch {
               // Ignore single-part read failure so other parts can still resolve the click.
             }

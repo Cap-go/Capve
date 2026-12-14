@@ -5597,6 +5597,35 @@ describe("late LP delivery and archive retention", () => {
     ).bind(s.programId, day).first<string>("rollup_key");
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, updatedRollupKey!))?.total.click_cost_cents).toBe(200);
 
+    // Fenced cost update path (`applyFencedArchivedCostDay`, used in WAE mode) also keeps retained converted D1 rows synchronized on pruned days.
+    const { loadArchivedR2CostMatches, applyArchivedR2CostUpdate, forEachGzipNdjson } = await import("../worker/lib/click-archive");
+    const archRow = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<ArchiveDayRow>();
+    const { days: loadedDays } = await loadArchivedR2CostMatches(storage, [archRow!], range.from, range.to, []);
+    await applyArchivedR2CostUpdate(storage, loadedDays, 300, undefined, undefined, () => env.DB.prepare("SELECT 1"));
+    expect(
+      await env.DB.prepare("SELECT id, cost_cents FROM clicks WHERE program_id = ?")
+        .bind(s.programId)
+        .all<{ id: string; cost_cents: number }>(),
+    ).toMatchObject({ results: [{ id: "clk_pr_2", cost_cents: 150 }] });
+    const fencedRow = await env.DB.prepare("SELECT rollup_key, raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<{ rollup_key: string; raw_keys_json: string }>();
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, fencedRow!.rollup_key))?.total.click_cost_cents).toBe(300);
+
+    // Streaming gzip NDJSON reader decodes every line and honors early-stop (`return false`).
+    const rawKey = (JSON.parse(fencedRow!.raw_keys_json) as string[])[0]!;
+    const streamedIds: string[] = [];
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKey, (item) => {
+      streamedIds.push(item.id);
+    });
+    expect(streamedIds.sort()).toEqual(["clk_pr_1", "clk_pr_2"]);
+    const earlyIds: string[] = [];
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKey, (item) => {
+      earlyIds.push(item.id);
+      return false;
+    });
+    expect(earlyIds).toHaveLength(1);
+
     // Recent source='wae' mixed days still obey CLICK_HOT_DAYS=90 and are NOT pruned by D1_PRUNE_AFTER_DAYS=1.
     const s2 = await seedOwnerAndCampaign("wae-mixed-not-pruned");
     await env.DB.prepare(
