@@ -41,7 +41,7 @@ import {
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
-import { queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
+import { computeWaeLpClicks, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
@@ -5726,5 +5726,72 @@ describe("late LP delivery and archive retention", () => {
     const mixedPrune = await pruneArchivedD1Clicks(storage, { now });
     expect(mixedPrune).toEqual({ prunedClicks: 0, finalizedDays: 0 });
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE id = 'clk_mix_1'").first("n")).toBe(1);
+  });
+
+  it("queryWaeGroupedClicks avoids standalone NULL in IF() and deduplicates LP clicks accurately", async () => {
+    // Unit-check LP aggregation edge cases directly.
+    expect(computeWaeLpClicks({ lp_distinct_raw: 0, lp_has_empty: 0, lp_rows: 0, lp_weighted: 0 })).toBe(0);
+    expect(computeWaeLpClicks({ lp_distinct_raw: 1, lp_has_empty: 1, lp_rows: 0, lp_weighted: 0 })).toBe(0);
+    // Clicks + 3 LP rows for 2 distinct click IDs at 10x sampling: (3 - 1) * (30 / 3) = 20.
+    expect(computeWaeLpClicks({ lp_distinct_raw: 3, lp_has_empty: 1, lp_rows: 3, lp_weighted: 30 })).toBe(20);
+    // LP-only group (no click rows, e.g. next-day LP visit): (2 - 0) * (3 / 3) = 2.
+    expect(computeWaeLpClicks({ lp_distinct_raw: 2, lp_has_empty: 0, lp_rows: 3, lp_weighted: 3 })).toBe(2);
+    // Malformed empty click ID mixed with one real LP click: (2 - 1) * (20 / 2) = 10.
+    expect(computeWaeLpClicks({ lp_distinct_raw: 2, lp_has_empty: 1, lp_rows: 2, lp_weighted: 20 })).toBe(10);
+    // Backward compatibility with mocked precomputed lp_clicks rows.
+    expect(computeWaeLpClicks({ lp_clicks: 7 })).toBe(7);
+
+    const capturedSql: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/analytics_engine/sql")) {
+        const sql = String(init?.body ?? "");
+        capturedSql.push(sql);
+        if (sql.includes("GROUP BY")) {
+          return Response.json({
+            data: [
+              // ZA: clicks + deduplicated LPs (lp_has_empty = 1)
+              { k0: "ZA", clicks: 100, unique_clicks: 80, bots: 2, lp_distinct_raw: 3, lp_has_empty: 1, lp_rows: 3, lp_weighted: 30, click_cost_cents: 50 },
+              // US: LP-only bucket (lp_has_empty = 0)
+              { k0: "US", clicks: 0, unique_clicks: 0, bots: 0, lp_distinct_raw: 2, lp_has_empty: 0, lp_rows: 2, lp_weighted: 2, click_cost_cents: 0 },
+              // FR: clicks only, no LP rows
+              { k0: "FR", clicks: 10, unique_clicks: 10, bots: 0, lp_distinct_raw: 1, lp_has_empty: 1, lp_rows: 0, lp_weighted: 0, click_cost_cents: 5 },
+            ],
+          });
+        }
+        return Response.json({
+          data: [
+            { clicks: 110, unique_clicks: 90, bots: 2, lp_distinct_raw: 5, lp_has_empty: 1, lp_rows: 5, lp_weighted: 32, click_cost_cents: 55 },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    try {
+      const waeEnv = {
+        ...env,
+        CF_ACCOUNT_ID: "acct_test",
+        CF_ANALYTICS_API_TOKEN: "tok_test",
+        CLICKS_AE_DATASET: "capve_clicks",
+      } as Env;
+
+      const camp = await queryWaeGroupedClicks(waeEnv, "prg_test", "campaign", 1_700_000_000_000, 1_700_086_400_000, 0);
+      expect(camp.get("prg_test")?.lp_clicks).toBe(Math.round(4 * (32 / 5)));
+
+      const byCountry = await queryWaeGroupedClicks(waeEnv, "prg_test", "country", 1_700_000_000_000, 1_700_086_400_000, 0);
+      expect(byCountry.get("ZA")?.lp_clicks).toBe(20);
+      expect(byCountry.get("US")?.lp_clicks).toBe(2);
+      expect(byCountry.get("FR")?.lp_clicks).toBe(0);
+
+      expect(capturedSql.length).toBe(2);
+      for (const sql of capturedSql) {
+        expect(sql).not.toMatch(/\bNULL\b/i);
+        expect(sql).toContain("COUNT(DISTINCT if(double5 > 0, blob17, '')) AS lp_distinct_raw");
+        expect(sql).toContain("MAX(if(double5 <= 0 OR blob17 = '', 1, 0)) AS lp_has_empty");
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

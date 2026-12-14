@@ -51,8 +51,10 @@ Until `CF_ANALYTICS_API_TOKEN` is set, production automatically runs in **safe `
 
    ```sql
    SELECT blob8 AS country,
-     COUNT(DISTINCT if(double5 > 0, blob17, NULL)) *
-       (SUM(double5 * _sample_interval) / if(SUM(double5) > 0, SUM(double5), 1)) AS lp_clicks
+     COUNT(DISTINCT if(double5 > 0, blob17, '')) AS lp_distinct_raw,
+     MAX(if(double5 <= 0 OR blob17 = '', 1, 0)) AS lp_has_empty,
+     SUM(double5) AS lp_rows,
+     SUM(double5 * _sample_interval) AS lp_weighted
    FROM capve_clicks
    WHERE timestamp >= NOW() - INTERVAL '1' HOUR
    GROUP BY blob8 LIMIT 10
