@@ -378,6 +378,19 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
       await env.DB.prepare("SELECT has_legacy_clicks FROM click_archive_days WHERE program_id = 'p1' AND day = '2026-12-18'").first(),
     ).toEqual({ has_legacy_clicks: 1 });
 
+    // A pruned archived unsigned click restored into `clicks` by the old Worker on a delayed postback
+    // already has a committed R2 manifest + locator, so it MUST mirror with `local_only = 0` (no double-counting).
+    await env.DB.prepare(
+      "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_pruned_restored', 'p1', ?)",
+    ).bind(partKey).run();
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+       VALUES ('clk_pruned_restored', 'p1', 'a1', 'FR', 15, ?)`,
+    ).bind(now - 500_000).run();
+    expect(
+      await env.DB.prepare("SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_pruned_restored'").first(),
+    ).toEqual({ id: "clk_pruned_restored", is_sample: 0, local_only: 0 });
+
     // A signed WAE click inserted into `clicks` by the old Worker during conversion materialization
     // must NOT be marked `local_only = 1` (preventing double-counting against WAE).
     await env.DB.prepare(

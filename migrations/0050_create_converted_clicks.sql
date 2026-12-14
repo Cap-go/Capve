@@ -300,7 +300,22 @@ BEGIN
     NEW.is_unique,
     NEW.is_bot,
     CASE WHEN substr(NEW.id, 1, 9) = 'clk_test_' THEN 1 ELSE 0 END,
-    1,
+    CASE
+      WHEN substr(NEW.id, 1, 9) = 'clk_test_'
+        OR NOT EXISTS (
+          SELECT 1
+          FROM click_archive_days a
+          JOIN legacy_click_parts lp
+            ON lp.click_id = NEW.id
+           AND lp.program_id = a.program_id
+          WHERE a.program_id = COALESCE(NEW.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = NEW.affiliate_id))
+            AND a.day = strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')
+            AND a.archived_at IS NOT NULL
+            AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+        )
+      THEN 1
+      ELSE 0
+    END,
     NEW.lp_clicked_at,
     NEW.created_at
   );
