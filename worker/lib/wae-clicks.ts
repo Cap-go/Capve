@@ -1298,6 +1298,22 @@ function waeDimSpec(
 }
 
 /**
+ * Computes deduplicated, sample-weighted LP clicks from WAE aggregate columns.
+ * Cloudflare WAE SQL rejects standalone `NULL` literals inside `if()`, so the query
+ * maps non-LP rows to `''` and subtracts the sentinel when any non-LP or empty-id row is present.
+ */
+export function computeWaeLpClicks(r: Record<string, unknown>): number {
+  if (r.lp_clicks != null && r.lp_rows == null && r.lp_distinct_raw == null) {
+    return Math.round(Number(r.lp_clicks));
+  }
+  const lpRows = Number(r.lp_rows ?? 0);
+  const lpWeighted = Number(r.lp_weighted ?? 0);
+  if (!(lpRows > 0) || !(lpWeighted > 0)) return 0;
+  const distinctLp = Math.max(0, Number(r.lp_distinct_raw ?? 0) - Number(r.lp_has_empty ?? 0));
+  return Math.round(distinctLp * (lpWeighted / lpRows));
+}
+
+/**
  * Queries Workers Analytics Engine for grouped click aggregates over [fromMs, toMs]
  * for one campaign (`programId`). Always applies `_sample_interval` weighting.
  */
@@ -1317,7 +1333,10 @@ export async function queryWaeGroupedClicks(
     SUM(double2 * _sample_interval) AS clicks,
     SUM(double3 * _sample_interval) AS unique_clicks,
     SUM(double4 * _sample_interval) AS bots,
-    COUNT(DISTINCT if(double5 > 0, blob17, NULL)) * (SUM(double5 * _sample_interval) / if(SUM(double5) > 0, SUM(double5), 1)) AS lp_clicks,
+    COUNT(DISTINCT if(double5 > 0, blob17, '')) AS lp_distinct_raw,
+    MAX(if(double5 <= 0 OR blob17 = '', 1, 0)) AS lp_has_empty,
+    SUM(double5) AS lp_rows,
+    SUM(double5 * _sample_interval) AS lp_weighted,
     SUM(double6 * _sample_interval) AS click_cost_cents
   `;
 
@@ -1329,12 +1348,13 @@ export async function queryWaeGroupedClicks(
     );
     const out = new Map<string | null, ClickAggregateBucket>();
     const r = rows[0];
-    if (r && (Number(r.clicks ?? 0) > 0 || Number(r.lp_clicks ?? 0) > 0 || Number(r.click_cost_cents ?? 0) !== 0)) {
+    const lpClicks = r ? computeWaeLpClicks(r) : 0;
+    if (r && (Number(r.clicks ?? 0) > 0 || lpClicks > 0 || Number(r.click_cost_cents ?? 0) !== 0)) {
       out.set(programId, {
         clicks: Math.round(Number(r.clicks ?? 0)),
         unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
         bots: Math.round(Number(r.bots ?? 0)),
-        lp_clicks: Math.round(Number(r.lp_clicks ?? 0)),
+        lp_clicks: lpClicks,
         click_cost_cents: Number(r.click_cost_cents ?? 0),
       });
     }
@@ -1366,7 +1386,7 @@ export async function queryWaeGroupedClicks(
       clicks: Math.round(Number(r.clicks ?? 0)),
       unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
       bots: Math.round(Number(r.bots ?? 0)),
-      lp_clicks: Math.round(Number(r.lp_clicks ?? 0)),
+      lp_clicks: computeWaeLpClicks(r),
       click_cost_cents: Number(r.click_cost_cents ?? 0),
     });
     if (existing.clicks > 0 || existing.lp_clicks > 0 || existing.click_cost_cents !== 0) {
