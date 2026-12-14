@@ -5794,4 +5794,55 @@ describe("late LP delivery and archive retention", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("queryWaeSql accepts distributed rows_before_limit_at_least > data.length while rejecting errors or mismatched rows", async () => {
+    const waeEnv = {
+      ...env,
+      CF_ACCOUNT_ID: "acct_test",
+      CF_ANALYTICS_API_TOKEN: "tok_test",
+      CLICKS_AE_DATASET: "capve_clicks",
+    } as Env;
+
+    const responses: Array<Record<string, unknown>> = [
+      // Cloudflare WAE can report rows_before_limit_at_least > data.length on un-limited aggregates.
+      {
+        data: [{ clicks: 42, unique_clicks: 30, bots: 0, lp_distinct_raw: 1, lp_has_empty: 1, lp_rows: 0, lp_weighted: 0, click_cost_cents: 12 }],
+        rows: 1,
+        rows_before_limit_at_least: 64,
+      },
+      // Explicit errors array must still throw with error details.
+      {
+        data: [],
+        errors: [{ message: "Query exceeded memory limit" }],
+      },
+      // Mismatched payload.rows vs data.length must still throw.
+      {
+        data: [{ clicks: 1 }],
+        rows: 2,
+      },
+    ];
+    let idx = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/analytics_engine/sql")) {
+        return Response.json(responses[idx++] ?? { data: [] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    try {
+      const camp = await queryWaeGroupedClicks(waeEnv, "prg_test", "campaign", 1_700_000_000_000, 1_700_086_400_000, 0);
+      expect(camp.get("prg_test")?.clicks).toBe(42);
+
+      await expect(
+        queryWaeGroupedClicks(waeEnv, "prg_test", "campaign", 1_700_000_000_000, 1_700_086_400_000, 0),
+      ).rejects.toThrow("Query exceeded memory limit");
+
+      await expect(
+        queryWaeGroupedClicks(waeEnv, "prg_test", "campaign", 1_700_000_000_000, 1_700_086_400_000, 0),
+      ).rejects.toThrow("Incomplete WAE SQL result: expected 2 rows, got 1");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
