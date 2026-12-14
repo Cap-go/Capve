@@ -3803,7 +3803,8 @@ describe("archive generations and supplemental clicks", () => {
     expect(reads).toContain(rawPartKeyFor("p0", day, 0));
     expect(reads).toContain(rawPartKeyFor("p0", "2026-01-02", 0));
     expect(peak).toBeGreaterThan(1);
-    expect(peak).toBeLessThanOrEqual(R2_READ_CONCURRENCY);
+    const { R2_RAW_READ_CONCURRENCY } = await import("../worker/lib/click-archive");
+    expect(peak).toBeLessThanOrEqual(R2_RAW_READ_CONCURRENCY);
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
@@ -5612,19 +5613,51 @@ describe("late LP delivery and archive retention", () => {
       .bind(s.programId, day).first<{ rollup_key: string; raw_keys_json: string }>();
     expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, fencedRow!.rollup_key))?.total.click_cost_cents).toBe(300);
 
-    // Streaming gzip NDJSON reader decodes every line and honors early-stop (`return false`).
+    // Streaming gzip NDJSON reader decodes every line, honors early-stop (`return false`),
+    // and cancels the underlying R2 body stream when stopping early.
     const rawKey = (JSON.parse(fencedRow!.raw_keys_json) as string[])[0]!;
     const streamedIds: string[] = [];
     await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKey, (item) => {
       streamedIds.push(item.id);
     });
     expect(streamedIds.sort()).toEqual(["clk_pr_1", "clk_pr_2"]);
+    let bodyCanceled = false;
+    let chunksPulled = 0;
+    const bigLines = Array.from({ length: 2_000 }, (_, i) =>
+      JSON.stringify({ id: `clk_s_${i}`, pad: `${i}_${"x".repeat(80)}` }),
+    );
+    const bigKey = rawPartKeyFor(s.programId, day, 99);
+    await putGzipNdjson(env.CLICKS_ARCHIVE, bigKey, bigLines);
+    const bigObj = await env.CLICKS_ARCHIVE.get(bigKey);
+    const gzBytes = new Uint8Array(await bigObj!.arrayBuffer());
+    let offset = 0;
+    const chunkSize = 1024;
+    const wrappedBucket = {
+      get: async () => ({
+        body: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (offset >= gzBytes.length) {
+              controller.close();
+              return;
+            }
+            chunksPulled++;
+            controller.enqueue(gzBytes.subarray(offset, offset + chunkSize));
+            offset += chunkSize;
+          },
+          cancel() {
+            bodyCanceled = true;
+          },
+        }),
+      }),
+    } as unknown as R2Bucket;
     const earlyIds: string[] = [];
-    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKey, (item) => {
+    await forEachGzipNdjson<{ id: string }>(wrappedBucket, bigKey, (item) => {
       earlyIds.push(item.id);
       return false;
     });
-    expect(earlyIds).toHaveLength(1);
+    expect(earlyIds).toEqual(["clk_s_0"]);
+    expect(bodyCanceled).toBe(true);
+    expect(chunksPulled).toBeLessThan(Math.ceil(gzBytes.length / chunkSize));
 
     // Recent source='wae' mixed days still obey CLICK_HOT_DAYS=90 and are NOT pruned by D1_PRUNE_AFTER_DAYS=1.
     const s2 = await seedOwnerAndCampaign("wae-mixed-not-pruned");

@@ -48,7 +48,23 @@ const WAE_INDEXING_GRACE_MS = 3_600_000;
 const RAW_PART_MAX_ROWS = 25_000;
 const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
 export const R2_READ_CONCURRENCY = 12;
-const R2_RAW_READ_CONCURRENCY = 2;
+export const R2_RAW_READ_CONCURRENCY = 2;
+
+let activeRawReads = 0;
+const rawReadWaiters: Array<() => void> = [];
+
+async function withR2RawReadSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeRawReads >= R2_RAW_READ_CONCURRENCY) {
+    await new Promise<void>((resolve) => rawReadWaiters.push(resolve));
+  }
+  activeRawReads++;
+  try {
+    return await fn();
+  } finally {
+    activeRawReads--;
+    rawReadWaiters.shift()?.();
+  }
+}
 
 export const ROLLUP_DIMENSIONS = [
   "affiliate",
@@ -258,9 +274,10 @@ export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLp
 }
 
 /**
- * Streams a gzipped NDJSON R2 object line-by-line with O(1) memory overhead instead of
- * buffering the whole decompressed file and parsed array in RAM. Returning `false` from
- * `onItem` stops reading early and cancels the underlying stream.
+ * Streams a gzipped NDJSON R2 object line-by-line under a shared isolate-wide raw-read
+ * concurrency cap (`R2_RAW_READ_CONCURRENCY`) with explicit chunk backpressure so raw
+ * archive scans never buffer whole 25k-row files or fan out dozens of gzip decoders at once.
+ * Returning `false` from `onItem` stops reading early and cancels the underlying R2 body stream.
  */
 export async function forEachGzipNdjson<T>(
   bucket: R2Bucket,
@@ -268,49 +285,92 @@ export async function forEachGzipNdjson<T>(
   onItem: (item: T) => boolean | void,
   includeLpOnly = false,
 ): Promise<void> {
-  const obj = await bucket.get(key);
-  if (!obj) return;
-  const ds = new DecompressionStream("gzip");
-  const textStream = obj.body
-    .pipeThrough(ds as unknown as ReadableWritablePair<Uint8Array, Uint8Array>)
-    .pipeThrough(new TextDecoderStream() as unknown as ReadableWritablePair<string, Uint8Array>);
-  const reader = textStream.getReader();
-  let remainder = "";
-  let stopped = false;
-  try {
-    while (!stopped) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const chunk = remainder ? remainder + value : value;
+  await withR2RawReadSlot(async () => {
+    const obj = await bucket.get(key);
+    if (!obj) return;
+    const rawReader = obj.body.getReader();
+    const ds = new DecompressionStream("gzip");
+    const writer = ds.writable.getWriter();
+    const outReader = ds.readable.getReader();
+    const decoder = new TextDecoder();
+    let stopped = false;
+    let pumpError: unknown = null;
+
+    const pump = (async () => {
+      try {
+        while (!stopped) {
+          await writer.ready;
+          if (stopped) break;
+          const { value, done } = await rawReader.read();
+          if (done) {
+            await writer.close();
+            return;
+          }
+          if (stopped) break;
+          await writer.write(value);
+        }
+        await writer.abort().catch(() => {});
+      } catch (err) {
+        if (!stopped) {
+          pumpError = err;
+          await writer.abort(err).catch(() => {});
+        }
+      } finally {
+        await rawReader.cancel().catch(() => {});
+        rawReader.releaseLock();
+        writer.releaseLock();
+      }
+    })();
+
+    let remainder = "";
+    const emitLines = (chunk: string) => {
+      const buf = remainder ? remainder + chunk : chunk;
       let start = 0;
-      let nl = chunk.indexOf("\n", start);
+      let nl = buf.indexOf("\n", start);
       while (nl !== -1) {
         if (nl > start) {
-          const item = JSON.parse(chunk.slice(start, nl)) as T;
+          const item = JSON.parse(buf.slice(start, nl)) as T;
           if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
             if (onItem(item) === false) {
               stopped = true;
-              break;
+              return;
             }
           }
         }
         start = nl + 1;
-        nl = chunk.indexOf("\n", start);
+        nl = buf.indexOf("\n", start);
       }
-      remainder = stopped ? "" : chunk.slice(start);
-    }
-    if (!stopped && remainder) {
-      const item = JSON.parse(remainder) as T;
-      if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
-        onItem(item);
+      remainder = buf.slice(start);
+    };
+
+    try {
+      while (!stopped) {
+        const { value, done } = await outReader.read();
+        if (done) break;
+        emitLines(decoder.decode(value, { stream: true }));
       }
+      if (!stopped) {
+        const tail = decoder.decode();
+        if (tail) emitLines(tail);
+        if (!stopped && remainder) {
+          const item = JSON.parse(remainder) as T;
+          if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
+            onItem(item);
+          }
+        }
+      }
+      if (pumpError) throw pumpError;
+    } catch (err) {
+      stopped = true;
+      throw err;
+    } finally {
+      if (stopped) {
+        await outReader.cancel().catch(() => {});
+      }
+      outReader.releaseLock();
+      await pump;
     }
-    if (stopped) {
-      await reader.cancel().catch(() => {});
-    }
-  } finally {
-    reader.releaseLock();
-  }
+  });
 }
 
 export async function mapConcurrent<T, R>(
