@@ -3830,6 +3830,23 @@ describe("archive generations and supplemental clicks", () => {
     // Separate subsequent report succeeds immediately with exact results.
     const recovered = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
     expect(recovered).toHaveLength(count);
+
+    // Direct handover keeps concurrency strictly <= limit even when new callers arrive during release.
+    const { createConcurrencyLimiter } = await import("../worker/lib/click-archive");
+    const lim = createConcurrencyLimiter(2);
+    let cur = 0;
+    let maxSeen = 0;
+    await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        lim(async () => {
+          maxSeen = Math.max(maxSeen, ++cur);
+          await Promise.resolve();
+          if (i % 3 === 0) await new Promise((r) => setTimeout(r, 1));
+          cur--;
+        }),
+      ),
+    );
+    expect(maxSeen).toBe(2);
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {

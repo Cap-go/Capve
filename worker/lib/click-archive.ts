@@ -64,13 +64,15 @@ export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
   return async <T>(fn: () => Promise<T>): Promise<T> => {
     if (active >= max) {
       await new Promise<void>((resolve) => waiters.push(resolve));
+    } else {
+      active++;
     }
-    active++;
     try {
       return await fn();
     } finally {
-      active--;
-      waiters.shift()?.();
+      const next = waiters.shift();
+      if (next) next();
+      else active--;
     }
   };
 }
