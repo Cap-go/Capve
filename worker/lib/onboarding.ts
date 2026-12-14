@@ -1,7 +1,7 @@
 import { approvedStatusSql } from "./metrics";
 import { ONBOARDING_STEPS, type OnboardingStatus } from "../../shared/onboarding";
 import type { Env } from "../types";
-import { isWaeReadReady, queryWaeProgramsWithRealClicks, resolveClickStorageMode } from "./wae-clicks";
+import { isWaeReadReady, queryWaeProgramsWithRealClicks } from "./wae-clicks";
 
 /** Progress comes from one real campaign's funnel, never from clicking a checkbox. */
 export async function onboardingStatus(
@@ -26,9 +26,9 @@ export async function onboardingSnapshot(
     // Exclude synthetic report-preview records created by POST /api/programs/:id/test-funnel so live
     // integration onboarding still verifies a real tracking redirect and network postback.
     db.prepare(`SELECT p.id,
-      EXISTS (SELECT 1 FROM clicks c WHERE c.program_id = p.id AND c.is_bot = 0
+      EXISTS (SELECT 1 FROM converted_clicks c WHERE c.program_id = p.id AND c.is_bot = 0
         AND COALESCE(c.user_agent, '') != 'Capve Funnel Test') AS has_click,
-      EXISTS (SELECT 1 FROM conversions v JOIN clicks c ON c.id = v.click_id
+      EXISTS (SELECT 1 FROM conversions v JOIN converted_clicks c ON c.id = v.click_id
         WHERE c.program_id = p.id AND v.program_id = p.id AND c.is_bot = 0
           AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
           AND ${approvedStatusSql("v")}) AS has_conversion
@@ -39,11 +39,10 @@ export async function onboardingSnapshot(
   const account = (accountRes.results?.[0] as { email_verified: number; dismissed: number | null; email_tips: number | null; consent_at: number | null } | undefined) ?? null;
   let campaign = (campaignRes.results?.[0] as { id: string; has_click: number; has_conversion: number } | undefined) ?? null;
 
-  // When WAE-only or R2-archived click storage is active and D1 has no non-conversion click yet,
-  // check WAE + archived days so real clicks complete the onboarding click milestone.
+  // Check WAE + R2 archive metadata so real clicks complete the onboarding click milestone.
   if (campaign && !campaign.has_click && env) {
     let clickedProgramId: string | null = null;
-    if (resolveClickStorageMode(env) === "wae" && isWaeReadReady(env)) {
+    if (isWaeReadReady(env)) {
       const programsRes = await db
         .prepare(
           "SELECT id FROM programs WHERE user_id = ? AND status != 'archived' ORDER BY created_at ASC, id ASC",

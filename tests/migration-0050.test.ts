@@ -1,0 +1,190 @@
+import { env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import dropLegacyMigration from "../migrations/0050_drop_legacy_d1_clicks.sql?raw";
+
+const PRE_0050_SCHEMA = `
+CREATE TABLE users (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE programs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE affiliates (
+  id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id),
+  name TEXT NOT NULL,
+  code TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE paths (id TEXT PRIMARY KEY, program_id TEXT NOT NULL);
+CREATE TABLE landers (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
+CREATE TABLE offers (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
+CREATE TABLE billing_usage (account_id TEXT NOT NULL, period TEXT NOT NULL, clicks INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (account_id, period));
+CREATE TABLE d1_click_days (program_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (program_id, day));
+CREATE TABLE clicks (
+  id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id),
+  affiliate_id TEXT NOT NULL REFERENCES affiliates(id),
+  ip TEXT,
+  user_agent TEXT,
+  path_id TEXT,
+  lander_id TEXT,
+  offer_id TEXT,
+  creative_id TEXT,
+  country TEXT,
+  continent TEXT,
+  region TEXT,
+  city TEXT,
+  device_type TEXT,
+  os TEXT,
+  browser TEXT,
+  isp TEXT,
+  asn INTEGER,
+  language TEXT,
+  connection TEXT,
+  referrer_domain TEXT,
+  external_id TEXT,
+  sub1 TEXT,
+  sub2 TEXT,
+  sub3 TEXT,
+  sub4 TEXT,
+  sub5 TEXT,
+  sub6 TEXT,
+  sub7 TEXT,
+  sub8 TEXT,
+  sub9 TEXT,
+  sub10 TEXT,
+  cost_cents REAL,
+  traffic_source_id TEXT,
+  cpa_cost_cents REAL,
+  is_unique INTEGER NOT NULL DEFAULT 1,
+  is_bot INTEGER NOT NULL DEFAULT 0,
+  lp_clicked_at INTEGER,
+  visitor_hash TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE conversions (
+  id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES programs(id),
+  affiliate_id TEXT NOT NULL REFERENCES affiliates(id),
+  order_id TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  click_id TEXT REFERENCES clicks(id),
+  status TEXT NOT NULL DEFAULT 'lead',
+  status2 TEXT,
+  currency TEXT NOT NULL DEFAULT 'USD',
+  updated_at INTEGER,
+  event TEXT NOT NULL DEFAULT 'conversion',
+  warning_flags TEXT,
+  UNIQUE(program_id, order_id)
+);
+`;
+
+const PRE_0050_TRIGGERS = [
+  `CREATE TRIGGER billing_count_click AFTER INSERT ON clicks BEGIN SELECT 1; END`,
+  `CREATE TRIGGER d1_click_day_insert AFTER INSERT ON clicks BEGIN INSERT OR IGNORE INTO d1_click_days (program_id, day) VALUES (NEW.program_id, strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')); END`,
+  `CREATE TRIGGER invalidate_d1_export AFTER UPDATE ON clicks BEGIN SELECT 1; END`,
+];
+
+describe("migration 0050_drop_legacy_d1_clicks", () => {
+  it("migrates converted and funnel-test clicks into converted_clicks, preserves conversions FK, and drops clicks + d1_click_days + legacy triggers", async () => {
+    for (const stmt of PRE_0050_SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) {
+      await env.DB.prepare(stmt).run();
+    }
+    for (const trig of PRE_0050_TRIGGERS) {
+      await env.DB.prepare(trig).run();
+    }
+
+    const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('u1', 'u1@example.com', ?)").bind(now),
+      env.DB.prepare("INSERT INTO programs (id, user_id, name, created_at) VALUES ('p1', 'u1', 'Camp 1', ?)").bind(now),
+      env.DB.prepare("INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES ('a1', 'p1', 'Aff 1', 'aff1', ?)").bind(now),
+      env.DB.prepare("INSERT INTO offers (id, user_id) VALUES ('o1', 'u1')"),
+      // 1. Converted click (with a dangling path_id that must be nulled cleanly to satisfy FK)
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, created_at)
+         VALUES ('clk_conv_1', 'p1', 'a1', 'deleted_path', 'o1', 'FR', 'zone_a', 15, 40, ?)`,
+      ).bind(now - 3_600_000),
+      // 2. Unconverted regular click (must be dropped)
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, created_at)
+         VALUES ('clk_raw_1', 'p1', 'a1', 'US', 'zone_b', 10, ?)`,
+      ).bind(now - 1_800_000),
+      // 3. Synthetic Capve Funnel Test click (must be kept in converted_clicks)
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, user_agent, country, created_at)
+         VALUES ('clk_test_1', 'p1', 'a1', 'Capve Funnel Test', 'DE', ?)`,
+      ).bind(now - 900_000),
+      // 4. Conversions: one pointing at clk_conv_1, one clickless
+      env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
+         VALUES ('cv1', 'p1', 'a1', 'ord1', 5000, ?, 'clk_conv_1', 'approved', 'USD', 'ftd'),
+                ('cv2', 'p1', 'a1', 'ord2', 1000, ?, NULL, 'approved', 'EUR', 'registration')`,
+      ).bind(now - 1_000, now),
+    ]);
+
+    // Execute the exact production migration SQL statement by statement (strip SQL line comments first).
+    const stripped = dropLegacyMigration
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("--"))
+      .join("\n");
+    for (const stmt of stripped.split(";").map((s) => s.trim()).filter(Boolean)) {
+      await env.DB.prepare(stmt).run();
+    }
+
+    // Legacy tables and triggers must be completely removed.
+    const legacyObjects = await env.DB.prepare(
+      `SELECT type, name FROM sqlite_master
+       WHERE name IN ('clicks', 'd1_click_days', 'billing_count_click', 'd1_click_day_insert', 'invalidate_d1_export')`,
+    ).all();
+    expect(legacyObjects.results).toEqual([]);
+
+    // converted_clicks contains ONLY clk_conv_1 and clk_test_1 (clk_raw_1 was dropped).
+    const migratedClicks = await env.DB.prepare(
+      "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent FROM converted_clicks ORDER BY id",
+    ).all();
+    expect(migratedClicks.results).toEqual([
+      {
+        id: "clk_conv_1",
+        path_id: null,
+        offer_id: "o1",
+        country: "FR",
+        sub1: "zone_a",
+        cost_cents: 15,
+        cpa_cost_cents: 40,
+        user_agent: null,
+      },
+      {
+        id: "clk_test_1",
+        path_id: null,
+        offer_id: null,
+        country: "DE",
+        sub1: null,
+        cost_cents: null,
+        cpa_cost_cents: null,
+        user_agent: "Capve Funnel Test",
+      },
+    ]);
+
+    // All conversions are preserved and conversions.click_id FK now references converted_clicks(id).
+    const conversions = await env.DB.prepare(
+      "SELECT id, click_id, amount_cents, currency, event FROM conversions ORDER BY id",
+    ).all();
+    expect(conversions.results).toEqual([
+      { id: "cv1", click_id: "clk_conv_1", amount_cents: 5000, currency: "USD", event: "ftd" },
+      { id: "cv2", click_id: null, amount_cents: 1000, currency: "EUR", event: "registration" },
+    ]);
+
+    const fkCheck = await env.DB.prepare("PRAGMA foreign_key_check").all();
+    expect(fkCheck.results).toEqual([]);
+    const convFks = await env.DB.prepare("PRAGMA foreign_key_list(conversions)").all<{ table: string; from: string }>();
+    expect(convFks.results.find((f) => f.from === "click_id")?.table).toBe("converted_clicks");
+  });
+});

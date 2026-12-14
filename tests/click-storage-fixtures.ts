@@ -1,5 +1,4 @@
 import { env } from "cloudflare:test";
-import migration0048Sql from "../migrations/0048_click_archive_watermarks.sql?raw";
 import { initSql } from "./schema";
 
 async function execSql(sql: string) {
@@ -94,6 +93,4 @@ export async function seedOwnerAndCampaign(suffix: string) {
 
 export async function initClickStorage() {
   await execSql(initSql);
-  // Apply migration 0048 directly so the billing trigger and archive schema match production.
-  await execSql(migration0048Sql);
 }

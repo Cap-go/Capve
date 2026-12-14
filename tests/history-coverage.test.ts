@@ -12,15 +12,14 @@ beforeAll(initClickStorage);
 
 function storage(): Env {
   return { ...env, APP_URL: "https://capve.app", AUTH_SECRET: "test-secret-for-signed-click-ids-at-least-32-chars",
-    CLICK_STORAGE_MODE: "wae", CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
+    LOCAL_WAE_EMULATOR: "false", CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } };
 }
 
 describe("historical click coverage", () => {
-  it("distinguishes a missing archive after cutover from an untouched D1 installation", async () => {
-    const dbOnly = { ...storage(), CLICKS_ARCHIVE: undefined };
-    expect((await getPlatformOverview(env.DB, dbOnly)).clicks).toBe(0);
-    await ensureWaeCutoverAt(env.DB);
-    expect((await getPlatformOverview(env.DB, dbOnly)).clicks).toBeNull();
+  it("returns null overview clicks when WAE credentials are missing and 0 when WAE is readable", async () => {
+    const noCreds = { ...storage(), CF_ANALYTICS_API_TOKEN: "" };
+    expect((await getPlatformOverview(env.DB, noCreds)).clicks).toBeNull();
+    expect((await getPlatformOverview(env.DB, env as unknown as Env)).clicks).toBe(0);
   });
 
   it("distinguishes empty sampled results or missing credentials from known creative history", async () => {
@@ -29,7 +28,8 @@ describe("historical click coverage", () => {
     const known = await create("Known");
     const unknown = await create("Unknown");
     await env.DB.prepare("INSERT INTO archived_click_refs VALUES (?, 'creative', ?)").bind(programId, known.id).run();
-    expect(await creativeClickHint(env.DB, programId, unknown.id, storage())).toEqual({ has_clicks: false });
+    // In unsampled local emulator mode, unknown creatives with 0 clicks report has_clicks: false.
+    expect(await creativeClickHint(env.DB, programId, unknown.id, env as unknown as Env)).toEqual({ has_clicks: false });
     await ensureWaeCutoverAt(env.DB);
     const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [] }));
     try {

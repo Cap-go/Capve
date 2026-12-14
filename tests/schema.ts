@@ -235,7 +235,7 @@ CREATE TABLE IF NOT EXISTS affiliates (
 CREATE INDEX IF NOT EXISTS idx_affiliates_program ON affiliates(program_id);
 CREATE INDEX IF NOT EXISTS idx_affiliates_code ON affiliates(code);
 
-CREATE TABLE IF NOT EXISTS clicks (
+CREATE TABLE IF NOT EXISTS converted_clicks (
   id TEXT PRIMARY KEY,
   program_id TEXT NOT NULL REFERENCES programs(id),
   affiliate_id TEXT NOT NULL REFERENCES affiliates(id),
@@ -267,7 +267,6 @@ CREATE TABLE IF NOT EXISTS clicks (
   cost_cents INTEGER,
   traffic_source_id TEXT,
   cpa_cost_cents INTEGER,
-  visitor_hash TEXT,
   is_unique INTEGER NOT NULL DEFAULT 1,
   is_bot INTEGER NOT NULL DEFAULT 0,
   lp_clicked_at INTEGER,
@@ -278,21 +277,11 @@ CREATE TABLE IF NOT EXISTS clicks (
   created_at INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_clicks_affiliate ON clicks(affiliate_id);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_created ON clicks(program_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_created_stats
-  ON clicks(program_id, created_at, is_bot, is_unique, cost_cents, lp_clicked_at);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_visitor ON clicks(program_id, visitor_hash, created_at);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_affiliate ON clicks(program_id, affiliate_id);
-CREATE INDEX IF NOT EXISTS idx_clicks_program_creative
-  ON clicks(program_id, creative_id)
-  WHERE creative_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_clicks_creative_stats
-  ON clicks(
-    program_id, created_at, creative_id, is_bot, cost_cents,
-    sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10
-  )
-  WHERE creative_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_created ON converted_clicks(program_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_creative ON converted_clicks(program_id, creative_id) WHERE creative_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_offer ON converted_clicks(offer_id) WHERE offer_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_lander ON converted_clicks(lander_id) WHERE lander_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_samples ON converted_clicks(program_id, created_at) WHERE user_agent = 'Capve Funnel Test';
 
 CREATE TABLE IF NOT EXISTS rotations (
   id TEXT PRIMARY KEY,
@@ -331,7 +320,7 @@ CREATE TABLE IF NOT EXISTS conversions (
   id TEXT PRIMARY KEY,
   program_id TEXT NOT NULL REFERENCES programs(id),
   affiliate_id TEXT NOT NULL REFERENCES affiliates(id),
-  click_id TEXT REFERENCES clicks(id),
+  click_id TEXT REFERENCES converted_clicks(id),
   order_id TEXT NOT NULL,
   amount_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'lead',
@@ -570,7 +559,6 @@ CREATE TABLE IF NOT EXISTS tracking_domain_cleanup (
 
 CREATE INDEX IF NOT EXISTS idx_tracking_domains_user ON tracking_domains(user_id);
 
-CREATE INDEX IF NOT EXISTS idx_clicks_traffic_source ON clicks(traffic_source_id);
 CREATE INDEX IF NOT EXISTS idx_routing_rules_program ON routing_rules(program_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_paths_rule ON paths(rule_id);
 CREATE INDEX IF NOT EXISTS idx_path_landers_path ON path_landers(path_id);
@@ -724,13 +712,6 @@ CREATE TABLE IF NOT EXISTS click_storage_state (
   wae_billing_cursor_account_id TEXT
 );
 INSERT OR IGNORE INTO click_storage_state (id) VALUES (1);
-CREATE TABLE IF NOT EXISTS d1_click_days (
-  day TEXT NOT NULL,
-  program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
-  last_attempt INTEGER NOT NULL DEFAULT 0,
-  export_token TEXT,
-  PRIMARY KEY(day, program_id)
-) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS archived_click_refs (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   kind TEXT NOT NULL,
@@ -738,9 +719,6 @@ CREATE TABLE IF NOT EXISTS archived_click_refs (
   PRIMARY KEY (program_id, kind, entity_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_archived_entity ON archived_click_refs(kind, entity_id, program_id);
-
-CREATE INDEX IF NOT EXISTS idx_click_samples ON clicks(program_id, created_at)
-  WHERE user_agent = 'Capve Funnel Test';
 
 CREATE TABLE IF NOT EXISTS d1_billing_subtotals (
   account_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

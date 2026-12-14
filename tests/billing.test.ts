@@ -8,11 +8,10 @@ import { billingRow, billingStatus } from "../worker/lib/billing";
 import { ensureStripeCustomer, syncMissingStripeCustomers } from "../worker/lib/stripe-customer";
 import { billingEmails, BILLING_EMAIL_BATCH_SIZE, BILLING_EMAIL_QUERY_BUDGET } from "../worker/cron/billing-emails";
 import { runBillingCron } from "../worker/cron";
+import { syncWaeBillingUsage } from "../worker/lib/click-archive";
 import type { BillingStatus } from "../shared/billing";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
-import migration from "../migrations/0024_billing.sql?raw";
-import botExclusionMigration from "../migrations/0046_billing_exclude_bots.sql?raw";
 import medialabMigration from "../migrations/0025_medialab_trial.sql?raw";
 import unlimitedMigration from "../migrations/0034_unlimited_accounts.sql?raw";
 import resetRolloutTrials from "../scripts/reset-rollout-trials.sql?raw";
@@ -32,15 +31,6 @@ async function call(path: string, init: RequestInit = {}, bindings = billingEnv)
 
 beforeAll(async () => {
   for (const statement of initSql.split(";").map((s) => s.trim()).filter(Boolean)) await env.DB.prepare(statement).run();
-  // Exercise the production trigger (with bot exclusion), not a mock of usage accounting.
-  const trigger = migration.slice(migration.indexOf("CREATE TRIGGER"), migration.indexOf("END;") + 4);
-  await env.DB.prepare(trigger).run();
-  await env.DB.prepare("DROP TRIGGER IF EXISTS billing_count_click").run();
-  const botFreeTrigger = botExclusionMigration.slice(
-    botExclusionMigration.indexOf("CREATE TRIGGER"),
-    botExclusionMigration.indexOf("END;") + 4,
-  );
-  await env.DB.prepare(botFreeTrigger).run();
   ({ authHeaders: headers } = await registerTestUser());
   const me = await call("/api/auth/me");
   const identity = await me.json<{ user: { id: string } }>();
@@ -74,40 +64,50 @@ describe("hosted billing", () => {
     expect((await call(`/api/programs/${programId}/stats`, {}, { ...billingEnv, BILLING_ENABLED: "false" })).status).toBe(200);
   });
 
-  it("counts real clicks durably, excludes bots, locks only above the allowance, and unlocks on upgrade and next month", async () => {
+  it("counts real clicks durably via WAE sync, excludes bots, locks only above the allowance, and unlocks on upgrade and next month", async () => {
     const humanHeaders = { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36" };
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
     const month = new Date().toISOString().slice(0, 7);
+    await syncWaeBillingUsage(billingEnv);
     const usage = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?").bind(accountId, month).first<{ clicks: number }>();
     expect(usage?.clicks).toBe(1);
     await env.DB.prepare("UPDATE account_billing SET subscription_status = 'active', subscription_ends_at = ?, plan = 'test' WHERE account_id = ?").bind(Date.now() + 31 * 86400_000, accountId).run();
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 250000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    // Seed pre-cutover historical subtotal so 249,999 + 1 WAE click = 250,000 exact limit.
+    await env.DB.prepare("INSERT OR REPLACE INTO d1_billing_subtotals (account_id, period, clicks) VALUES (?, ?, 249999)").bind(accountId, month).run();
+    await syncWaeBillingUsage(billingEnv);
     expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(250_000);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(250_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     // Flagged bot clicks must not consume monthly click allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: { "User-Agent": "Googlebot/2.1" } });
+    await syncWaeBillingUsage(billingEnv);
     expect((await billingStatus(billingEnv, accountId)).clicks).toBe(250_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     // Real human click pushes usage over the Test allowance.
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    await syncWaeBillingUsage(billingEnv);
     const locked = await billingStatus(billingEnv, accountId);
     expect(locked.reason).toBe("traffic_limit");
     expect(locked.clicks).toBe(250_001);
-    await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(250_001);
     await env.DB.prepare("UPDATE account_billing SET plan = 'starter' WHERE account_id = ?").bind(accountId).run();
     expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(3_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 3000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO d1_billing_subtotals (account_id, period, clicks) VALUES (?, ?, 2999998)").bind(accountId, month).run();
+    await syncWaeBillingUsage(billingEnv);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(3_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    await syncWaeBillingUsage(billingEnv);
     expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
     await env.DB.prepare("UPDATE account_billing SET plan = 'pro' WHERE account_id = ?").bind(accountId).run();
     expect((await billingStatus(billingEnv, accountId)).clickLimit).toBe(15_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
-    await env.DB.prepare("UPDATE billing_usage SET clicks = 15000000 WHERE account_id = ? AND period = ?").bind(accountId, month).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO d1_billing_subtotals (account_id, period, clicks) VALUES (?, ?, 14999997)").bind(accountId, month).run();
+    await syncWaeBillingUsage(billingEnv);
+    expect((await billingStatus(billingEnv, accountId)).clicks).toBe(15_000_000);
     expect((await billingStatus(billingEnv, accountId)).reportsAllowed).toBe(true);
     await call(`/r/${affiliateCode}`, { redirect: "manual", headers: humanHeaders });
+    await syncWaeBillingUsage(billingEnv);
     expect((await billingStatus(billingEnv, accountId)).reason).toBe("traffic_limit");
     const nextMonth = new Date(); nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1, 1);
     expect((await billingStatus(billingEnv, accountId, nextMonth.getTime())).clicks).toBe(0);
@@ -429,6 +429,7 @@ describe("hosted billing", () => {
       .bind(accountId, month).first<{ clicks: number }>();
     const res = await call(`/api/programs/${programId}/test-funnel`, { method: "POST" }, billingEnv);
     expect(res.status).toBe(201);
+    await syncWaeBillingUsage(billingEnv);
     const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
       .bind(accountId, month).first<{ clicks: number }>();
     expect(after?.clicks ?? 0).toBe(before?.clicks ?? 0);
@@ -534,27 +535,6 @@ describe("hosted billing", () => {
     expect(await res.json()).toEqual({ url: "https://checkout.stripe.com/pro" });
     expect(expired).toEqual(["cs_orphan_open"]);
     await env.DB.prepare("DELETE FROM billing_checkouts WHERE account_id = ?").bind(accountId).run();
-  });
-
-  it("reconciles existing bot clicks out of billing_usage in migration 0046", async () => {
-    const month = new Date().toISOString().slice(0, 7);
-    const now = Date.now();
-    const aff = await env.DB.prepare("SELECT id FROM affiliates WHERE code = ?").bind(affiliateCode).first<{ id: string }>();
-    await env.DB.prepare("DELETE FROM clicks WHERE program_id = ?").bind(programId).run();
-    // Simulate legacy pre-0046 state: 5 total clicks recorded in billing_usage (2 retained bots + 3 real/pruned).
-    await env.DB.prepare("INSERT INTO billing_usage (account_id, period, clicks) VALUES (?, ?, 5) ON CONFLICT (account_id, period) DO UPDATE SET clicks = 5")
-      .bind(accountId, month).run();
-    await env.DB.prepare("INSERT INTO clicks (id, program_id, affiliate_id, is_unique, is_bot, created_at) VALUES (?, ?, ?, 1, 1, ?), (?, ?, ?, 1, 1, ?)")
-      .bind("clk_bot_reconcile_1", programId, aff!.id, now, "clk_bot_reconcile_2", programId, aff!.id, now).run();
-    const updateSql = botExclusionMigration.slice(
-      botExclusionMigration.indexOf("UPDATE billing_usage"),
-      botExclusionMigration.indexOf("));") + 3,
-    );
-    await env.DB.prepare(updateSql).run();
-    const after = await env.DB.prepare("SELECT clicks FROM billing_usage WHERE account_id = ? AND period = ?")
-      .bind(accountId, month).first<{ clicks: number }>();
-    expect(after?.clicks).toBe(3);
-    await env.DB.prepare("DELETE FROM clicks WHERE id IN ('clk_bot_reconcile_1', 'clk_bot_reconcile_2')").run();
   });
 
   it("allows subscribing again after a completed Checkout's subscription was canceled", async () => {

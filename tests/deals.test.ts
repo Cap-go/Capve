@@ -1,6 +1,7 @@
 import { env, fetchMock, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { campaignListBrandIdSql, conversionBrandIdSql } from "../worker/lib/deal-revenue";
+import { localWaeUpdateClickCreatedAt } from "../worker/lib/wae-local";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -141,7 +142,8 @@ describe("offer deals", () => {
 
     async function backdate(clickId: string, iso: string, event?: string) {
       const ms = at(iso);
-      await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(ms, clickId).run();
+      localWaeUpdateClickCreatedAt(clickId, ms);
+      await env.DB.prepare("UPDATE converted_clicks SET created_at = ? WHERE id = ?").bind(ms, clickId).run();
       const sql = event
         ? "UPDATE conversions SET created_at = ? WHERE click_id = ? AND event = ?"
         : "UPDATE conversions SET created_at = ? WHERE click_id = ?";
@@ -398,11 +400,13 @@ describe("offer deals", () => {
     const early = await click(affiliate.code, "summer");
     await postback(`cnv_id=${late}&event=ftd`);
     await postback(`cnv_id=${early}&event=ftd`);
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T23:30:00Z"), late).run();
+    localWaeUpdateClickCreatedAt(late, at("2026-07-15T23:30:00Z"));
+    await env.DB.prepare("UPDATE converted_clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T23:30:00Z"), late).run();
     await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
       .bind(at("2026-07-15T23:30:00Z"), late)
       .run();
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T22:30:00Z"), early).run();
+    localWaeUpdateClickCreatedAt(early, at("2026-07-15T22:30:00Z"));
+    await env.DB.prepare("UPDATE converted_clicks SET created_at = ? WHERE id = ?").bind(at("2026-07-15T22:30:00Z"), early).run();
     await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
       .bind(at("2026-07-15T22:30:00Z"), early)
       .run();
@@ -648,7 +652,8 @@ describe("offer deals", () => {
 
     const afterRaise = await click(hybrid.affiliate.code, "hyb");
     await postback(`cnv_id=${afterRaise}&event=ftd&payout=0`);
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?")
+    localWaeUpdateClickCreatedAt(afterRaise, at("2026-06-15T12:00:00Z"));
+    await env.DB.prepare("UPDATE converted_clicks SET created_at = ? WHERE id = ?")
       .bind(at("2026-06-15T12:00:00Z"), afterRaise)
       .run();
     await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
@@ -701,7 +706,7 @@ describe("offer deals", () => {
         .bind("cv_plan")
         .raw(),
     );
-    expect(revenuePlan).toContain("sqlite_autoindex_clicks_1");
+    expect(revenuePlan).toContain("sqlite_autoindex_converted_clicks_1");
     expect(revenuePlan).not.toContain("idx_clicks_program");
 
     const bidding = conversionBrandIdSql("conv");
@@ -711,7 +716,7 @@ describe("offer deals", () => {
         .bind("cv_bid")
         .raw(),
     );
-    expect(biddingPlan).toContain("sqlite_autoindex_clicks_1");
+    expect(biddingPlan).toContain("sqlite_autoindex_converted_clicks_1");
     expect(biddingPlan).not.toContain("idx_clicks_program");
 
     const path = await setup("Locked none path");

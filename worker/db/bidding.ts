@@ -41,38 +41,14 @@ async function loadTieredBiddingCohort(
         from,
         to: to - 1,
         now,
-        allowUnprunedD1PartialRead: true,
         rollupDim: config.dimension,
       })
     : null;
   const part = plan?.byProgram.get(campaignId);
+  if (!part) return [];
 
-  if (!plan?.hasNonD1Data || !part) {
-    // Pure D1 fast path (single SQL query).
-    const rows = await env.DB.prepare(`WITH cohort AS (
-      SELECT * FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at < ? AND is_bot = 0
-        AND ${config.dimension} IS NOT NULL AND TRIM(${config.dimension}) != ''
-    ), cv AS (
-      SELECT conv.click_id AS click_id, COUNT(*) AS conversions,
-        SUM(CASE WHEN ${revenueCurrency} = ? THEN ${revenueCents} ELSE 0 END) AS revenue_cents,
-        SUM(CASE WHEN ${revenueCurrency} != ? THEN 1 ELSE 0 END) AS foreign_revenue
-      FROM conversions conv WHERE conv.click_id IN (SELECT id FROM cohort) AND conv.program_id = ? AND conv.created_at <= ? AND ${approvedStatusSql("conv")}
-        AND LOWER(TRIM(conv.status)) NOT IN ('pending', 'hold') GROUP BY conv.click_id
-    ) SELECT c.${config.dimension} AS zone, COUNT(*) AS clicks,
-      SUM(CASE WHEN cv.conversions > 0 THEN 1 ELSE 0 END) AS conversions,
-      COALESCE(SUM(c.cost_cents), 0) AS cost_cents,
-      SUM(CASE WHEN c.cost_cents IS NULL OR c.cost_cents < 0 THEN 1 ELSE 0 END) AS unknown_costs,
-      COALESCE(SUM(cv.revenue_cents), 0) AS revenue_cents,
-      COALESCE(SUM(cv.foreign_revenue), 0) AS foreign_revenue
-      FROM cohort c LEFT JOIN cv ON cv.click_id = c.id
-      GROUP BY c.${config.dimension} ORDER BY c.${config.dimension} LIMIT 101`)
-      .bind(campaignId, from, to, config.currency, config.currency, campaignId, now)
-      .all<ZoneEvidence>();
-    return rows.results;
-  }
-
-  // Tiered cohort: combine human clicks/spend from unpruned D1 + WAE + R2 with D1 conversions
-  // (every converted click is materialized in D1 `clicks`, so conversions/revenue stay exact).
+  // Combine human clicks/spend from WAE + R2 (plus any funnel test samples in converted_clicks)
+  // with D1 conversions (every converted click is materialized in `converted_clicks`).
   const byZone = new Map<string, ZoneEvidence>();
   const accFor = (zone: string): ZoneEvidence => {
     let acc = byZone.get(zone);
@@ -91,8 +67,6 @@ async function loadTieredBiddingCohort(
     return acc;
   };
 
-  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(id, 1, 6) != 'clk_w_'" : "";
-
   const [d1Parts, waeMap, r2Map, convRows] = await Promise.all([
     Promise.all(
       part.d1Ranges.map(async (r) => {
@@ -101,10 +75,10 @@ async function loadTieredBiddingCohort(
                   COUNT(*) AS clicks,
                   COALESCE(SUM(cost_cents), 0) AS cost_cents,
                   SUM(CASE WHEN cost_cents IS NULL OR cost_cents < 0 THEN 1 ELSE 0 END) AS unknown_costs
-           FROM clicks
+           FROM converted_clicks
            WHERE program_id = ? AND created_at >= ? AND created_at <= ? AND is_bot = 0
-             ${r.samplesOnly ? "AND user_agent = 'Capve Funnel Test'" : ""}
-             AND ${config.dimension} IS NOT NULL AND TRIM(${config.dimension}) != ''${excludeWaeSql}
+             AND user_agent = 'Capve Funnel Test'
+             AND ${config.dimension} IS NOT NULL AND TRIM(${config.dimension}) != ''
            GROUP BY ${config.dimension}`,
         )
           .bind(campaignId, r.from, r.to)
@@ -148,7 +122,7 @@ async function loadTieredBiddingCohort(
            SUM(CASE WHEN ${revenueCurrency} = ? THEN ${revenueCents} ELSE 0 END) AS revenue_cents,
            SUM(CASE WHEN ${revenueCurrency} != ? THEN 1 ELSE 0 END) AS foreign_revenue
          FROM conversions conv
-         JOIN clicks c ON c.id = conv.click_id
+         JOIN converted_clicks c ON c.id = conv.click_id
          WHERE conv.program_id = ? AND c.program_id = ?
            AND c.created_at >= ? AND c.created_at < ? AND c.is_bot = 0
            AND c.${config.dimension} IS NOT NULL AND TRIM(c.${config.dimension}) != ''
@@ -161,7 +135,7 @@ async function loadTieredBiddingCohort(
               COALESCE(SUM(cv.revenue_cents), 0) AS revenue_cents,
               COALESCE(SUM(cv.foreign_revenue), 0) AS foreign_revenue
        FROM cv
-       JOIN clicks c ON c.id = cv.click_id
+       JOIN converted_clicks c ON c.id = cv.click_id
        GROUP BY c.${config.dimension}`,
     )
       .bind(config.currency, config.currency, campaignId, campaignId, from, to, now)

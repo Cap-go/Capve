@@ -27,6 +27,8 @@ import {
 import { mockAdcashFetch } from "./adcash-fetch";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { unpackRawMeta } from "../worker/lib/wae-clicks";
+import { localWaePoints, localWaeUpdateClickCreatedAt } from "../worker/lib/wae-local";
 import propellerMigration from "../migrations/0035_fix_propellerads_macros.sql?raw";
 import propellerLiveMigration from "../migrations/0037_fix_propellerads_live_macros.sql?raw";
 import creativeMigration from "../migrations/0040_creative_tokens.sql?raw";
@@ -77,10 +79,18 @@ async function click(campaignKey: string, query: string) {
   return new URL(res.headers.get("Location")!).searchParams.get("click_id")!;
 }
 
-function clickRow(clickId: string) {
-  return env.DB.prepare("SELECT sub1, sub2, sub3, external_id, cost_cents FROM clicks WHERE id = ?")
-    .bind(clickId)
-    .first<{ sub1: string | null; sub2: string | null; sub3: string | null; external_id: string | null; cost_cents: number | null }>();
+async function clickRow(clickId: string) {
+  const pt = localWaePoints().find((p) => p.blobs[0] === "click" && p.blobs[16] === clickId);
+  if (!pt) return null;
+  const meta = unpackRawMeta(pt.blobs[19]);
+  return {
+    sub1: pt.blobs[11] || null,
+    sub2: pt.blobs[12] || null,
+    sub3: pt.blobs[13] || null,
+    sub4: pt.blobs[14] || null,
+    external_id: meta.external_id,
+    cost_cents: pt.doubles[8] > 0 ? null : pt.doubles[5],
+  };
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -743,12 +753,8 @@ describe("traffic source templates, tokens and cost", () => {
     const { program } = await adcashCampaign();
     const fromMacro = await click(program.campaign_key, "creativeid=banner-9&creative=A&cost=0.05");
     const fromManual = await click(program.campaign_key, "creative=B");
-    const macroRow = await env.DB.prepare("SELECT sub4, cost_cents FROM clicks WHERE id = ?")
-      .bind(fromMacro)
-      .first<{ sub4: string; cost_cents: number }>();
-    const manualRow = await env.DB.prepare("SELECT sub4 FROM clicks WHERE id = ?")
-      .bind(fromManual)
-      .first<{ sub4: string }>();
+    const macroRow = await clickRow(fromMacro);
+    const manualRow = await clickRow(fromManual);
     expect(macroRow).toMatchObject({ sub4: "banner-9", cost_cents: 5 });
     expect(manualRow?.sub4).toBe("B");
   });
@@ -816,10 +822,13 @@ describe("traffic source templates, tokens and cost", () => {
     );
     expect(cost_update.clicks_updated).toBe(2);
     expect(cost_update.filter_dim).toBe("sub1");
-    const costs = [(await clickRow(a))!.cost_cents, (await clickRow(b))!.cost_cents].sort();
-    expect(costs).toEqual([500, 501]);
-    // Untouched: keeps the CPM snapshot taken at click time (template default 0).
-    expect((await clickRow(other))!.cost_cents).toBe(0);
+    const groupedAfterUpdate = await api<{ rows: Array<{ key: string | null; metrics: { cost_cents: number } }> }>(
+      "GET",
+      `/api/reports/grouped?by=sub1&campaign_id=${program.id}`,
+    );
+    expect(groupedAfterUpdate.rows.find((r) => r.key === "123")?.metrics.cost_cents).toBe(1001);
+    // Untouched zone keeps the CPM snapshot taken at click time (template default 0).
+    expect(groupedAfterUpdate.rows.find((r) => r.key === "456")?.metrics.cost_cents).toBe(0);
 
     // Re-running replaces (does not add to) the previous cost.
     await api("POST", `/api/campaigns/${program.id}/costs`, { date: today(), total: "10.01", filter_dim: "sub1", filter_value: "123" }, 201);
@@ -1398,7 +1407,7 @@ describe("traffic source templates, tokens and cost", () => {
     await api("PUT", `/api/sources/${traffic_source.id}/settings`, { api_provider: "propellerads", api_key: "test-propeller-token" });
     const day = "2026-12-05";
     const clickId = await click(program.campaign_key, "zoneid=9&campaignid=77&clickid=spread-1");
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?").bind(Date.parse(`${day}T12:00:00Z`), clickId).run();
+    localWaeUpdateClickCreatedAt(clickId, Date.parse(`${day}T12:00:00Z`));
     const row = (await getSourceSettingsRow(env.DB, traffic_source.id))!;
     const result = await syncSourceCost(env, row, {
       days: [day],
@@ -1409,7 +1418,11 @@ describe("traffic source templates, tokens and cost", () => {
     });
     expect(result.updates).toBeGreaterThan(0);
     expect(result.daily_stats_created).toBe(0);
-    expect((await clickRow(clickId))!.cost_cents).toBe(350);
+    const spreadGrouped = await api<{ rows: Array<{ key: string | null; metrics: { cost_cents: number } }> }>(
+      "GET",
+      `/api/reports/grouped?by=sub1&campaign_id=${program.id}&from=${day}&to=${day}`,
+    );
+    expect(spreadGrouped.rows.find((r) => r.key === "9")?.metrics.cost_cents).toBe(350);
   });
 
   it("keeps each day's delete and inserts inside one D1 batch", () => {
@@ -1639,8 +1652,12 @@ describe("traffic source templates, tokens and cost", () => {
           ]),
       });
       expect(result).toMatchObject({ updates: 2, clicks_updated: 2, total_cents: 425, total_impressions: 0 });
-      expect((await clickRow(z1))!.cost_cents).toBe(300);
-      expect((await clickRow(z2))!.cost_cents).toBe(125);
+      const adcashGrouped = await api<{ rows: Array<{ key: string | null; metrics: { cost_cents: number } }> }>(
+        "GET",
+        `/api/reports/grouped?by=sub1&campaign_id=${program.id}&from=${day}&to=${day}`,
+      );
+      expect(adcashGrouped.rows.find((r) => r.key === "123")?.metrics.cost_cents).toBe(300);
+      expect(adcashGrouped.rows.find((r) => r.key === "456")?.metrics.cost_cents).toBe(125);
 
       const { cost_updates } = await api<{ cost_updates: Array<{ origin: string }> }>("GET", `/api/campaigns/${program.id}/costs`);
       expect(cost_updates.every((u) => u.origin === "api")).toBe(true);

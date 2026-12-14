@@ -2,11 +2,12 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { BROWSER_HEADERS, registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { localWaeUpdateClickCreatedAt } from "../worker/lib/wae-local";
 
 let authHeaders: Record<string, string>;
 
 const MERCHANT = "https://merchant.example.com/pricing";
-const LANDER = "https://merchant.example.com/lander?ref={click_id}";
+const LANDER = "https://merchant.example.com/lander?ref={click_id}&lp={lp_click_url}";
 
 async function json<T>(response: Response): Promise<T> {
   return response.json() as Promise<T>;
@@ -26,7 +27,7 @@ describe("phase 4 reporting", () => {
       DELETE FROM paths;
       DELETE FROM rotations;
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM offers;
       DELETE FROM landers;
@@ -100,8 +101,8 @@ describe("phase 4 reporting", () => {
 
     const firstClick = await SELF.fetch(`http://localhost/r/${affiliate.code}`, { redirect: "manual", headers: BROWSER_HEADERS });
     await SELF.fetch(`http://localhost/r/${affiliate.code}`, { redirect: "manual", headers: BROWSER_HEADERS });
-    const clickId = new URL(firstClick.headers.get("Location")!).searchParams.get("click_id")!;
-    const lpRes = await SELF.fetch(`http://localhost/lp/${clickId}`, { redirect: "manual" });
+    const lpUrl = new URL(firstClick.headers.get("Location")!).searchParams.get("lp")!;
+    const lpRes = await SELF.fetch(lpUrl, { redirect: "manual" });
     expect(lpRes.status).toBe(302);
 
     const convertOk = await SELF.fetch("http://localhost/api/v1/convert", {
@@ -204,26 +205,18 @@ describe("phase 4 reporting", () => {
     });
     const { affiliate } = await json<{ affiliate: { code: string } }>(affiliateRes);
 
-    await SELF.fetch(`http://localhost/r/${affiliate.code}`, {
+    const clickRes = await SELF.fetch(`http://localhost/r/${affiliate.code}`, {
       redirect: "manual",
       headers: BROWSER_HEADERS,
     });
-
-    const clickRow = await env.DB.prepare(
-      "SELECT id FROM clicks WHERE program_id = ? ORDER BY created_at DESC LIMIT 1"
-    )
-      .bind(program.id)
-      .first<{ id: string }>();
-    expect(clickRow).toBeTruthy();
-    const clickId = clickRow!.id;
+    const clickId = new URL(clickRes.headers.get("Location")!).searchParams.get("click_id")!;
+    expect(clickId).toBeTruthy();
 
     const now = new Date();
     const clickDate = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
     const conversionDate = new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000);
-    
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?")
-      .bind(clickDate.getTime(), clickId)
-      .run();
+
+    localWaeUpdateClickCreatedAt(clickId, clickDate.getTime());
 
     const convertRes = await SELF.fetch("http://localhost/api/v1/convert", {
       method: "POST",

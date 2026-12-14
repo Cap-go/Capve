@@ -1,14 +1,13 @@
 /**
- * Tiered click query orchestrator: seamlessly combines D1 (unpruned pre-cutover / hot D1),
- * Workers Analytics Engine (fast last-90-day hot window), and R2 (lossless >90-day daily
- * rollups & compressed raw NDJSON logs) with strict disjoint partitioning (zero double-counting,
+ * Tiered click query orchestrator: seamlessly combines Workers Analytics Engine (fast last-90-day
+ * hot window), R2 (lossless archived daily rollups & compressed raw NDJSON logs), and synthetic
+ * funnel-test samples in `converted_clicks` with strict disjoint partitioning (zero double-counting,
  * zero data loss).
  */
 
 import type { ClickLogRow, Env } from "../types";
 import {
   createConcurrencyLimiter,
-  d1PruneAfterDays,
   firstRefreshableWaeDay,
   mapConcurrent,
   R2_RAW_READ_CONCURRENCY,
@@ -31,15 +30,17 @@ import {
   emptyBucket,
   hotRetentionDays,
   isWaeReadReady,
+  useLocalWaeEmulator,
+  waeDatasetName,
   queryWaeAffiliateTotals,
   queryWaeClickCount,
   queryWaeClickLog,
   queryWaeCreativeClicks,
   queryWaeDayClickCosts,
   queryWaeGroupedClicks,
-  resolveClickStorageMode,
   type ClickAggregateBucket,
 } from "./wae-clicks";
+import { localWaeProgramBounds } from "./wae-local";
 
 const DAY_MS = 86_400_000;
 
@@ -56,13 +57,12 @@ export type ProgramClickPartition = {
 
 export type TieredClickPlan = {
   active: boolean;
-  mode: "d1" | "hybrid" | "wae";
+  mode: "wae";
   state: StorageState;
   waeHotStartMs: number | null;
   byProgram: Map<string, ProgramClickPartition>;
-  /** True if any program needs WAE or R2 reads (or D1 pruning exclusions). */
+  /** True whenever WAE/R2 click storage is active (always true when env is provided). */
   hasNonD1Data: boolean;
-  /** True if D1 scans should exclude materialized WAE converted clicks (`clk_w_...`). */
   excludeMaterializedWae: boolean;
 };
 
@@ -76,11 +76,10 @@ export type GroupedClickRow = {
   cost: number;
 };
 
-/** Fast check: returns false when neither R2 archive nor WAE reads are active (zero overhead in D1-only mode). */
+/** Returns true whenever WAE or R2 click storage is configured (always true in WAE+R2 mode). */
 export function hasTieredClickStorage(env?: Env): boolean {
   if (!env) return false;
-  if (env.CLICKS_ARCHIVE) return true;
-  return resolveClickStorageMode(env) === "wae" && isWaeReadReady(env);
+  return Boolean(env.CLICKS_ARCHIVE || isWaeReadReady(env));
 }
 
 /** Subtracts sorted or unsorted excluded intervals from `[from, to]`, returning disjoint sub-intervals. */
@@ -113,19 +112,9 @@ function intersectInterval(a: TimeInterval, b: TimeInterval): TimeInterval | nul
   return to >= from ? { from, to } : null;
 }
 
-function parseOverflowDims(raw: string | null | undefined): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
 /**
  * Loads `click_storage_state` + `click_archive_days` for `programIds` and partitions
- * each program's click range into strictly disjoint D1, WAE, and R2 slices.
+ * each program's click range into strictly disjoint WAE, R2, and sample-click slices.
  */
 export async function loadTieredClickPlan(
   env: Env | undefined,
@@ -136,13 +125,10 @@ export async function loadTieredClickPlan(
     to?: number;
     now?: number;
     preferD1ForUnprunedRaw?: boolean;
-    /** Read-only callers may route partial-day bounds on unpruned pre-archived days to D1; write callers (cost updates) must NOT skip R2. */
     allowUnprunedD1PartialRead?: boolean;
-    /** Single rollup dimension requested by a read-only caller; if a day overflowed this dimension, stay on intact unpruned D1 instead of scanning raw R2 parts. */
     rollupDim?: string;
   } = {},
 ): Promise<TieredClickPlan> {
-  const mode = env ? resolveClickStorageMode(env) : "d1";
   const now = opts.now ?? Date.now();
   const emptyState: StorageState = { cutover_at: null, wae_billing_synced_at: null };
   const byProgram = new Map<string, ProgramClickPartition>();
@@ -152,7 +138,7 @@ export async function loadTieredClickPlan(
       const b = programBounds.get(programId) ?? null;
       byProgram.set(programId, {
         programId,
-        d1Ranges: b ? [b] : [],
+        d1Ranges: [],
         waeRanges: [],
         r2Days: [],
         effectiveRange: b,
@@ -160,19 +146,18 @@ export async function loadTieredClickPlan(
     }
     return {
       active: false,
-      mode,
+      mode: "wae",
       state: emptyState,
       waeHotStartMs: null,
       byProgram,
       hasNonD1Data: false,
-      excludeMaterializedWae: false,
+      excludeMaterializedWae: true,
     };
   }
 
   let state: StorageState = emptyState;
   const samples = new Map<string, TimeInterval>();
-  const fallback = new Map<string, TimeInterval>();
-  const archivedByProgram = new Map<string, Array<ArchiveDayRow & { d1_intact?: number }>>();
+  const archivedByProgram = new Map<string, ArchiveDayRow[]>();
   try {
     const chunks: string[][] = [];
     for (let i = 0; i < programIds.length; i += 80) chunks.push(programIds.slice(i, i + 80));
@@ -192,89 +177,77 @@ export async function loadTieredClickPlan(
       }
       stmts.push(
         env.DB.prepare(
-          `SELECT a.*, CASE WHEN d.last_attempt = -2 THEN 1 ELSE 0 END AS d1_intact
+          `SELECT a.*
            FROM click_archive_days a
-           LEFT JOIN d1_click_days d ON d.program_id = a.program_id AND d.day = a.day
            WHERE ${conds.join(" AND ")} ORDER BY a.day ASC`,
         ).bind(...binds),
       );
     }
-    // Seek the two endpoints in each partial index instead of scanning click
-    // history. Only metadata belongs in this batch, even for all-time reports.
-    const bounds = (predicate: string) => {
-      const endpoint = (order: "ASC" | "DESC") =>
-        `(SELECT created_at FROM clicks WHERE program_id = ids.value
-          AND created_at BETWEEN ? AND ? AND ${predicate} ORDER BY created_at ${order} LIMIT 1)`;
-      const from = opts.from ?? 0;
-      const to = opts.to ?? now;
-      return env.DB.prepare(
-        `SELECT ids.value AS program_id, ${endpoint("ASC")} AS lo, ${endpoint("DESC")} AS hi
+    // Seek the two endpoints for synthetic Capve Funnel Test samples in converted_clicks.
+    const fromBound = opts.from ?? 0;
+    const toBound = opts.to ?? now;
+    stmts.push(
+      env.DB.prepare(
+        `SELECT ids.value AS program_id,
+          (SELECT created_at FROM converted_clicks WHERE program_id = ids.value
+            AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test' ORDER BY created_at ASC LIMIT 1) AS lo,
+          (SELECT created_at FROM converted_clicks WHERE program_id = ids.value
+            AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test' ORDER BY created_at DESC LIMIT 1) AS hi
          FROM json_each(?) ids`,
-      ).bind(from, to, from, to, JSON.stringify(programIds));
-    };
-    stmts.push(bounds("user_agent = 'Capve Funnel Test'"));
-    if (mode === "wae") {
-      stmts.push(bounds(`substr(id, 1, 6) != 'clk_w_'
-        AND created_at >= (SELECT cutover_at FROM click_storage_state WHERE id = 1)`));
-    }
+      ).bind(fromBound, toBound, fromBound, toBound, JSON.stringify(programIds)),
+    );
     const responses = await env.DB.batch(stmts);
-    const readBounds = (target: Map<string, TimeInterval>) => {
-      for (const r of responses.pop()!.results as { program_id: string; lo: number | null; hi: number | null }[]) {
-        if (r.lo == null || r.hi == null) continue;
-        target.set(r.program_id, { from: r.lo, to: r.hi });
-      }
-    };
-    if (mode === "wae") readBounds(fallback);
-    readBounds(samples);
+    for (const r of responses.pop()!.results as { program_id: string; lo: number | null; hi: number | null }[]) {
+      if (r.lo == null || r.hi == null) continue;
+      samples.set(r.program_id, { from: r.lo, to: r.hi });
+    }
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
-      for (const row of (responses[i]?.results ?? []) as Array<ArchiveDayRow & { d1_intact?: number }>) {
+      for (const row of (responses[i]?.results ?? []) as ArchiveDayRow[]) {
         const list = archivedByProgram.get(row.program_id);
         if (list) list.push(row);
         else archivedByProgram.set(row.program_id, [row]);
       }
     }
   } catch (err) {
-    // Only treat missing migration tables in older unit-test fixtures as D1-only;
-    // propagate real D1 read failures so callers do not silently serve empty archives.
     if (!/no such table/i.test(String(err))) {
       throw err;
     }
   }
 
-  const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
+  const waeReadActive = isWaeReadReady(env);
+  const localEmulator = useLocalWaeEmulator(env);
+  const localDataset = localEmulator ? waeDatasetName(env) : "";
   const hotDays = hotRetentionDays(env);
-  const d1PruneDays = d1PruneAfterDays(env);
-  // Keep a 1-day safety margin before the D1 pruning boundary so a long-running read
-  // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
-  const safeHotCutoffDay = utcDayString(now - Math.max(0, d1PruneDays - 1) * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
+  const cutoverDay = state.cutover_at != null ? utcDayString(state.cutover_at) : null;
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
-  // WAE's fixed retention boundary, independent of the preferred reporting window.
+  // WAE's fixed retention boundary. In the local in-memory WAE emulator (tests/dev, never prod),
+  // points do not expire after 90 days unless CLICK_HOT_DAYS is explicitly set.
   const waeArchivePreferBoundary = utcDayStartMs(
     new Date(now - Math.max(1, hotDays - 2) * DAY_MS).toISOString().slice(0, 10),
   );
-  const waeRetentionBoundary = utcDayStartMs(
-    new Date(now - DEFAULT_HOT_DAYS * DAY_MS).toISOString().slice(0, 10),
-  );
+  const waeRetentionBoundary =
+    localEmulator && !env.CLICK_HOT_DAYS
+      ? 0
+      : utcDayStartMs(new Date(now - DEFAULT_HOT_DAYS * DAY_MS).toISOString().slice(0, 10));
   const waeHotStartMs = waeReadActive
-    ? Math.max(state.cutover_at!, waeArchivePreferBoundary)
+    ? Math.max(state.cutover_at ?? 0, waeArchivePreferBoundary)
     : null;
   const waeRetentionFloorMs = waeReadActive
-    ? Math.max(state.cutover_at!, waeRetentionBoundary)
+    ? Math.max(state.cutover_at ?? 0, waeRetentionBoundary)
     : null;
-
-  let hasNonD1Data = false;
 
   for (const programId of programIds) {
     const archived = archivedByProgram.get(programId) ?? [];
-    const d1Bound = programBounds.get(programId) ?? null;
+    const sample = samples.get(programId) ?? null;
+    const bound = programBounds.get(programId) ?? null;
 
-    // Expand open-ended bounds across R2 archived days and WAE post-cutover span.
-    let effFrom: number | null = opts.from ?? d1Bound?.from ?? null;
-    let effTo: number | null = opts.to ?? d1Bound?.to ?? null;
+    // Expand open-ended bounds across R2 archived days, WAE hot window, and funnel test samples.
+    let effFrom: number | null = opts.from ?? bound?.from ?? null;
+    let effTo: number | null = opts.to ?? bound?.to ?? null;
 
     if (archived.length > 0) {
       const firstDayStart = utcDayStartMs(archived[0]!.day);
@@ -282,12 +255,22 @@ export async function loadTieredClickPlan(
       if (opts.from == null) effFrom = effFrom == null ? firstDayStart : Math.min(effFrom, firstDayStart);
       if (opts.to == null) effTo = effTo == null ? lastDayEnd : Math.max(effTo, lastDayEnd);
     }
-    if (waeReadActive && state.cutover_at != null) {
+    if (sample) {
+      if (opts.from == null) effFrom = effFrom == null ? sample.from : Math.min(effFrom, sample.from);
+      if (opts.to == null) effTo = effTo == null ? sample.to : Math.max(effTo, sample.to);
+    }
+    if (waeReadActive && waeRetentionFloorMs != null) {
+      const localBounds = localEmulator ? localWaeProgramBounds(localDataset, programId) : null;
+      const openFrom =
+        localEmulator && !env.CLICK_HOT_DAYS
+          ? (localBounds ? Math.max(state.cutover_at ?? 0, localBounds.from) : waeArchivePreferBoundary)
+          : waeRetentionFloorMs;
+      const openTo = localBounds ? Math.max(now, localBounds.to) : now;
       if (opts.from == null) {
-        effFrom = effFrom == null ? state.cutover_at : Math.min(effFrom, state.cutover_at);
+        effFrom = effFrom == null ? openFrom : Math.min(effFrom, openFrom);
       }
       if (opts.to == null) {
-        effTo = effTo == null ? now : Math.max(effTo, now);
+        effTo = effTo == null ? openTo : Math.max(effTo, openTo);
       }
     }
 
@@ -305,11 +288,12 @@ export async function loadTieredClickPlan(
       continue;
     }
 
-    // 1. Determine which archived days should be read from R2:
-    //    - Every archived 'd1' day overlapping effectiveRange (already verified in R2; avoids D1
-    //      under/double-counting during or after pruning).
-    //    - Every archived 'wae' day strictly older than waeHotStartMs (unless marked `needs_refresh`
-    //      while a snapshot can still publish, in which case live WAE has the fresher data).
+    // 1. Archived R2 days:
+    //    - Every archived `source = 'd1'` day (historical pre-cutover days).
+    //    - Any archived `source = 'wae'` day on or before `cutoverDay` (its pre-cutover clicks
+    //      live only in R2 now that D1 `clicks` has been removed).
+    //    - Every archived `source = 'wae'` day strictly older than `waeHotStartMs` (unless marked
+    //      `needs_refresh` while a snapshot can still publish, in which case live WAE is fresher).
     const r2Days: ArchiveDayRow[] = [];
     const r2ExcludedIntervals: TimeInterval[] = [];
 
@@ -317,41 +301,23 @@ export async function loadTieredClickPlan(
       const ds = utcDayStartMs(dayRow.day);
       const de = utcDayEndMs(dayRow.day);
       if (de < effectiveRange.from || ds > effectiveRange.to) continue;
-      if (dayRow.source === "d1" && env.CLICKS_ARCHIVE) {
-        // When a D1 day was pre-archived before `hotDays`, require durable proof that pruning has
-        // never started (`d1_intact === 1` and `pruned_at == null`) plus a 1-day margin before the
-        // pruning cutoff so even an export crossing UTC midnight cannot race with pruning.
-        const partialDay = (opts.from != null && ds < opts.from) || (opts.to != null && de > opts.to);
-        const dimOverflowed = Boolean(
-          opts.rollupDim &&
-            dayRow.overflow_dims_json &&
-            parseOverflowDims(dayRow.overflow_dims_json).includes(opts.rollupDim),
-        );
-        if (
-          dayRow.pruned_at == null &&
-          dayRow.d1_intact === 1 &&
-          dayRow.day >= safeHotCutoffDay &&
-          (opts.preferD1ForUnprunedRaw ||
-            dimOverflowed ||
-            (opts.allowUnprunedD1PartialRead && partialDay))
-        ) {
-          continue;
-        }
+      if (!env.CLICKS_ARCHIVE) continue;
+      if (dayRow.source === "d1") {
         r2Days.push(dayRow);
         r2ExcludedIntervals.push({ from: ds, to: de });
-      } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
+      } else if (dayRow.source === "wae") {
         const staleButInWae =
           waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs
           && dayRow.day >= firstRefreshableDay;
-        if (waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
+        const sealedCutoverOrEarlier = cutoverDay != null && dayRow.day <= cutoverDay && !staleButInWae;
+        if (sealedCutoverOrEarlier || waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
           r2ExcludedIntervals.push({ from: ds, to: de });
         }
       }
     }
 
-    // 2. WAE ranges: post-cutover within WAE retention, minus R2-covered days (preserving split
-    //    intervals when an archived day sits between two WAE spans).
+    // 2. WAE ranges: within WAE retention, minus R2-covered days.
     let waeRanges: TimeInterval[] = [];
     if (waeReadActive && waeRetentionFloorMs != null) {
       const baseWaeRange = intersectInterval(effectiveRange, { from: waeRetentionFloorMs, to: now });
@@ -360,40 +326,11 @@ export async function loadTieredClickPlan(
       }
     }
 
-    // 3. D1 range: pre-cutover (if WAE active) or full effectiveRange (if D1/hybrid), minus R2 days!
-    let d1Ranges: TimeInterval[] = [];
-    const baseD1Range =
-      waeReadActive && state.cutover_at != null
-        ? intersectInterval(effectiveRange, { from: 0, to: state.cutover_at - 1 })
-        : d1Bound
-          ? intersectInterval(effectiveRange, d1Bound)
-          : null;
-
-    if (baseD1Range) {
-      d1Ranges = subtractIntervals(baseD1Range, r2ExcludedIntervals);
-    }
-
-    const owned = fallback.get(programId);
-    if (waeReadActive && owned) {
-      const overlap = intersectInterval(effectiveRange, owned);
-      if (overlap) d1Ranges.push(...subtractIntervals(overlap, r2ExcludedIntervals));
-    }
-    // Samples never enter R2. Read only their identities across each contiguous
-    // archived span. Non-archived samples are already in the normal D1 ranges.
-    const sample = samples.get(programId);
+    // 3. Synthetic Capve Funnel Test samples (stored only in converted_clicks, never in WAE/R2).
+    const d1Ranges: TimeInterval[] = [];
     if (sample) {
-      const spans: TimeInterval[] = [];
-      for (const archived of r2ExcludedIntervals) {
-        const overlap = intersectInterval(archived, sample);
-        if (!overlap) continue;
-        const prev = spans.at(-1);
-        if (prev && prev.to + 1 === overlap.from) prev.to = overlap.to;
-        else spans.push({ ...overlap, samplesOnly: true });
-      }
-      d1Ranges.push(...spans);
-    }
-    if (r2Days.length > 0 || waeRanges.length > 0) {
-      hasNonD1Data = true;
+      const overlap = intersectInterval(effectiveRange, sample);
+      if (overlap) d1Ranges.push({ ...overlap, samplesOnly: true });
     }
 
     byProgram.set(programId, {
@@ -407,12 +344,12 @@ export async function loadTieredClickPlan(
 
   return {
     active: true,
-    mode,
+    mode: "wae",
     state,
     waeHotStartMs,
     byProgram,
-    hasNonD1Data,
-    excludeMaterializedWae: waeReadActive,
+    hasNonD1Data: true,
+    excludeMaterializedWae: true,
   };
 }
 
@@ -773,30 +710,22 @@ export async function queryTieredAffiliateTotals(
   env: Env,
   programId: string,
 ): Promise<{
-  d1Ranges: TimeInterval[] | "all";
+  d1Ranges: TimeInterval[];
   excludeMaterializedWae: boolean;
   extraByAffiliate: Map<string, { clicks: number; bots: number }>;
 }> {
   if (!hasTieredClickStorage(env)) {
-    return { d1Ranges: "all", excludeMaterializedWae: false, extraByAffiliate: new Map() };
+    return { d1Ranges: [], excludeMaterializedWae: true, extraByAffiliate: new Map() };
   }
 
-  const boundsRow = await env.DB.prepare(
-    "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
-  )
-    .bind(programId)
-    .first<{ lo: number | null; hi: number | null }>();
-  const d1Bound =
-    boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
-
-  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
+  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, null]]), {
     rollupDim: "affiliate",
   });
   const part = plan.byProgram.get(programId);
-  if (!part || !plan.hasNonD1Data) {
+  if (!part) {
     return {
-      d1Ranges: "all",
-      excludeMaterializedWae: plan.excludeMaterializedWae,
+      d1Ranges: [],
+      excludeMaterializedWae: true,
       extraByAffiliate: new Map(),
     };
   }
@@ -823,7 +752,7 @@ export async function queryTieredAffiliateTotals(
 
   return {
     d1Ranges: part.d1Ranges,
-    excludeMaterializedWae: plan.excludeMaterializedWae,
+    excludeMaterializedWae: true,
     extraByAffiliate: extra,
   };
 }
@@ -957,9 +886,12 @@ type ClickLogSegment =
 function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
   for (const wr of part.waeRanges) segments.push({ kind: "wae", ...wr });
+  const coveredByRemote: TimeInterval[] = [
+    ...part.waeRanges,
+    ...part.r2Days.map((d) => ({ from: utcDayStartMs(d.day), to: utcDayEndMs(d.day) })),
+  ];
   for (const r of part.d1Ranges) {
-    if (r.samplesOnly) continue;
-    for (const range of subtractIntervals(r, part.waeRanges)) segments.push({ kind: "d1", ...range });
+    for (const range of subtractIntervals(r, coveredByRemote)) segments.push({ kind: "d1", ...range });
   }
   if (part.effectiveRange) {
     for (const dayRow of part.r2Days) {
@@ -1075,7 +1007,7 @@ async function* mergedLogPages(
     yield* remote;
     return;
   }
-  const predicate = seg.kind === "r2" ? "user_agent = 'Capve Funnel Test'" : "substr(id, 1, 6) != 'clk_w_'";
+  const predicate = "user_agent = 'Capve Funnel Test'";
   let pending: ArchivedRawClick[] = [];
   let next = 0;
   let exhausted = false;
@@ -1086,7 +1018,7 @@ async function* mergedLogPages(
       const limit = Math.min(1000, requested);
       pending = (await env.DB.prepare(
         `SELECT id, program_id, affiliate_id, ip, user_agent, created_at, lander_id, offer_id, path_id
-         FROM clicks WHERE program_id = ? AND created_at BETWEEN ? AND ? AND ${predicate}
+         FROM converted_clicks WHERE program_id = ? AND created_at BETWEEN ? AND ? AND ${predicate}
            ${localMaxRowId == null ? "" : "AND rowid <= ?"}
            ${last ? "AND (created_at, id) < (?, ?)" : ""}
          ORDER BY created_at DESC, id DESC LIMIT ?`,
@@ -1130,28 +1062,15 @@ export async function queryTieredClickLog(
   const limit = page.limit ?? 50;
   const offset = page.offset ?? 0;
 
-  const boundsRow =
-    page.from != null && page.to != null
-      ? { lo: page.from, hi: page.to }
-      : await env.DB.prepare(
-          "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
-        )
-          .bind(programId)
-          .first<{ lo: number | null; hi: number | null }>();
-  const d1Bound =
-    boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
-
-  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
+  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, null]]), {
     from: page.from,
     to: page.to,
-    preferD1ForUnprunedRaw: true,
   });
   const part = plan.byProgram.get(programId);
-  if (!part || !plan.hasNonD1Data) return null;
+  if (!part) return [];
 
   const affMap = await programAffiliateInfo(env.DB, programId);
   const pageRows: ClickLogRow[] = [];
-  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   // Translate global (offset, limit) across chronologically ordered disjoint segments
   // (WAE, D1, and R2 sorted newest -> oldest by timestamp) so deep pagination never truncates
@@ -1236,8 +1155,8 @@ export async function queryTieredClickLog(
       let rangeOffset = remainingOffset;
       if (remainingOffset > 0) {
         const cntRow = await env.DB.prepare(
-          `SELECT COUNT(*) AS n FROM clicks c
-           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}`,
+          `SELECT COUNT(*) AS n FROM converted_clicks c
+           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'`,
         )
           .bind(programId, seg.from, seg.to)
           .first<{ n: number }>();
@@ -1253,9 +1172,9 @@ export async function queryTieredClickLog(
           c.id, c.program_id, c.affiliate_id, c.ip, c.user_agent, c.created_at,
           a.name AS affiliate_name, a.code AS affiliate_code,
           EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-        FROM clicks c
+        FROM converted_clicks c
         JOIN affiliates a ON a.id = c.affiliate_id
-        WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}
+        WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'
         ORDER BY c.created_at DESC, c.id DESC
         LIMIT ? OFFSET ?`,
       )
@@ -1306,8 +1225,8 @@ export async function queryTieredClickLog(
       // rows must be skipped. Merge the remaining window with all local rows.
       // Freeze the local insertion boundary with the count. A later funnel
       // sample must not displace a remote row already skipped by the seek.
-      const snapshot = await env.DB.prepare(`SELECT COUNT(*) AS n, MAX(rowid) AS last_id FROM clicks
-        WHERE program_id = ? AND created_at BETWEEN ? AND ? AND substr(id, 1, 6) != 'clk_w_'`)
+      const snapshot = await env.DB.prepare(`SELECT COUNT(*) AS n, MAX(rowid) AS last_id FROM converted_clicks
+        WHERE program_id = ? AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test'`)
         .bind(programId, seg.from, seg.to).first<{ n: number; last_id: number | null }>();
       const local = snapshot?.n ?? 0;
       localMaxRowId = snapshot?.last_id ?? 0;
@@ -1376,30 +1295,16 @@ export async function exportTieredClickLogCsvPages(
 ): Promise<AsyncGenerator<Array<Array<string | number>>> | null> {
   if (!hasTieredClickStorage(env)) return null;
 
-  const boundsRow =
-    filters.from != null && filters.to != null
-      ? { lo: filters.from, hi: filters.to }
-      : await env.DB.prepare(
-          "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
-        )
-          .bind(programId)
-          .first<{ lo: number | null; hi: number | null }>();
-  const d1Bound =
-    boundsRow?.lo != null && boundsRow.hi != null ? { from: boundsRow.lo, to: boundsRow.hi } : null;
-
-  // Always read archived days from immutable R2 during streaming CSV exports so a slow
-  // stream crossing one or more UTC midnights can never lose rows to `pruneArchivedD1Clicks`.
-  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, d1Bound]]), {
+  const plan = await loadTieredClickPlan(env, [programId], new Map([[programId, null]]), {
     from: filters.from,
     to: filters.to,
   });
   const part = plan.byProgram.get(programId);
-  if (!part || !plan.hasNonD1Data) return null;
+  if (!part) return null;
 
   const pageSize = options.pageSize ?? 2_000;
   const maxRows = options.maxRows ?? 100_000;
   const segments = buildOrderedClickLogSegments(part);
-  const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   async function* generate(): AsyncGenerator<Array<Array<string | number>>> {
     const affMap = await programAffiliateInfo(env.DB, programId);
@@ -1443,9 +1348,9 @@ export async function exportTieredClickLogCsvPages(
               c.id AS row_key, c.created_at, a.code AS affiliate_code, a.name AS affiliate_name,
               c.ip, c.lander_id, c.offer_id, c.path_id,
               EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-             FROM clicks c
+             FROM converted_clicks c
              JOIN affiliates a ON a.id = c.affiliate_id
-             WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${excludeWaeSql}${cursorSql}
+             WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'${cursorSql}
              ORDER BY c.created_at DESC, c.id DESC
              LIMIT ?`,
           )

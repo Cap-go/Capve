@@ -2,7 +2,9 @@ import { env, fetchMock, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { exportClickLogCsv } from "../worker/db/reports";
 import { fireS2SPostback } from "../worker/lib/postback";
-import { purgePostbackDeliveries, purgeRawClicks } from "../worker/lib/retention";
+import { purgePostbackDeliveries } from "../worker/lib/retention";
+import { queryWaeClickById, queryWaeGroupedClicks } from "../worker/lib/wae-clicks";
+import type { Env } from "../worker/types";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
 
@@ -41,7 +43,8 @@ async function click(code: string, init: RequestInit = {}) {
   const res = await SELF.fetch(`http://localhost/r/${code}`, { redirect: "manual", ...init });
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("Location")!);
-  return { location, clickId: location.searchParams.get("click_id")! };
+  const cookies = res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  return { location, clickId: location.searchParams.get("click_id")!, cookies };
 }
 
 describe("tracking performance and reliability", () => {
@@ -78,23 +81,19 @@ describe("tracking performance and reliability", () => {
     fetchMock.deactivate();
   });
 
-  it("records the click (unique computed inline) and redirects", async () => {
+  it("records the click (unique via cookie) and redirects", async () => {
     const { program, affiliate } = await setupCampaign();
     const headers = { "user-agent": "perf-test-ua", "cf-connecting-ip": "203.0.113.9" };
 
     const first = await click(affiliate.code, { headers });
     expect(first.location.origin + first.location.pathname).toBe(MERCHANT);
-    const second = await click(affiliate.code, { headers });
+    const second = await click(affiliate.code, { headers: { ...headers, cookie: first.cookies } });
+    expect(second.clickId).not.toBe(first.clickId);
 
-    const rows = await env.DB.prepare(
-      "SELECT id, is_unique FROM clicks WHERE program_id = ? ORDER BY created_at, is_unique DESC",
-    )
-      .bind(program.id)
-      .all<{ id: string; is_unique: number }>();
-    expect(rows.results).toHaveLength(2);
-    const byId = new Map(rows.results.map((row) => [row.id, row.is_unique]));
-    expect(byId.get(first.clickId)).toBe(1);
-    expect(byId.get(second.clickId)).toBe(0);
+    const grouped = await queryWaeGroupedClicks(env as unknown as Env, program.id, "campaign", 0, Date.now() + 60_000, 0);
+    const bucket = grouped.get(program.id);
+    expect(bucket?.clicks).toBe(2);
+    expect(bucket?.unique_clicks).toBe(1);
   });
 
   it("a failing click trigger never breaks the redirect", async () => {
@@ -114,7 +113,7 @@ describe("tracking performance and reliability", () => {
 
     triggerHits.length = 0;
     const { clickId } = await click(affiliate.code);
-    const stored = await env.DB.prepare("SELECT id FROM clicks WHERE id = ?").bind(clickId).first();
+    const stored = await queryWaeClickById(env as unknown as Env, program.id, clickId, Date.now());
     expect(stored).not.toBeNull();
     // The trigger still fires, after the response.
     await vi.waitFor(() => expect(triggerHits).toContain(`/click?cid=${clickId}`));
@@ -218,8 +217,9 @@ describe("tracking performance and reliability", () => {
       .bind(program.id)
       .first<{ user_id: string }>();
 
+    const storageEnv = env as unknown as Env;
     const pages: string[][] = [];
-    for await (const rows of exportClickLogCsv(env.DB, program.id, owner!.user_id, {}, {
+    for await (const rows of exportClickLogCsv(env.DB, program.id, owner!.user_id, { storage_env: storageEnv }, {
       maxRows: 3,
       pageSize: 2,
     })) {
@@ -228,7 +228,7 @@ describe("tracking performance and reliability", () => {
     expect(pages.map((p) => p.length)).toEqual([2, 1]);
 
     const all: string[] = [];
-    for await (const rows of exportClickLogCsv(env.DB, program.id, owner!.user_id, {}, { pageSize: 2 })) {
+    for await (const rows of exportClickLogCsv(env.DB, program.id, owner!.user_id, { storage_env: storageEnv }, { pageSize: 2 })) {
       all.push(...rows.map((row) => String(row[0])));
     }
     expect(all).toHaveLength(5);
@@ -242,24 +242,5 @@ describe("tracking performance and reliability", () => {
     const lines = (await res.text()).trim().split("\n");
     expect(lines[0]).toBe("click_id,time,affiliate_code,affiliate_name,ip,lander_id,offer_id,path_id,converted");
     expect(lines).toHaveLength(6);
-  });
-
-  it("purges old raw clicks without conversions only", async () => {
-    const { program, affiliate } = await setupCampaign();
-    const { clickId: converted } = await click(affiliate.code);
-    const { clickId: raw } = await click(affiliate.code);
-    const { clickId: recent } = await click(affiliate.code);
-    const old = Date.now() - 40 * 24 * 60 * 60 * 1000;
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id IN (?, ?)")
-      .bind(old, converted, raw)
-      .run();
-    await SELF.fetch(`http://localhost/click?cnv_id=${converted}&payout=1&disable_postback=1`);
-
-    const deleted = await purgeRawClicks(env.DB, 30, { batchSize: 1 });
-    expect(deleted).toBeGreaterThanOrEqual(1);
-    const { results } = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?")
-      .bind(program.id)
-      .all<{ id: string }>();
-    expect(results.map((r) => r.id).sort()).toEqual([converted, recent].sort());
   });
 });

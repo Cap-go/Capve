@@ -119,7 +119,7 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
         p.user_id AS program_user_id, p.status AS program_status, p.campaign_key, c.traffic_source_id,
         a.code AS affiliate_code,
         o.url AS offer_url
-       FROM clicks c
+       FROM converted_clicks c
        JOIN programs p ON p.id = c.program_id
        LEFT JOIN affiliates a ON a.id = c.affiliate_id
        LEFT JOIN offers o ON o.id = c.offer_id AND o.user_id = p.user_id

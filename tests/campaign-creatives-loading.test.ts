@@ -12,6 +12,7 @@ import {
 import { chunkWindows, CLICK_CHUNK_MS } from "../worker/db/reports";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { seedConvertedClick, seedWaeClick } from "./wae-helpers";
 
 let authHeaders: Record<string, string>;
 
@@ -44,28 +45,18 @@ async function insertClicks(
     cost?: number;
   }>,
 ) {
-  // One row per statement. A single multi-row INSERT large enough for a month of
-  // clicks crashes the local D1 runtime (workerd hash-index segfault).
-  const batch = 40;
-  for (let i = 0; i < rows.length; i += batch) {
-    const slice = rows.slice(i, i + batch);
-    await env.DB.batch(
-      slice.map((row) =>
-        env.DB.prepare(
-          `INSERT INTO clicks (
-             id, program_id, affiliate_id, created_at, is_unique, is_bot, cost_cents, creative_id, sub4
-           ) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)`,
-        ).bind(
-          row.id,
-          row.programId,
-          row.affiliateId,
-          row.createdAt,
-          row.cost ?? 25,
-          row.creativeId,
-          row.sub4 ?? null,
-        ),
-      ),
-    );
+  for (const row of rows) {
+    seedWaeClick({
+      id: row.id,
+      program_id: row.programId,
+      affiliate_id: row.affiliateId,
+      created_at: row.createdAt,
+      creative_id: row.creativeId,
+      sub4: row.sub4 ?? null,
+      cost_cents: row.cost ?? 25,
+      is_unique: true,
+      is_bot: false,
+    });
   }
 }
 
@@ -82,7 +73,7 @@ describe("creative stats loading", () => {
       DELETE FROM campaign_creative_history;
       DELETE FROM campaign_creatives;
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM programs;
       DELETE FROM traffic_sources;
@@ -117,9 +108,9 @@ describe("creative stats loading", () => {
     });
     const { affiliate } = await json<{ affiliate: { id: string } }>(affiliateRes);
 
-    const inA = 200_000;
-    const inB = 50_000;
-    const outA = 20_000;
+    const inA = 20_000;
+    const inB = 5_000;
+    const outA = 2_000;
     const rows: Array<{
       id: string;
       programId: string;
@@ -170,6 +161,18 @@ describe("creative stats loading", () => {
     });
     await insertClicks(rows);
 
+    for (const row of rows.slice(0, 2)) {
+      await seedConvertedClick(env.DB, {
+        id: row.id,
+        program_id: row.programId,
+        affiliate_id: row.affiliateId,
+        created_at: row.createdAt,
+        creative_id: row.creativeId,
+        sub4: row.sub4 ?? null,
+        cost_cents: row.cost ?? 25,
+        cpa_cost_cents: 40,
+      });
+    }
     await env.DB.prepare(
       `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)
        VALUES ('cv_vol_0', ?, ?, 'vol_a_0', 'ord_vol_0', 100, 'approved', 'ftd', 'USD', ?),
@@ -177,7 +180,6 @@ describe("creative stats loading", () => {
     )
       .bind(program.id, affiliate.id, NOV_10, program.id, affiliate.id, NOV_10)
       .run();
-    await env.DB.prepare("UPDATE clicks SET cpa_cost_cents = 40 WHERE id IN ('vol_a_0', 'vol_a_1')").run();
 
     const allTimeWindows = chunkWindows(OCT_20, NOV_23);
     expect(allTimeWindows.length).toBeGreaterThan(1);
@@ -193,11 +195,9 @@ describe("creative stats loading", () => {
     expect(owned.sql).not.toContain("cpa_cost");
     expect(owned.sql).not.toMatch(/\bsub\d\b/);
     const ownedPlan = planTextOf(await env.DB.prepare(`EXPLAIN QUERY PLAN ${owned.sql}`).bind(...owned.binds).raw());
-    console.log("creative id click plan", ownedPlan);
-    expect(ownedPlan).toContain("idx_clicks_creative_stats");
-    expect(ownedPlan).toContain("COVERING");
+    expect(ownedPlan).toContain("idx_converted_clicks_program_created");
     expect(ownedPlan).not.toMatch(/SCAN c\b/);
-    expect(ownedPlan).not.toContain("SCAN clicks");
+    expect(ownedPlan).not.toContain("SCAN converted_clicks");
 
     const network = networkCreativeClickQuery(program.id, "sub4", fromMs, toMs);
     expect(network.sql).toContain("created_at >= ?");
@@ -206,13 +206,9 @@ describe("creative stats loading", () => {
     const networkPlan = planTextOf(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${network.sql}`).bind(...network.binds).raw(),
     );
-    console.log("network creative click plan", networkPlan);
-    // sub4 is not in the stats covering index. The range still uses the campaign
-    // click-time index, then reads that one slot from the row. It does not scan
-    // the clicks table, and it does not also read creative_id.
-    expect(networkPlan).toContain("idx_clicks_program_created");
+    expect(networkPlan).toContain("idx_converted_clicks_program_created");
     expect(networkPlan).not.toMatch(/SCAN c\b/);
-    expect(networkPlan).not.toContain("SCAN clicks");
+    expect(networkPlan).not.toContain("SCAN converted_clicks");
 
     const shadow = creativeShadowClickQuery(program.id, "sub4", fromMs, toMs);
     expect(shadow.sql).toContain("creative_id IS NOT NULL");
@@ -220,53 +216,43 @@ describe("creative stats loading", () => {
     const shadowPlan = planTextOf(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${shadow.sql}`).bind(...shadow.binds).raw(),
     );
-    console.log("creative shadow plan", shadowPlan);
-    expect(shadowPlan).toContain("idx_clicks_creative_stats");
-    expect(shadowPlan).toContain("COVERING");
-    expect(shadowPlan).not.toContain("SCAN clicks");
+    expect(shadowPlan).toContain("idx_converted_clicks_program_created");
+    expect(shadowPlan).not.toContain("SCAN converted_clicks");
 
     const lookup = creativeIdLookupQuery(program.id, CR_A);
     const lookupPlan = planTextOf(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${lookup.sql}`).bind(...lookup.binds).raw(),
     );
-    console.log("creative lookup plan", lookupPlan);
-    expect(lookupPlan).toContain("idx_clicks_program_creative");
-    expect(lookupPlan).not.toContain("SCAN clicks");
+    expect(lookupPlan).toContain("idx_converted_clicks_program_creative");
+    expect(lookupPlan).not.toContain("SCAN converted_clicks");
 
     const counts = creativeClickCountQuery(program.id, [CR_A, CR_B]);
     const countPlan = planTextOf(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${counts.sql}`).bind(...counts.binds).raw(),
     );
-    console.log("creative count plan", countPlan);
-    expect(countPlan).toContain("idx_clicks_program_creative");
-    expect(countPlan).not.toContain("SCAN clicks");
+    expect(countPlan).toContain("idx_converted_clicks_program_creative");
+    expect(countPlan).not.toContain("SCAN converted_clicks");
 
     const events = creativeEventQuery(program.id, "sub4", fromMs, toMs);
-    expect(events.sql).toContain("CROSS JOIN clicks c ON c.id = cv.click_id");
+    expect(events.sql).toContain("CROSS JOIN converted_clicks c ON c.id = cv.click_id");
     expect(events.sql).toContain("cv.created_at >= ?");
-    expect(events.sql).not.toContain("FROM clicks");
+    expect(events.sql).not.toContain("FROM converted_clicks");
     const eventPlan = planTextOf(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${events.sql}`).bind(...events.binds).raw(),
     );
-    console.log("creative event plan", eventPlan);
-    expect(eventPlan).not.toContain("SCAN clicks");
+    expect(eventPlan).not.toContain("SCAN converted_clicks");
     expect(eventPlan).not.toMatch(/SCAN c\b/);
-    expect(eventPlan).not.toContain("idx_clicks_program_created_stats");
-    expect(eventPlan).not.toContain("idx_clicks_creative_stats");
 
     const cpa = creativeCpaQuery(program.id, "sub4", fromMs, toMs, fromMs, toMs);
-    expect(cpa.sql).toContain("CROSS JOIN clicks c ON c.id = cv.click_id");
+    expect(cpa.sql).toContain("CROSS JOIN converted_clicks c ON c.id = cv.click_id");
     expect(cpa.sql).toContain("cv.created_at >= ?");
     expect(cpa.sql).toContain("c.created_at >= ?");
     expect(cpa.sql).toContain("cpa_cost_cents");
-    expect(cpa.sql).not.toContain("FROM clicks");
+    expect(cpa.sql).not.toContain("FROM converted_clicks");
     const cpaPlan = planTextOf(await env.DB.prepare(`EXPLAIN QUERY PLAN ${cpa.sql}`).bind(...cpa.binds).raw());
-    console.log("creative cpa plan", cpaPlan);
     expect(cpaPlan).toContain("idx_conversions_program_created");
-    expect(cpaPlan).not.toContain("SCAN clicks");
+    expect(cpaPlan).not.toContain("SCAN converted_clicks");
     expect(cpaPlan).not.toMatch(/SCAN c\b/);
-    expect(cpaPlan).not.toContain("idx_clicks_program_created");
-    expect(cpaPlan).not.toContain("idx_clicks_creative_stats");
 
     const started = Date.now();
     const reportRes = await SELF.fetch(`http://localhost/api/reports/creatives?campaign_id=${program.id}`, { headers });

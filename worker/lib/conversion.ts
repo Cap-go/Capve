@@ -259,14 +259,12 @@ export async function createConversion(
 }
 
 /**
- * Builds the `INSERT OR IGNORE INTO clicks` statement for materializing a single converted
+ * Builds the `INSERT OR IGNORE INTO converted_clicks` statement for materializing a single converted
  * WAE/archived click into D1.
  * - Optional routing FKs (`path_id`, `lander_id`, `offer_id`, `creative_id`, `traffic_source_id`)
  *   resolve via scalar subqueries so deleted entities become NULL instead of failing FK checks.
  * - Preserves an explicit archived `cpa_cost_cents` snapshot (including NULL) rather than
  *   falling back to the traffic source's current CPA rate.
- * - Because `clk_w_` IDs are excluded from `billing_count_click` and WAE click scans,
- *   materializing converted clicks never double-counts billing or report clicks.
  */
 export function buildMaterializeClickStatement(
   db: D1Database,
@@ -278,7 +276,7 @@ export function buildMaterializeClickStatement(
     Boolean(e && Object.prototype.hasOwnProperty.call(e, "cpa_cost_cents") && e.cpa_cost_cents !== undefined);
   return db
     .prepare(
-      `INSERT OR IGNORE INTO clicks (
+      `INSERT OR IGNORE INTO converted_clicks (
         id, program_id, affiliate_id, ip, user_agent,
         path_id, lander_id, offer_id, creative_id,
         country, continent, region, city, device_type, os, browser,
@@ -335,10 +333,10 @@ export function buildMaterializeClickStatement(
         is_unique = excluded.is_unique,
         traffic_source_id = excluded.traffic_source_id,
         cpa_cost_cents = excluded.cpa_cost_cents,
-        cost_cents = COALESCE(clicks.cost_cents, excluded.cost_cents),
-        lp_clicked_at = COALESCE(clicks.lp_clicked_at, excluded.lp_clicked_at)
-      WHERE ? AND substr(clicks.id, 1, 6) = 'clk_w_' AND clicks.user_agent IS NULL
-        AND clicks.country IS NULL AND clicks.device_type IS NULL`,
+        cost_cents = COALESCE(converted_clicks.cost_cents, excluded.cost_cents),
+        lp_clicked_at = COALESCE(converted_clicks.lp_clicked_at, excluded.lp_clicked_at)
+      WHERE ? AND substr(converted_clicks.id, 1, 6) = 'clk_w_' AND converted_clicks.user_agent IS NULL
+        AND converted_clicks.country IS NULL AND converted_clicks.device_type IS NULL`,
     )
     .bind(
       click.id,

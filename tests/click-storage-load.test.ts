@@ -14,7 +14,7 @@ describe("overlapping 50,400-group spend imports", () => {
   const hour = 3_600_000;
   let start: number;
   let storage: Env;
-  const settings = { APP_URL: "https://capve.app", CLICK_STORAGE_MODE: "wae",
+  const settings = { APP_URL: "https://capve.app",
     CF_ACCOUNT_ID: "a", CF_ANALYTICS_API_TOKEN: "t", CLICKS_AE: { writeDataPoint() {} } } as const;
   const count = 2100;
   const hours = 24;

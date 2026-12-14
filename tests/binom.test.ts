@@ -2,6 +2,9 @@ import { env, fetchMock, SELF } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { registerTestUser, settle } from "./helpers";
 import { initSql } from "./schema";
+import { queryWaeClickById } from "../worker/lib/wae-clicks";
+import { localWaePoints } from "../worker/lib/wae-local";
+import type { Env } from "../worker/types";
 
 const MERCHANT = "https://merchant.example.com/pricing";
 const IPHONE_UA =
@@ -68,7 +71,11 @@ async function click(code: string, query = "", init: RequestInit = {}) {
   });
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get("Location")!);
-  return { location, clickId: location.searchParams.get("click_id")! };
+  const cookie = res.headers
+    .getSetCookie()
+    .map((c) => c.split(";")[0]!)
+    .join("; ");
+  return { location, clickId: location.searchParams.get("click_id")!, cookie };
 }
 
 async function postback(query: string) {
@@ -159,7 +166,7 @@ describe("binom parity", () => {
       "CF-Connecting-IP": "203.0.113.7",
       Referer: "https://news.example.org/article",
     };
-    const { location, clickId } = await click(
+    const { location, clickId, cookie } = await click(
       affiliate.code,
       "?sub1=zone42&sub10=x&clickid=ext-1&cost=0.05",
       { headers, cf: { country: "fr", city: "Paris", region: "IDF", asOrganization: "Orange" } } as RequestInit,
@@ -170,9 +177,8 @@ describe("binom parity", () => {
     expect(location.searchParams.get("o")).toBe(offerId);
     expect(location.searchParams.get("ext")).toBe("ext-1");
 
-    const row = await env.DB.prepare("SELECT * FROM clicks WHERE id = ?").bind(clickId).first<
-      Record<string, string | number | null>
-    >();
+    const testEnv = env as unknown as Env;
+    const row = await queryWaeClickById(testEnv, program.id, clickId, Date.now());
     expect(row?.device_type).toBe("mobile");
     expect(row?.os).toBe("iOS");
     expect(row?.browser).toBe("Safari");
@@ -181,25 +187,21 @@ describe("binom parity", () => {
     expect(row?.sub10).toBe("x");
     expect(row?.external_id).toBe("ext-1");
     expect(row?.cost_cents).toBe(5);
-    expect(row?.is_unique).toBe(1);
-    expect(row?.is_bot).toBe(0);
+    expect(row?.is_unique).toBe(true);
+    expect(row?.is_bot).toBe(false);
     {
       expect(row?.country).toBe("FR");
       expect(location.searchParams.get("geo")).toBe("FR");
       expect(row?.isp).toBe("Orange");
     }
 
-    const repeat = await click(affiliate.code, "", { headers });
-    const repeatRow = await env.DB.prepare("SELECT is_unique FROM clicks WHERE id = ?")
-      .bind(repeat.clickId)
-      .first<{ is_unique: number }>();
-    expect(repeatRow?.is_unique).toBe(0);
+    const repeat = await click(affiliate.code, "", { headers: { ...headers, Cookie: cookie } });
+    const repeatRow = await queryWaeClickById(testEnv, program.id, repeat.clickId, Date.now());
+    expect(repeatRow?.is_unique).toBe(false);
 
     const bot = await click(affiliate.code, "", { headers: { "User-Agent": "Googlebot/2.1" } });
-    const botRow = await env.DB.prepare("SELECT is_bot FROM clicks WHERE id = ?")
-      .bind(bot.clickId)
-      .first<{ is_bot: number }>();
-    expect(botRow?.is_bot).toBe(1);
+    const botRow = await queryWaeClickById(testEnv, program.id, bot.clickId, Date.now());
+    expect(botRow?.is_bot).toBe(true);
   });
 
   it("groups reports by dimension with approved conversions and per-click cost", async () => {
@@ -215,7 +217,7 @@ describe("binom parity", () => {
     const ios = { headers: { "User-Agent": IPHONE_UA, "CF-Connecting-IP": "198.51.100.1" } };
     const win = { headers: { "User-Agent": DESKTOP_UA, "CF-Connecting-IP": "198.51.100.2" } };
     const a = await click(affiliate.code, "?sub1=A&cost=0.30", ios);
-    await click(affiliate.code, "?sub1=A", ios);
+    await click(affiliate.code, "?sub1=A", { headers: { ...ios.headers, Cookie: a.cookie } });
     const c = await click(affiliate.code, "?sub1=B", win);
 
     await postback(`cnv_id=${a.clickId}&payout=20&cnv_status=sale`);
@@ -276,19 +278,17 @@ describe("binom parity", () => {
     });
     const { location, clickId } = await click(affiliate.code, "?sub2=kw");
     expect(location.hostname).toBe("lander.example.com");
-    expect(location.searchParams.get("next")).toMatch(new RegExp(`/lp/${clickId}$`));
+    const nextUrl = location.searchParams.get("next")!;
+    expect(nextUrl).toMatch(new RegExp(`/lp/${clickId}\\?t=`));
 
-    const lp = await SELF.fetch(`http://localhost/lp/${clickId}`, { redirect: "manual" });
+    const lp = await SELF.fetch(nextUrl, { redirect: "manual" });
     expect(lp.status).toBe(302);
     const offer = new URL(lp.headers.get("Location")!);
     expect(offer.hostname).toBe("offer.example.com");
     expect(offer.searchParams.get("cid")).toBe(clickId);
     expect(offer.searchParams.get("s2")).toBe("kw");
 
-    const row = await env.DB.prepare("SELECT lp_clicked_at FROM clicks WHERE id = ?")
-      .bind(clickId)
-      .first<{ lp_clicked_at: number | null }>();
-    expect(row?.lp_clicked_at).toBeGreaterThan(0);
+    expect(localWaePoints().some((p) => p.blobs[0] === "lp" && p.blobs[16] === clickId)).toBe(true);
 
     const missing = await SELF.fetch("http://localhost/lp/clk_missing", { redirect: "manual" });
     expect(missing.status).toBe(404);

@@ -60,7 +60,7 @@ describe("affiliate tracking flow", () => {
     }
     await env.DB.exec(`
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM programs;
       DELETE FROM auth_tokens;

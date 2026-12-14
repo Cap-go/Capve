@@ -66,7 +66,7 @@ describe("campaign routing", () => {
       DELETE FROM paths;
       DELETE FROM rotations;
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM offers;
       DELETE FROM landers;

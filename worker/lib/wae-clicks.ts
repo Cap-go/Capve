@@ -38,9 +38,8 @@
  */
 
 import { isSignedClickId } from "./click-token";
+import { createLocalWaeDataset, localWaeQuerySql } from "./wae-local";
 import type { ClickLogRow, Env } from "../types";
-
-export type ClickStorageMode = "d1" | "hybrid" | "wae";
 
 export const DEFAULT_WAE_DATASET = "capve_clicks";
 export const DEFAULT_HOT_DAYS = 90;
@@ -111,31 +110,25 @@ export function addBucket(target: ClickAggregateBucket, delta: Partial<ClickAggr
   }
 }
 
-/** True when WAE SQL API can be queried (requires dataset binding or explicit mode + account ID + API token). */
-export function isWaeReadReady(env: Env): boolean {
-  return Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_ANALYTICS_API_TOKEN?.trim());
+/**
+ * True only in local dev / Vitest (`LOCAL_WAE_EMULATOR = "true"`) when real Cloudflare
+ * WAE SQL credentials (`CF_ANALYTICS_API_TOKEN`) are not configured.
+ */
+export function useLocalWaeEmulator(env: Env): boolean {
+  return env.LOCAL_WAE_EMULATOR === "true" && !env.CF_ANALYTICS_API_TOKEN?.trim();
 }
 
-/**
- * Resolves the effective storage mode safely:
- * - 'wae' requires CLICKS_AE + CLICKS_ARCHIVE + CF_ACCOUNT_ID + CF_ANALYTICS_API_TOKEN.
- *   If CLICK_STORAGE_MODE='wae' is configured before the R2 archive binding or SQL token is set,
- *   it gracefully degrades to 'hybrid' (dual-writing to D1 + WAE so clicks are never lost after
- *   WAE's 90-day retention window).
- * - 'hybrid' requires CLICKS_AE (dual-writes to D1 + WAE, reads from D1 + R2).
- * - 'd1' is the default for self-hosters and tests without WAE credentials.
- */
-export function resolveClickStorageMode(env: Env): ClickStorageMode {
-  const configured = (env.CLICK_STORAGE_MODE ?? "").trim().toLowerCase();
-  if (configured === "wae") {
-    if (env.CLICKS_AE && env.CLICKS_ARCHIVE && isWaeReadReady(env)) return "wae";
-    if (env.CLICKS_AE) return "hybrid";
-    return "d1";
+/** True when WAE SQL API (or the local dev/test emulator) can be queried. */
+export function isWaeReadReady(env: Env): boolean {
+  return Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_ANALYTICS_API_TOKEN?.trim()) || useLocalWaeEmulator(env);
+}
+
+/** Returns the active Analytics Engine dataset binding (or the local emulator in dev/tests). */
+export function getWaeDataset(env: Env): AnalyticsEngineDataset | null {
+  if (useLocalWaeEmulator(env)) {
+    return createLocalWaeDataset(waeDatasetName(env));
   }
-  if (configured === "hybrid") {
-    return env.CLICKS_AE ? "hybrid" : "d1";
-  }
-  return "d1";
+  return env.CLICKS_AE ?? null;
 }
 
 /** Max WAE `writeDataPoint` calls allowed for a single cost-update invocation (Cloudflare limit is 250). */
@@ -261,8 +254,7 @@ export function writeClickDataPoint(ae: AnalyticsEngineDataset, click: WaeClickR
   const unknownCostCount = isBot === 0 && !costKnown ? 1 : 0;
 
   ae.writeDataPoint({
-    // D1 mirrors use a separate index so campaign queries never count both copies.
-    indexes: [click.id.startsWith("clk_w_") ? click.program_id : `d1:${click.program_id}`],
+    indexes: [click.program_id],
     blobs: [
       "click",
       click.affiliate_id,
@@ -348,7 +340,7 @@ export function writeLpClickDataPoint(
   const packedGeo = lp.packed_geo ?? packGeoNet(lp);
   const asn = typeof lp.asn === "number" && Number.isFinite(lp.asn) && lp.asn > 0 ? Math.trunc(lp.asn) : 0;
   ae.writeDataPoint({
-    indexes: [lp.click_id.startsWith("clk_w_") ? lp.program_id : `d1:${lp.program_id}`],
+    indexes: [lp.program_id],
     blobs: [
       "lp",
       lp.affiliate_id,
@@ -1121,6 +1113,9 @@ export async function queryWaeSql<T extends Record<string, unknown>>(
   sql: string,
   signal?: AbortSignal,
 ): Promise<T[]> {
+  if (useLocalWaeEmulator(env)) {
+    return localWaeQuerySql<T>(waeDatasetName(env), sql);
+  }
   if (!isWaeReadReady(env)) return [];
   const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(env.CF_ACCOUNT_ID!.trim())}/analytics_engine/sql`;
   const res = await fetch(url, {
@@ -1918,7 +1913,7 @@ export async function forEachWaeRawClicksPageForDay(
 
 /** Entity IDs are globally unique. A single lookup covers all of an owner's campaigns. */
 export async function liveEntityHasClicks(env: Env, kind: "offer" | "lander", id: string) {
-  if (resolveClickStorageMode(env) !== "wae") return null;
+  if (!isWaeReadReady(env)) return null;
   const rows = await queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)}
     WHERE blob1 = 'click' AND ${kind === "offer" ? "blob3" : "blob4"} = ${sqlLiteral(id)} LIMIT 1`);
   return rows.length > 0;

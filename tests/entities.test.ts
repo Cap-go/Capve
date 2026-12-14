@@ -28,7 +28,7 @@ describe("phase 2 entities", () => {
       DELETE FROM traffic_sources;
       DELETE FROM groups;
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM programs;
       DELETE FROM auth_tokens;

@@ -38,7 +38,6 @@ import {
   packSubs6To10,
   queryWaeMonthlyBillingClicks,
   queryWaeReconciledCostPerClick,
-  resolveClickStorageMode,
   type ClickAggregateBucket,
   type WaeClickRecord,
 } from "./wae-clicks";
@@ -648,515 +647,6 @@ async function indexArchiveRefs(db: D1Database, programId: string, lines: string
     .bind(programId, "[" + [...refs].join(",") + "]").run();
 }
 
-async function indexLegacyPart(db: D1Database, programId: string, key: string, lines: string[]) {
-  await indexArchiveRefs(db, programId, lines);
-  const ids = lines.map(line => (JSON.parse(line) as ArchivedRawClick).id)
-    .filter(id => !id.startsWith("clk_w_"));
-  if (!ids.length) return;
-  await db.prepare(
-    `INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
-     SELECT value, ?, ? FROM json_each(?)`,
-  ).bind(programId, key, JSON.stringify(ids)).run();
-}
-
-function parseNonNegativeIntVar(value: unknown): number | null {
-  if (value == null) return null;
-  const str = String(value).trim();
-  if (!/^\d+$/.test(str)) return null;
-  const n = Number(str);
-  return Number.isSafeInteger(n) ? n : null;
-}
-
-export function d1ArchiveAfterDays(env: Env): number {
-  const hot = hotRetentionDays(env);
-  const raw = parseNonNegativeIntVar(env.D1_ARCHIVE_AFTER_DAYS);
-  if (raw == null) return hot;
-  return Math.min(hot, raw);
-}
-
-export function d1PruneAfterDays(env: Env): number {
-  const hot = hotRetentionDays(env);
-  // D1 and hybrid modes query `clicks` over the last 24h for visitor uniqueness (`recordClick`),
-  // so they must keep at least 1 completed UTC day before pruning. Only WAE mode can use 0.
-  const minPruneDays = resolveClickStorageMode(env) === "wae" ? 0 : 1;
-  const raw = parseNonNegativeIntVar(env.D1_PRUNE_AFTER_DAYS);
-  if (raw == null) return hot;
-  return Math.max(minPruneDays, d1ArchiveAfterDays(env), Math.min(hot, raw));
-}
-
-/**
- * Archives completed UTC days in D1 `clicks` older than `D1_ARCHIVE_AFTER_DAYS` (default `hotDays`)
- * to R2 (both daily rollup and lossless gzipped raw NDJSON), verifying R2 persistence before recording
- * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces
- * `D1_PRUNE_AFTER_DAYS` for `source = 'd1'` and `CLICK_HOT_DAYS` for `source = 'wae'`).
- */
-export async function archiveD1ClicksToR2(
-  env: Env,
-  opts: { now?: number; hotDays?: number; maxDaysPerRun?: number; maxPagesPerRun?: number; pageSize?: number; maxKeysPerDim?: number } = {},
-): Promise<{ archivedDays: number; archivedClicks: number }> {
-  if (!env.CLICKS_ARCHIVE) return { archivedDays: 0, archivedClicks: 0 };
-  const now = opts.now ?? Date.now();
-  const archiveAfterDays = opts.hotDays ?? d1ArchiveAfterDays(env);
-  const maxDays = opts.maxDaysPerRun ?? 14;
-  // Never archive today's incomplete UTC day; cutoff is start of UTC day `archiveAfterDays` ago.
-  const cutoffDay = utcDayString(now - archiveAfterDays * DAY_MS);
-  const cutover = resolveClickStorageMode(env) === "wae" ? (await getClickStorageState(env.DB)).cutover_at : null;
-  // A mixed day must be published by the WAE collector, never by D1 alone.
-  const cutoffMs = Math.min(utcDayStartMs(cutoffDay), cutover == null ? Infinity : utcDayStartMs(utcDayString(cutover)));
-
-  // Find distinct (program_id, UTC day) pairs in D1 older than cutoff that are not yet archived.
-  const candidates = await env.DB.prepare(
-    `SELECT p.user_id, c.program_id, c.day
-     FROM d1_click_days c JOIN programs p ON p.id = c.program_id
-     LEFT JOIN click_archive_days a ON a.program_id = c.program_id AND a.day = c.day
-     WHERE c.day < ? AND a.day IS NULL
-     ORDER BY c.last_attempt, c.day ASC
-     LIMIT ?`,
-  )
-    .bind(utcDayString(cutoffMs), maxDays)
-    .all<{ user_id: string; program_id: string; day: string }>();
-
-  await env.DB.prepare("DELETE FROM click_archive_guards WHERE expires_at <= ?").bind(Date.now()).run();
-  let archivedDays = 0;
-  let archivedClicks = 0;
-  const budget = { pages: opts.maxPagesPerRun ?? 40, pageSize: Math.max(1, Math.min(2000, opts.pageSize ?? 2000)) };
-
-  for (const { user_id: accountId, program_id: programId, day } of candidates.results) {
-    if (budget.pages <= 0) break;
-    const archiveStartedAt = Date.now();
-    const startMs = utcDayStartMs(day);
-    const endMs = startMs + DAY_MS;
-    const token = crypto.randomUUID();
-    const guard = await env.DB.prepare(
-      `INSERT INTO click_archive_guards (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
-       SELECT ?, ?, ?, ?, ?, 'archive', ?
-       WHERE NOT EXISTS (SELECT 1 FROM click_archive_guards
-         WHERE account_id = ? AND (program_id IS NULL OR program_id = ?) AND from_ms < ? AND to_ms >= ?)
-       AND NOT EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?)
-       RETURNING token`,
-    ).bind(token, accountId, programId, startMs, endMs - 1, archiveStartedAt + 16 * 60_000,
-      accountId, programId, endMs, startMs, programId, day).first();
-    if (!guard) continue;
-    try {
-      const exportToken = await env.DB.prepare(
-        `UPDATE d1_click_days SET last_attempt = ?, export_token = COALESCE(export_token, ?)
-         WHERE program_id = ? AND day = ? RETURNING export_token`,
-      ).bind(archiveStartedAt, token, programId, day).first<string>("export_token");
-      if (!exportToken) continue;
-      const totalClicks = await archiveGuardedDay(env, env.CLICKS_ARCHIVE, programId, day,
-        startMs, endMs, token, now, exportToken, budget, opts.maxKeysPerDim);
-      if (totalClicks != null) {
-        archivedDays++;
-        archivedClicks += totalClicks;
-      }
-    } catch (error) {
-      console.error("[archive] D1 export failed", programId, day, error);
-    } finally {
-      try {
-        await env.DB.prepare("DELETE FROM click_archive_guards WHERE token = ?").bind(token).run();
-      } catch (error) {
-        // The lease expires independently of the committed archive.
-        console.error("[archive] guard cleanup failed", error);
-      }
-    }
-  }
-  return { archivedDays, archivedClicks };
-}
-
-async function archiveGuardedDay(
-  env: Env, bucket: R2Bucket, programId: string, day: string, startMs: number, endMs: number,
-  token: string, now: number, exportToken: string,
-  budget: { pages: number; pageSize: number }, maxKeysPerDim?: number,
-): Promise<number | null> {
-  const progressKey = `progress/d1/${programId}/${day}.json.gz`;
-  const saved = await getGzipJson<{
-    exportToken: string; cursorCreatedAt: number; cursorId: string;
-    rawKeys: string[]; rollup: DailyClickRollup;
-  }>(bucket, progressKey);
-  const progress = saved?.exportToken === exportToken ? saved : null;
-  const rollup = progress?.rollup ?? createEmptyRollup(programId, day, "d1");
-  const rawKeys = progress?.rawKeys ?? [];
-  let partLines: string[] = [];
-  let partIndex = rawKeys.length;
-  let totalClicks = rollup.total.clicks;
-  let realClicks = totalClicks - rollup.total.bots;
-  let cursorCreatedAt = progress?.cursorCreatedAt ?? -1;
-  let cursorId = progress?.cursorId ?? "";
-  const PAGE = budget.pageSize;
-  let complete = false;
-  while (budget.pages > 0) {
-    budget.pages--;
-    const rows = await env.DB.prepare(
-      `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
-              creative_id, traffic_source_id, country, continent, region, city, device_type,
-              os, browser, isp, asn, language, connection, referrer_domain, external_id,
-              sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
-              cost_cents, cpa_cost_cents, is_unique, is_bot, lp_clicked_at, created_at
-       FROM clicks
-       WHERE program_id = ?
-         AND created_at >= ? AND created_at < ?
-         AND substr(id, 1, 9) != 'clk_test_'
-         AND substr(id, 1, 6) != 'clk_w_'
-         AND COALESCE(user_agent, '') != 'Capve Funnel Test'
-         AND (created_at, id) > (?, ?)
-       ORDER BY created_at ASC, id ASC
-       LIMIT ?`,
-    )
-      .bind(programId, Math.max(startMs, cursorCreatedAt), endMs, cursorCreatedAt, cursorId, PAGE)
-      .all<Record<string, unknown>>();
-
-    if (rows.results.length === 0) { complete = true; break; }
-
-    for (const r of rows.results) {
-      const click: ArchivedRawClick = {
-        id: String(r.id),
-        program_id: String(r.program_id),
-        affiliate_id: String(r.affiliate_id),
-        ip: (r.ip as string | null) ?? null,
-        user_agent: (r.user_agent as string | null) ?? null,
-        path_id: (r.path_id as string | null) ?? null,
-        lander_id: (r.lander_id as string | null) ?? null,
-        offer_id: (r.offer_id as string | null) ?? null,
-        creative_id: (r.creative_id as string | null) ?? null,
-        traffic_source_id: (r.traffic_source_id as string | null) ?? null,
-        country: (r.country as string | null) ?? null,
-        continent: (r.continent as string | null) ?? null,
-        region: (r.region as string | null) ?? null,
-        city: (r.city as string | null) ?? null,
-        device_type: (r.device_type as string | null) ?? null,
-        os: (r.os as string | null) ?? null,
-        browser: (r.browser as string | null) ?? null,
-        isp: (r.isp as string | null) ?? null,
-        asn: r.asn != null ? Number(r.asn) : null,
-        language: (r.language as string | null) ?? null,
-        connection: (r.connection as string | null) ?? null,
-        referrer_domain: (r.referrer_domain as string | null) ?? null,
-        external_id: (r.external_id as string | null) ?? null,
-        sub1: (r.sub1 as string | null) ?? null,
-        sub2: (r.sub2 as string | null) ?? null,
-        sub3: (r.sub3 as string | null) ?? null,
-        sub4: (r.sub4 as string | null) ?? null,
-        sub5: (r.sub5 as string | null) ?? null,
-        sub6: (r.sub6 as string | null) ?? null,
-        sub7: (r.sub7 as string | null) ?? null,
-        sub8: (r.sub8 as string | null) ?? null,
-        sub9: (r.sub9 as string | null) ?? null,
-        sub10: (r.sub10 as string | null) ?? null,
-        cost_cents: r.cost_cents != null ? Number(r.cost_cents) : null,
-        cpa_cost_cents: r.cpa_cost_cents != null ? Number(r.cpa_cost_cents) : null,
-        is_unique: Number(r.is_unique ?? 1) === 1,
-        is_bot: Number(r.is_bot ?? 0) === 1,
-        lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
-        created_at: Number(r.created_at),
-      };
-      addClickToRollup(rollup, click, maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
-      partLines.push(JSON.stringify(click));
-      totalClicks++;
-      if (!click.is_bot) realClicks++;
-      if (partLines.length >= RAW_PART_MAX_ROWS) {
-        const partKey = rawPartKeyFor(programId, day, partIndex++);
-        await putGzipNdjson(bucket, partKey, partLines);
-        await indexLegacyPart(env.DB, programId, partKey, partLines);
-        rawKeys.push(partKey);
-        partLines = [];
-      }
-      cursorCreatedAt = click.created_at;
-      cursorId = click.id;
-    }
-
-    if (rows.results.length < PAGE) { complete = true; break; }
-  }
-
-  if (partLines.length > 0) {
-    const partKey = rawPartKeyFor(programId, day, partIndex++);
-    await putGzipNdjson(bucket, partKey, partLines);
-    await indexLegacyPart(env.DB, programId, partKey, partLines);
-    rawKeys.push(partKey);
-  }
-
-  if (!complete) {
-    await putGzipJson(bucket, progressKey, { exportToken, cursorCreatedAt, cursorId, rawKeys, rollup });
-    return null;
-  }
-
-  const rKey = rollupKeyFor(programId, day);
-  await putGzipJson(bucket, rKey, rollup);
-
-  // Verify every R2 object exists before marking the day durably archived.
-  const verifiedRollup = await bucket.head(rKey);
-  if (!verifiedRollup) return null;
-  let allPartsOk = true;
-  for (const pk of rawKeys) {
-    if (!(await bucket.head(pk))) {
-      allPartsOk = false;
-      break;
-    }
-  }
-  if (!allPartsOk) {
-    await bucket.delete(progressKey);
-    return null;
-  }
-
-  // Both checks must be atomic with publication. A racing writer either dirties this
-  // snapshot first or sees the published R2 day when it plans its update.
-  // Mark `d1_click_days.last_attempt = -2` atomically with publication to prove this
-  // day was archived under intact-tracking (distinguishing it from legacy pre-change
-  // archives whose pruning history is unknown, which have `last_attempt >= 0`).
-  const [published] = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO click_archive_days
-         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json)
-       SELECT ?, ?, 'd1', ?, ?, ?, ?, ?, NULL, 0, ?
-       WHERE EXISTS (SELECT 1 FROM click_archive_guards WHERE token = ? AND dirty = 0 AND expires_at > ?)
-         AND EXISTS (SELECT 1 FROM d1_click_days WHERE program_id = ? AND day = ? AND export_token = ?)
-       ON CONFLICT (program_id, day) DO NOTHING`,
-    ).bind(programId, day, totalClicks, realClicks, rKey, JSON.stringify(rawKeys), now,
-      serializeOverflowDims(rollup), token, Date.now(), programId, day, exportToken),
-    env.DB.prepare(
-      `UPDATE d1_click_days SET last_attempt = -2
-       WHERE program_id = ? AND day = ? AND last_attempt >= 0 AND export_token = ?
-         AND EXISTS (
-           SELECT 1 FROM click_archive_days
-           WHERE program_id = ? AND day = ? AND source = 'd1' AND rollup_key = ?
-             AND archived_at = ? AND pruned_at IS NULL
-         )`,
-    ).bind(programId, day, exportToken, programId, day, rKey, now),
-  ]);
-  const inserted = published!.meta.changes;
-  if (inserted && saved) await bucket.delete(progressKey).catch(error => console.error("[archive] progress cleanup failed", error));
-  return inserted ? totalClicks : null;
-}
-
-/**
- * Prunes non-converted raw clicks from D1 `clicks` ONLY for UTC days that already have a
- * verified R2 archive (`click_archive_days.archived_at IS NOT NULL`) and are older than
- * `D1_PRUNE_AFTER_DAYS` (for `source = 'd1'`, defaults to `hotDays`) or `hotDays` (for `source = 'wae'`).
- * Converted clicks stay in D1 forever so conversion attribution joins never break.
- */
-export async function pruneArchivedD1Clicks(
-  env: Env,
-  opts: {
-    now?: number;
-    hotDays?: number;
-    batchSize?: number;
-    maxBatches?: number;
-    /** Optional grace window after `archived_at` so in-flight D1 report scans finish before deletion. */
-    pruneGraceMs?: number;
-  } = {},
-): Promise<{ prunedClicks: number; finalizedDays: number }> {
-  if (!env.CLICKS_ARCHIVE) return { prunedClicks: 0, finalizedDays: 0 };
-  const now = opts.now ?? Date.now();
-  const hotDays = opts.hotDays ?? hotRetentionDays(env);
-  const configuredD1PruneDays = opts.hotDays ?? d1PruneAfterDays(env);
-  // Preserve at least 1 completed UTC day in D1 whenever D1 `recordClick` is still the live
-  // click writer (D1/hybrid modes, or WAE mode before `cutover_at` is set) so 24h uniqueness works.
-  const cutoverAt =
-    configuredD1PruneDays === 0 && resolveClickStorageMode(env) === "wae"
-      ? (await getClickStorageState(env.DB)).cutover_at
-      : null;
-  const d1PruneDays = configuredD1PruneDays === 0 && cutoverAt == null ? 1 : configuredD1PruneDays;
-  const batchSize = opts.batchSize ?? 1_000;
-  const maxBatches = opts.maxBatches ?? 50;
-  const pruneGraceMs = Math.max(0, opts.pruneGraceMs ?? 0);
-  const d1CutoffDay = utcDayString(now - d1PruneDays * DAY_MS);
-  const waeCutoffDay = utcDayString(now - hotDays * DAY_MS);
-  const maxArchivedAt = now - pruneGraceMs;
-
-  const pending = await env.DB.prepare(
-    `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
-     WHERE pruned_at IS NULL AND needs_refresh = 0
-       AND ((source = 'd1' AND day < ?) OR (source = 'wae' AND day < ?))
-       AND archived_at <= ?
-     ORDER BY day ASC LIMIT 20`,
-  )
-    .bind(d1CutoffDay, waeCutoffDay, maxArchivedAt)
-    .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
-
-  let prunedClicks = 0;
-  let finalizedDays = 0;
-  let batchesUsed = 0;
-
-  for (const row of pending.results) {
-    if (batchesUsed >= maxBatches) break;
-    // Double-check R2 rollup AND every recorded raw part are still present before pruning D1 rows.
-    if (!(await env.CLICKS_ARCHIVE.head(row.rollup_key))) continue;
-    let rawKeys: string[] = [];
-    let rawKeysValid = true;
-    try {
-      const parsed = JSON.parse(row.raw_keys_json);
-      if (Array.isArray(parsed)) {
-        rawKeys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0);
-      } else {
-        rawKeysValid = false;
-      }
-    } catch {
-      rawKeysValid = false;
-    }
-    if (!rawKeysValid) continue;
-    let allRawPartsPresent = true;
-    for (const pk of rawKeys) {
-      if (!(await env.CLICKS_ARCHIVE.head(pk))) {
-        allRawPartsPresent = false;
-        break;
-      }
-    }
-    if (!allRawPartsPresent) continue;
-
-    const startMs = utcDayStartMs(row.day);
-    const endMs = startMs + DAY_MS;
-    let dayDone = false;
-
-    while (batchesUsed < maxBatches) {
-      batchesUsed++;
-      // A spend edit or LP visit can invalidate the day during the R2 checks.
-      // Atomically mark `d1_click_days.last_attempt = -1` alongside the first deletion
-      // (untouched by triggers) so read planners have durable proof that D1 pruning has
-      // started even if `pruned_at` stays NULL after a partial prune and `CLICK_HOT_DAYS` increases.
-      const [, res] = await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE d1_click_days SET last_attempt = -1
-           WHERE program_id = ? AND day = ? AND last_attempt != -1
-             AND EXISTS (
-               SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
-                 AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
-             )`,
-        ).bind(row.program_id, row.day, row.program_id, row.day, row.rollup_key),
-        env.DB.prepare(
-          `DELETE FROM clicks WHERE id IN (
-             SELECT c.id FROM clicks c
-             WHERE c.program_id = ?
-               AND c.created_at >= ? AND c.created_at < ?
-               AND substr(c.id, 1, 9) != 'clk_test_'
-               AND substr(c.id, 1, 6) != 'clk_w_'
-               AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
-               AND NOT EXISTS (SELECT 1 FROM conversions cv WHERE cv.click_id = c.id)
-             LIMIT ?
-           ) AND EXISTS (
-             SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ?
-               AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL
-           )`,
-        ).bind(row.program_id, startMs, endMs, batchSize, row.program_id, row.day, row.rollup_key),
-      ]);
-      const deleted = res!.meta?.changes ?? 0;
-      prunedClicks += deleted;
-      if (deleted < batchSize) {
-        dayDone = true;
-        break;
-      }
-    }
-
-    if (dayDone) {
-      const finalized = await env.DB.prepare(
-        `UPDATE click_archive_days SET pruned_at = ? WHERE program_id = ? AND day = ?
-          AND rollup_key = ? AND needs_refresh = 0 AND pruned_at IS NULL`,
-      )
-        .bind(now, row.program_id, row.day, row.rollup_key)
-        .run();
-      finalizedDays += finalized.meta.changes;
-    }
-  }
-
-  return { prunedClicks, finalizedDays };
-}
-
-/**
- * Maps one D1 `clicks` row into an `ArchivedRawClick`.
- */
-function d1RowToArchivedClick(r: Record<string, unknown>): ArchivedRawClick {
-  return {
-    id: String(r.id),
-    program_id: String(r.program_id),
-    affiliate_id: String(r.affiliate_id),
-    ip: (r.ip as string | null) ?? null,
-    user_agent: (r.user_agent as string | null) ?? null,
-    path_id: (r.path_id as string | null) ?? null,
-    lander_id: (r.lander_id as string | null) ?? null,
-    offer_id: (r.offer_id as string | null) ?? null,
-    creative_id: (r.creative_id as string | null) ?? null,
-    traffic_source_id: (r.traffic_source_id as string | null) ?? null,
-    country: (r.country as string | null) ?? null,
-    continent: (r.continent as string | null) ?? null,
-    region: (r.region as string | null) ?? null,
-    city: (r.city as string | null) ?? null,
-    device_type: (r.device_type as string | null) ?? null,
-    os: (r.os as string | null) ?? null,
-    browser: (r.browser as string | null) ?? null,
-    isp: (r.isp as string | null) ?? null,
-    asn: r.asn != null ? Number(r.asn) : null,
-    language: (r.language as string | null) ?? null,
-    connection: (r.connection as string | null) ?? null,
-    referrer_domain: (r.referrer_domain as string | null) ?? null,
-    external_id: (r.external_id as string | null) ?? null,
-    sub1: (r.sub1 as string | null) ?? null,
-    sub2: (r.sub2 as string | null) ?? null,
-    sub3: (r.sub3 as string | null) ?? null,
-    sub4: (r.sub4 as string | null) ?? null,
-    sub5: (r.sub5 as string | null) ?? null,
-    sub6: (r.sub6 as string | null) ?? null,
-    sub7: (r.sub7 as string | null) ?? null,
-    sub8: (r.sub8 as string | null) ?? null,
-    sub9: (r.sub9 as string | null) ?? null,
-    sub10: (r.sub10 as string | null) ?? null,
-    cost_cents: r.cost_cents != null ? Number(r.cost_cents) : null,
-    cpa_cost_cents: r.cpa_cost_cents != null ? Number(r.cpa_cost_cents) : null,
-    is_unique: Number(r.is_unique ?? 1) !== 0,
-    is_bot: Number(r.is_bot ?? 0) !== 0,
-    lp_clicked_at: r.lp_clicked_at != null ? Number(r.lp_clicked_at) : null,
-    created_at: Number(r.created_at),
-  };
-}
-
-/**
- * Streams D1-owned clicks for `(programId, [startMs, endExclusiveMs))` into the
- * provided rollup and NDJSON writer callbacks, used when WAE cutover happens mid-day.
- */
-async function collectD1ClicksForSlice(
-  db: D1Database,
-  programId: string,
-  startMs: number,
-  endExclusiveMs: number,
-  onClick: (click: ArchivedRawClick) => Promise<void>,
-): Promise<number> {
-  if (endExclusiveMs <= startMs) return 0;
-  let count = 0;
-  let cursorCreatedAt = -1;
-  let cursorId = "";
-  const PAGE = 2_000;
-
-  while (true) {
-    const rows = await db
-      .prepare(
-        `SELECT id, program_id, affiliate_id, ip, user_agent, path_id, lander_id, offer_id,
-                creative_id, traffic_source_id, country, continent, region, city, device_type,
-                os, browser, isp, asn, language, connection, referrer_domain, external_id,
-                sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
-                cost_cents, cpa_cost_cents, is_unique, is_bot, lp_clicked_at, created_at
-         FROM clicks
-         WHERE program_id = ?
-           AND created_at >= ? AND created_at < ?
-           AND substr(id, 1, 9) != 'clk_test_'
-           AND substr(id, 1, 6) != 'clk_w_'
-           AND COALESCE(user_agent, '') != 'Capve Funnel Test'
-           AND (created_at > ? OR (created_at = ? AND id > ?))
-         ORDER BY created_at ASC, id ASC
-         LIMIT ?`,
-      )
-      .bind(programId, startMs, endExclusiveMs, cursorCreatedAt, cursorCreatedAt, cursorId, PAGE)
-      .all<Record<string, unknown>>();
-
-    if (rows.results.length === 0) break;
-    for (const r of rows.results) {
-      const click = d1RowToArchivedClick(r);
-      await onClick(click);
-      count++;
-      cursorCreatedAt = click.created_at;
-      cursorId = click.id;
-    }
-    if (rows.results.length < PAGE) break;
-  }
-  return count;
-}
-
 /**
  * Snapshots completed UTC days from Workers Analytics Engine into R2 (both daily rollups AND
  * compressed raw NDJSON click logs) before WAE's 90-day retention expires, draining any backlog
@@ -1176,8 +666,6 @@ export async function archiveWaeDaysToR2(
   } = {},
 ): Promise<{ archivedDays: number; failedDays: number }> {
   if (!env.CLICKS_ARCHIVE || !isWaeReadReady(env)) return { archivedDays: 0, failedDays: 0 };
-  const mode = resolveClickStorageMode(env);
-  if (mode !== "wae") return { archivedDays: 0, failedDays: 0 };
 
   const now = opts.now ?? Date.now();
   // Up to 25 snapshots can be replaced per run. Drain twice that many
@@ -1227,15 +715,13 @@ export async function archiveWaeDaysToR2(
     if (expired.results.length < 5) break;
   }
   const state = await getClickStorageState(env.DB);
-  // Never archive hybrid history from WAE before cutover_at is persisted.
-  if (state.cutover_at == null) return { archivedDays: 0, failedDays: 0 };
   const hotDays = opts.lookbackDays ?? DEFAULT_HOT_DAYS;
   // Let the last hour of writes become SQL-visible before sealing a UTC day.
   const endDay = utcDayString(now - WAE_INDEXING_GRACE_MS);
   const endMs = utcDayStartMs(endDay);
   // Scan the entire retained completed-day WAE window (oldest first) so no backlog is ever dropped.
   const retentionFloorMs = utcDayStartMs(earliestSnapshotDay(now, hotDays));
-  const windowStartMs = Math.max(state.cutover_at, retentionFloorMs);
+  const windowStartMs = state.cutover_at != null ? Math.max(state.cutover_at, retentionFloorMs) : retentionFloorMs;
   if (windowStartMs >= endMs) return { archivedDays: 0, failedDays: 0 };
 
   const maxPairs = opts.maxPairsPerRun ?? opts.maxProgramsPerRun ?? 25;
@@ -1250,10 +736,8 @@ export async function archiveWaeDaysToR2(
     AND EXISTS (SELECT 1 FROM click_archive_days a WHERE a.program_id = pending_lp_repairs.program_id
       AND a.day = pending_lp_repairs.snapshot_day AND a.source = 'wae' AND a.needs_refresh = 0)`)
     .bind(utcDayString(now - DEFAULT_HOT_DAYS * DAY_MS)).run();
-  // An outage can leave an entire day in D1 without any visible WAE event.
   const fallback = await env.DB.prepare(
-    `SELECT program_id, day FROM d1_click_days WHERE day >= ?1 AND day < ?2
-     UNION SELECT program_id, snapshot_day FROM pending_lp_repairs WHERE snapshot_day >= ?1 AND snapshot_day < ?2
+    `SELECT program_id, snapshot_day AS day FROM pending_lp_repairs WHERE snapshot_day >= ?1 AND snapshot_day < ?2
      UNION SELECT program_id, day FROM click_archive_days WHERE source = 'wae'
        AND needs_refresh = 1 AND day >= ?1 AND day < ?2`,
   ).bind(utcDayString(windowStartMs), endDay).all<{ program_id: string; day: string }>();
@@ -1361,29 +845,15 @@ export async function archiveWaeDaysToR2(
         }
       }
     }
-    const prior = previousD1();
-    let old = (await prior.next()).value;
     let d1Count = 0;
     const emit = async (row: ArchivedRawClick) => {
       addClickToRollup(rollup, row, opts.maxKeysPerDim ?? MAX_ROLLUP_KEYS_PER_DIM);
       await appendRawClick(row);
       d1Count++;
     };
-    await collectD1ClicksForSlice(env.DB, programId, dayStart, dayEndExclusive, async click => {
-      while (old && (old.created_at < click.created_at ||
-        (old.created_at === click.created_at && old.id < click.id))) {
-        await emit(old);
-        old = (await prior.next()).value;
-      }
-      if (old && old.id === click.id) {
-        click.lp_clicked_at ??= old.lp_clicked_at;
-        old = (await prior.next()).value;
-      }
-      await emit(click);
-    });
-    while (old) {
+    // Preserve any historical pre-cutover rows already sealed into a prior R2 snapshot of this day.
+    for await (const old of previousD1()) {
       await emit(old);
-      old = (await prior.next()).value;
     }
 
     // B. Stream post-cutover WAE raw clicks for this day into compressed NDJSON parts.
@@ -1536,7 +1006,7 @@ export async function archiveWaeDaysToR2(
           overflow_dims_json = excluded.overflow_dims_json
         WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
         .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, d1Count > 0 ? null : now, serializeOverflowDims(rollup),
+          rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup),
           programId, day, snapshot.version),
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
@@ -1572,7 +1042,7 @@ export async function syncWaeBillingUsage(
   now = Date.now(),
   opts: { maxQueries?: number } = {},
 ): Promise<{ accountsUpdated: number; queriesUsed: number }> {
-  if (resolveClickStorageMode(env) !== "wae") return { accountsUpdated: 0, queriesUsed: 0 };
+  if (!isWaeReadReady(env)) return { accountsUpdated: 0, queriesUsed: 0 };
   const maxQueries = opts.maxQueries ?? Number.POSITIVE_INFINITY;
   if (maxQueries < 2) return { accountsUpdated: 0, queriesUsed: 0 };
 
@@ -2280,34 +1750,6 @@ export async function lookupArchivedLegacyClickById(
   return null;
 }
 
-/** Include these statements in the same D1 batch as the fallback spend edits. */
-export function fallbackSpendInvalidations(
-  db: D1Database,
-  slices: { pid: string; from: number; to: number }[],
-  now: number,
-): D1PreparedStatement[] {
-  // A snapshot can publish after planning but before this batch. Cover the
-  // same days whether publication is still in flight or has just finished.
-  const oldest = earliestSnapshotDay(now);
-  const ranges = slices.filter(s => utcDayString(s.to) >= oldest)
-    .map(s => [s.pid, utcDayString(s.from), utcDayString(s.to)]);
-  const statements: D1PreparedStatement[] = [];
-  for (let i = 0; i < ranges.length; i += 80) {
-    const chunk = JSON.stringify(ranges.slice(i, i + 80));
-    const affected = `SELECT json_extract(value, '$[0]') AS pid,
-      json_extract(value, '$[1]') AS start_day, json_extract(value, '$[2]') AS end_day FROM json_each(?)`;
-    statements.push(
-      db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
-        FROM (${affected}) WHERE program_id = pid AND day BETWEEN start_day AND end_day AND day >= ?`)
-        .bind(chunk, oldest),
-      db.prepare(`UPDATE click_archive_days SET needs_refresh = 1
-        FROM (${affected}) WHERE program_id = pid AND day BETWEEN start_day AND end_day AND day >= ? AND source = 'wae'`)
-        .bind(chunk, oldest),
-    );
-  }
-  return statements;
-}
-
 /**
  * Rebuilds a campaign-day's rollup from the latest committed R2 raw parts and publishes it
  * using optimistic concurrency control (rollup ETag CAS + post-publish raw part ETag validation).
@@ -2420,78 +1862,6 @@ export function overlapsFinalSnapshot(from: number, to: number, now: number) {
   const first = firstRefreshableWaeDay(now);
   return first !== earliestSnapshotDay(now + WAE_INDEXING_GRACE_MS)
     && from < utcDayStartMs(first) + DAY_MS && to >= utcDayStartMs(first);
-}
-
-// After WAE retention expires, rebuilding from SQL would drop signed rows.
-// Repair one published day per run using its existing parts and live D1 edits.
-export async function recoverExpiredFallbackDay(env: Env, now: number) {
-  if (!env.CLICKS_ARCHIVE || resolveClickStorageMode(env) !== "wae") return;
-  const candidate = await env.DB.prepare(`SELECT a.program_id, a.day, p.user_id FROM click_archive_days a
-    JOIN programs p ON p.id = a.program_id
-    LEFT JOIN wae_snapshot_versions v ON v.program_id = a.program_id AND v.day = a.day
-    WHERE a.source = 'wae' AND a.needs_refresh = 1 AND a.pruned_at IS NULL AND a.day < ?
-      AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.program_id = a.program_id AND r.snapshot_day = a.day)
-      AND NOT EXISTS (SELECT 1 FROM wae_cost_leases l WHERE l.account_id = p.user_id AND l.expires_at > ?)
-    ORDER BY COALESCE(v.last_attempt, 0), a.day LIMIT 1`)
-    .bind(firstRefreshableWaeDay(now), now).first<{ program_id: string; day: string; user_id: string }>();
-  if (!candidate) return;
-  await withCostLease(env.DB, candidate.user_id, async () => {
-    // Recheck after acquiring the lease in case another run finished first.
-    const row = await env.DB.prepare(`SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?
-      AND source = 'wae' AND needs_refresh = 1 AND pruned_at IS NULL`)
-      .bind(candidate.program_id, candidate.day).first<ArchiveDayRow>();
-    if (row) await repairExpiredParts(env.DB, env.CLICKS_ARCHIVE!, row, now);
-  }, true);
-}
-
-async function repairExpiredParts(db: D1Database, bucket: R2Bucket, row: ArchiveDayRow, now: number) {
-  const { program_id: program, day } = row;
-  const version = await db.prepare(`INSERT INTO wae_snapshot_versions(program_id, day, last_attempt)
-    VALUES (?, ?, ?) ON CONFLICT(program_id, day) DO UPDATE SET version = version + 1,
-    last_attempt = excluded.last_attempt RETURNING version`).bind(program, day, now).first<number>("version");
-  const keys: string[] = JSON.parse(row.raw_keys_json);
-  if (!Array.isArray(keys) || !keys.length) throw new Error("Missing fallback archive parts");
-  let matched = 0;
-  for (const key of keys) {
-    const { items, etag } = await costPart(bucket, key);
-    const legacy = new Map(items.filter(c => !c.lp_only && !c.id.startsWith("clk_w_")).map(c => [c.id, c]));
-    const ids = [...legacy.keys()];
-    let changed = false;
-    for (let i = 0; i < ids.length; i += 5000) {
-      const live = await db.prepare(`SELECT id, cost_cents, lp_clicked_at FROM clicks
-        WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
-        .bind(JSON.stringify(ids.slice(i, i + 5000)), program)
-        .all<Pick<ArchivedRawClick, "id" | "cost_cents" | "lp_clicked_at">>();
-      for (const click of live.results) {
-        matched++;
-        const raw = legacy.get(click.id)!;
-        // Sampled allocations retain fractional cents in R2. D1 mirrors whole cents.
-        const mirroredPrice = raw.cost_cents == null ? null : Math.round(raw.cost_cents);
-        if (mirroredPrice !== click.cost_cents) {
-          raw.cost_cents = click.cost_cents;
-          changed = true;
-        }
-        if (!raw.lp_clicked_at && click.lp_clicked_at) {
-          raw.lp_clicked_at = click.lp_clicked_at;
-          changed = true;
-        }
-      }
-    }
-    if (changed && !await putGzipNdjsonIfMatch(bucket, key, items.map(c => JSON.stringify(c)), etag)) {
-      throw new Error("Concurrent fallback archive edit");
-    }
-  }
-  const start = utcDayStartMs(day);
-  const expected = await db.prepare(`SELECT COUNT(*) AS n FROM clicks WHERE program_id = ?
-    AND created_at >= ? AND created_at < ? AND substr(id, 1, 6) != 'clk_w_'
-    AND substr(id, 1, 9) != 'clk_test_' AND COALESCE(user_agent, '') != 'Capve Funnel Test'`)
-    .bind(program, start, start + DAY_MS).first<number>("n");
-  if (matched !== expected) throw new Error("Unarchived fallback clicks remain on " + day);
-  await rebuildAndPublishRollupCas(bucket, row, keys);
-  await db.prepare(`UPDATE click_archive_days SET needs_refresh = 0, archived_at = ?
-    WHERE program_id = ? AND day = ? AND rollup_key = ? AND needs_refresh = 1
-      AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
-    .bind(now, program, day, row.rollup_key, program, day, version).run();
 }
 
 export async function retryLateLpRepairs(env: Env, now: number) {
@@ -2856,7 +2226,7 @@ async function rewriteCostPart(
       for (let i = 0; i < ids.length; i += 5000) {
         // Unary + keeps the ownership check but disqualifies the campaign
         // index, so SQLite seeks the primary key for each supplied ID.
-        updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
+        updates.push(db.prepare(`UPDATE converted_clicks SET cost_cents = ?
           WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
           .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
       }
@@ -2997,7 +2367,7 @@ async function applyFencedArchivedCostDay(
         for (let i = 0; i < ids.length; i += 5000) {
           batch.push(
             env.DB.prepare(
-              `UPDATE clicks SET cost_cents = ?
+              `UPDATE converted_clicks SET cost_cents = ?
                WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?
                  AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
             ).bind(price, JSON.stringify(ids.slice(i, i + 5000)), current.program_id,

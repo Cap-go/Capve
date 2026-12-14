@@ -2,6 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { localWaePoints, localWaeUpdateClickCreatedAt } from "../worker/lib/wae-local";
 
 const MERCHANT = "https://merchant.example.com/casino";
 const UA =
@@ -59,10 +60,8 @@ async function click(campaignKey: string, query = "") {
 }
 
 async function storedCreative(clickId: string) {
-  const row = await env.DB.prepare("SELECT creative_id FROM clicks WHERE id = ?").bind(clickId).first<{
-    creative_id: string | null;
-  }>();
-  return row?.creative_id ?? null;
+  const pt = localWaePoints().find((p) => p.blobs[0] === "click" && p.blobs[16] === clickId);
+  return pt?.blobs[6] || null;
 }
 
 describe("campaign creatives", () => {
@@ -358,9 +357,7 @@ describe("campaign creatives", () => {
       `http://localhost/click?cnv_id=${alphaClick}&event=ftd&payout=40`,
     );
     expect(postback.status).toBe(200);
-    await env.DB.prepare("UPDATE clicks SET created_at = ? WHERE id = ?")
-      .bind(Date.now() - 10 * 24 * 60 * 60 * 1000, oldClick)
-      .run();
+    localWaeUpdateClickCreatedAt(oldClick, Date.now() - 10 * 24 * 60 * 60 * 1000);
 
     const report = await api<{
       verdict: { status: string; leader: string; label: string };

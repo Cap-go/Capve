@@ -6,6 +6,7 @@ import { TOOLS, TOOLS_BY_NAME } from "../worker/mcp/tools";
 import { GROUP_DIMENSIONS } from "../worker/db/reports";
 import { registerTestUser, BROWSER_HEADERS } from "./helpers";
 import { initSql } from "./schema";
+import { localWaePoints } from "../worker/lib/wae-local";
 
 let headers: Record<string, string>;
 let token: string;
@@ -134,7 +135,8 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     const redirect = await request(`/r/${affiliate.code}?sub1=zone-1`, { headers: BROWSER_HEADERS, redirect: "manual" });
     expect(redirect.status).toBe(302);
     const clickId = new URL(redirect.headers.get("location")!).searchParams.get("click_id");
-    await env.DB.prepare("UPDATE clicks SET asn = 64500 WHERE id = ?").bind(clickId).run();
+    const waeClick = localWaePoints().find((p) => p.blobs[0] === "click" && p.blobs[16] === clickId);
+    if (waeClick) waeClick.doubles[6] = 64500;
     const conversion = await request(`/click?cnv_id=${clickId}&payout=1&event=registration&key=${key.key}`);
     expect(conversion.ok).toBe(true);
     for (const name of ["get_campaign_stats", "list_clicks", "list_conversions", "report_trends"]) await call(name, { campaign_id });

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { markLpClick, recordClick } from "../db/queries";
+import { markLpClick } from "../db/queries";
 import { getTriggersForEvent } from "../db/ops";
 import { rememberSignedTargets } from "../db/entities";
 import { getCreativeById } from "../db/creatives";
@@ -49,16 +49,13 @@ import {
   verifySignedClickId,
 } from "../lib/click-token";
 import {
+  getWaeDataset,
   packGeoNet,
   queryWaeClickById,
-  queryWaeSql,
-  waeDatasetName,
-  resolveClickStorageMode,
   writeClickDataPoint,
   writeLpClickDataPoint,
 } from "../lib/wae-clicks";
 import {
-  ensureWaeCutoverAt,
   repairLateLp,
   lookupArchivedLegacyClickById,
   lookupR2ArchivedClickById,
@@ -68,39 +65,6 @@ import {
 import type { Context } from "hono";
 
 type AppContext = { Bindings: Env };
-
-const UNIQUE_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-/** Memoizes cutover_at initialization per D1 binding so WAE hot clicks stay 0-D1-write. */
-const cutoverRecorded = new WeakMap<D1Database, number>();
-const verifiedSql = new WeakMap<AnalyticsEngineDataset, { account: string; token: string; until: number; ready: Promise<boolean> }>();
-
-async function canReadAnalytics(env: Env, now: number): Promise<boolean> {
-  const account = env.CF_ACCOUNT_ID! + "/" + waeDatasetName(env);
-  const token = env.CF_ANALYTICS_API_TOKEN!;
-  const cached = verifiedSql.get(env.CLICKS_AE!);
-  if (cached && cached.account === account && cached.token === token && cached.until > now) return cached.ready;
-  const entry = {
-    account, token, until: now + 2_000,
-    ready: queryWaeSql(env, `SELECT index1 FROM ${waeDatasetName(env)} LIMIT 1`, AbortSignal.timeout(2000))
-      .then(() => true, () => false),
-  };
-  verifiedSql.set(env.CLICKS_AE!, entry);
-  const ready = await entry.ready;
-  entry.until = Date.now() + (ready ? 300_000 : 15_000);
-  return ready;
-}
-
-async function ensureWaeCutoverOnce(db: D1Database, now: number): Promise<boolean> {
-  if ((cutoverRecorded.get(db) ?? Infinity) <= now) return true;
-  try {
-    const cutover = await ensureWaeCutoverAt(db, now);
-    cutoverRecorded.set(db, Math.min(cutoverRecorded.get(db) ?? Infinity, cutover));
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** Snapshot source CPC/CPM/CPA cost with the exact same semantics as D1 `recordClick`. */
 function snapshotClickCosts(
@@ -237,17 +201,13 @@ async function handleClickRedirect(
   const offerId = pickedPath?.offer_id ?? null;
   const offerUrl = pickedPath?.offer_url ?? null;
 
-  const storageMode = resolveClickStorageMode(c.env);
   const signingSecret = getClickSigningSecret(c.env) ?? "";
-  let useWaeOnly = storageMode === "wae" && Boolean(c.env.CLICKS_AE) && signingSecret.length > 0;
-  if (useWaeOnly) {
-    // Persist the WAE cutover boundary before accepting the first WAE-only click in this isolate
-    // so the click is never invisible to WAE reads if deferred D1 initialization fails.
-    useWaeOnly = await canReadAnalytics(c.env, now) && await ensureWaeCutoverOnce(c.env.DB, now)
-      && await rememberSignedTargets(c.env.DB, program.id, offerId, landerId);
+  const ae = getWaeDataset(c.env);
+  if (offerId || landerId) {
+    await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
   }
 
-  let clickId = useWaeOnly
+  let clickId = signingSecret
     ? await makeSignedClickId(signingSecret, {
         program_id: program.id,
         affiliate_id: affiliate.id,
@@ -270,7 +230,7 @@ async function handleClickRedirect(
     referrer_domain: clickContext.referrer_domain,
   };
   let lpToken: string | null = null;
-  if (useWaeOnly && offerId && offerUrl) {
+  if (signingSecret && offerId && offerUrl) {
     lpToken = await signLpToken(signingSecret, {
       id: clickId,
       program_id: program.id,
@@ -321,7 +281,7 @@ async function handleClickRedirect(
       destination = finalized;
     } else {
       // Discard path/offer attribution in the signed click ID & LP URL when falling back to campaign destination.
-      if (useWaeOnly && offerId) {
+      if (signingSecret && offerId) {
         clickId = await makeSignedClickId(signingSecret, {
           program_id: program.id,
           affiliate_id: affiliate.id,
@@ -353,9 +313,9 @@ async function handleClickRedirect(
     program.source_default_cost_cents,
   );
 
-  if (useWaeOnly) {
+  if (ae) {
     // Zero D1 writes on the hot click path: write directly to Workers Analytics Engine.
-    writeClickDataPoint(c.env.CLICKS_AE!, {
+    writeClickDataPoint(ae, {
       id: clickId,
       program_id: program.id,
       affiliate_id: affiliate.id,
@@ -389,64 +349,6 @@ async function handleClickRedirect(
       is_bot,
       created_at: now,
     });
-  } else {
-    // Awaited: /lp and conversions look this click up, so it must exist before the redirect.
-    // Uniqueness is computed inside the INSERT (one round trip).
-    const unique = await recordClick(c.env.DB, {
-      ...contextColumns,
-      // Same values rules matched on, so reports group exactly like rules route.
-      asn: traffic.rule_context.asn,
-      language: traffic.rule_context.language,
-      connection,
-      id: clickId,
-      program_id: program.id,
-      affiliate_id: affiliate.id,
-      path_id: destination.path_id,
-      lander_id: destination.lander_id,
-      offer_id: destination.offer_id,
-      creative_id: requestedCreative,
-      unique_since: isUniqueCookie ? now - UNIQUE_WINDOW_MS : undefined,
-      is_unique: isUniqueCookie,
-      is_bot,
-      created_at: now,
-    });
-    // Keep D1 authoritative for ordinary IDs, even when their mirror is sampled out.
-    if (storageMode !== "d1" && c.env.CLICKS_AE) {
-      writeClickDataPoint(c.env.CLICKS_AE, {
-        id: clickId,
-        program_id: program.id,
-        affiliate_id: affiliate.id,
-        path_id: destination.path_id,
-        lander_id: destination.lander_id,
-        offer_id: destination.offer_id,
-        traffic_source_id: program.traffic_source_id ?? null,
-        creative_id: requestedCreative,
-        ip: contextColumns.ip ?? null,
-        user_agent: contextColumns.user_agent ?? null,
-        country: contextColumns.country ?? null,
-        ...geo,
-        device_type: contextColumns.device_type ?? null,
-        os: contextColumns.os ?? null,
-        browser: contextColumns.browser ?? null,
-        asn: traffic.rule_context.asn,
-        external_id: contextColumns.external_id ?? null,
-        sub1: contextColumns.sub1 ?? null,
-        sub2: contextColumns.sub2 ?? null,
-        sub3: contextColumns.sub3 ?? null,
-        sub4: contextColumns.sub4 ?? null,
-        sub5: contextColumns.sub5 ?? null,
-        sub6: contextColumns.sub6 ?? null,
-        sub7: contextColumns.sub7 ?? null,
-        sub8: contextColumns.sub8 ?? null,
-        sub9: contextColumns.sub9 ?? null,
-        sub10: contextColumns.sub10 ?? null,
-        cost_cents: costs.cost_cents,
-        cpa_cost_cents: costs.cpa_cost_cents,
-        is_unique: unique,
-        is_bot,
-        created_at: now,
-      });
-    }
   }
 
   // Click triggers are best-effort and never delay or fail the redirect.
@@ -468,7 +370,7 @@ async function handleClickRedirect(
   if (setVisitorCookie) {
     headers.append("Set-Cookie", visitorCookie(visitorKey, secure));
   }
-  if (storageMode !== "d1" && isUniqueCookie) {
+  if (isUniqueCookie) {
     headers.append("Set-Cookie", uniqueCookieHeader(program.id, secure));
   }
 
@@ -619,13 +521,11 @@ lp.get("/:clickId", async (c) => {
       // so cross-midnight LP clicks stay in the same UTC day rollup and raw archive as their click.
       created_at: payload.created_at,
     };
-    if (c.env.CLICKS_AE && !alreadyLpClicked) {
-      writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
+    const ae = getWaeDataset(c.env);
+    if (ae && !alreadyLpClicked) {
+      writeLpClickDataPoint(ae, lpEvent);
     }
     const queued = await queueVisit(payload.program_id, payload.created_at, now, alreadyLpClicked, lpEvent);
-    if (resolveClickStorageMode(c.env) !== "wae") {
-      backgroundTasks(c)(markLpClick(c.env.DB, payload.id, now));
-    }
     let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
     url = withQueryParam(url, "click_id", payload.id);
     const headers = new Headers({ Location: url.toString() });
@@ -729,8 +629,9 @@ lp.get("/:clickId", async (c) => {
           is_unique: enriched?.is_unique,
           created_at: enriched?.created_at ?? signed.created_at,
         };
-        if (c.env.CLICKS_AE && !alreadyLpClicked) {
-          writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
+        const ae = getWaeDataset(c.env);
+        if (ae && !alreadyLpClicked) {
+          writeLpClickDataPoint(ae, lpEvent);
         }
         const queued = await queueVisit(signed.program_id, lpEvent.created_at, now, alreadyLpClicked, lpEvent);
 
@@ -868,7 +769,8 @@ lp.get("/:clickId", async (c) => {
     backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
-    if (c.env.CLICKS_AE && !hasCookie) writeLpClickDataPoint(c.env.CLICKS_AE, lpEvent);
+    const ae = getWaeDataset(c.env);
+    if (ae && !hasCookie) writeLpClickDataPoint(ae, lpEvent);
   }
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);

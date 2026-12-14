@@ -286,140 +286,44 @@ export async function createAffiliateWithUniqueCode(
 export async function getClickById(db: D1Database, clickId: string) {
   return db
     .prepare(
-      "SELECT * FROM clicks WHERE id = ?",
+      "SELECT * FROM converted_clicks WHERE id = ?",
     )
     .bind(clickId)
     .first<Click & { is_bot: number; is_unique: number; offer_id: string | null; traffic_source_id: string | null;
       lp_clicked_at: number | null; country: string | null; device_type: string | null }>();
 }
 
-const CLICK_CONTEXT_COLUMNS = [
-  "country",
-  "continent",
-  "asn",
-  "language",
-  "connection",
-  "region",
-  "city",
-  "device_type",
-  "os",
-  "browser",
-  "isp",
-  "referrer_domain",
-  "sub1",
-  "sub2",
-  "sub3",
-  "sub4",
-  "sub5",
-  "sub6",
-  "sub7",
-  "sub8",
-  "sub9",
-  "sub10",
-  "external_id",
-  "cost_cents",
-  "visitor_hash",
-] as const;
-
-export type ClickContextColumns = Partial<
-  Record<(typeof CLICK_CONTEXT_COLUMNS)[number], string | number | null>
->;
-
-/** Traffic source of the click's campaign at click time (bind: program id). */
-const CLICK_SOURCE_SQL =
-  "FROM programs p JOIN traffic_sources ts ON ts.id = p.traffic_source_id WHERE p.id = ?";
-
-export async function recordClick(
+/** Inserts a synthetic `Capve Funnel Test` sample click into `converted_clicks`. */
+export async function recordSampleClick(
   db: D1Database,
   click: {
     id: string;
     program_id: string;
     affiliate_id: string;
-    ip?: string | null;
     user_agent?: string | null;
-    path_id?: string | null;
-    lander_id?: string | null;
-    offer_id?: string | null;
-    /** Campaign creative id from `cr`, including an unknown or inactive id. */
-    creative_id?: string | null;
+    cost_cents?: number | null;
     is_unique?: boolean;
-    /**
-     * When set, `is_unique` is computed inside the INSERT (no prior click with the
-     * same visitor_hash on this campaign since this time): one D1 round trip.
-     */
-    unique_since?: number;
     is_bot?: boolean;
     created_at: number;
-  } & ClickContextColumns,
-) {
-  const contextValues = CLICK_CONTEXT_COLUMNS.map((column) => click[column] ?? null);
-  const costIndex = CLICK_CONTEXT_COLUMNS.indexOf("cost_cents");
-  const contextPlaceholders = CLICK_CONTEXT_COLUMNS.map((column) =>
-    // Without an explicit `cost`, snapshot the source's CPC/CPM cost now (history stays fixed).
-    column === "cost_cents"
-      ? `COALESCE(?, (SELECT CASE ts.cost_type WHEN 'cpc' THEN ts.default_cost_cents
-          WHEN 'cpm' THEN ts.default_cost_cents / 1000.0 END ${CLICK_SOURCE_SQL}))`
-      : "?",
-  );
-  const explicitCost = contextValues[costIndex];
-  const uniqueInline = click.unique_since != null;
-  const uniqueSql = uniqueInline
-    ? "NOT EXISTS (SELECT 1 FROM clicks WHERE program_id = ? AND visitor_hash = ? AND created_at >= ?)"
-    : "?";
-  const uniqueBinds = uniqueInline
-    ? [click.program_id, click.visitor_hash ?? null, click.unique_since!]
-    : [click.is_unique === false ? 0 : 1];
-  const row = await db
+  },
+): Promise<void> {
+  await db
     .prepare(
-      `INSERT INTO clicks (
-        id, program_id, affiliate_id, ip, user_agent,
-        path_id, lander_id, offer_id, creative_id, ${CLICK_CONTEXT_COLUMNS.join(", ")},
-        traffic_source_id, cpa_cost_cents,
-        is_unique, is_bot, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${contextPlaceholders.join(", ")},
-        (SELECT traffic_source_id FROM programs WHERE id = ?),
-        CASE WHEN ? IS NULL THEN (SELECT CASE WHEN ts.cost_type = 'cpa' THEN ts.default_cost_cents END
-          ${CLICK_SOURCE_SQL}) END,
-        ${uniqueSql}, ?, ?) RETURNING is_unique`,
+      `INSERT INTO converted_clicks (
+        id, program_id, affiliate_id, user_agent, cost_cents, is_unique, is_bot, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       click.id,
       click.program_id,
       click.affiliate_id,
-      click.ip ?? null,
-      click.user_agent ?? null,
-      click.path_id ?? null,
-      click.lander_id ?? null,
-      click.offer_id ?? null,
-      click.creative_id ?? null,
-      ...contextValues.flatMap((value, index) =>
-        index === costIndex ? [value, click.program_id] : [value],
-      ),
-      click.program_id,
-      explicitCost,
-      click.program_id,
-      ...uniqueBinds,
+      click.user_agent ?? "Capve Funnel Test",
+      click.cost_cents ?? 0,
+      click.is_unique === false ? 0 : 1,
       click.is_bot ? 1 : 0,
       click.created_at,
     )
-    .first<{ is_unique: number }>();
-  return Boolean(row?.is_unique);
-}
-
-/** Unique = no click from the same ip+UA hash on this campaign within the window. */
-export async function isUniqueVisitor(
-  db: D1Database,
-  programId: string,
-  visitorHash: string,
-  since: number,
-): Promise<boolean> {
-  const row = await db
-    .prepare(
-      "SELECT 1 AS hit FROM clicks WHERE program_id = ? AND visitor_hash = ? AND created_at >= ? LIMIT 1",
-    )
-    .bind(programId, visitorHash, since)
-    .first<{ hit: number }>();
-  return !row;
+    .run();
 }
 
 export type TrackedClick = {
@@ -440,7 +344,7 @@ export async function getTrackedClick(db: D1Database, clickId: string) {
     .prepare(
       `SELECT id, program_id, affiliate_id, path_id, lander_id, offer_id, external_id, country,
         sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10, lp_clicked_at, created_at
-       FROM clicks WHERE id = ?`,
+       FROM converted_clicks WHERE id = ?`,
     )
     .bind(clickId)
     .first<TrackedClick>();
@@ -448,7 +352,7 @@ export async function getTrackedClick(db: D1Database, clickId: string) {
 
 export async function markLpClick(db: D1Database, clickId: string, at: number) {
   await db
-    .prepare("UPDATE clicks SET lp_clicked_at = ? WHERE id = ? AND lp_clicked_at IS NULL")
+    .prepare("UPDATE converted_clicks SET lp_clicked_at = ? WHERE id = ? AND lp_clicked_at IS NULL")
     .bind(at, clickId)
     .run();
 }
@@ -606,7 +510,7 @@ export async function listClickLog(
   page: LogPage = {},
   storageEnv?: Env,
 ): Promise<ClickLogRow[]> {
-  if (storageEnv && hasTieredClickStorage(storageEnv)) {
+  if (storageEnv) {
     const tiered = await queryTieredClickLog({ ...storageEnv, DB: db }, programId, page);
     if (tiered) return tiered;
   }
@@ -617,7 +521,7 @@ export async function listClickLog(
         c.id, c.program_id, c.affiliate_id, c.ip, c.user_agent, c.created_at,
         a.name AS affiliate_name, a.code AS affiliate_code,
         EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-      FROM clicks c
+      FROM converted_clicks c
       JOIN affiliates a ON a.id = c.affiliate_id
       WHERE ${where}
       ORDER BY c.created_at DESC
@@ -689,12 +593,11 @@ export async function getProgramStats(
   program: Program,
   storageEnv?: Env,
 ): Promise<ProgramStats> {
-  const tiered = storageEnv && hasTieredClickStorage(storageEnv)
+  const tiered = storageEnv
     ? await queryTieredAffiliateTotals({ ...storageEnv, DB: db }, program.id)
     : null;
-  const scanAll = !tiered || (tiered.d1Ranges === "all" && !tiered.excludeMaterializedWae);
-  // Batch the independent reads (affiliates, account timezone, click totals, converted counts) into 1 D1 round trip.
-  const [affiliatesRes, tzRes, convertedRes, clickRes] = await db.batch([
+  // Batch the independent reads (affiliates, account timezone, converted counts, sample clicks) into 1 D1 round trip.
+  const [affiliatesRes, tzRes, convertedRes, sampleRes] = await db.batch([
     db
       .prepare(
         "SELECT id, program_id, name, code, created_at FROM affiliates WHERE program_id = ? ORDER BY created_at DESC",
@@ -709,66 +612,41 @@ export async function getProgramStats(
          GROUP BY cv.affiliate_id`,
       )
       .bind(program.id),
-    ...(scanAll ? [db.prepare(
-      `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
-       FROM clicks WHERE program_id = ? GROUP BY affiliate_id`,
-    ).bind(program.id)] : []),
+    db
+      .prepare(
+        `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
+         FROM converted_clicks
+         WHERE program_id = ? AND user_agent = 'Capve Funnel Test'
+         GROUP BY affiliate_id`,
+      )
+      .bind(program.id),
   ]);
   const affiliates = (affiliatesRes.results ?? []) as Affiliate[];
   const tzRow = (tzRes.results?.[0] as { timezone?: string } | undefined) ?? null;
-  let clickRows = { results: (clickRes?.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }> };
   const convertedRows = { results: (convertedRes.results ?? []) as Array<{ affiliate_id: string; count: number }> };
 
-  // Merge WAE hot clicks + R2 archived days when tiered storage has data for this campaign.
+  const merged = new Map<string, { count: number; bots: number }>();
+  const addAff = (affId: string, count: number, bots: number) => {
+    const cur = merged.get(affId) ?? { count: 0, bots: 0 };
+    cur.count += count;
+    cur.bots += bots;
+    merged.set(affId, cur);
+  };
+  for (const r of (sampleRes?.results ?? []) as Array<{ affiliate_id: string; count: number; bots: number }>) {
+    addAff(r.affiliate_id, r.count, r.bots);
+  }
   if (tiered) {
-    if (tiered.d1Ranges !== "all" || tiered.excludeMaterializedWae || tiered.extraByAffiliate.size > 0) {
-      const merged = new Map<string, { count: number; bots: number }>();
-      const addAff = (affId: string, count: number, bots: number) => {
-        const cur = merged.get(affId) ?? { count: 0, bots: 0 };
-        cur.count += count;
-        cur.bots += bots;
-        merged.set(affId, cur);
-      };
-      const waeFilter = tiered.excludeMaterializedWae ? " AND substr(id, 1, 6) != 'clk_w_'" : "";
-      if (tiered.d1Ranges === "all") {
-        if (tiered.excludeMaterializedWae) {
-          const filtered = await db
-            .prepare(
-              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
-               FROM clicks WHERE program_id = ?${waeFilter} GROUP BY affiliate_id`,
-            )
-            .bind(program.id)
-            .all<{ affiliate_id: string; count: number; bots: number }>();
-          for (const r of filtered.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
-        } else {
-          for (const r of clickRows.results) addAff(r.affiliate_id, r.count, r.bots);
-        }
-      } else {
-        for (const range of tiered.d1Ranges) {
-          const res = await db
-            .prepare(
-              `SELECT affiliate_id, COUNT(*) AS count, COALESCE(SUM(is_bot), 0) AS bots
-               FROM clicks WHERE program_id = ? AND created_at >= ? AND created_at <= ?${waeFilter}
-                 ${range.samplesOnly ? "AND user_agent = 'Capve Funnel Test'" : ""}
-               GROUP BY affiliate_id`,
-            )
-            .bind(program.id, range.from, range.to)
-            .all<{ affiliate_id: string; count: number; bots: number }>();
-          for (const r of res.results ?? []) addAff(r.affiliate_id, r.count, r.bots);
-        }
-      }
-      for (const [affId, extra] of tiered.extraByAffiliate) {
-        addAff(affId, extra.clicks, extra.bots);
-      }
-      clickRows = {
-        results: [...merged.entries()].map(([affiliate_id, v]) => ({
-          affiliate_id,
-          count: v.count,
-          bots: v.bots,
-        })),
-      };
+    for (const [affId, extra] of tiered.extraByAffiliate) {
+      addAff(affId, extra.clicks, extra.bots);
     }
   }
+  const clickRows = {
+    results: [...merged.entries()].map(([affiliate_id, v]) => ({
+      affiliate_id,
+      count: v.count,
+      bots: v.bots,
+    })),
+  };
   const offset = timeZoneOffsetMinutes(tzRow?.timezone || "UTC", Date.now());
   const revenueCents = effectiveRevenueCentsSql(offset, "cv", joinedBrandIdSql("c", "p"));
   const revenueCurrency = effectiveRevenueCurrencySql(offset, "cv", joinedBrandIdSql("c", "p"));
@@ -779,7 +657,7 @@ export async function getProgramStats(
          SUM(CASE WHEN cv.click_id IS NULL THEN 1 ELSE 0 END) AS clickless,
          COALESCE(SUM(${revenueCents}), 0) AS revenue
        FROM conversions cv
-       LEFT JOIN clicks c ON c.id = cv.click_id
+       LEFT JOIN converted_clicks c ON c.id = cv.click_id
        JOIN programs p ON p.id = cv.program_id
        WHERE cv.program_id = ? AND ${approvedStatusSql("cv")}
        GROUP BY cv.affiliate_id, cv.event, rev_cur`,

@@ -9,7 +9,6 @@ import {
   applyArchivedR2CostUpdate,
   getGzipJson,
   putGzipJson,
-  fallbackSpendInvalidations,
   loadArchivedR2CostMatches,
   overlapsFinalSnapshot,
   firstRefreshableWaeDay,
@@ -22,8 +21,8 @@ import {
   DEFAULT_HOT_DAYS,
   MAX_WAE_COST_WRITES_PER_INVOCATION,
   costSlices,
+  getWaeDataset,
   queryWaeCostGroupsForAdjustment,
-  resolveClickStorageMode,
   type WaeCostAdjustmentGroup,
 } from "../lib/wae-clicks";
 
@@ -291,7 +290,7 @@ export async function applyCostUpdate(
     }
   };
   const fullEnv = { ...env, DB: db } as Env;
-  return resolveClickStorageMode(fullEnv) === "wae" ? serializeCostUpdate(fullEnv, input, run) : run();
+  return hasTieredClickStorage(fullEnv) ? serializeCostUpdate(fullEnv, input, run) : run();
 }
 
 async function applyCostUpdateLocked(
@@ -363,51 +362,12 @@ async function applyCostUpdateLocked(
 
         // Reject the whole replacement before changing any tier. Invalidating the
         // last eligible export would leave no later cron run to publish the edit.
-        const cutover = plan.state.cutover_at;
-        if (fullEnv.CLICKS_ARCHIVE && plan.mode === "wae" && cutover != null && targetProgramIds.some(pid => {
+        if (fullEnv.CLICKS_ARCHIVE && targetProgramIds.some(pid => {
           const part = plan.byProgram.get(pid);
-          return part?.waeRanges.some(range => overlapsFinalSnapshot(range.from, range.to, now))
-            || part?.d1Ranges.some(range => !range.samplesOnly && range.to >= cutover
-              && overlapsFinalSnapshot(Math.max(range.from, cutover), range.to, now));
+          return part?.waeRanges.some(range => overlapsFinalSnapshot(range.from, range.to, now));
         })) {
           throw new HTTPException(409, { message: "The final click archive is being published. Retry the spend update after 01:00 UTC." });
         }
-
-        // Fast path: when no R2-archived days or WAE slices overlap this range, run a single
-        // scoped D1 update directly (avoids per-program round-trips and WAE invalidation).
-        if (!plan.hasNonD1Data && plan.mode !== "wae") {
-          const where = [
-            scope.sql,
-            "created_at >= ?",
-            "created_at <= ?",
-            "is_bot = 0",
-            ...filters.map((f) => `${f.dim} = ?`),
-          ].join(" AND ");
-          const binds = [...scope.binds, input.from, input.to, ...filters.map((f) => f.value)];
-          const count = await db
-            .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${where}`)
-            .bind(...binds)
-            .first<{ n: number }>();
-          updated = count?.n ?? 0;
-          if (updated > 0) {
-            const base = Math.floor(input.totalCents / updated);
-            const remainder = input.totalCents - base * updated;
-            await db
-              .prepare(
-                `WITH matched AS (
-                   SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn FROM clicks WHERE ${where}
-                 )
-                 UPDATE clicks SET cost_cents = ? + CASE
-                   WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
-                 WHERE id IN (SELECT id FROM matched)`,
-              )
-              .bind(...binds, base, remainder)
-              .run();
-          }
-        } else {
-        const d1FilterSql = filters.map((f) => `${f.dim} = ?`);
-        const d1FilterVals = filters.map((f) => f.value);
-        const excludeWaeSql = plan.excludeMaterializedWae ? "substr(id, 1, 6) != 'clk_w_'" : null;
 
         // 1. Count matching human clicks across R2-archived days in bounded memory and fail
         //    loudly if any manifest part is missing (before any tier is mutated).
@@ -465,108 +425,26 @@ async function applyCostUpdateLocked(
 
           if (pages.length && buffer.length) await spill();
 
-          // 3. Count matching human clicks in unarchived D1 slices RIGHT before writing (with zero
-          //    remote I/O between count and update) and cap each slice with `created_at <= snapshotTs`
-          //    and `LIMIT slice.count` so concurrent arrivals cannot inflate the written total.
-          const d1SnapshotTs = Math.min(input.to, Date.now());
-          const d1Slices: Array<{ pid: string; from: number; to: number; count: number }> = [];
-          for (const pid of targetProgramIds) {
-            const part = plan.byProgram.get(pid);
-            if (!part) continue;
-            for (const range of part.d1Ranges) {
-              if (range.samplesOnly) continue;
-              const sliceTo = Math.min(range.to, d1SnapshotTs);
-              if (sliceTo < range.from) continue;
-              const conds = [
-                "program_id = ?",
-                "created_at >= ?",
-                "created_at <= ?",
-                "is_bot = 0",
-                ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
-                ...d1FilterSql,
-              ];
-              const count = await db
-                .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${conds.join(" AND ")}`)
-                .bind(pid, range.from, sliceTo, ...d1FilterVals)
-                .first<{ n: number }>();
-              const n = count?.n ?? 0;
-              if (n > 0) {
-                d1Slices.push({ pid, from: range.from, to: sliceTo, count: n });
-              }
-            }
-          }
-          const d1Count = d1Slices.reduce((sum, s) => sum + s.count, 0);
-
-          const totalHumans = d1Count + r2Humans + waeHumans;
+          const totalHumans = r2Humans + waeHumans;
           updated = totalHumans;
 
           if (totalHumans > 0) {
-            const d1TargetCents =
-              d1Count > 0 ? Math.round((input.totalCents * d1Count) / totalHumans) : 0;
-            const remainingAfterD1 = input.totalCents - d1TargetCents;
             const r2TargetCents =
               r2Humans > 0
                 ? waeHumans > 0
-                  ? Math.round((remainingAfterD1 * r2Humans) / (r2Humans + waeHumans))
-                  : remainingAfterD1
+                  ? Math.round((input.totalCents * r2Humans) / totalHumans)
+                  : input.totalCents
                 : 0;
-            const waeTargetTotalCents = remainingAfterD1 - r2TargetCents;
+            const waeTargetTotalCents = input.totalCents - r2TargetCents;
 
             // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
-            // D1 (single atomic db.batch across all slices) -> durable WAE batches.
+            // durable WAE batches.
             if (r2Humans > 0) {
               await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents, undefined, undefined,
                 lease ? () => costFence(db, input.userId, lease, input.jobId) : undefined);
             }
 
-            if (d1Count > 0) {
-              let remCents = d1TargetCents;
-              let remCount = d1Count;
-              const d1Stmts: D1PreparedStatement[] = [];
-              for (const slice of d1Slices) {
-                const sliceTarget =
-                  slice.count === remCount
-                    ? remCents
-                    : Math.round((remCents * slice.count) / remCount);
-                remCents -= sliceTarget;
-                remCount -= slice.count;
-                const base = Math.floor(sliceTarget / slice.count);
-                const remainder = sliceTarget - base * slice.count;
-                const conds = [
-                  "program_id = ?",
-                  "created_at >= ?",
-                  "created_at <= ?",
-                  "is_bot = 0",
-                  ...(excludeWaeSql ? [excludeWaeSql] : []), "COALESCE(user_agent, '') != 'Capve Funnel Test'",
-                  ...d1FilterSql,
-                ].join(" AND ");
-                d1Stmts.push(
-                  db
-                    .prepare(
-                      `WITH matched AS (
-                         SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn
-                         FROM clicks
-                         WHERE ${conds}
-                         ORDER BY created_at, id
-                         LIMIT ?
-                       )
-                       UPDATE clicks SET cost_cents = ? + CASE
-                         WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
-                       WHERE id IN (SELECT id FROM matched)`,
-                    )
-                    .bind(slice.pid, slice.from, slice.to, ...d1FilterVals, slice.count, base, remainder),
-                );
-              }
-              if (d1Stmts.length > 0) {
-                if (plan.mode === "wae") {
-                  d1Stmts.push(...fallbackSpendInvalidations(db, d1Slices, now));
-                }
-                if (lease) d1Stmts.unshift(costFence(db, input.userId, lease, input.jobId));
-                await db.batch(d1Stmts);
-              }
-            }
-
-            if (waeHumans && fullEnv.CLICKS_AE) {
+            if (waeHumans && getWaeDataset(fullEnv)) {
               const scope = { ...input, updateId };
               const jobCleanup = input.jobId
                 ? [db.prepare("DELETE FROM source_cost_jobs WHERE id = ?").bind(input.jobId)]
@@ -574,10 +452,6 @@ async function applyCostUpdateLocked(
               if (pages.length) {
                 if (!lease) throw new Error("Missing spend lease");
                 const allocation = { scope, pages, waeTargetTotalCents, waeHumans, shares: [...shares.values()] };
-                // The journal owns all pages once this batch commits. A lost
-                // response must never cause finally to delete recoverable data.
-                // Deleting source_cost_jobs in the same batch prevents a retry
-                // from allocating the same job twice if finishAllocation fails.
                 journaled = true;
                 await db.batch([
                   costFence(db, input.userId, lease, input.jobId),
@@ -609,38 +483,6 @@ async function applyCostUpdateLocked(
             }
           }
         }
-        }
-      }
-    } else {
-      const where = [
-        scope.sql,
-        "created_at >= ?",
-        "created_at <= ?",
-        // Bot clicks carry no cost in reports: spread the spend over human clicks only.
-        "is_bot = 0",
-        ...filters.map((f) => `${f.dim} = ?`),
-      ].join(" AND ");
-      const binds = [...scope.binds, input.from, input.to, ...filters.map((f) => f.value)];
-
-      const count = await db
-        .prepare(`SELECT COUNT(*) AS n FROM clicks WHERE ${where}`)
-        .bind(...binds)
-        .first<{ n: number }>();
-      updated = count?.n ?? 0;
-      if (updated > 0) {
-        const base = Math.floor(input.totalCents / updated);
-        const remainder = input.totalCents - base * updated;
-        await db
-          .prepare(
-            `WITH matched AS (
-               SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) AS rn FROM clicks WHERE ${where}
-             )
-             UPDATE clicks SET cost_cents = ? + CASE
-               WHEN (SELECT rn FROM matched WHERE matched.id = clicks.id) <= ? THEN 1 ELSE 0 END
-             WHERE id IN (SELECT id FROM matched)`,
-          )
-          .bind(...binds, base, remainder)
-          .run();
       }
     }
   }

@@ -260,7 +260,7 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
   expect(body.click_id).toMatch(/^clk_/);
   expect(body.conversion_id).toMatch(/^cnv_/);
 
-  const clickRow = await env.DB.prepare("SELECT affiliate_id, cost_cents, cpa_cost_cents FROM clicks WHERE id = ?")
+  const clickRow = await env.DB.prepare("SELECT affiliate_id, cost_cents, cpa_cost_cents FROM converted_clicks WHERE id = ?")
     .bind(body.click_id)
     .first<{ affiliate_id: string; cost_cents: number; cpa_cost_cents: number | null }>();
   expect(clickRow?.cost_cents).toBe(0);
@@ -282,7 +282,7 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
 
   // A real click with a real conversion (even with NULL event and order_id "test_123") must still complete onboarding.
   await env.DB.prepare(
-    "INSERT INTO clicks (id, affiliate_id, program_id, user_agent, is_bot, cost_cents, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)",
+    "INSERT INTO converted_clicks (id, affiliate_id, program_id, user_agent, is_bot, cost_cents, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)",
   )
     .bind("clk_real_test_order", partner.id, program.id, "Mozilla/5.0", Date.now())
     .run();
@@ -302,7 +302,7 @@ it("records a zero-cost sample click and conversion via test-funnel without comp
   const clearRes = await call(`/api/programs/${program.id}/test-funnel`, "DELETE", undefined, fresh.authHeaders);
   expect(clearRes.status).toBe(200);
   expect(await clearRes.json()).toEqual({ ok: true, cleared_clicks: 1, cleared_conversions: 1 });
-  const remainingClicks = await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(program.id).all<{ id: string }>();
+  const remainingClicks = await env.DB.prepare("SELECT id FROM converted_clicks WHERE program_id = ?").bind(program.id).all<{ id: string }>();
   expect(remainingClicks.results.map((r) => r.id)).toEqual(["clk_real_test_order"]);
   const remainingConvs = await env.DB.prepare("SELECT id FROM conversions WHERE program_id = ?").bind(program.id).all<{ id: string }>();
   expect(remainingConvs.results.map((r) => r.id)).toEqual(["cnv_real_test_order"]);

@@ -14,7 +14,7 @@ import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
 import { CLICK_ARCHIVE_CRON, runClickArchiveCron } from "./archive-clicks";
 import { syncWaeBillingUsage } from "../lib/click-archive";
-import { resolveClickStorageMode } from "../lib/wae-clicks";
+import { isWaeReadReady } from "../lib/wae-clicks";
 
 /** One unit of scheduled work. */
 export type ScheduledJob = {
@@ -45,7 +45,7 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
     console.error("[cron] stripe-customers failed", err);
     queriesUsed = STRIPE_CUSTOMER_SYNC_QUERY_BUDGET;
   }
-  if (resolveClickStorageMode(env) === "wae") {
+  if (isWaeReadReady(env)) {
     const waeBudget = Math.max(0, Math.min(15, BILLING_EMAIL_QUERY_BUDGET - queriesUsed - BILLING_EMAIL_MIN_QUERIES));
     if (waeBudget > 0) {
       try {
@@ -73,8 +73,8 @@ export const CRON_JOBS: Record<string, ScheduledJob[]> = {
     { name: "cost-sync", run: (env) => syncAllSourceCosts(env) },
     { name: "tracking-domain-cleanup", run: (env) => retryHostnameCleanup(env) },
   ],
-  // Every 10 minutes (own invocation): archive completed D1 (>D1_ARCHIVE_AFTER_DAYS) and WAE days to R2 in
-  // resumable oldest-first batches and prune verified archived non-converted D1 rows (>D1_PRUNE_AFTER_DAYS for D1, >CLICK_HOT_DAYS for WAE).
+  // Every 10 minutes (own invocation): archive completed WAE days to R2 in
+  // resumable oldest-first batches and run pending WAE/R2 cost & LP repairs.
   [CLICK_ARCHIVE_CRON]: [{ name: "archive-clicks", run: (env) => runClickArchiveCron(env) }],
   // Daily: postback delivery log pruning and OAuth token cleanup.
   "17 3 * * *": [

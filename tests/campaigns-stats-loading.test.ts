@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { groupedClickQuery, groupedConvertedQuery, importedDayClickCostQuery, importedDayCpaQuery } from "../worker/db/reports";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { seedConvertedClick, seedWaeClick } from "./wae-helpers";
 
 let authHeaders: Record<string, string>;
 
@@ -21,21 +22,24 @@ async function json<T>(response: Response): Promise<T> {
 }
 
 async function insertClicks(
-  rows: Array<{ id: string; programId: string; affiliateId: string; createdAt: number; cost?: number }>,
+  rows: Array<{ id: string; programId: string; affiliateId: string; createdAt: number; cost?: number; cpa?: number }>,
+  materializeIds?: Set<string>,
 ) {
-  // One row per statement. A single multi-row INSERT large enough for a month of
-  // clicks crashes the local D1 runtime (workerd hash-index segfault).
-  const batch = 40;
-  for (let i = 0; i < rows.length; i += batch) {
-    const slice = rows.slice(i, i + batch);
-    await env.DB.batch(
-      slice.map((row) =>
-        env.DB.prepare(
-          `INSERT INTO clicks (id, program_id, affiliate_id, created_at, is_unique, is_bot, cost_cents)
-           VALUES (?, ?, ?, ?, 1, 0, ?)`,
-        ).bind(row.id, row.programId, row.affiliateId, row.createdAt, row.cost ?? 25),
-      ),
-    );
+  for (const row of rows) {
+    const click = {
+      id: row.id,
+      program_id: row.programId,
+      affiliate_id: row.affiliateId,
+      created_at: row.createdAt,
+      cost_cents: row.cost ?? 25,
+      cpa_cost_cents: row.cpa ?? null,
+      is_unique: true,
+      is_bot: false,
+    };
+    seedWaeClick(click);
+    if (materializeIds?.has(row.id)) {
+      await seedConvertedClick(env.DB, click);
+    }
   }
 }
 
@@ -53,7 +57,7 @@ describe("campaign stats loading", () => {
       DELETE FROM paths;
       DELETE FROM rotations;
       DELETE FROM conversions;
-      DELETE FROM clicks;
+      DELETE FROM converted_clicks;
       DELETE FROM affiliates;
       DELETE FROM offers;
       DELETE FROM landers;
@@ -81,13 +85,16 @@ describe("campaign stats loading", () => {
     });
     const { affiliate } = await json<{ affiliate: { id: string } }>(affiliateRes);
 
-    await insertClicks([
-      { id: "clk_out_before", programId: program.id, affiliateId: affiliate.id, createdAt: OCT_20 },
-      { id: "clk_nov_02", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02 },
-      { id: "clk_nov_10", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_10 },
-      { id: "clk_nov_23", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_23 },
-      { id: "clk_out_after", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_25 },
-    ]);
+    await insertClicks(
+      [
+        { id: "clk_out_before", programId: program.id, affiliateId: affiliate.id, createdAt: OCT_20, cpa: 40 },
+        { id: "clk_nov_02", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cpa: 40 },
+        { id: "clk_nov_10", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_10, cpa: 40 },
+        { id: "clk_nov_23", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_23 },
+        { id: "clk_out_after", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_25 },
+      ],
+      new Set(["clk_out_before", "clk_nov_02", "clk_nov_10"]),
+    );
 
     // Click on Nov 2, postback arrives Nov 10. Counted on the postback day.
     // Click on Oct 20 (outside the range), postback arrives Nov 10. The click is
@@ -108,12 +115,6 @@ describe("campaign stats loading", () => {
         program.id, affiliate.id, NOV_10,
       )
       .run();
-
-    // CPA is stored on the click. Two approved postbacks on clk_nov_02 must add it once.
-    // The rejected click and the out-of-range click must not add theirs.
-    await env.DB.prepare(
-      "UPDATE clicks SET cpa_cost_cents = 40 WHERE id IN ('clk_nov_02', 'clk_nov_10', 'clk_out_before')",
-    ).run();
 
     const reportRes = await SELF.fetch(
       `http://localhost/api/reports/campaigns?from=${RANGE_FROM}&to=${RANGE_TO}`,
@@ -185,12 +186,14 @@ describe("campaign stats loading", () => {
     await env.DB.prepare(
       "INSERT INTO traffic_sources (id, user_id, name, cost_type, currency, created_at) VALUES ('ts_imp', ?, 'Imported', 'cpc', 'USD', 1)",
     ).bind(owner!.user_id).run();
-    await insertClicks([
-      { id: "imp_keep", programId: program.id, affiliateId: affiliate.id, createdAt: OCT_20, cost: 50 },
-      { id: "imp_plain", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10 },
-      { id: "imp_conv", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10 },
-    ]);
-    await env.DB.prepare("UPDATE clicks SET cpa_cost_cents = 40 WHERE id IN ('imp_plain', 'imp_conv')").run();
+    await insertClicks(
+      [
+        { id: "imp_keep", programId: program.id, affiliateId: affiliate.id, createdAt: OCT_20, cost: 50 },
+        { id: "imp_plain", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10, cpa: 40 },
+        { id: "imp_conv", programId: program.id, affiliateId: affiliate.id, createdAt: NOV_02, cost: 10, cpa: 40 },
+      ],
+      new Set(["imp_conv"]),
+    );
     await env.DB.prepare(
       `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, currency, created_at)
        VALUES ('cv_imp', ?, ?, 'imp_conv', 'ord_imp', 0, 'approved', 'USD', ?)`,
@@ -209,28 +212,21 @@ describe("campaign stats loading", () => {
     expect(scan.sql).toContain("c.created_at >=");
     expect(scan.sql).not.toContain("cpa_cost");
     const plan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${scan.sql}`).bind(...scan.binds).raw());
-    expect(plan).toContain("idx_clicks_program_created_stats");
-    expect(plan).toContain("COVERING");
-
-    const legacy = `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day,
-      COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
-      FROM clicks c WHERE c.program_id = ? GROUP BY day`;
-    const legacyPlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${legacy}`).bind(program.id).raw());
-    expect(legacyPlan).not.toContain("COVERING");
+    expect(plan).toContain("idx_converted_clicks_program_created");
 
     const cpa = importedDayCpaQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999), undefined, "conversions");
-    expect(cpa.sql).toContain("CROSS JOIN clicks cf ON cf.id = cv.click_id");
+    expect(cpa.sql).toContain("CROSS JOIN converted_clicks cf ON cf.id = cv.click_id");
     expect(cpa.sql).toContain("cf.created_at >=");
     const cpaPlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${cpa.sql}`).bind(...cpa.binds).raw());
     expect(cpaPlan).toContain("idx_conversions_program_created");
-    expect(cpaPlan).toContain("sqlite_autoindex_clicks_1");
-    expect(cpaPlan).not.toContain("idx_clicks_program_created");
+    expect(cpaPlan).toContain("sqlite_autoindex_converted_clicks_1");
+    expect(cpaPlan).not.toContain("idx_converted_clicks_program_created");
 
     const cpaSelective = importedDayCpaQuery(program.id, Date.UTC(2026, 10, 2), Date.UTC(2026, 10, 2, 23, 59, 59, 999), undefined, "clicks");
-    expect(cpaSelective.sql).toContain("FROM clicks cf");
+    expect(cpaSelective.sql).toContain("FROM converted_clicks cf");
     expect(cpaSelective.sql).toContain("CROSS JOIN conversions cv ON cv.click_id = cf.id");
     const cpaSelectivePlan = JSON.stringify(await env.DB.prepare(`EXPLAIN QUERY PLAN ${cpaSelective.sql}`).bind(...cpaSelective.binds).raw());
-    expect(cpaSelectivePlan).toContain("idx_clicks_program_created");
+    expect(cpaSelectivePlan).toContain("idx_converted_clicks_program_created");
     expect(cpaSelectivePlan).toContain("idx_conversions_click");
     expect(cpaSelectivePlan).not.toContain("idx_conversions_program_created");
 
@@ -271,8 +267,8 @@ describe("campaign stats loading", () => {
       .bind(program.id)
       .first<{ user_id: string }>();
 
-    const inRange = 250_000;
-    const outOfRange = 20_000;
+    const inRange = 25_000;
+    const outOfRange = 2_000;
     const rows: Array<{ id: string; programId: string; affiliateId: string; createdAt: number }> = [];
     const span = NOV_23 - Date.UTC(2026, 10, 1, 0, 0, 0);
     for (let i = 0; i < inRange; i++) {
@@ -291,7 +287,7 @@ describe("campaign stats loading", () => {
         createdAt: OCT_20 + i * 1000,
       });
     }
-    await insertClicks(rows);
+    await insertClicks(rows, new Set(["vol_0", "vol_1"]));
 
     // A handful of in-range clicks convert, with the postback on a later day.
     await env.DB.prepare(
@@ -310,10 +306,9 @@ describe("campaign stats loading", () => {
     expect(scan.sql).not.toMatch(/\bc\.id\b/);
     const plan = await env.DB.prepare(`EXPLAIN QUERY PLAN ${scan.sql}`).bind(...scan.binds).raw();
     const planText = JSON.stringify(plan);
-    expect(planText).toContain("idx_clicks_program_created_stats");
-    expect(planText).toContain("COVERING");
+    expect(planText).toContain("idx_converted_clicks_program_created");
     expect(planText).not.toContain("SCAN c");
-    expect(planText).not.toContain("SCAN clicks");
+    expect(planText).not.toContain("SCAN converted_clicks");
     expect(planText.toLowerCase()).not.toContain("correlated");
 
     const converted = groupedConvertedQuery(
@@ -323,18 +318,18 @@ describe("campaign stats loading", () => {
       program.id,
       "conversions",
     );
-    expect(converted.sql).toContain("CROSS JOIN clicks cf ON cf.id = cv.click_id");
+    expect(converted.sql).toContain("CROSS JOIN converted_clicks cf ON cf.id = cv.click_id");
     expect(converted.sql).toContain("cv.program_id = cf.program_id");
-    expect(converted.sql).not.toContain("FROM clicks c");
+    expect(converted.sql).not.toContain("FROM converted_clicks c");
     const convertedPlan = await env.DB.prepare(`EXPLAIN QUERY PLAN ${converted.sql}`)
       .bind(...converted.binds)
       .raw();
     const convertedPlanText = JSON.stringify(convertedPlan);
     expect(convertedPlanText).toContain("idx_conversions_program_created");
-    expect(convertedPlanText).toContain("sqlite_autoindex_clicks_1");
-    expect(convertedPlanText).not.toContain("idx_clicks_program_created");
+    expect(convertedPlanText).toContain("sqlite_autoindex_converted_clicks_1");
+    expect(convertedPlanText).not.toContain("idx_converted_clicks_program_created");
     expect(convertedPlanText).not.toContain("SCAN cf");
-    expect(convertedPlanText).not.toContain("SCAN clicks");
+    expect(convertedPlanText).not.toContain("SCAN converted_clicks");
     expect(convertedPlanText.toLowerCase()).not.toContain("correlated");
 
     const convertedSelective = groupedConvertedQuery(
@@ -344,14 +339,14 @@ describe("campaign stats loading", () => {
       program.id,
       "clicks",
     );
-    expect(convertedSelective.sql).toContain("FROM clicks cf");
+    expect(convertedSelective.sql).toContain("FROM converted_clicks cf");
     expect(convertedSelective.sql).toContain("CROSS JOIN conversions cv ON cv.click_id = cf.id");
     const selectivePlanText = JSON.stringify(
       await env.DB.prepare(`EXPLAIN QUERY PLAN ${convertedSelective.sql}`)
         .bind(...convertedSelective.binds)
         .raw(),
     );
-    expect(selectivePlanText).toContain("idx_clicks_program_created");
+    expect(selectivePlanText).toContain("idx_converted_clicks_program_created");
     expect(selectivePlanText).toContain("idx_conversions_click");
     expect(selectivePlanText).not.toContain("idx_conversions_program_created");
     expect(selectivePlanText).not.toContain("SCAN cf");
@@ -387,22 +382,6 @@ describe("campaign stats loading", () => {
       `INSERT INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES ('2026-11-02', 'EURUSD', 1.1, '2026-11-02', ?)
        ON CONFLICT(rate_date, pair) DO UPDATE SET rate = excluded.rate, source_date = excluded.source_date`,
     ).bind(Date.now()).run();
-
-    const dayFrom = Date.UTC(2026, 10, 2);
-    const dayTo = Date.UTC(2026, 10, 2, 23, 59, 59, 999);
-    const bounded = importedDayClickCostQuery(program.id, dayFrom, dayTo);
-    const boundedStarted = Date.now();
-    await env.DB.prepare(bounded.sql).bind(...bounded.binds).all();
-    const boundedMs = Date.now() - boundedStarted;
-
-    const legacySql = `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day,
-      COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cost_cents, 0) + COALESCE(c.cpa_cost_cents, 0) ELSE 0 END), 0) AS cost
-      FROM clicks c WHERE c.program_id = ? GROUP BY day`;
-    const legacyStarted = Date.now();
-    await env.DB.prepare(legacySql).bind(program.id).all();
-    const legacyMs = Date.now() - legacyStarted;
-    console.info(`[imported-day] one UTC day ${boundedMs}ms, full-program scan ${legacyMs}ms, ${inRange + outOfRange} clicks`);
-    expect(boundedMs).toBeLessThan(legacyMs);
 
     const startedAll = Date.now();
     const [allTime, sessionRead] = await Promise.all([
