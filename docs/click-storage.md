@@ -32,7 +32,7 @@ Every D1 `INSERT INTO clicks` previously wrote the table row plus secondary inde
 
 ## Local Development & Tests (`LOCAL_WAE_EMULATOR`)
 
-Production **never** sets `LOCAL_WAE_EMULATOR`. For local `bun run dev` and Vitest (`wrangler.toml` top-level `[vars]` and `wrangler.vitest.toml`), `LOCAL_WAE_EMULATOR = "true"` activates an in-memory WAE emulator (`worker/lib/wae-local.ts`) whenever `CF_ANALYTICS_API_TOKEN` is unset. It evaluates Capve's WAE ClickHouse SQL subset locally and enforces Cloudflare WAE SQL 422 constraints (rejecting standalone `NULL` in `if()` and aliased columns referenced by raw name in `GROUP BY`/`ORDER BY`) so SQL regressions fail fast in tests.
+Production and top-level `wrangler.toml` deploys **never** set `LOCAL_WAE_EMULATOR`. For local `bun run dev` (`vite.config.ts` in `serve` mode only) and Vitest / MCP tests (`wrangler.vitest.toml`), `LOCAL_WAE_EMULATOR = "true"` activates an in-memory WAE emulator (`worker/lib/wae-local.ts`) whenever `CF_ANALYTICS_API_TOKEN` is unset. It evaluates Capve's WAE ClickHouse SQL subset locally and enforces Cloudflare WAE SQL 422 constraints (rejecting standalone `NULL` in `if()` and aliased columns referenced by raw name in `GROUP BY`/`ORDER BY`) so SQL regressions fail fast in tests.
 
 ## Production Configuration (`capve.app` & Self-Hosted)
 

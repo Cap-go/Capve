@@ -70,7 +70,6 @@ AUTH_SECRET = "capve-local-dev-auth-secret-change-in-prod"
 EMAIL_FROM = "noreply@capve.app"
 PLATFORM_ADMIN_EMAILS = "martindonadieu@gmail.com"
 REPORT_CACHE_TTL_SECONDS = "60"
-LOCAL_WAE_EMULATOR = "true"
 
 [env.production]
 # Keep worker name "velo" (wrangler defaults to velo-production otherwise).

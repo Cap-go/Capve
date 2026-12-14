@@ -41,8 +41,8 @@ import {
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { visiblePoints } from "../worker/lib/wae-cost-receipts";
-import { computeWaeLpClicks, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
-import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
+import { computeWaeLpClicks, getWaeDataset, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick, writeLpClickDataPoint } from "../worker/lib/wae-clicks";
+import { exportTieredClickLogCsvPages, queryTieredAffiliateTotals, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
 import { sealSecret } from "../worker/lib/secret-box";
@@ -4117,6 +4117,17 @@ describe("late LP delivery and archive retention", () => {
         countryMap[country]!.clicks += 1;
         countryMap[country]!.unique_clicks += c.is_unique ? 1 : 0;
         countryMap[country]!.click_cost_cents += c.cost_cents ?? 0;
+        const affMap = (rollup.byDim.affiliate ??= {});
+        affMap[c.affiliate_id] = affMap[c.affiliate_id] ?? {
+          clicks: 0,
+          unique_clicks: 0,
+          bots: 0,
+          lp_clicks: 0,
+          click_cost_cents: 0,
+        };
+        affMap[c.affiliate_id]!.clicks += 1;
+        affMap[c.affiliate_id]!.unique_clicks += c.is_unique ? 1 : 0;
+        affMap[c.affiliate_id]!.click_cost_cents += c.cost_cents ?? 0;
       }
       await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
       await env.DB.prepare(
@@ -4195,6 +4206,72 @@ describe("late LP delivery and archive retention", () => {
       expect(byCountry.get("DE")).toMatchObject({ clicks: 2, cost_cents: 20 });
       expect(byCountry.get("US")).toMatchObject({ clicks: 1, cost_cents: 20 });
       expect(byCountry.get("GB")).toMatchObject({ clicks: 1, cost_cents: 30 });
+
+      // Simulate a late LP click on the post-cutover click that marks the mixed cutover-day
+      // archive `needs_refresh = 1` before the archive cron has republished the day.
+      writeLpClickDataPoint(getWaeDataset(storageEnv)!, {
+        click_id: "clk_w_dec14_post1",
+        program_id: seeded.programId,
+        affiliate_id: seeded.affId,
+        country: "US",
+        created_at: Date.UTC(2026, 11, 14, 16, 0, 0),
+        is_bot: false,
+      });
+      await invalidateArchivedDayForLateLp(
+        env.DB,
+        seeded.programId,
+        Date.UTC(2026, 11, 14, 16, 0, 0),
+        storageEnv,
+        now,
+        "clk_w_dec14_post1",
+      );
+      const refreshedRow = await env.DB.prepare(
+        "SELECT needs_refresh FROM click_archive_days WHERE program_id = ? AND day = ?",
+      ).bind(seeded.programId, cutoverDay).first<{ needs_refresh: number }>();
+      expect(refreshedRow?.needs_refresh).toBe(1);
+
+      // Full-range report must still preserve the pre-cutover DE clicks from R2 while picking up
+      // the live post-cutover WAE LP click without double-counting US.
+      const duringRefresh = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: Date.UTC(2026, 11, 13, 0, 0, 0),
+        to: Date.UTC(2026, 11, 15, 23, 59, 59),
+        storage_env: storageEnv,
+      });
+      const byCountryRefresh = new Map(duringRefresh.map((r) => [r.key, r.metrics]));
+      expect(byCountryRefresh.get("FR")).toMatchObject({ clicks: 1, cost_cents: 10 });
+      expect(byCountryRefresh.get("DE")).toMatchObject({ clicks: 2, cost_cents: 20 });
+      expect(byCountryRefresh.get("US")).toMatchObject({ clicks: 1, lp_clicks: 1, cost_cents: 20 });
+      expect(byCountryRefresh.get("GB")).toMatchObject({ clicks: 1, cost_cents: 30 });
+
+      // Pre-cutover-only query on the refreshing cutover day must still return its R2 clicks.
+      const preCutoverOnly = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: Date.UTC(2026, 11, 14, 0, 0, 0),
+        to: cutoverAt - 1,
+        storage_env: storageEnv,
+      });
+      expect(preCutoverOnly).toHaveLength(1);
+      expect(preCutoverOnly[0]!.key).toBe("DE");
+      expect(preCutoverOnly[0]!.metrics).toMatchObject({ clicks: 2, cost_cents: 20 });
+
+      // Click log on the refreshing cutover day must return both pre-cutover R2 clicks and the
+      // post-cutover WAE click with no gaps or duplicates.
+      const cutoverLog = await listClickLog(
+        env.DB,
+        seeded.programId,
+        { from: Date.UTC(2026, 11, 14, 0, 0, 0), to: Date.UTC(2026, 11, 14, 23, 59, 59), limit: 20 },
+        storageEnv,
+      );
+      expect(cutoverLog.map((r) => r.id)).toEqual([
+        "clk_w_dec14_post1",
+        "clk_dec14_pre2",
+        "clk_dec14_pre1",
+      ]);
+
+      // All-time affiliate stats must also preserve pre-cutover clicks without double-counting.
+      const affTotals = await queryTieredAffiliateTotals(storageEnv, seeded.programId);
+      expect(affTotals.extraByAffiliate.get(seeded.affId)?.clicks).toBe(5);
     } finally {
       clock.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();

@@ -158,6 +158,8 @@ export type ArchiveDayRow = {
   pruned_at: number | null;
   needs_refresh?: number;
   overflow_dims_json?: string | null;
+  /** Transient query-plan upper bound (inclusive ms) when reading only the pre-cutover slice of a mixed archive while its WAE half refreshes. */
+  readToMs?: number;
 };
 
 function serializeOverflowDims(rollup: DailyClickRollup): string | null {
@@ -1297,11 +1299,17 @@ export async function queryR2ArchivedGroupedClicks(
     async (row) => {
     const dayStart = utcDayStartMs(row.day);
     const dayEnd = dayStart + DAY_MS - 1;
-    if (fromMs != null && dayEnd < fromMs) return;
-    if (toMs != null && dayStart > toMs) return;
+    const rowToMs = row.readToMs != null
+      ? (toMs != null ? Math.min(toMs, row.readToMs) : row.readToMs)
+      : toMs;
+    const boundedEnd = rowToMs != null ? Math.min(dayEnd, rowToMs) : dayEnd;
+    if (fromMs != null && boundedEnd < fromMs) return;
+    if (rowToMs != null && dayStart > rowToMs) return;
 
     const fullDayInsideRange =
-      (fromMs == null || dayStart >= fromMs) && (toMs == null || dayEnd <= toMs);
+      row.readToMs == null &&
+      (fromMs == null || dayStart >= fromMs) &&
+      (rowToMs == null || dayEnd <= rowToMs);
     const rawKeys: string[] = (() => {
       try {
         const parsed = JSON.parse(row.raw_keys_json);
@@ -1325,7 +1333,7 @@ export async function queryR2ArchivedGroupedClicks(
           for (const [hr, bucket] of Object.entries(rollup.byHour)) {
             const hrStart = dayStart + Number(hr) * 3_600_000;
             const hrEnd = hrStart + 3_599_999;
-            if ((fromMs != null && hrEnd < fromMs) || (toMs != null && hrStart > toMs)) continue;
+            if ((fromMs != null && hrEnd < fromMs) || (rowToMs != null && hrStart > rowToMs)) continue;
             const b = out.get(row.program_id) ?? emptyBucket();
             addBucket(b, bucket);
             out.set(row.program_id, b);
@@ -1338,7 +1346,7 @@ export async function queryR2ArchivedGroupedClicks(
         for (const [hr, bucket] of Object.entries(rollup.byHour)) {
           const hrStart = dayStart + Number(hr) * 3_600_000;
           const hrEnd = hrStart + 3_599_999;
-          if ((fromMs != null && hrEnd < fromMs) || (toMs != null && hrStart > toMs)) continue;
+          if ((fromMs != null && hrEnd < fromMs) || (rowToMs != null && hrStart > rowToMs)) continue;
           const k = localTimeKey(hrStart, dimension, tzOffsetMinutes);
           const b = out.get(k) ?? emptyBucket();
           addBucket(b, bucket);
@@ -1367,7 +1375,7 @@ export async function queryR2ArchivedGroupedClicks(
         partKey,
         (click) => {
           if (fromMs != null && click.created_at < fromMs) return;
-          if (toMs != null && click.created_at > toMs) return;
+          if (rowToMs != null && click.created_at > rowToMs) return;
           const key = isMultiDim
             ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
             : rawClickDimKey(click, dimension, tzOffsetMinutes);
@@ -1406,16 +1414,18 @@ export async function queryR2ArchivedAffiliateTotals(
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
   const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
-    const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
-    if (rollup && !rollup.overflowDims?.includes("affiliate")) {
-      for (const [affId, bucket] of Object.entries(rollup.byDim.affiliate ?? {})) {
-        if (!affId) continue;
-        const prev = out.get(affId) ?? { clicks: 0, bots: 0 };
-        prev.clicks += bucket.clicks;
-        prev.bots += bucket.bots;
-        out.set(affId, prev);
+    if (row.readToMs == null) {
+      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
+      if (rollup && !rollup.overflowDims?.includes("affiliate")) {
+        for (const [affId, bucket] of Object.entries(rollup.byDim.affiliate ?? {})) {
+          if (!affId) continue;
+          const prev = out.get(affId) ?? { clicks: 0, bots: 0 };
+          prev.clicks += bucket.clicks;
+          prev.bots += bucket.bots;
+          out.set(affId, prev);
+        }
+        return;
       }
-      return;
     }
     let rawKeys: string[] = [];
     try {
@@ -1426,6 +1436,7 @@ export async function queryR2ArchivedAffiliateTotals(
     }
     for (const pk of rawKeys) {
       await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
+        if (row.readToMs != null && c.created_at > row.readToMs) return;
         if (!c.affiliate_id) return;
         const w = clickSampleWeight(c);
         const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
@@ -1436,6 +1447,26 @@ export async function queryR2ArchivedAffiliateTotals(
     }
   });
   return out;
+}
+
+/** Counts archived clicks for one planned R2 day, honoring `readToMs` when reading a pre-cutover slice. */
+export async function countR2ArchivedDayClicks(env: Env, row: ArchiveDayRow): Promise<number> {
+  if (row.readToMs == null) return row.clicks_count;
+  if (!env.CLICKS_ARCHIVE) return 0;
+  let rawKeys: string[] = [];
+  try {
+    const parsed = JSON.parse(row.raw_keys_json);
+    if (Array.isArray(parsed)) rawKeys = parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    rawKeys = [];
+  }
+  let total = 0;
+  for (const pk of rawKeys) {
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk, (c) => {
+      if (c.created_at <= row.readToMs!) total += clickSampleWeight(c);
+    });
+  }
+  return Math.round(total);
 }
 
 /** Queries archived R2 rollups for local-day click cost (used to reconcile imported daily spend). */
@@ -1473,8 +1504,9 @@ export async function queryR2ArchivedCreativeClicks(
     async (row) => {
       const dayStart = utcDayStartMs(row.day);
       const dayEnd = dayStart + DAY_MS - 1;
-      if (dayEnd < fromMs || dayStart > toMs) return;
-      const isPartialDay = fromMs > dayStart || toMs < dayEnd;
+      const rowToMs = row.readToMs != null ? Math.min(toMs, row.readToMs) : toMs;
+      if (Math.min(dayEnd, rowToMs) < fromMs || dayStart > rowToMs) return;
+      const isPartialDay = row.readToMs != null || fromMs > dayStart || rowToMs < dayEnd;
       const rawKeys: string[] = (() => {
         try {
           const parsed = JSON.parse(row.raw_keys_json);
@@ -1504,7 +1536,7 @@ export async function queryR2ArchivedCreativeClicks(
       if (rawKeys.length > 0) {
         for (const pk of rawKeys) {
           await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
-            if (c.created_at < fromMs || c.created_at > toMs) return;
+            if (c.created_at < fromMs || c.created_at > rowToMs) return;
             const explicit = (c.creative_id ?? "").trim();
             const fallback = creativeSubSlot
               ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
@@ -1557,9 +1589,12 @@ export async function queryR2ArchivedClickLog(
   for (const row of daysDesc) {
     if (out.length >= opts.limit) break;
     const dayStart = utcDayStartMs(row.day);
-    const dayEnd = dayStart + DAY_MS - 1;
+    const dayEnd = row.readToMs != null ? Math.min(dayStart + DAY_MS - 1, row.readToMs) : dayStart + DAY_MS - 1;
+    const rowTo = row.readToMs != null
+      ? (opts.to != null ? Math.min(opts.to, row.readToMs) : row.readToMs)
+      : opts.to;
     if (opts.from != null && dayEnd < opts.from) continue;
-    if (opts.to != null && dayStart > opts.to) continue;
+    if (rowTo != null && dayStart > rowTo) continue;
 
     let rawKeys: string[] = [];
     try {
@@ -1574,7 +1609,7 @@ export async function queryR2ArchivedClickLog(
       for (let j = clicks.length - 1; j >= 0 && out.length < opts.limit; j--) {
         const c = clicks[j];
         if (opts.from != null && c.created_at < opts.from) continue;
-        if (opts.to != null && c.created_at > opts.to) continue;
+        if (rowTo != null && c.created_at > rowTo) continue;
         if (skipped < opts.offset) {
           skipped++;
           continue;
@@ -2120,7 +2155,9 @@ export async function loadArchivedR2CostMatches(
       || keys.some(k => typeof k !== "string" || !k)) {
       throw new Error(`Invalid archive manifest for ${row.program_id} on ${row.day}`);
     }
-    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs, filters, signedOnly };
+    const rowToMs = row.readToMs != null ? Math.min(toMs, row.readToMs) : toMs;
+    if (rowToMs < fromMs) continue;
+    const day: LoadedR2CostDay = { row, parts: [], fromMs, toMs: rowToMs, filters, signedOnly };
     for (const key of keys) {
       const part = await countCostPart(env.CLICKS_ARCHIVE, key, day);
       day.parts.push(part);

@@ -1,4 +1,5 @@
 import type { Env } from "../types";
+import { countR2ArchivedDayClicks } from "../lib/click-archive";
 import { loadTieredClickPlan } from "../lib/click-query";
 import { isWaeReadReady, queryWaeSql, waeDatasetName } from "../lib/wae-clicks";
 
@@ -11,7 +12,7 @@ async function platformClicks(env: Env): Promise<number | null> {
   let total = 0;
   const live = new Map<string, { from: number; to: number; ids: Set<string> }>();
   for (const part of plan.byProgram.values()) {
-    for (const day of part.r2Days) total += day.clicks_count;
+    for (const day of part.r2Days) total += await countR2ArchivedDayClicks(env, day);
     for (const { from, to } of part.waeRanges) {
       const key = `${from}:${to}`;
       const group = live.get(key) ?? { from, to, ids: new Set<string>() };

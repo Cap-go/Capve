@@ -313,6 +313,21 @@ export async function loadTieredClickPlan(
         if (sealedCutoverOrEarlier || waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
           r2ExcludedIntervals.push({ from: ds, to: de });
+        } else if (
+          staleButInWae &&
+          cutoverDay != null &&
+          dayRow.day === cutoverDay &&
+          state.cutover_at != null &&
+          state.cutover_at > ds
+        ) {
+          // Mixed cutover day is refreshing its post-cutover WAE half: keep reading the
+          // archived pre-cutover slice [ds, cutover_at - 1] from R2 so those clicks stay visible
+          // without overlapping live WAE reads (>= cutover_at).
+          const preCutoverEnd = state.cutover_at - 1;
+          if (effectiveRange.from <= preCutoverEnd) {
+            r2Days.push({ ...dayRow, readToMs: preCutoverEnd });
+            r2ExcludedIntervals.push({ from: ds, to: preCutoverEnd });
+          }
         }
       }
     }
@@ -682,7 +697,7 @@ export async function queryTieredImportedDayClickCosts(
     for (const day of part.r2Days) {
       // A UTC partition can cover two local dates, including fractional offsets.
       const from = Math.max(part.effectiveRange.from, utcDayStartMs(day.day));
-      const to = Math.min(part.effectiveRange.to, utcDayEndMs(day.day));
+      const to = Math.min(part.effectiveRange.to, day.readToMs ?? utcDayEndMs(day.day));
       if (from <= to && (dates.has(utcDayString(from + tz * 60_000)) ||
         dates.has(utcDayString(to + tz * 60_000)))) days.push(day);
     }
@@ -888,7 +903,7 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
   for (const wr of part.waeRanges) segments.push({ kind: "wae", ...wr });
   const coveredByRemote: TimeInterval[] = [
     ...part.waeRanges,
-    ...part.r2Days.map((d) => ({ from: utcDayStartMs(d.day), to: utcDayEndMs(d.day) })),
+    ...part.r2Days.map((d) => ({ from: utcDayStartMs(d.day), to: d.readToMs ?? utcDayEndMs(d.day) })),
   ];
   for (const r of part.d1Ranges) {
     for (const range of subtractIntervals(r, coveredByRemote)) segments.push({ kind: "d1", ...range });
@@ -896,7 +911,7 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
   if (part.effectiveRange) {
     for (const dayRow of part.r2Days) {
       const ds = utcDayStartMs(dayRow.day);
-      const de = utcDayEndMs(dayRow.day);
+      const de = dayRow.readToMs ?? utcDayEndMs(dayRow.day);
       const from = Math.max(part.effectiveRange.from, ds);
       const to = Math.min(part.effectiveRange.to, de);
       if (to >= from) {
@@ -905,7 +920,7 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
           from,
           to,
           dayRow,
-          isFullDay: from === ds && to === de,
+          isFullDay: dayRow.readToMs == null && from === ds && to === de,
         });
       }
     }
