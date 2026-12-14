@@ -41,7 +41,7 @@ import {
   type DailyClickRollup,
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
-import { computeWaeLpClicks, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
+import { computeWaeLpClicks, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
@@ -5841,6 +5841,62 @@ describe("late LP delivery and archive retention", () => {
       await expect(
         queryWaeGroupedClicks(waeEnv, "prg_test", "campaign", 1_700_000_000_000, 1_700_086_400_000, 0),
       ).rejects.toThrow("Incomplete WAE SQL result: expected 2 rows, got 1");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("queryWaeClickLog orders by SELECT aliases created_at and id for WAE SQL compatibility", async () => {
+    const waeEnv = {
+      ...env,
+      CF_ACCOUNT_ID: "acct_test",
+      CF_ANALYTICS_API_TOKEN: "tok_test",
+      CLICKS_AE_DATASET: "capve_clicks",
+    } as Env;
+
+    let capturedSql = "";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/analytics_engine/sql")) {
+        capturedSql = String(init?.body ?? "");
+        return Response.json({
+          data: [
+            {
+              id: "clk_w_test_1",
+              affiliate_id: "aff_1",
+              offer_id: "off_1",
+              lander_id: "",
+              path_id: "pth_1",
+              raw_meta: JSON.stringify({ ip: "192.0.2.10", ua: "TestUA" }),
+              created_at: 1_700_000_001_000,
+            },
+          ],
+          rows: 1,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    try {
+      const rows = await queryWaeClickLog(waeEnv, "prg_test", {
+        from: 1_700_000_000_000,
+        to: 1_700_086_400_000,
+        limit: 10,
+        offset: 0,
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        id: "clk_w_test_1",
+        affiliate_id: "aff_1",
+        offer_id: "off_1",
+        lander_id: null,
+        path_id: "pth_1",
+        ip: "192.0.2.10",
+        user_agent: "TestUA",
+        created_at: 1_700_000_001_000,
+      });
+      expect(capturedSql).toContain("ORDER BY created_at DESC, id DESC");
+      expect(capturedSql).not.toContain("ORDER BY double1");
     } finally {
       fetchSpy.mockRestore();
     }

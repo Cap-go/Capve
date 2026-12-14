@@ -1592,7 +1592,7 @@ export async function queryWaeClickLog(
             blob5 AS path_id, blob20 AS raw_meta, double1 AS created_at
      FROM ${dataset}
      WHERE ${conds.join(" AND ")}
-     ORDER BY double1 DESC, blob17 DESC
+     ORDER BY created_at DESC, id DESC
      LIMIT ${limit} OFFSET ${offset}`,
   );
   return rows
