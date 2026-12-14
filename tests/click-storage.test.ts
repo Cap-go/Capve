@@ -4401,6 +4401,37 @@ describe("late LP delivery and archive retention", () => {
       const byCountryAfter = new Map(afterCost.map((r) => [r.key, r.metrics]));
       expect(byCountryAfter.get("CA")).toMatchObject({ clicks: 1, cost_cents: 100 });
       expect(byCountryAfter.get("GB")).toMatchObject({ clicks: 2, cost_cents: 200 });
+
+      // A late LP visit on the archived ordinary fallback click inside the still-hot WAE archive
+      // must patch R2 directly (not get dropped on refresh) and survive a subsequent WAE refresh.
+      await repairLateLp(storageEnv, seeded.programId, fallbackAt, now, "clk_fb_dec15", false);
+      expect(
+        await env.DB.prepare("SELECT COUNT(*) AS n FROM pending_lp_repairs WHERE click_id = 'clk_fb_dec15'")
+          .first<number>("n"),
+      ).toBe(0);
+      const afterLp = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: dayFrom,
+        to: dayTo,
+        storage_env: storageEnv,
+      });
+      const byCountryLp = new Map(afterLp.map((r) => [r.key, r.metrics]));
+      expect(byCountryLp.get("CA")).toMatchObject({ clicks: 1, lp_clicks: 1, cost_cents: 100 });
+      expect(byCountryLp.get("GB")).toMatchObject({ clicks: 2, lp_clicks: 0, cost_cents: 200 });
+
+      // Trigger a WAE archive refresh on the mixed day and confirm the patched legacy LP click
+      // and `has_legacy_clicks = 1` survive intact in the new archive generation.
+      await env.DB.prepare(
+        "UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = ? AND day = ?",
+      ).bind(seeded.programId, fallbackDay).run();
+      expect((await archiveWaeDaysToR2(storageEnv, { now })).archivedDays).toBe(1);
+      const refreshedMeta = await env.DB.prepare(
+        "SELECT has_legacy_clicks, rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?",
+      ).bind(seeded.programId, fallbackDay).first<{ has_legacy_clicks: number; rollup_key: string }>();
+      expect(refreshedMeta?.has_legacy_clicks).toBe(1);
+      const refreshedRollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, refreshedMeta!.rollup_key);
+      expect(refreshedRollup?.total.lp_clicks).toBe(1);
+      expect(refreshedRollup?.total.clicks).toBe(3);
     } finally {
       clock.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();

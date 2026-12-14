@@ -769,8 +769,10 @@ lp.get("/:clickId", async (c) => {
     backgroundTasks(c)(markLpClick(c.env.DB, click.id, now));
     // Conversion can materialize a signed click after its first stateless LP visit.
     // Backfill the D1 marker above without duplicating the existing WAE event.
+    // Ordinary legacy clicks live in R2 (not under index1 = program_id in WAE) and
+    // are patched in R2 via queueVisit() above, so never write a duplicate WAE LP event for them.
     const ae = getWaeDataset(c.env);
-    if (ae && !hasCookie) writeLpClickDataPoint(ae, lpEvent);
+    if (ae && isSignedClickId(click.id) && !hasCookie) writeLpClickDataPoint(ae, lpEvent);
   }
 
   let url = withQueryParam(parsed, "velo_ref", affiliate.code);

@@ -1976,10 +1976,13 @@ export async function invalidateArchivedDayForLateLp(
     .first<ArchiveDayRow>();
   // The report cutoff precedes the final snapshot by one day. A pending
   // rebuild can still replace the raw parts, even on a shorter hot tier.
+  // Ordinary legacy clicks (`signed === false`) are never indexed in live WAE under
+  // `program_id`, so they must always patch their archived R2 raw part directly rather
+  // than merely flagging `needs_refresh = 1`.
   const signed = clickId?.startsWith("clk_w_");
   const awaitingSnapshot = (!existing || existing.needs_refresh === 1)
     && clickDay >= earliestSnapshotDay(now);
-  if ((!existing || existing.source === "wae") && (clickDay >= minRefreshableDay || awaitingSnapshot)) {
+  if (signed !== false && (!existing || existing.source === "wae") && (clickDay >= minRefreshableDay || awaitingSnapshot)) {
     await db.batch([
       // Move signed visits out of the retry queue atomically with invalidation.
       // A successful invalidation alone does not prove that WAE indexed the LP.
@@ -2035,11 +2038,11 @@ export async function invalidateArchivedDayForLateLp(
             WHERE click_id = ? AND snapshot_day IS NULL AND EXISTS (
               SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?
             )`).bind(clickId, programId, clickDay, existing.rollup_key),
-      ...(keepForRefresh ? [
+      ...(existing.source === "wae" ? [
         db.prepare(`UPDATE wae_snapshot_versions SET version = version + 1
           WHERE program_id = ? AND day = ? AND EXISTS (
-            SELECT 1 FROM pending_lp_repairs WHERE click_id = ? AND snapshot_day = ?
-          )`).bind(programId, clickDay, clickId, clickDay),
+            SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?
+          )`).bind(programId, clickDay, programId, clickDay, existing.rollup_key),
       ] : []),
     ]);
     if (!bumped!.meta.changes || (keepForRefresh && !settled!.meta.changes && await db.prepare(
