@@ -341,10 +341,11 @@ BEGIN
   WHERE program_id = NEW.program_id
     AND local_only = 1
     AND is_sample = 0
-    AND id IN (
-      SELECT lp.click_id
+    AND EXISTS (
+      SELECT 1
       FROM legacy_click_parts lp
-      WHERE lp.program_id = NEW.program_id
+      WHERE lp.click_id = converted_clicks.id
+        AND lp.program_id = NEW.program_id
         AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
     );
   UPDATE click_archive_days
@@ -371,10 +372,11 @@ BEGIN
   WHERE program_id = NEW.program_id
     AND local_only = 1
     AND is_sample = 0
-    AND id IN (
-      SELECT lp.click_id
+    AND EXISTS (
+      SELECT 1
       FROM legacy_click_parts lp
-      WHERE lp.program_id = NEW.program_id
+      WHERE lp.click_id = converted_clicks.id
+        AND lp.program_id = NEW.program_id
         AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
     );
   UPDATE click_archive_days
