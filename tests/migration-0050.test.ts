@@ -145,17 +145,30 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, created_at)
          VALUES ('clk_raw_1', 'p1', 'a1', 'US', 'zone_b', 10, ?)`,
       ).bind(now - 1_800_000),
-      // 3. Synthetic Capve Funnel Test click (must be kept in converted_clicks)
+      // 3. Synthetic clk_test_ sample click (must be kept in converted_clicks with is_sample = 1)
       env.DB.prepare(
         `INSERT INTO clicks (id, program_id, affiliate_id, user_agent, country, created_at)
          VALUES ('clk_test_1', 'p1', 'a1', 'Capve Funnel Test', 'DE', ?)`,
       ).bind(now - 900_000),
-      // 4. Conversions: one pointing at clk_conv_1, one clickless
+      // 4. Genuine historical POST /:id/test-funnel sample (ordinary clk_ ID + null IP/targets + test_<id> conversion)
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, user_agent, cost_cents, created_at)
+         VALUES ('clk_funnel_1', 'p1', 'a1', 'Capve Funnel Test', 0, ?)`,
+      ).bind(now - 800_000),
+      // 5. Real ordinary unsigned click that happens to carry `User-Agent: Capve Funnel Test`
+      //    (must NOT bypass _m0050_archive_gate, and when converted gets is_sample = 0)
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, ip, user_agent, country, created_at)
+         VALUES ('clk_spoof_ua_1', 'p1', 'a1', '203.0.113.42', 'Capve Funnel Test', 'GB', ?)`,
+      ).bind(now - 700_000),
+      // 6. Conversions: real conversion on clk_conv_1, clickless cv2, funnel-test cv3, and real conversion on clk_spoof_ua_1
       env.DB.prepare(
         `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
          VALUES ('cv1', 'p1', 'a1', 'ord1', 5000, ?, 'clk_conv_1', 'approved', 'USD', 'ftd'),
-                ('cv2', 'p1', 'a1', 'ord2', 1000, ?, NULL, 'approved', 'EUR', 'registration')`,
-      ).bind(now - 1_000, now),
+                ('cv2', 'p1', 'a1', 'ord2', 1000, ?, NULL, 'approved', 'EUR', 'registration'),
+                ('cv3', 'p1', 'a1', 'test_clk_funnel_1', 0, ?, 'clk_funnel_1', 'approved', 'USD', 'test'),
+                ('cv4', 'p1', 'a1', 'ord4', 2500, ?, 'clk_spoof_ua_1', 'approved', 'USD', 'ftd')`,
+      ).bind(now - 1_000, now, now - 800_000, now - 500),
     ]);
 
     // Execute the exact production migration SQL statement by statement (strip SQL line comments first).
@@ -173,7 +186,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
     expect(
       await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks").first<number>("n"),
-    ).toBe(3);
+    ).toBe(5);
 
     // 2. Partial archival (click_archive_days exists, but legacy_click_parts locator points to an
     //    uncommitted part key or misses a click): migration MUST still abort.
@@ -210,12 +223,17 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ]);
     await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
 
-    // 4. Once every ordinary legacy D1 click has a clean (`needs_refresh = 0`) verified archive
-    //    manifest + committed locator + no pending LP repair, migration 0050 succeeds.
-    //    Also add a pruned post-cutover D1-fallback day (recorded in d1_click_days) and a pure-WAE
-    //    day to verify `has_legacy_clicks` is backfilled accurately.
+    // 4. Ordinary unsigned click with spoofed `Capve Funnel Test` UA STILL requires an archive locator!
+    await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_raw_1'").run();
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+
+    // 5. Populate locator for clk_spoof_ua_1, add a pruned post-cutover D1-fallback day + pure-WAE
+    //    day, and test the atomic `_m0050_verified_archives` TOCTOU drift check (aborts on drift,
+    //    passes once verified snapshot matches `click_archive_days`).
     await env.DB.batch([
-      env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_raw_1'"),
+      env.DB.prepare(
+        "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_spoof_ua_1', 'p1', ?)",
+      ).bind(partKey),
       env.DB.prepare("INSERT INTO d1_click_days (program_id, day) VALUES ('p1', '2026-12-15')"),
       env.DB.prepare(
         `INSERT INTO click_archive_days
@@ -223,7 +241,19 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
          VALUES ('p1', '2026-12-15', 'wae', 5, 5, 'rollups/v1/p1/2026-12-15.json.gz', '["raw/v1/p1/2026-12-15/part-0000.ndjson.gz"]', ?, ?),
                 ('p1', '2026-12-16', 'wae', 3, 3, 'rollups/v1/p1/2026-12-16.json.gz', '["raw/v1/p1/2026-12-16/part-0000.ndjson.gz"]', ?, ?)`,
       ).bind(now, now, now, now),
+      // Seed a stale _m0050_verified_archives snapshot (missing 2026-12-16) -> must abort!
+      env.DB.prepare(
+        `INSERT INTO _m0050_verified_archives (program_id, day, rollup_key, raw_keys_json, archived_at)
+         SELECT program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days WHERE day != '2026-12-16'`,
+      ),
     ]);
+    await expect(runMigration()).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
+
+    // Sync _m0050_verified_archives to exact current manifests -> migration succeeds!
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO _m0050_verified_archives (program_id, day, rollup_key, raw_keys_json, archived_at)
+       SELECT program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days`,
+    ).run();
     await runMigration();
 
     const archiveFlags = await env.DB.prepare(
@@ -235,14 +265,15 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
       { day: "2026-12-16", has_legacy_clicks: 0 },
     ]);
 
-    // Legacy tables, triggers, and temporary safety gate table must be completely removed.
+    // Legacy tables, triggers, and temporary safety gate tables must be completely removed.
     const legacyObjects = await env.DB.prepare(
       `SELECT type, name FROM sqlite_master
-       WHERE name IN ('clicks', 'd1_click_days', '_m0050_archive_gate', 'billing_count_click', 'd1_click_day_insert', 'invalidate_d1_export')`,
+       WHERE name IN ('clicks', 'd1_click_days', '_m0050_archive_gate', '_m0050_verified_archives', 'billing_count_click', 'd1_click_day_insert', 'invalidate_d1_export')`,
     ).all();
     expect(legacyObjects.results).toEqual([]);
 
-    // converted_clicks contains ONLY clk_conv_1 (is_sample = 0) and clk_test_1 (is_sample = 1).
+    // converted_clicks preserves real converted clicks with is_sample = 0 (including clk_spoof_ua_1!)
+    // and genuine funnel-test samples (clk_funnel_1, clk_test_1) with is_sample = 1.
     const migratedClicks = await env.DB.prepare(
       "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent, is_sample FROM converted_clicks ORDER BY id",
     ).all();
@@ -256,6 +287,28 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cost_cents: 15,
         cpa_cost_cents: 40,
         user_agent: null,
+        is_sample: 0,
+      },
+      {
+        id: "clk_funnel_1",
+        path_id: null,
+        offer_id: null,
+        country: null,
+        sub1: null,
+        cost_cents: 0,
+        cpa_cost_cents: null,
+        user_agent: "Capve Funnel Test",
+        is_sample: 1,
+      },
+      {
+        id: "clk_spoof_ua_1",
+        path_id: null,
+        offer_id: null,
+        country: "GB",
+        sub1: null,
+        cost_cents: null,
+        cpa_cost_cents: null,
+        user_agent: "Capve Funnel Test",
         is_sample: 0,
       },
       {
@@ -278,6 +331,8 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     expect(conversions.results).toEqual([
       { id: "cv1", click_id: "clk_conv_1", amount_cents: 5000, currency: "USD", event: "ftd" },
       { id: "cv2", click_id: null, amount_cents: 1000, currency: "EUR", event: "registration" },
+      { id: "cv3", click_id: "clk_funnel_1", amount_cents: 0, currency: "USD", event: "test" },
+      { id: "cv4", click_id: "clk_spoof_ua_1", amount_cents: 2500, currency: "USD", event: "ftd" },
     ]);
 
     const fkCheck = await env.DB.prepare("PRAGMA foreign_key_check").all();

@@ -3,33 +3,83 @@
 -- Preserves all converted clicks (and any active Capve Funnel Test samples) in a compact
 -- `converted_clicks` table so conversion attribution joins, brand deals, and FKs stay intact.
 
--- Safety gate: abort migration atomically if any legacy D1 click has not yet been archived
--- to R2 (verified in both `click_archive_days` and `legacy_click_parts` with its `part_key`
--- present in the committed `raw_keys_json` manifest). Prevents accidental data loss if
--- applied before the prior WAE archive-drain release finishes sealing all legacy D1 days.
-CREATE TABLE IF NOT EXISTS _m0050_archive_gate (
-  unarchived_clicks INTEGER NOT NULL CHECK (unarchived_clicks = 0)
+-- Safety gate: abort migration atomically if:
+--   1. Any non-synthetic legacy D1 click lacks a clean (`needs_refresh = 0`) verified
+--      `click_archive_days` manifest + matching committed `legacy_click_parts` locator
+--      or still has an unapplied row in `pending_lp_repairs`.
+--   2. Pre-migration R2 object verification (`scripts/verify-r2-archives.mjs`) populated
+--      `_m0050_verified_archives`, and any row in `click_archive_days` drifted afterward
+--      (closing the TOCTOU window between R2 verification and `DROP TABLE clicks`).
+-- Genuine historical funnel-test samples are identified by `clk_test_*` IDs or by the exact
+-- `POST /api/programs/:id/test-funnel` fingerprint (`user_agent = 'Capve Funnel Test'`, null
+-- IP/routing targets, and a matching zero-amount `order_id = 'test_' || id` `event = 'test'`
+-- conversion), so ordinary unsigned clicks that merely spoof that User-Agent are never exempt.
+CREATE TABLE IF NOT EXISTS _m0050_verified_archives (
+  program_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  rollup_key TEXT NOT NULL,
+  raw_keys_json TEXT NOT NULL,
+  archived_at INTEGER NOT NULL,
+  PRIMARY KEY (program_id, day)
 );
-INSERT INTO _m0050_archive_gate (unarchived_clicks)
-SELECT COUNT(*)
-FROM clicks c
-WHERE substr(c.id, 1, 6) != 'clk_w_'
-  AND substr(c.id, 1, 9) != 'clk_test_'
-  AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
-  AND NOT EXISTS (
-    SELECT 1
-    FROM click_archive_days a
-    JOIN legacy_click_parts lp
-      ON lp.click_id = c.id
-     AND lp.program_id = a.program_id
-    WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
-      AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
-      AND a.archived_at IS NOT NULL
-      AND a.needs_refresh = 0
-      AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
-      AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.click_id = c.id)
-  );
+CREATE TABLE IF NOT EXISTS _m0050_archive_gate (
+  unarchived_clicks INTEGER NOT NULL CHECK (unarchived_clicks = 0),
+  unverified_manifests INTEGER NOT NULL CHECK (unverified_manifests = 0)
+);
+INSERT INTO _m0050_archive_gate (unarchived_clicks, unverified_manifests)
+SELECT
+  (
+    SELECT COUNT(*)
+    FROM clicks c
+    WHERE substr(c.id, 1, 6) != 'clk_w_'
+      AND substr(c.id, 1, 9) != 'clk_test_'
+      AND NOT (
+        c.user_agent = 'Capve Funnel Test'
+        AND c.ip IS NULL
+        AND c.offer_id IS NULL
+        AND c.lander_id IS NULL
+        AND c.path_id IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM conversions cv
+          WHERE cv.click_id = c.id
+            AND cv.order_id = 'test_' || c.id
+            AND cv.event = 'test'
+            AND cv.amount_cents = 0
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM click_archive_days a
+        JOIN legacy_click_parts lp
+          ON lp.click_id = c.id
+         AND lp.program_id = a.program_id
+        WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+          AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+          AND a.archived_at IS NOT NULL
+          AND a.needs_refresh = 0
+          AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+          AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.click_id = c.id)
+      )
+  ),
+  CASE
+    WHEN EXISTS (SELECT 1 FROM _m0050_verified_archives) THEN (
+      SELECT COUNT(*)
+      FROM click_archive_days a
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM _m0050_verified_archives v
+        WHERE v.program_id = a.program_id
+          AND v.day = a.day
+          AND v.rollup_key = a.rollup_key
+          AND v.raw_keys_json = a.raw_keys_json
+          AND v.archived_at = a.archived_at
+      )
+    )
+    ELSE 0
+  END;
 DROP TABLE _m0050_archive_gate;
+DROP TABLE IF EXISTS _m0050_verified_archives;
 
 CREATE TABLE IF NOT EXISTS converted_clicks (
   id TEXT PRIMARY KEY,
@@ -121,12 +171,32 @@ SELECT
   c.cpa_cost_cents,
   c.is_unique,
   c.is_bot,
-  CASE WHEN c.user_agent = 'Capve Funnel Test' AND substr(c.id, 1, 6) != 'clk_w_' THEN 1 ELSE 0 END,
+  CASE
+    WHEN substr(c.id, 1, 9) = 'clk_test_'
+      OR (
+        c.user_agent = 'Capve Funnel Test'
+        AND substr(c.id, 1, 6) != 'clk_w_'
+        AND c.ip IS NULL
+        AND c.offer_id IS NULL
+        AND c.lander_id IS NULL
+        AND c.path_id IS NULL
+        AND EXISTS (
+          SELECT 1
+          FROM conversions cv
+          WHERE cv.click_id = c.id
+            AND cv.order_id = 'test_' || c.id
+            AND cv.event = 'test'
+            AND cv.amount_cents = 0
+        )
+      )
+    THEN 1
+    ELSE 0
+  END,
   c.lp_clicked_at,
   c.created_at
 FROM clicks c
 WHERE c.id IN (SELECT click_id FROM conversions WHERE click_id IS NOT NULL)
-   OR (c.user_agent = 'Capve Funnel Test' AND substr(c.id, 1, 6) != 'clk_w_');
+   OR substr(c.id, 1, 9) = 'clk_test_';
 
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_created
   ON converted_clicks(program_id, created_at);
@@ -192,7 +262,21 @@ WHERE source = 'd1'
      FROM clicks c
      WHERE substr(c.id, 1, 6) != 'clk_w_'
        AND substr(c.id, 1, 9) != 'clk_test_'
-       AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+       AND NOT (
+         c.user_agent = 'Capve Funnel Test'
+         AND c.ip IS NULL
+         AND c.offer_id IS NULL
+         AND c.lander_id IS NULL
+         AND c.path_id IS NULL
+         AND EXISTS (
+           SELECT 1
+           FROM conversions cv
+           WHERE cv.click_id = c.id
+             AND cv.order_id = 'test_' || c.id
+             AND cv.event = 'test'
+             AND cv.amount_cents = 0
+         )
+       )
    );
 
 -- Drop legacy D1 click triggers, raw `clicks` table, and `d1_click_days`.

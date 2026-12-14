@@ -4475,4 +4475,98 @@ describe("late LP delivery and archive retention", () => {
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
     }
   });
+
+  it("retries rememberSignedTargets once on transient failure, returns 503 on persistent failure, and fails closed without a signing secret", async () => {
+    const seeded = await seedOwnerAndCampaign("retain-503a");
+
+    // 1. Missing signing secret must fail closed with 503 and emit zero WAE points.
+    const writtenNoSecret: unknown[] = [];
+    const noSecretEnv: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      LOCAL_WAE_EMULATOR: "false",
+      AUTH_SECRET: "",
+      CLICK_SIGNING_SECRET: "",
+      CLICKS_AE: { writeDataPoint(p) { writtenNoSecret.push(p); } },
+    };
+    const ctx0 = createExecutionContext();
+    const resNoSecret = await worker.fetch(new Request(`https://capve.app/c/${seeded.campaignKey}`), noSecretEnv, ctx0);
+    await waitOnExecutionContext(ctx0);
+    expect(resNoSecret.status).toBe(503);
+    expect(writtenNoSecret).toHaveLength(0);
+
+    // 2. Transient failure on first archived_click_refs insert succeeds on retry and issues a signed 302.
+    let refAttempts = 0;
+    const makeFaultyDb = (failCount: number): D1Database =>
+      new Proxy(env.DB, {
+        get(target, prop, receiver) {
+          if (prop === "prepare") {
+            return (sql: string) => {
+              const stmt = target.prepare(sql);
+              if (!sql.includes("INSERT OR IGNORE INTO archived_click_refs")) return stmt;
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return async () => {
+                              refAttempts++;
+                              if (refAttempts <= failCount) throw new Error("transient D1 error");
+                              return bTarget.run();
+                            };
+                          }
+                          const bv = Reflect.get(bTarget, bProp, bReceiver);
+                          return typeof bv === "function" ? bv.bind(bTarget) : bv;
+                        },
+                      });
+                    };
+                  }
+                  const sv = Reflect.get(sTarget, sProp, sReceiver);
+                  return typeof sv === "function" ? sv.bind(sTarget) : sv;
+                },
+              });
+            };
+          }
+          const v = Reflect.get(target, prop, receiver);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+
+    const writtenRetry: unknown[] = [];
+    const retryEnv: Env = {
+      ...env,
+      DB: makeFaultyDb(1),
+      APP_URL: "https://capve.app",
+      LOCAL_WAE_EMULATOR: "false",
+      CLICKS_AE: { writeDataPoint(p) { writtenRetry.push(p); } },
+    };
+    const ctx1 = createExecutionContext();
+    const resRetry = await worker.fetch(new Request(`https://capve.app/c/${seeded.campaignKey}`), retryEnv, ctx1);
+    await waitOnExecutionContext(ctx1);
+    expect(resRetry.status).toBe(302);
+    expect(refAttempts).toBe(2);
+    expect(resRetry.headers.get("Location")).toContain("cid=clk_w_");
+    expect(writtenRetry).toHaveLength(1);
+
+    // 3. Persistent failure on both attempts returns 503 without issuing a signed link or writing WAE.
+    const seeded2 = await seedOwnerAndCampaign("retain-503b");
+    refAttempts = 0;
+    const writtenFail: unknown[] = [];
+    const failEnv: Env = {
+      ...env,
+      DB: makeFaultyDb(5),
+      APP_URL: "https://capve.app",
+      LOCAL_WAE_EMULATOR: "false",
+      CLICKS_AE: { writeDataPoint(p) { writtenFail.push(p); } },
+    };
+    const ctx2 = createExecutionContext();
+    const resFail = await worker.fetch(new Request(`https://capve.app/c/${seeded2.campaignKey}`), failEnv, ctx2);
+    await waitOnExecutionContext(ctx2);
+    expect(resFail.status).toBe(503);
+    expect(refAttempts).toBe(2);
+    expect(writtenFail).toHaveLength(0);
+  });
 });

@@ -202,6 +202,9 @@ async function handleClickRedirect(
   const offerUrl = pickedPath?.offer_url ?? null;
 
   const signingSecret = getClickSigningSecret(c.env) ?? "";
+  if (!signingSecret) {
+    return c.text("Service misconfigured", 503);
+  }
   const ae = getWaeDataset(c.env);
   if (offerId || landerId) {
     let retained = await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
@@ -213,15 +216,13 @@ async function handleClickRedirect(
     }
   }
 
-  let clickId = signingSecret
-    ? await makeSignedClickId(signingSecret, {
-        program_id: program.id,
-        affiliate_id: affiliate.id,
-        offer_id: offerId,
-        created_at: now,
-        is_bot,
-      })
-    : id("clk");
+  let clickId = await makeSignedClickId(signingSecret, {
+    program_id: program.id,
+    affiliate_id: affiliate.id,
+    offer_id: offerId,
+    created_at: now,
+    is_bot,
+  });
 
   const isUniqueCookie = !hasUniqueCookie(cookieHeader, program.id);
 
