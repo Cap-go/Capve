@@ -172,7 +172,7 @@ export async function loadTieredClickPlan(
   let state: StorageState = emptyState;
   const samples = new Map<string, TimeInterval>();
   const fallback = new Map<string, TimeInterval>();
-  const archivedByProgram = new Map<string, Array<ArchiveDayRow & { d1_intact?: number }>>();
+  const archivedByProgram = new Map<string, Array<ArchiveDayRow & { d1_intact?: number; d1_pruned?: number }>>();
   try {
     const chunks: string[][] = [];
     for (let i = 0; i < programIds.length; i += 80) chunks.push(programIds.slice(i, i + 80));
@@ -192,7 +192,9 @@ export async function loadTieredClickPlan(
       }
       stmts.push(
         env.DB.prepare(
-          `SELECT a.*, CASE WHEN d.last_attempt = -2 THEN 1 ELSE 0 END AS d1_intact
+          `SELECT a.*,
+                  CASE WHEN d.last_attempt = -2 THEN 1 ELSE 0 END AS d1_intact,
+                  CASE WHEN d.last_attempt = -1 THEN 1 ELSE 0 END AS d1_pruned
            FROM click_archive_days a
            LEFT JOIN d1_click_days d ON d.program_id = a.program_id AND d.day = a.day
            WHERE ${conds.join(" AND ")} ORDER BY a.day ASC`,
@@ -229,7 +231,7 @@ export async function loadTieredClickPlan(
     const stateRow = (responses[0]?.results?.[0] as StorageState | undefined) ?? null;
     if (stateRow) state = stateRow;
     for (let i = 1; i < responses.length; i++) {
-      for (const row of (responses[i]?.results ?? []) as Array<ArchiveDayRow & { d1_intact?: number }>) {
+      for (const row of (responses[i]?.results ?? []) as Array<ArchiveDayRow & { d1_intact?: number; d1_pruned?: number }>) {
         const list = archivedByProgram.get(row.program_id);
         if (list) list.push(row);
         else archivedByProgram.set(row.program_id, [row]);
@@ -341,17 +343,26 @@ export async function loadTieredClickPlan(
           continue;
         }
         r2Days.push(dayRow);
-        r2D1ExcludedIntervals.push({ from: ds, to: de });
-        // A pre-cutover `source = 'd1'` archive on the cutover day holds only non-clk_w_ D1 clicks,
-        // which are disjoint from post-cutover WAE clicks — do not subtract it from `waeRanges`.
-        if (!(cutoverDay != null && dayRow.day === cutoverDay)) {
+        // A pre-cutover `source = 'd1'` archive on the cutover day covers strictly [ds, cutover_at - 1]:
+        // exclude only that frozen pre-cutover interval from D1 so post-cutover WAE clicks and any
+        // post-cutover D1 fallback clicks remain readable without double-counting.
+        if (cutoverDay != null && state.cutover_at != null && dayRow.day === cutoverDay && state.cutover_at > ds) {
+          r2D1ExcludedIntervals.push({ from: ds, to: state.cutover_at - 1 });
+        } else {
+          r2D1ExcludedIntervals.push({ from: ds, to: de });
           r2WaeExcludedIntervals.push({ from: ds, to: de });
         }
       } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
         const staleButInWae =
           waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs
           && dayRow.day >= firstRefreshableDay;
-        if (waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
+        // Once a cutover split day whose pre-cutover D1 rows were pruned (`d1_pruned === 1`, set
+        // exclusively by `pruneArchivedD1Clicks`) is upgraded to a unified `source = 'wae'` R2 archive,
+        // continue reading the whole day from R2 even inside the 88-day WAE hot window (excluding both
+        // D1 and WAE) so pruned pre-cutover clicks remain readable.
+        const cutoverD1Pruned =
+          cutoverDay != null && dayRow.day === cutoverDay && dayRow.d1_pruned === 1;
+        if (waeHotStartMs == null || cutoverD1Pruned || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
           r2D1ExcludedIntervals.push({ from: ds, to: de });
           r2WaeExcludedIntervals.push({ from: ds, to: de });
@@ -970,32 +981,31 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition, cutoverAt: nu
     if (r.samplesOnly) continue;
     for (const range of subtractIntervals(r, part.waeRanges)) segments.push({ kind: "d1", ...range });
   }
+  const cutoverDay = cutoverAt != null ? utcDayString(cutoverAt) : null;
   if (part.effectiveRange) {
     for (const dayRow of part.r2Days) {
       const ds = utcDayStartMs(dayRow.day);
       const de = utcDayEndMs(dayRow.day);
+      const isCutoverPreSlice =
+        cutoverAt != null && cutoverDay != null && dayRow.source === "d1" && dayRow.day === cutoverDay && cutoverAt > ds;
+      const sliceEnd = isCutoverPreSlice ? Math.min(de, cutoverAt - 1) : de;
       const from = Math.max(part.effectiveRange.from, ds);
-      const to = Math.min(part.effectiveRange.to, de);
+      const to = Math.min(part.effectiveRange.to, sliceEnd);
       if (to >= from) {
         segments.push({
           kind: "r2",
           from,
           to,
           dayRow,
-          isFullDay: from === ds && to === de,
+          isFullDay: !isCutoverPreSlice && from === ds && to === de,
         });
       }
     }
   }
-  const cutoverDay = cutoverAt != null ? utcDayString(cutoverAt) : null;
-  const sortTo = (s: ClickLogSegment): number =>
-    s.kind === "r2" && cutoverAt != null && cutoverDay != null && s.dayRow.source === "d1" && s.dayRow.day === cutoverDay
-      ? Math.min(s.to, cutoverAt - 1)
-      : s.to;
   // Supplemental D1 rows are merged inside the corresponding WAE or R2 segment. Sorting by `to DESC`
   // guarantees exact chronological order across WAE, unpruned D1, and archived R2 days
   // even around the 88d WAE vs 90d D1 retention boundary and pre-cutover split-day archives.
-  segments.sort((a, b) => sortTo(b) - sortTo(a) || b.from - a.from);
+  segments.sort((a, b) => b.to - a.to || b.from - a.from);
   return segments;
 }
 

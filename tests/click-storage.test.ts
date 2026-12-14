@@ -5958,16 +5958,26 @@ describe("late LP delivery and archive retention", () => {
     expect(arch.archivedDays).toBe(2);
     expect(arch.archivedClicks).toBe(3);
 
-    // 2. Prune non-converted D1 clicks on both days after grace window; converted click stays in D1.
+    // Insert a post-cutover fallback D1 click AFTER publication and BEFORE pruning to prove
+    // bounded pre-cutover pruning never deletes it and read planning keeps it visible.
+    const fallbackAt = cutoverAt + 120_000;
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_z_fb1', ?, ?, 'ZA', 15, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, fallbackAt).run();
+
+    // 2. Prune non-converted pre-cutover D1 clicks on both days after grace window;
+    //    both the converted click and the post-cutover fallback click stay in D1.
     const pruned = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
     expect(pruned.prunedClicks).toBe(2);
     expect(pruned.finalizedDays).toBe(2);
     const remainingIds = (
-      await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(s.programId).all<{ id: string }>()
+      await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ? ORDER BY id").bind(s.programId).all<{ id: string }>()
     ).results.map((r) => r.id);
-    expect(remainingIds).toEqual(["clk_z_conv"]);
+    expect(remainingIds).toEqual(["clk_z_conv", "clk_z_fb1"]);
 
-    // 3. Plan for cutover day reads pre-cutover from R2 + post-cutover from WAE, with ZERO D1 ranges.
+    // 3. Plan for cutover day reads pre-cutover from R2 + post-cutover from WAE + post-cutover
+    //    fallback click from D1, with ZERO pre-cutover D1 reads.
     const { loadTieredClickPlan } = await import("../worker/lib/click-query");
     const plan = await loadTieredClickPlan(storage, [s.programId], new Map(), {
       from: Date.parse(`${day0}T00:00:00Z`),
@@ -5975,12 +5985,12 @@ describe("late LP delivery and archive retention", () => {
       now: nowSameDay + 120_000,
     });
     const part = plan.byProgram.get(s.programId)!;
-    expect(part.d1Ranges).toEqual([]);
+    expect(part.d1Ranges).toEqual([{ from: fallbackAt, to: fallbackAt }]);
     expect(part.r2Days.map((d) => `${d.day}:${d.source}`)).toEqual([`${day0}:d1`, `${day1}:d1`]);
     expect(part.waeRanges).toEqual([{ from: cutoverAt, to: nowSameDay }]);
 
     // 4. Next day after indexing grace, archiveWaeDaysToR2 upgrades cutover day from 'd1' -> 'wae',
-    //    preserving the pruned pre-cutover clicks from R2 alongside post-cutover WAE clicks.
+    //    preserving pruned pre-cutover clicks from R2 + post-cutover fallback click + WAE click.
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes("/analytics_engine/sql")) {
@@ -6015,9 +6025,28 @@ describe("late LP delivery and archive retention", () => {
         "SELECT source, clicks_count, pruned_at FROM click_archive_days WHERE program_id = ? AND day = ?",
       ).bind(s.programId, day1).first<{ source: string; clicks_count: number; pruned_at: number | null }>();
       expect(manifest?.source).toBe("wae");
-      // 2 pre-cutover clicks (clk_z_c1 + clk_z_conv from R2) + 1 post-cutover WAE click = 3!
-      expect(manifest?.clicks_count).toBe(3);
-      expect(manifest?.pruned_at).not.toBeNull();
+      // 2 pre-cutover clicks (from pruned R2) + 1 post-cutover fallback D1 click + 1 WAE click = 4!
+      expect(manifest?.clicks_count).toBe(4);
+      // Still null because clk_z_fb1 was a new unpruned live D1 row!
+      expect(manifest?.pruned_at).toBeNull();
+
+      // 5. After upgrading to `source = 'wae'`, planner MUST still read the unified R2 archive
+      //    (even inside the 88-day WAE hot window) and exclude both D1 and WAE for day1 so
+      //    pruned pre-cutover clicks remain readable without double-counting WAE or clk_z_fb1.
+      const postUpgradePlan = await loadTieredClickPlan(storage, [s.programId], new Map(), {
+        from: Date.parse(`${day0}T00:00:00Z`),
+        to: nextDayAfterGrace,
+        now: nextDayAfterGrace,
+      });
+      const postPart = postUpgradePlan.byProgram.get(s.programId)!;
+      expect(postPart.d1Ranges).toEqual([]);
+      expect(postPart.r2Days.map((d) => `${d.day}:${d.source}`)).toEqual([`${day0}:d1`, `${day1}:wae`]);
+      expect(postPart.waeRanges).toEqual([{ from: Date.parse("2026-06-11T00:00:00Z"), to: nextDayAfterGrace }]);
+
+      // Verify grouped report actually reads all 5 clicks across day0 (1) + day1 (4) with zero loss!
+      const grouped = await queryTieredExtraGroupedClicks(storage, s.userId, postUpgradePlan, "country", { tz_offset_minutes: 0 });
+      const zaRow = grouped.find((g) => g.programId === s.programId)?.rows.find((r) => r.k === "ZA");
+      expect(zaRow?.clicks).toBe(5);
     } finally {
       fetchSpy.mockRestore();
     }

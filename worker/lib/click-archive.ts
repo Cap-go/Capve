@@ -702,6 +702,7 @@ export async function archiveD1ClicksToR2(
     archiveAfterDays === 0 &&
     cutover != null &&
     cutoverDay != null &&
+    cutover > utcDayStartMs(cutoverDay) &&
     now >= cutover + 60_000 &&
     utcDayStartMs(cutoffDay) >= utcDayStartMs(cutoverDay);
   const cutoffMs = allowCutoverDayD1
@@ -729,7 +730,11 @@ export async function archiveD1ClicksToR2(
     if (budget.pages <= 0) break;
     const archiveStartedAt = Date.now();
     const startMs = utcDayStartMs(day);
-    const endMs = startMs + DAY_MS;
+    // On the cutover day, only [dayStart, cutover_at) is frozen; post-cutover fallback inserts
+    // remain owned by D1 until `archiveWaeDaysToR2` seals the full day after midnight.
+    const isCutoverPreSlice = allowCutoverDayD1 && cutover != null && day === cutoverDay;
+    const endMs = isCutoverPreSlice ? cutover : startMs + DAY_MS;
+    if (endMs <= startMs) continue;
     const token = crypto.randomUUID();
     const guard = await env.DB.prepare(
       `INSERT INTO click_archive_guards (token, account_id, program_id, from_ms, to_ms, kind, expires_at)
@@ -961,21 +966,23 @@ export async function pruneArchivedD1Clicks(
   const cutover = d1PruneDays === 0 && resolveClickStorageMode(env) === "wae"
     ? (await getClickStorageState(env.DB)).cutover_at
     : null;
-  const cutoverDay = cutover != null && now >= cutover + 60_000 ? utcDayString(cutover) : null;
+  const cutoverDay = cutover != null && now >= cutover + 60_000 && cutover > utcDayStartMs(utcDayString(cutover))
+    ? utcDayString(cutover)
+    : null;
   const effectiveD1CutoffDay =
     cutoverDay != null && utcDayStartMs(d1CutoffDay) >= utcDayStartMs(cutoverDay)
       ? utcDayString(utcDayStartMs(cutoverDay) + DAY_MS)
       : d1CutoffDay;
 
   const pending = await env.DB.prepare(
-    `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
+    `SELECT program_id, day, source, rollup_key, raw_keys_json FROM click_archive_days
      WHERE pruned_at IS NULL AND needs_refresh = 0
        AND ((source = 'd1' AND day < ?) OR (source = 'wae' AND day < ?))
        AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
     .bind(effectiveD1CutoffDay, waeCutoffDay, maxArchivedAt)
-    .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
+    .all<{ program_id: string; day: string; source: "d1" | "wae"; rollup_key: string; raw_keys_json: string }>();
 
   let prunedClicks = 0;
   let finalizedDays = 0;
@@ -1008,7 +1015,12 @@ export async function pruneArchivedD1Clicks(
     if (!allRawPartsPresent) continue;
 
     const startMs = utcDayStartMs(row.day);
-    const endMs = startMs + DAY_MS;
+    // On the cutover day, a `source = 'd1'` archive covers strictly [dayStart, cutover_at);
+    // never delete post-cutover fallback clicks before `archiveWaeDaysToR2` captures them.
+    const endMs =
+      row.source === "d1" && cutover != null && cutoverDay != null && row.day === cutoverDay
+        ? cutover
+        : startMs + DAY_MS;
     let dayDone = false;
 
     while (batchesUsed < maxBatches) {
