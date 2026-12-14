@@ -311,7 +311,9 @@ export async function loadTieredClickPlan(
     //    - Every archived 'wae' day strictly older than waeHotStartMs (unless marked `needs_refresh`
     //      while a snapshot can still publish, in which case live WAE has the fresher data).
     const r2Days: ArchiveDayRow[] = [];
-    const r2ExcludedIntervals: TimeInterval[] = [];
+    const r2D1ExcludedIntervals: TimeInterval[] = [];
+    const r2WaeExcludedIntervals: TimeInterval[] = [];
+    const cutoverDay = state.cutover_at != null ? utcDayString(state.cutover_at) : null;
 
     for (const dayRow of archived) {
       const ds = utcDayStartMs(dayRow.day);
@@ -328,6 +330,7 @@ export async function loadTieredClickPlan(
             parseOverflowDims(dayRow.overflow_dims_json).includes(opts.rollupDim),
         );
         if (
+          d1PruneDays > 0 &&
           dayRow.pruned_at == null &&
           dayRow.d1_intact === 1 &&
           dayRow.day >= safeHotCutoffDay &&
@@ -338,14 +341,20 @@ export async function loadTieredClickPlan(
           continue;
         }
         r2Days.push(dayRow);
-        r2ExcludedIntervals.push({ from: ds, to: de });
+        r2D1ExcludedIntervals.push({ from: ds, to: de });
+        // A pre-cutover `source = 'd1'` archive on the cutover day holds only non-clk_w_ D1 clicks,
+        // which are disjoint from post-cutover WAE clicks — do not subtract it from `waeRanges`.
+        if (!(cutoverDay != null && dayRow.day === cutoverDay)) {
+          r2WaeExcludedIntervals.push({ from: ds, to: de });
+        }
       } else if (dayRow.source === "wae" && env.CLICKS_ARCHIVE) {
         const staleButInWae =
           waeRetentionFloorMs != null && dayRow.needs_refresh === 1 && de >= waeRetentionFloorMs
           && dayRow.day >= firstRefreshableDay;
         if (waeHotStartMs == null || (de < waeHotStartMs && !staleButInWae)) {
           r2Days.push(dayRow);
-          r2ExcludedIntervals.push({ from: ds, to: de });
+          r2D1ExcludedIntervals.push({ from: ds, to: de });
+          r2WaeExcludedIntervals.push({ from: ds, to: de });
         }
       }
     }
@@ -356,7 +365,7 @@ export async function loadTieredClickPlan(
     if (waeReadActive && waeRetentionFloorMs != null) {
       const baseWaeRange = intersectInterval(effectiveRange, { from: waeRetentionFloorMs, to: now });
       if (baseWaeRange) {
-        waeRanges = subtractIntervals(baseWaeRange, r2ExcludedIntervals);
+        waeRanges = subtractIntervals(baseWaeRange, r2WaeExcludedIntervals);
       }
     }
 
@@ -370,20 +379,20 @@ export async function loadTieredClickPlan(
           : null;
 
     if (baseD1Range) {
-      d1Ranges = subtractIntervals(baseD1Range, r2ExcludedIntervals);
+      d1Ranges = subtractIntervals(baseD1Range, r2D1ExcludedIntervals);
     }
 
     const owned = fallback.get(programId);
     if (waeReadActive && owned) {
       const overlap = intersectInterval(effectiveRange, owned);
-      if (overlap) d1Ranges.push(...subtractIntervals(overlap, r2ExcludedIntervals));
+      if (overlap) d1Ranges.push(...subtractIntervals(overlap, r2D1ExcludedIntervals));
     }
     // Samples never enter R2. Read only their identities across each contiguous
     // archived span. Non-archived samples are already in the normal D1 ranges.
     const sample = samples.get(programId);
     if (sample) {
       const spans: TimeInterval[] = [];
-      for (const archived of r2ExcludedIntervals) {
+      for (const archived of r2D1ExcludedIntervals) {
         const overlap = intersectInterval(archived, sample);
         if (!overlap) continue;
         const prev = spans.at(-1);
@@ -954,7 +963,7 @@ type ClickLogSegment =
   | { kind: "d1"; from: number; to: number }
   | { kind: "r2"; from: number; to: number; dayRow: ArchiveDayRow; isFullDay: boolean };
 
-function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegment[] {
+function buildOrderedClickLogSegments(part: ProgramClickPartition, cutoverAt: number | null = null): ClickLogSegment[] {
   const segments: ClickLogSegment[] = [];
   for (const wr of part.waeRanges) segments.push({ kind: "wae", ...wr });
   for (const r of part.d1Ranges) {
@@ -978,10 +987,15 @@ function buildOrderedClickLogSegments(part: ProgramClickPartition): ClickLogSegm
       }
     }
   }
+  const cutoverDay = cutoverAt != null ? utcDayString(cutoverAt) : null;
+  const sortTo = (s: ClickLogSegment): number =>
+    s.kind === "r2" && cutoverAt != null && cutoverDay != null && s.dayRow.source === "d1" && s.dayRow.day === cutoverDay
+      ? Math.min(s.to, cutoverAt - 1)
+      : s.to;
   // Supplemental D1 rows are merged inside the corresponding WAE or R2 segment. Sorting by `to DESC`
   // guarantees exact chronological order across WAE, unpruned D1, and archived R2 days
-  // even around the 88d WAE vs 90d D1 retention boundary.
-  segments.sort((a, b) => b.to - a.to || b.from - a.from);
+  // even around the 88d WAE vs 90d D1 retention boundary and pre-cutover split-day archives.
+  segments.sort((a, b) => sortTo(b) - sortTo(a) || b.from - a.from);
   return segments;
 }
 
@@ -1156,7 +1170,7 @@ export async function queryTieredClickLog(
   // Translate global (offset, limit) across chronologically ordered disjoint segments
   // (WAE, D1, and R2 sorted newest -> oldest by timestamp) so deep pagination never truncates
   // and retention-boundary transitions stay strictly chronological.
-  const segments = buildOrderedClickLogSegments(part);
+  const segments = buildOrderedClickLogSegments(part, plan.state.cutover_at);
   let remainingOffset = offset;
   let remainingLimit = limit;
 
@@ -1398,7 +1412,7 @@ export async function exportTieredClickLogCsvPages(
 
   const pageSize = options.pageSize ?? 2_000;
   const maxRows = options.maxRows ?? 100_000;
-  const segments = buildOrderedClickLogSegments(part);
+  const segments = buildOrderedClickLogSegments(part, plan.state.cutover_at);
   const excludeWaeSql = plan.excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   async function* generate(): AsyncGenerator<Array<Array<string | number>>> {

@@ -5909,4 +5909,117 @@ describe("late LP delivery and archive retention", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("D1_ARCHIVE_AFTER_DAYS=0 and D1_PRUNE_AFTER_DAYS=0 drain yesterday and pre-cutover cutover-day D1 clicks without losing history", async () => {
+    const s = await seedOwnerAndCampaign("zero-day-drain");
+    const day0 = "2026-06-09"; // yesterday relative to cutover
+    const day1 = "2026-06-10"; // cutover day
+    const day0At = Date.parse(`${day0}T10:00:00Z`);
+    const day1PreAt = Date.parse(`${day1}T08:00:00Z`);
+    const cutoverAt = Date.parse(`${day1}T12:00:00Z`);
+    const day1PostAt = Date.parse(`${day1}T13:00:00Z`);
+    const nowSameDay = Date.parse(`${day1}T14:00:00Z`);
+    const nextDayAfterGrace = Date.parse("2026-06-11T02:00:00Z");
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_y1', ?, ?, 'ZA', 10, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, day0At),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_c1', ?, ?, 'ZA', 20, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, day1PreAt),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_conv', ?, ?, 'ZA', 30, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, day1PreAt + 1000),
+      env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, click_id, status, amount_cents, created_at)
+         VALUES ('cnv_z_1', ?, ?, 'ord_z_1', 'clk_z_conv', 'approved', 500, ?)`,
+      ).bind(s.programId, s.affId, day1PreAt + 2000),
+    ]);
+    await ensureWaeCutoverAt(env.DB, cutoverAt);
+
+    const storage = {
+      ...env,
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acct_z",
+      CF_ANALYTICS_API_TOKEN: "tok_z",
+      CLICKS_AE_DATASET: "capve_clicks",
+      CLICKS_AE: { writeDataPoint() {} },
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "0",
+      D1_PRUNE_AFTER_DAYS: "0",
+    } as unknown as Env;
+
+    // 1. Archive both yesterday (2026-06-09) and cutover day pre-cutover slice (2026-06-10).
+    const arch = await archiveD1ClicksToR2(storage, { now: nowSameDay });
+    expect(arch.archivedDays).toBe(2);
+    expect(arch.archivedClicks).toBe(3);
+
+    // 2. Prune non-converted D1 clicks on both days after grace window; converted click stays in D1.
+    const pruned = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(pruned.prunedClicks).toBe(2);
+    expect(pruned.finalizedDays).toBe(2);
+    const remainingIds = (
+      await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(s.programId).all<{ id: string }>()
+    ).results.map((r) => r.id);
+    expect(remainingIds).toEqual(["clk_z_conv"]);
+
+    // 3. Plan for cutover day reads pre-cutover from R2 + post-cutover from WAE, with ZERO D1 ranges.
+    const { loadTieredClickPlan } = await import("../worker/lib/click-query");
+    const plan = await loadTieredClickPlan(storage, [s.programId], new Map(), {
+      from: Date.parse(`${day0}T00:00:00Z`),
+      to: nowSameDay,
+      now: nowSameDay + 120_000,
+    });
+    const part = plan.byProgram.get(s.programId)!;
+    expect(part.d1Ranges).toEqual([]);
+    expect(part.r2Days.map((d) => `${d.day}:${d.source}`)).toEqual([`${day0}:d1`, `${day1}:d1`]);
+    expect(part.waeRanges).toEqual([{ from: cutoverAt, to: nowSameDay }]);
+
+    // 4. Next day after indexing grace, archiveWaeDaysToR2 upgrades cutover day from 'd1' -> 'wae',
+    //    preserving the pruned pre-cutover clicks from R2 alongside post-cutover WAE clicks.
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/analytics_engine/sql")) {
+        const sql = String(init?.body ?? "");
+        if (sql.includes("GROUP BY program_id, day")) {
+          return Response.json({ data: [{ program_id: s.programId, day: day1 }], rows: 1 });
+        }
+        if (sql.includes("blob1 = 'click'")) {
+          return Response.json({
+            data: [
+              {
+                blob2: s.affId, blob3: "", blob4: "", blob5: "", blob6: "", blob7: "",
+                blob8: "ZA", blob9: "mobile", blob10: "iOS", blob11: "Safari",
+                blob12: "", blob13: "", blob14: "", blob15: "", blob16: "",
+                blob17: "clk_w_z_post1", blob18: "", blob19: "", blob20: "",
+                double1: day1PostAt, double3: 1, double4: 0, double6: 25, double7: 0, double9: 0,
+                sample_interval: 1,
+              },
+            ],
+            rows: 1,
+          });
+        }
+        return Response.json({ data: [], rows: 0 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    try {
+      const waeArch = await archiveWaeDaysToR2(storage, { now: nextDayAfterGrace });
+      expect(waeArch.archivedDays).toBe(1);
+      expect(waeArch.failedDays).toBe(0);
+      const manifest = await env.DB.prepare(
+        "SELECT source, clicks_count, pruned_at FROM click_archive_days WHERE program_id = ? AND day = ?",
+      ).bind(s.programId, day1).first<{ source: string; clicks_count: number; pruned_at: number | null }>();
+      expect(manifest?.source).toBe("wae");
+      // 2 pre-cutover clicks (clk_z_c1 + clk_z_conv from R2) + 1 post-cutover WAE click = 3!
+      expect(manifest?.clicks_count).toBe(3);
+      expect(manifest?.pruned_at).not.toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
