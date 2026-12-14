@@ -4554,6 +4554,24 @@ describe("late LP delivery and archive retention", () => {
       ).first<{ id: string; is_sample: number; local_only: number }>();
       expect(spoofStillPresent).toEqual({ id: "clk_spoof_unarchived_1", is_sample: 0, local_only: 1 });
 
+      // Spend updates must also allocate a proportional share to real `local_only = 1, is_sample = 0` clicks!
+      const localSpendUpdate = await applyCostUpdate(
+        env.DB,
+        {
+          userId: seeded.userId,
+          programId: seeded.programId,
+          from: dayFrom,
+          to: dayTo,
+          totalCents: 400,
+        },
+        storageEnv,
+      );
+      expect(localSpendUpdate.clicks_updated).toBe(4);
+      const updatedSpoofCost = await env.DB.prepare(
+        "SELECT cost_cents FROM converted_clicks WHERE id = 'clk_spoof_unarchived_1'",
+      ).first<{ cost_cents: number }>();
+      expect(updatedSpoofCost?.cost_cents).toBe(100);
+
       // Local WAE SQL emulator checks: reject unconsumed tokens + missing clause operands,
       // and evaluate positive and signed numeric constants on empty aggregate datasets.
       expect(() =>

@@ -188,6 +188,16 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
         `INSERT INTO clicks (id, program_id, affiliate_id, user_agent, cost_cents, created_at)
          VALUES ('clk_null_ua_1', 'p1', 'a1', NULL, 0, ?)`,
       ).bind(now - 650_000),
+      // 7. Unarchived unconverted ordinary legacy click -> MUST backfill with is_sample = 0, local_only = 1!
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+         VALUES ('clk_unarchived_pre', 'p1', 'a1', 'JP', 12, ?)`,
+      ).bind(now - 620_000),
+      // 8. Unarchived converted ordinary legacy click -> MUST backfill with is_sample = 0, local_only = 1!
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+         VALUES ('clk_unarchived_conv', 'p1', 'a1', 'ES', 18, ?)`,
+      ).bind(now - 610_000),
       // Conversions
       env.DB.prepare(
         `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
@@ -209,6 +219,10 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
         `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
          VALUES ('cv5', 'p1', 'a1', 'test_clk_null_ua_1', 0, ?, 'clk_null_ua_1', 'approved', 'USD', 'test')`,
       ).bind(now - 649_000),
+      env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
+         VALUES ('cv6', 'p1', 'a1', 'ord6', 900, ?, 'clk_unarchived_conv', 'approved', 'USD', 'lead')`,
+      ).bind(now - 609_000),
       // Archive metadata for has_legacy_clicks backfill
       env.DB.prepare("INSERT INTO d1_click_days (program_id, day) VALUES ('p1', '2026-12-15')"),
       env.DB.prepare(
@@ -243,7 +257,7 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
       { day: "2026-12-16", has_legacy_clicks: 0 },
     ]);
 
-    // 3. converted_clicks preserves converted clicks + samples + unarchived spoofed-UA clicks with exact flags.
+    // 3. converted_clicks preserves converted clicks + samples + ALL unarchived legacy clicks with exact flags.
     const migratedClicks = await env.DB.prepare(
       "SELECT id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent, is_sample, local_only FROM converted_clicks ORDER BY id",
     ).all();
@@ -253,12 +267,24 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
       { id: "clk_null_ua_1", offer_id: null, country: null, sub1: null, cost_cents: 0, cpa_cost_cents: null, user_agent: null, is_sample: 0, local_only: 0 },
       { id: "clk_spoof_ua_1", offer_id: null, country: "GB", sub1: null, cost_cents: null, cpa_cost_cents: null, user_agent: "Capve Funnel Test", is_sample: 0, local_only: 1 },
       { id: "clk_test_1", offer_id: null, country: "DE", sub1: null, cost_cents: null, cpa_cost_cents: null, user_agent: "Capve Funnel Test", is_sample: 1, local_only: 1 },
+      { id: "clk_unarchived_conv", offer_id: null, country: "ES", sub1: null, cost_cents: 18, cpa_cost_cents: null, user_agent: null, is_sample: 0, local_only: 1 },
+      { id: "clk_unarchived_pre", offer_id: null, country: "JP", sub1: null, cost_cents: 12, cpa_cost_cents: null, user_agent: null, is_sample: 0, local_only: 1 },
     ]);
 
-    // 4. conversions.click_id FK now references converted_clicks(id) cleanly.
+    // 4. conversions.click_id FK now references converted_clicks(id) cleanly and preserves all 5 indexes.
     expect((await env.DB.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
     const convFks = await env.DB.prepare("PRAGMA foreign_key_list(conversions)").all<{ table: string; from: string }>();
     expect(convFks.results.find((f) => f.from === "click_id")?.table).toBe("converted_clicks");
+    const convIndexes = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'conversions' AND name LIKE 'idx_conversions_%' ORDER BY name",
+    ).all<{ name: string }>();
+    expect(convIndexes.results.map((r) => r.name)).toEqual([
+      "idx_conversions_affiliate",
+      "idx_conversions_click_id",
+      "idx_conversions_program_created",
+      "idx_conversions_program_event",
+      "idx_conversions_warning",
+    ]);
 
     // 5. Old-Worker rollout compatibility checks (with PRAGMA foreign_keys = ON!):
     // 5a. Pre-existing unconverted click in `clicks` (`clk_raw_1`) receives a postback conversion
@@ -301,6 +327,56 @@ describe("migration 0050_create_converted_clicks (zero-downtime expand)", () => 
     expect(
       await env.DB.prepare("SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_old_worker_new'").first(),
     ).toEqual({ id: "clk_old_worker_new", is_sample: 0, local_only: 0 });
+
+    // Also test `archiveWaeDaysToR2`'s exact reverse batch order (`source = 'wae'`, manifest FIRST,
+    // locators SECOND) for both initial publish and generation refresh: both MUST clear `local_only = 0`
+    // AND set `has_legacy_clicks = 1` on `click_archive_days`!
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+       VALUES ('clk_wae_batch_1', 'p1', 'a1', 'AU', 25, ?)`,
+    ).bind(now + 2610).run();
+    expect(
+      await env.DB.prepare("SELECT id, local_only FROM converted_clicks WHERE id = 'clk_wae_batch_1'").first(),
+    ).toEqual({ id: "clk_wae_batch_1", local_only: 1 });
+    const waePartV1 = "raw/v1/p1/2026-12-18/gen1-part-0000.ndjson.gz";
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at)
+         VALUES ('p1', '2026-12-18', 'wae', 2, 2, 'rollups/v1/p1/2026-12-18/gen1.json.gz', ?, ?)`,
+      ).bind(JSON.stringify([waePartV1]), now + 2620),
+      env.DB.prepare("INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_wae_batch_1', 'p1', ?)").bind(waePartV1),
+    ]);
+    expect(
+      await env.DB.prepare("SELECT id, local_only FROM converted_clicks WHERE id = 'clk_wae_batch_1'").first(),
+    ).toEqual({ id: "clk_wae_batch_1", local_only: 0 });
+    expect(
+      await env.DB.prepare("SELECT has_legacy_clicks FROM click_archive_days WHERE program_id = 'p1' AND day = '2026-12-18'").first(),
+    ).toEqual({ has_legacy_clicks: 1 });
+
+    // Generation refresh on `source = 'wae'` (manifest updated FIRST, new locator upserted SECOND):
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
+       VALUES ('clk_wae_batch_2', 'p1', 'a1', 'AU', 25, ?)`,
+    ).bind(now + 2630).run();
+    const waePartV2 = "raw/v1/p1/2026-12-18/gen2-part-0000.ndjson.gz";
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE click_archive_days
+         SET rollup_key = 'rollups/v1/p1/2026-12-18/gen2.json.gz', raw_keys_json = ?, archived_at = ?, has_legacy_clicks = 0
+         WHERE program_id = 'p1' AND day = '2026-12-18'`,
+      ).bind(JSON.stringify([waePartV2]), now + 2640),
+      env.DB.prepare(
+        `INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_wae_batch_1', 'p1', ?), ('clk_wae_batch_2', 'p1', ?)
+         ON CONFLICT(click_id) DO UPDATE SET part_key = excluded.part_key`,
+      ).bind(waePartV2, waePartV2),
+    ]);
+    expect(
+      await env.DB.prepare("SELECT id, local_only FROM converted_clicks WHERE id = 'clk_wae_batch_2'").first(),
+    ).toEqual({ id: "clk_wae_batch_2", local_only: 0 });
+    expect(
+      await env.DB.prepare("SELECT has_legacy_clicks FROM click_archive_days WHERE program_id = 'p1' AND day = '2026-12-18'").first(),
+    ).toEqual({ has_legacy_clicks: 1 });
 
     // A signed WAE click inserted into `clicks` by the old Worker during conversion materialization
     // must NOT be marked `local_only = 1` (preventing double-counting against WAE).

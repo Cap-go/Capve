@@ -125,8 +125,7 @@ SELECT
   CASE
     WHEN substr(c.id, 1, 9) = 'clk_test_'
       OR (
-        COALESCE(c.user_agent, '') = 'Capve Funnel Test'
-        AND substr(c.id, 1, 6) != 'clk_w_'
+        substr(c.id, 1, 6) != 'clk_w_'
         AND NOT EXISTS (
           SELECT 1
           FROM click_archive_days a
@@ -147,7 +146,20 @@ SELECT
 FROM clicks c
 WHERE c.id IN (SELECT click_id FROM conversions WHERE click_id IS NOT NULL)
    OR substr(c.id, 1, 9) = 'clk_test_'
-   OR (COALESCE(c.user_agent, '') = 'Capve Funnel Test' AND substr(c.id, 1, 6) != 'clk_w_');
+   OR (
+     substr(c.id, 1, 6) != 'clk_w_'
+     AND NOT EXISTS (
+       SELECT 1
+       FROM click_archive_days a
+       JOIN legacy_click_parts lp
+         ON lp.click_id = c.id
+        AND lp.program_id = a.program_id
+       WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+         AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+         AND a.archived_at IS NOT NULL
+         AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+     )
+   );
 
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_created
   ON converted_clicks(program_id, created_at);
@@ -198,6 +210,10 @@ CREATE INDEX IF NOT EXISTS idx_conversions_click_id
   ON conversions(click_id) WHERE click_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversions_affiliate
   ON conversions(affiliate_id);
+CREATE INDEX IF NOT EXISTS idx_conversions_program_event
+  ON conversions(program_id, event);
+CREATE INDEX IF NOT EXISTS idx_conversions_warning
+  ON conversions(program_id, warning_flags) WHERE warning_flags IS NOT NULL;
 
 -- Remember which archived campaign-days contain ordinary legacy D1 clicks (pre-cutover or
 -- historical D1 fallback days) so hot-window reads keep serving them from R2 alongside live WAE
@@ -324,6 +340,20 @@ BEGIN
       WHERE lp.program_id = NEW.program_id
         AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
     );
+  UPDATE click_archive_days
+  SET has_legacy_clicks = 1
+  WHERE program_id = NEW.program_id
+    AND day = NEW.day
+    AND has_legacy_clicks = 0
+    AND (
+      NEW.source = 'd1'
+      OR EXISTS (
+        SELECT 1
+        FROM legacy_click_parts lp
+        WHERE lp.program_id = NEW.program_id
+          AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
+      )
+    );
 END;
 
 CREATE TRIGGER IF NOT EXISTS compat_clear_local_only_on_archive_update
@@ -341,6 +371,68 @@ BEGIN
       WHERE lp.program_id = NEW.program_id
         AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
     );
+  UPDATE click_archive_days
+  SET has_legacy_clicks = 1
+  WHERE program_id = NEW.program_id
+    AND day = NEW.day
+    AND has_legacy_clicks = 0
+    AND (
+      NEW.source = 'd1'
+      OR EXISTS (
+        SELECT 1
+        FROM legacy_click_parts lp
+        WHERE lp.program_id = NEW.program_id
+          AND EXISTS (SELECT 1 FROM json_each(NEW.raw_keys_json) je WHERE je.value = lp.part_key)
+      )
+    );
+END;
+
+-- `archiveWaeDaysToR2` writes `click_archive_days` BEFORE inserting/updating `legacy_click_parts`
+-- in the same batch; these triggers cover that reverse order (both initial publish and refreshes).
+CREATE TRIGGER IF NOT EXISTS compat_sync_legacy_part_insert
+AFTER INSERT ON legacy_click_parts
+WHEN EXISTS (
+  SELECT 1
+  FROM click_archive_days a
+  WHERE a.program_id = NEW.program_id
+    AND a.archived_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = NEW.part_key)
+)
+BEGIN
+  UPDATE converted_clicks
+  SET local_only = 0
+  WHERE id = NEW.click_id
+    AND is_sample = 0
+    AND local_only = 1;
+  UPDATE click_archive_days
+  SET has_legacy_clicks = 1
+  WHERE program_id = NEW.program_id
+    AND archived_at IS NOT NULL
+    AND has_legacy_clicks = 0
+    AND EXISTS (SELECT 1 FROM json_each(raw_keys_json) je WHERE je.value = NEW.part_key);
+END;
+
+CREATE TRIGGER IF NOT EXISTS compat_sync_legacy_part_update
+AFTER UPDATE OF part_key ON legacy_click_parts
+WHEN EXISTS (
+  SELECT 1
+  FROM click_archive_days a
+  WHERE a.program_id = NEW.program_id
+    AND a.archived_at IS NOT NULL
+    AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = NEW.part_key)
+)
+BEGIN
+  UPDATE converted_clicks
+  SET local_only = 0
+  WHERE id = NEW.click_id
+    AND is_sample = 0
+    AND local_only = 1;
+  UPDATE click_archive_days
+  SET has_legacy_clicks = 1
+  WHERE program_id = NEW.program_id
+    AND archived_at IS NOT NULL
+    AND has_legacy_clicks = 0
+    AND EXISTS (SELECT 1 FROM json_each(raw_keys_json) je WHERE je.value = NEW.part_key);
 END;
 
 CREATE TRIGGER IF NOT EXISTS compat_mirror_converted_click_before_conv_insert
@@ -415,8 +507,7 @@ BEGIN
     CASE
       WHEN substr(c.id, 1, 9) = 'clk_test_'
         OR (
-          COALESCE(c.user_agent, '') = 'Capve Funnel Test'
-          AND substr(c.id, 1, 6) != 'clk_w_'
+          substr(c.id, 1, 6) != 'clk_w_'
           AND NOT EXISTS (
             SELECT 1
             FROM click_archive_days a
@@ -492,7 +583,25 @@ BEGIN
     c.is_unique,
     c.is_bot,
     CASE WHEN substr(c.id, 1, 9) = 'clk_test_' THEN 1 ELSE 0 END,
-    CASE WHEN substr(c.id, 1, 9) = 'clk_test_' THEN 1 ELSE 0 END,
+    CASE
+      WHEN substr(c.id, 1, 9) = 'clk_test_'
+        OR (
+          substr(c.id, 1, 6) != 'clk_w_'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM click_archive_days a
+            JOIN legacy_click_parts lp
+              ON lp.click_id = c.id
+             AND lp.program_id = a.program_id
+            WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+              AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
+              AND a.archived_at IS NOT NULL
+              AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+          )
+        )
+      THEN 1
+      ELSE 0
+    END,
     c.lp_clicked_at,
     c.created_at
   FROM clicks c

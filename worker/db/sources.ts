@@ -385,6 +385,26 @@ async function applyCostUpdateLocked(
         );
         const r2Humans = r2Loaded.totalMatched;
 
+        // Also include real local-only legacy clicks (`local_only = 1 AND is_sample = 0`, such as
+        // unarchived legacy rows preserved during expand rollout) so they receive their proportional
+        // share of the spend update alongside R2 and WAE clicks.
+        const localFilterSql = filters.map((f) => ` AND ${f.dim} = ?`).join("");
+        const localFilterBinds = filters.map((f) => f.value);
+        const localClickIds: string[] = [];
+        for (const pid of targetProgramIds) {
+          const res = await db
+            .prepare(
+              `SELECT id FROM converted_clicks
+               WHERE program_id = ? AND created_at >= ? AND created_at <= ?
+                 AND is_bot = 0 AND local_only = 1 AND is_sample = 0${localFilterSql}
+               ORDER BY created_at ASC, id ASC`,
+            )
+            .bind(pid, input.from, input.to, ...localFilterBinds)
+            .all<{ id: string }>();
+          for (const row of res.results ?? []) localClickIds.push(row.id);
+        }
+        const localHumans = localClickIds.length;
+
         // Freeze the observed groups before computing the global denominator.
         // Spill full pages to R2 so the second pass sees exactly the same traffic.
         const pages: string[] = [];
@@ -425,20 +445,44 @@ async function applyCostUpdateLocked(
 
           if (pages.length && buffer.length) await spill();
 
-          const totalHumans = r2Humans + waeHumans;
+          const totalHumans = r2Humans + waeHumans + localHumans;
           updated = totalHumans;
 
           if (totalHumans > 0) {
+            const localTargetCents =
+              localHumans > 0
+                ? r2Humans > 0 || waeHumans > 0
+                  ? Math.round((input.totalCents * localHumans) / totalHumans)
+                  : input.totalCents
+                : 0;
+            const remainingCents = input.totalCents - localTargetCents;
+            const remoteHumans = r2Humans + waeHumans;
             const r2TargetCents =
               r2Humans > 0
                 ? waeHumans > 0
-                  ? Math.round((input.totalCents * r2Humans) / totalHumans)
-                  : input.totalCents
+                  ? Math.round((remainingCents * r2Humans) / remoteHumans)
+                  : remainingCents
                 : 0;
-            const waeTargetTotalCents = input.totalCents - r2TargetCents;
+            const waeTargetTotalCents = remainingCents - r2TargetCents;
 
-            // Apply writes in safest recoverable order: R2 (idempotent per-day rewrite with CAS) ->
-            // durable WAE batches.
+            // Apply writes in safest recoverable order: local D1 -> R2 (idempotent per-day rewrite
+            // with CAS) -> durable WAE batches.
+            if (localHumans > 0) {
+              const baseCents = Math.floor(localTargetCents / localHumans);
+              const remCents = localTargetCents - baseCents * localHumans;
+              for (let i = 0; i < localClickIds.length; i += 50) {
+                const stmts: D1PreparedStatement[] = [];
+                if (lease) stmts.push(costFence(db, input.userId, lease, input.jobId));
+                for (let j = i; j < Math.min(i + 50, localClickIds.length); j++) {
+                  const cents = baseCents + (j < remCents ? 1 : 0);
+                  stmts.push(
+                    db.prepare("UPDATE converted_clicks SET cost_cents = ? WHERE id = ?").bind(cents, localClickIds[j]!),
+                  );
+                }
+                await db.batch(stmts);
+              }
+            }
+
             if (r2Humans > 0) {
               await applyArchivedR2CostUpdate(fullEnv, r2Loaded.days, r2TargetCents, undefined, undefined,
                 lease ? () => costFence(db, input.userId, lease, input.jobId) : undefined);
