@@ -1136,13 +1136,23 @@ export async function queryWaeSql<T extends Record<string, unknown>>(
     const errText = await res.text().catch(() => "");
     throw new Error(`WAE SQL query failed (${res.status}): ${errText.slice(0, 300)}`);
   }
-  const payload = (await res.json()) as { data?: T[]; rows_before_limit_at_least?: number; errors?: Array<{ message?: string }> };
+  const payload = (await res.json()) as {
+    data?: T[];
+    rows?: number;
+    rows_before_limit_at_least?: number;
+    errors?: Array<{ message?: string }>;
+  };
   if (!Array.isArray(payload.data)) {
     throw new Error(`WAE SQL returned invalid response: ${JSON.stringify(payload.errors ?? payload).slice(0, 200)}`);
   }
-  if (payload.errors?.length || (!/\bLIMIT\s+\d+/i.test(sql) &&
-      Number(payload.rows_before_limit_at_least ?? 0) > payload.data.length)) {
-    throw new Error("Incomplete WAE SQL result");
+  if (payload.errors?.length) {
+    throw new Error(`WAE SQL query error: ${JSON.stringify(payload.errors).slice(0, 300)}`);
+  }
+  // Note: Cloudflare WAE's ClickHouse proxy can report `rows_before_limit_at_least` > `data.length`
+  // even on un-limited 1-row aggregate queries (e.g. distributed shard/pre-aggregation counts),
+  // whereas `rows` is the exact serialized row count for this response.
+  if (typeof payload.rows === "number" && payload.rows !== payload.data.length) {
+    throw new Error(`Incomplete WAE SQL result: expected ${payload.rows} rows, got ${payload.data.length}`);
   }
   return payload.data;
 }
