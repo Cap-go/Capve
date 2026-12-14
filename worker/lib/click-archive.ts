@@ -50,20 +50,29 @@ const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
 export const R2_READ_CONCURRENCY = 12;
 export const R2_RAW_READ_CONCURRENCY = 2;
 
-let activeRawReads = 0;
-const rawReadWaiters: Array<() => void> = [];
+export type ConcurrencyLimiter = <T>(fn: () => Promise<T>) => Promise<T>;
 
-async function withR2RawReadSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeRawReads >= R2_RAW_READ_CONCURRENCY) {
-    await new Promise<void>((resolve) => rawReadWaiters.push(resolve));
-  }
-  activeRawReads++;
-  try {
-    return await fn();
-  } finally {
-    activeRawReads--;
-    rawReadWaiters.shift()?.();
-  }
+/**
+ * Per-request/per-report concurrency limiter. Always instantiate per call/request rather than
+ * at module scope so a failed or canceled Cloudflare Worker request can never leak slots or
+ * stall a separate request in the same isolate.
+ */
+export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
+  const max = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= max) {
+      await new Promise<void>((resolve) => waiters.push(resolve));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      waiters.shift()?.();
+    }
+  };
 }
 
 export const ROLLUP_DIMENSIONS = [
@@ -274,18 +283,19 @@ export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLp
 }
 
 /**
- * Streams a gzipped NDJSON R2 object line-by-line under a shared isolate-wide raw-read
- * concurrency cap (`R2_RAW_READ_CONCURRENCY`) with explicit chunk backpressure so raw
- * archive scans never buffer whole 25k-row files or fan out dozens of gzip decoders at once.
- * Returning `false` from `onItem` stops reading early and cancels the underlying R2 body stream.
+ * Streams a gzipped NDJSON R2 object line-by-line with explicit chunk backpressure so raw
+ * archive scans never buffer whole 25k-row files. Pass a per-report `rawLimiter` to cap
+ * concurrent raw streams across multi-campaign/multi-day fan-outs without sharing state across
+ * Worker requests. Returning `false` from `onItem` stops reading early and cancels the underlying R2 body stream.
  */
 export async function forEachGzipNdjson<T>(
   bucket: R2Bucket,
   key: string,
   onItem: (item: T) => boolean | void,
   includeLpOnly = false,
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<void> {
-  await withR2RawReadSlot(async () => {
+  const run = async () => {
     const obj = await bucket.get(key);
     if (!obj) return;
     const rawReader = obj.body.getReader();
@@ -370,7 +380,8 @@ export async function forEachGzipNdjson<T>(
       outReader.releaseLock();
       await pump;
     }
-  });
+  };
+  await (rawLimiter ? rawLimiter(run) : run());
 }
 
 export async function mapConcurrent<T, R>(
@@ -1772,9 +1783,11 @@ export async function queryR2ArchivedGroupedClicks(
   toMs: number | undefined,
   tzOffsetMinutes: number,
   thenBy?: string[],
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string | null, ClickAggregateBucket>> {
   const out = new Map<string | null, ClickAggregateBucket>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
 
   const extraDims = thenBy?.length ? thenBy : [];
   const allDims = [dimension, ...extraDims];
@@ -1885,6 +1898,7 @@ export async function queryR2ArchivedGroupedClicks(
           out.set(key, b);
         },
         true,
+        limiter,
       );
     }
   });
@@ -1896,9 +1910,11 @@ export async function queryR2ArchivedGroupedClicks(
 export async function queryR2ArchivedAffiliateTotals(
   env: Env,
   archivedDays: ArchiveDayRow[],
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, { clicks: number; bots: number }>> {
   const out = new Map<string, { clicks: number; bots: number }>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
     const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
     if (rollup && !rollup.overflowDims?.includes("affiliate")) {
@@ -1926,7 +1942,7 @@ export async function queryR2ArchivedAffiliateTotals(
         prev.clicks += w;
         prev.bots += c.is_bot ? w : 0;
         out.set(c.affiliate_id, prev);
-      });
+      }, false, limiter);
     }
   });
   return out;
@@ -1939,8 +1955,9 @@ export async function queryR2ArchivedDayClickCosts(
   fromMs: number,
   toMs: number,
   tzOffsetMinutes: number,
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, number>> {
-  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes);
+  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes, undefined, rawLimiter);
   const out = new Map<string, number>();
   for (const [day, bucket] of grouped) {
     if (day) out.set(day, bucket.click_cost_cents);
@@ -1955,9 +1972,11 @@ export async function queryR2ArchivedCreativeClicks(
   creativeSubSlot: string | null,
   fromMs: number,
   toMs: number,
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, { clicks: number; bots: number; cost_cents: number }>> {
   const out = new Map<string, { clicks: number; bots: number; cost_cents: number }>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   await mapConcurrent(
     archivedDays,
     creativeSubSlot ? R2_RAW_READ_CONCURRENCY : R2_READ_CONCURRENCY,
@@ -2007,7 +2026,7 @@ export async function queryR2ArchivedCreativeClicks(
             prev.bots += c.is_bot ? w : 0;
             prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
             out.set(key, prev);
-          });
+          }, false, limiter);
         }
         return;
       }

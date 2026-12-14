@@ -3805,6 +3805,31 @@ describe("archive generations and supplemental clicks", () => {
     expect(peak).toBeGreaterThan(1);
     const { R2_RAW_READ_CONCURRENCY } = await import("../worker/lib/click-archive");
     expect(peak).toBeLessThanOrEqual(R2_RAW_READ_CONCURRENCY);
+
+    // Mid-report R2 failure while sibling reads remain unresolved must not leak raw-read slots
+    // or stall a subsequent independent report call (no module-global semaphore).
+    let failCount = 0;
+    const failingBucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop) {
+        if (prop === "get") {
+          return async (key: string) => {
+            failCount++;
+            if (failCount === 1) throw new Error("Injected mid-report R2 failure");
+            // Simulate a sibling read still pending when the first read fails.
+            await new Promise(() => {});
+            return target.get(key);
+          };
+        }
+        return Reflect.get(target, prop, target);
+      },
+    });
+    await expect(
+      queryTieredExtraGroupedClicks({ ...storage, CLICKS_ARCHIVE: failingBucket }, "owner", plan, "ip", {}),
+    ).rejects.toThrow("Injected mid-report R2 failure");
+
+    // Separate subsequent report succeeds immediately with exact results.
+    const recovered = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
+    expect(recovered).toHaveLength(count);
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
