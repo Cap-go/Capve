@@ -1,7 +1,7 @@
 import { afterEach, beforeEach } from "vitest";
-import { localWaeStoreRestore, localWaeStoreSnapshot } from "../worker/lib/wae-local";
+import { localWaeStoreRestore, localWaeStoreSnapshot, type LocalWaePoint } from "../worker/lib/wae-local";
 
-let snapshot: Map<string, number> | null = null;
+let snapshot: Map<string, LocalWaePoint[]> | null = null;
 
 beforeEach(() => {
   snapshot = localWaeStoreSnapshot();

@@ -242,9 +242,9 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     ).all();
     expect(legacyObjects.results).toEqual([]);
 
-    // converted_clicks contains ONLY clk_conv_1 and clk_test_1 (clk_raw_1 was dropped).
+    // converted_clicks contains ONLY clk_conv_1 (is_sample = 0) and clk_test_1 (is_sample = 1).
     const migratedClicks = await env.DB.prepare(
-      "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent FROM converted_clicks ORDER BY id",
+      "SELECT id, path_id, offer_id, country, sub1, cost_cents, cpa_cost_cents, user_agent, is_sample FROM converted_clicks ORDER BY id",
     ).all();
     expect(migratedClicks.results).toEqual([
       {
@@ -256,6 +256,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cost_cents: 15,
         cpa_cost_cents: 40,
         user_agent: null,
+        is_sample: 0,
       },
       {
         id: "clk_test_1",
@@ -266,6 +267,7 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
         cost_cents: null,
         cpa_cost_cents: null,
         user_agent: "Capve Funnel Test",
+        is_sample: 1,
       },
     ]);
 

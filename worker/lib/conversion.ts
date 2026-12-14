@@ -546,7 +546,7 @@ export async function resolveAffiliateFromClick(
   // if it disappeared, in the same transaction that takes the conversion FK.
   const pendingMaterialize: PendingClickMaterialize | null =
     !shouldMaterialize && env?.CLICKS_ARCHIVE && !isSignedClickId(clickId)
-      && click.user_agent !== "Capve Funnel Test" ? {
+      && (click as { is_sample?: number }).is_sample !== 1 ? {
         ...click, is_bot: Boolean(click.is_bot), has_cpa_snapshot: true,
         enriched: { ...click, is_bot: Boolean(click.is_bot), is_unique: Boolean(click.is_unique) },
       } : null;

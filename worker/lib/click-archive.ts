@@ -298,10 +298,14 @@ export async function forEachGzipNdjson<T>(
   onItem: (item: T) => boolean | void,
   includeLpOnly = false,
   rawLimiter?: ConcurrencyLimiter,
+  requirePresent = false,
 ): Promise<void> {
   const run = async () => {
     const obj = await bucket.get(key);
-    if (!obj) return;
+    if (!obj) {
+      if (requirePresent) throw new Error(`Archived raw part missing in R2: ${key}`);
+      return;
+    }
     const rawReader = obj.body.getReader();
     const ds = new DecompressionStream("gzip");
     const writer = ds.writable.getWriter();
@@ -836,8 +840,8 @@ export async function archiveWaeDaysToR2(
     // Each generation starts with D1 rows in (created_at, id) order. Merge
     // the previous prefix with the live cursor, including partially pruned days.
     const previous = await env.DB.prepare(
-      "SELECT raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae'",
-    ).bind(programId, day).first<{ raw_keys_json: string }>();
+      "SELECT rollup_key, raw_keys_json, archived_at FROM click_archive_days WHERE program_id = ? AND day = ? AND source = 'wae'",
+    ).bind(programId, day).first<{ rollup_key: string; raw_keys_json: string; archived_at: number }>();
     async function* previousD1() {
       for (const key of JSON.parse(previous?.raw_keys_json ?? "[]") as string[]) {
         const part = await readGzipNdjsonWithEtag<ArchivedRawClick>(bucket, key);
@@ -990,28 +994,50 @@ export async function archiveWaeDaysToR2(
       if (!(await bucket.head(key))) throw new Error("Missing snapshot object " + key);
     }
 
-    // Switch the manifest and its legacy locators in one transaction. Retire the
-    // previous generation after a grace period for readers holding its manifest.
-    const [, published] = await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO wae_generation_cleanup
-        SELECT rollup_key, raw_keys_json, ? FROM click_archive_days
-        WHERE program_id = ? AND day = ? AND source = 'wae' AND needs_refresh = 1
-          AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
-        .bind(now + DAY_MS, programId, day, programId, day, snapshot.version),
-      env.DB.prepare(`INSERT INTO click_archive_days
-        (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json, has_legacy_clicks)
-        SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ?, ? FROM wae_snapshot_versions
-        WHERE program_id = ? AND day = ? AND version = ?
-        ON CONFLICT (program_id, day) DO UPDATE SET
-          clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
-          rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
-          archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
-          overflow_dims_json = excluded.overflow_dims_json,
-          has_legacy_clicks = MAX(click_archive_days.has_legacy_clicks, excluded.has_legacy_clicks)
-        WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1`)
-        .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
-          rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup), d1Count > 0 ? 1 : 0,
-          programId, day, snapshot.version),
+    // Switch the manifest and its legacy locators in one transaction. Fence both retirement
+    // and replacement against the exact manifest generation (`rollup_key` + `archived_at`)
+    // that `previousD1()` read, in addition to `wae_snapshot_versions.version`, so a concurrent
+    // legacyOnly spend edit or late LP patch cannot be clobbered by a stale refresh.
+    const batch: D1PreparedStatement[] = [];
+    if (previous) {
+      batch.push(
+        env.DB.prepare(`INSERT OR IGNORE INTO wae_generation_cleanup
+          SELECT rollup_key, raw_keys_json, ? FROM click_archive_days
+          WHERE program_id = ? AND day = ? AND source = 'wae' AND needs_refresh = 1
+            AND rollup_key = ? AND archived_at = ?
+            AND (SELECT version FROM wae_snapshot_versions WHERE program_id = ? AND day = ?) = ?`)
+          .bind(now + DAY_MS, programId, day, previous.rollup_key, previous.archived_at,
+            programId, day, snapshot.version),
+      );
+    }
+    const publishIdx = batch.length;
+    batch.push(
+      previous
+        ? env.DB.prepare(`INSERT INTO click_archive_days
+            (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json, has_legacy_clicks)
+            SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ?, ? FROM wae_snapshot_versions
+            WHERE program_id = ? AND day = ? AND version = ?
+            ON CONFLICT (program_id, day) DO UPDATE SET
+              clicks_count = excluded.clicks_count, real_clicks_count = excluded.real_clicks_count,
+              rollup_key = excluded.rollup_key, raw_keys_json = excluded.raw_keys_json,
+              archived_at = excluded.archived_at, pruned_at = excluded.pruned_at, needs_refresh = 0,
+              overflow_dims_json = excluded.overflow_dims_json,
+              has_legacy_clicks = MAX(click_archive_days.has_legacy_clicks, excluded.has_legacy_clicks)
+            WHERE click_archive_days.source = 'wae' AND click_archive_days.needs_refresh = 1
+              AND click_archive_days.rollup_key = ? AND click_archive_days.archived_at = ?`)
+            .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
+              rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup), d1Count > 0 ? 1 : 0,
+              programId, day, snapshot.version, previous.rollup_key, previous.archived_at)
+        : env.DB.prepare(`INSERT INTO click_archive_days
+            (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh, overflow_dims_json, has_legacy_clicks)
+            SELECT ?, ?, 'wae', ?, ?, ?, ?, ?, ?, 0, ?, ? FROM wae_snapshot_versions
+            WHERE program_id = ? AND day = ? AND version = ?
+            ON CONFLICT (program_id, day) DO NOTHING`)
+            .bind(programId, day, rollup.total.clicks, Math.max(0, rollup.total.clicks - rollup.total.bots),
+              rKey, JSON.stringify(rawKeys), now, now, serializeOverflowDims(rollup), d1Count > 0 ? 1 : 0,
+              programId, day, snapshot.version),
+    );
+    batch.push(
       env.DB.prepare(`INSERT OR REPLACE INTO legacy_click_parts (click_id, program_id, part_key)
         SELECT click_id, ?, part_key FROM wae_staged_locators WHERE generation = ?
           AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`)
@@ -1020,7 +1046,9 @@ export async function archiveWaeDaysToR2(
       env.DB.prepare(`DELETE FROM wae_generation_cleanup WHERE rollup_key = ?
         AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`)
         .bind(rKey, programId, day, rKey),
-    ]);
+    );
+    const results = await env.DB.batch(batch);
+    const published = results[publishIdx];
     if (published!.meta.changes) archivedDays++;
   };
   let failedDays = 0;
@@ -1451,19 +1479,25 @@ export async function queryR2ArchivedAffiliateTotals(
 /** Counts archived clicks for one planned R2 day, honoring `legacyOnly` when reading ordinary non-`clk_w_` rows alongside live WAE. */
 export async function countR2ArchivedDayClicks(env: Env, row: ArchiveDayRow): Promise<number> {
   if (!row.legacyOnly) return row.clicks_count;
-  if (!env.CLICKS_ARCHIVE) return 0;
-  let rawKeys: string[] = [];
-  try {
-    const parsed = JSON.parse(row.raw_keys_json);
-    if (Array.isArray(parsed)) rawKeys = parsed.filter((x): x is string => typeof x === "string");
-  } catch {
-    rawKeys = [];
+  if (!env.CLICKS_ARCHIVE) {
+    throw new Error(`Missing CLICKS_ARCHIVE binding for ${row.program_id}/${row.day}`);
+  }
+  const parsed: unknown = JSON.parse(row.raw_keys_json);
+  if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string" || !x)) {
+    throw new Error(`Invalid archive manifest for ${row.program_id}/${row.day}`);
   }
   let total = 0;
-  for (const pk of rawKeys) {
-    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk, (c) => {
-      if (!c.id.startsWith("clk_w_") && !c.lp_only) total += clickSampleWeight(c);
-    });
+  for (const pk of parsed) {
+    await forEachGzipNdjson<ArchivedRawClick>(
+      env.CLICKS_ARCHIVE,
+      pk,
+      (c) => {
+        if (!c.id.startsWith("clk_w_") && !c.lp_only) total += clickSampleWeight(c);
+      },
+      false,
+      undefined,
+      true,
+    );
   }
   return Math.round(total);
 }
@@ -2426,6 +2460,15 @@ async function applyFencedArchivedCostDay(
            AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
         ).bind(newRollupKey, current.program_id, current.day, newRollupKey),
       );
+      if (current.source === "wae") {
+        batch.push(
+          env.DB.prepare(
+            `UPDATE wae_snapshot_versions SET version = version + 1
+             WHERE program_id = ? AND day = ?
+               AND EXISTS (SELECT 1 FROM click_archive_days WHERE program_id = ? AND day = ? AND rollup_key = ?)`,
+          ).bind(current.program_id, current.day, current.program_id, current.day, newRollupKey),
+        );
+      }
       // Once D1 receives the batch, never delete staged objects on a transport error:
       // the commit may have succeeded while the response was lost. Uncommitted orphans
       // stay registered in wae_generation_cleanup and are swept after the grace period.

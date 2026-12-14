@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS converted_clicks (
   cpa_cost_cents INTEGER,
   is_unique INTEGER NOT NULL DEFAULT 1,
   is_bot INTEGER NOT NULL DEFAULT 0,
+  is_sample INTEGER NOT NULL DEFAULT 0,
   lp_clicked_at INTEGER,
   created_at INTEGER NOT NULL
 );
@@ -80,7 +81,7 @@ INSERT OR IGNORE INTO converted_clicks (
   isp, asn, language, connection, referrer_domain, external_id,
   sub1, sub2, sub3, sub4, sub5, sub6, sub7, sub8, sub9, sub10,
   cost_cents, traffic_source_id, cpa_cost_cents,
-  is_unique, is_bot, lp_clicked_at, created_at
+  is_unique, is_bot, is_sample, lp_clicked_at, created_at
 )
 SELECT
   c.id,
@@ -120,11 +121,12 @@ SELECT
   c.cpa_cost_cents,
   c.is_unique,
   c.is_bot,
+  CASE WHEN c.user_agent = 'Capve Funnel Test' AND substr(c.id, 1, 6) != 'clk_w_' THEN 1 ELSE 0 END,
   c.lp_clicked_at,
   c.created_at
 FROM clicks c
 WHERE c.id IN (SELECT click_id FROM conversions WHERE click_id IS NOT NULL)
-   OR c.user_agent = 'Capve Funnel Test';
+   OR (c.user_agent = 'Capve Funnel Test' AND substr(c.id, 1, 6) != 'clk_w_');
 
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_created
   ON converted_clicks(program_id, created_at);
@@ -135,7 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_converted_clicks_offer
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_lander
   ON converted_clicks(lander_id) WHERE lander_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_samples
-  ON converted_clicks(program_id, created_at) WHERE user_agent = 'Capve Funnel Test';
+  ON converted_clicks(program_id, created_at) WHERE is_sample = 1;
 
 -- Re-point conversions.click_id FK from `clicks` to `converted_clicks`.
 CREATE TABLE conversions_new (

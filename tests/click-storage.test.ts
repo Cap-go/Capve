@@ -999,6 +999,7 @@ describe("WAE SQL aggregation with _sample_interval weighting and cutover_at sep
         program_id: seeded.programId,
         affiliate_id: seeded.affId,
         user_agent: "Capve Funnel Test",
+        is_sample: true,
         created_at: now - 1,
       });
       fetchSpy.mockClear();
@@ -1015,6 +1016,7 @@ describe("WAE SQL aggregation with _sample_interval weighting and cutover_at sep
           program_id: seeded.programId,
           affiliate_id: seeded.affId,
           user_agent: "Capve Funnel Test",
+          is_sample: true,
           created_at: now,
         });
         return Response.json({ data: [{ n: 3000 }] });
@@ -4432,6 +4434,42 @@ describe("late LP delivery and archive retention", () => {
       const refreshedRollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, refreshedMeta!.rollup_key);
       expect(refreshedRollup?.total.lp_clicks).toBe(1);
       expect(refreshedRollup?.total.clicks).toBe(3);
+
+      // A real signed converted click that happens to carry `User-Agent: Capve Funnel Test`
+      // must NOT be double-counted as a local sample (is_sample = 0).
+      await seedConvertedClick(env.DB, {
+        id: "clk_w_dec15_early",
+        program_id: seeded.programId,
+        affiliate_id: seeded.affId,
+        country: "GB",
+        user_agent: "Capve Funnel Test",
+        is_sample: false,
+        cost_cents: 100,
+        created_at: earlyAt,
+      });
+      const afterSpoofedUa = await getGroupedReport(env.DB, seeded.userId, "country", {
+        campaign_id: seeded.programId,
+        from: dayFrom,
+        to: dayTo,
+        storage_env: storageEnv,
+      });
+      const byCountrySpoof = new Map(afterSpoofedUa.map((r) => [r.key, r.metrics]));
+      expect(byCountrySpoof.get("GB")?.clicks).toBe(2);
+
+      // Local WAE SQL emulator checks: reject unconsumed tokens and preserve numeric literals on empty aggregates.
+      expect(() =>
+        localWaeQuerySql("capve_clicks", "SELECT index1 FROM capve_clicks LIMIT 1 LIMIT 2"),
+      ).toThrow(/422/);
+      expect(
+        localWaeQuerySql<{ present: number }>("capve_empty_test_dataset", "SELECT if(COUNT(*) > 0, 1, 0) AS present FROM capve_empty_test_dataset"),
+      ).toEqual([{ present: 0 }]);
+
+      // Missing raw archive object in a legacyOnly manifest must fail platform overview click count -> null (not a partial count).
+      await env.DB.prepare(
+        "UPDATE click_archive_days SET raw_keys_json = ? WHERE program_id = ? AND day = ?",
+      ).bind(JSON.stringify(["raw/v1/missing-part.ndjson.gz"]), seeded.programId, fallbackDay).run();
+      const overview = await getPlatformOverview(env.DB, storageEnv);
+      expect(overview.clicks).toBeNull();
     } finally {
       clock.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();

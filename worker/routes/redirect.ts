@@ -204,7 +204,13 @@ async function handleClickRedirect(
   const signingSecret = getClickSigningSecret(c.env) ?? "";
   const ae = getWaeDataset(c.env);
   if (offerId || landerId) {
-    await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
+    let retained = await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
+    if (!retained) {
+      retained = await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
+    }
+    if (!retained) {
+      return c.text("Service temporarily unavailable", 503);
+    }
   }
 
   let clickId = signingSecret

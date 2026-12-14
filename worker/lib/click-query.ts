@@ -190,9 +190,9 @@ export async function loadTieredClickPlan(
       env.DB.prepare(
         `SELECT ids.value AS program_id,
           (SELECT created_at FROM converted_clicks WHERE program_id = ids.value
-            AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test' ORDER BY created_at ASC LIMIT 1) AS lo,
+            AND created_at BETWEEN ? AND ? AND is_sample = 1 ORDER BY created_at ASC LIMIT 1) AS lo,
           (SELECT created_at FROM converted_clicks WHERE program_id = ids.value
-            AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test' ORDER BY created_at DESC LIMIT 1) AS hi
+            AND created_at BETWEEN ? AND ? AND is_sample = 1 ORDER BY created_at DESC LIMIT 1) AS hi
          FROM json_each(?) ids`,
       ).bind(fromBound, toBound, fromBound, toBound, JSON.stringify(programIds)),
     );
@@ -1121,7 +1121,7 @@ async function* mergedLogPages(
     yield* remote;
     return;
   }
-  const predicate = "user_agent = 'Capve Funnel Test'";
+  const predicate = "is_sample = 1";
   let pending: ArchivedRawClick[] = [];
   let next = 0;
   let exhausted = false;
@@ -1270,7 +1270,7 @@ export async function queryTieredClickLog(
       if (remainingOffset > 0) {
         const cntRow = await env.DB.prepare(
           `SELECT COUNT(*) AS n FROM converted_clicks c
-           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'`,
+           WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.is_sample = 1`,
         )
           .bind(programId, seg.from, seg.to)
           .first<{ n: number }>();
@@ -1288,7 +1288,7 @@ export async function queryTieredClickLog(
           EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
         FROM converted_clicks c
         JOIN affiliates a ON a.id = c.affiliate_id
-        WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'
+        WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.is_sample = 1
         ORDER BY c.created_at DESC, c.id DESC
         LIMIT ? OFFSET ?`,
       )
@@ -1340,7 +1340,7 @@ export async function queryTieredClickLog(
       // Freeze the local insertion boundary with the count. A later funnel
       // sample must not displace a remote row already skipped by the seek.
       const snapshot = await env.DB.prepare(`SELECT COUNT(*) AS n, MAX(rowid) AS last_id FROM converted_clicks
-        WHERE program_id = ? AND created_at BETWEEN ? AND ? AND user_agent = 'Capve Funnel Test'`)
+        WHERE program_id = ? AND created_at BETWEEN ? AND ? AND is_sample = 1`)
         .bind(programId, seg.from, seg.to).first<{ n: number; last_id: number | null }>();
       const local = snapshot?.n ?? 0;
       localMaxRowId = snapshot?.last_id ?? 0;
@@ -1464,7 +1464,7 @@ export async function exportTieredClickLogCsvPages(
               EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
              FROM converted_clicks c
              JOIN affiliates a ON a.id = c.affiliate_id
-             WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.user_agent = 'Capve Funnel Test'${cursorSql}
+             WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ? AND c.is_sample = 1${cursorSql}
              ORDER BY c.created_at DESC, c.id DESC
              LIMIT ?`,
           )

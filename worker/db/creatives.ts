@@ -299,7 +299,7 @@ export function creativeIdClickQuery(
   excludeMaterializedWae = false,
   samplesOnly = false,
 ) {
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.is_sample = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT c.creative_id AS k,
            COUNT(*) AS clicks,
@@ -324,7 +324,7 @@ export function networkCreativeClickQuery(
 ) {
   const chosen = safeSlot(slot);
   const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.is_sample = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT ${key} AS k,
            COUNT(*) AS clicks,
@@ -348,7 +348,7 @@ export function creativeShadowClickQuery(
 ) {
   const chosen = safeSlot(slot);
   if (!chosen) throw new Error("invalid creative slot");
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.is_sample = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
            COUNT(*) AS clicks,

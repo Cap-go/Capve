@@ -27,10 +27,10 @@ export async function onboardingSnapshot(
     // integration onboarding still verifies a real tracking redirect and network postback.
     db.prepare(`SELECT p.id,
       EXISTS (SELECT 1 FROM converted_clicks c WHERE c.program_id = p.id AND c.is_bot = 0
-        AND COALESCE(c.user_agent, '') != 'Capve Funnel Test') AS has_click,
+        AND c.is_sample = 0) AS has_click,
       EXISTS (SELECT 1 FROM conversions v JOIN converted_clicks c ON c.id = v.click_id
         WHERE c.program_id = p.id AND v.program_id = p.id AND c.is_bot = 0
-          AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
+          AND c.is_sample = 0
           AND ${approvedStatusSql("v")}) AS has_conversion
       FROM programs p WHERE p.user_id = ? AND p.status != 'archived'
       ORDER BY has_conversion DESC, has_click DESC, p.created_at ASC, p.id ASC LIMIT 1`)

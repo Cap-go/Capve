@@ -269,6 +269,7 @@ CREATE TABLE IF NOT EXISTS converted_clicks (
   cpa_cost_cents INTEGER,
   is_unique INTEGER NOT NULL DEFAULT 1,
   is_bot INTEGER NOT NULL DEFAULT 0,
+  is_sample INTEGER NOT NULL DEFAULT 0,
   lp_clicked_at INTEGER,
   continent TEXT,
   asn INTEGER,
@@ -281,7 +282,7 @@ CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_created ON converted_cli
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_program_creative ON converted_clicks(program_id, creative_id) WHERE creative_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_offer ON converted_clicks(offer_id) WHERE offer_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_converted_clicks_lander ON converted_clicks(lander_id) WHERE lander_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_converted_clicks_samples ON converted_clicks(program_id, created_at) WHERE user_agent = 'Capve Funnel Test';
+CREATE INDEX IF NOT EXISTS idx_converted_clicks_samples ON converted_clicks(program_id, created_at) WHERE is_sample = 1;
 
 CREATE TABLE IF NOT EXISTS rotations (
   id TEXT PRIMARY KEY,

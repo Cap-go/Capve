@@ -81,7 +81,8 @@ See [MCP testing](docs/mcp-testing.md) for Inspector, Manufact, Cloudflare, MCPJ
 
 1. Click **Deploy to Cloudflare** above (or use the [deploy button docs](https://developers.cloudflare.com/workers/platform/deploy-buttons/)).
 2. Set `APP_URL` to your hostname in Worker vars / `wrangler.toml`.
-3. Open `/app` — create a program (save the **convert secret** shown once), add affiliates.
+3. Set `CF_ACCOUNT_ID` to your Cloudflare account ID in Worker vars, and set `CF_ANALYTICS_API_TOKEN` as a Worker secret (`bunx wrangler secret put CF_ANALYTICS_API_TOKEN`) using an API token with **Account → Account Analytics → Read** permission (see [Production Configuration](docs/click-storage.md#production-configuration-capveapp--self-hosted)). Before sending live traffic, run a recent report and confirm its metrics appear.
+4. Open `/app` — create a program (save the **convert secret** shown once), add affiliates.
 
 **Auth:** The dashboard uses email/password sessions (`/register`, `/login`). In production, set `AUTH_SECRET` (random, at least 32 characters) as a Worker secret — never in `wrangler.toml`: `bunx wrangler secret put AUTH_SECRET --env production`. The Worker refuses to sign sessions without it. Configure the `EMAIL` send binding in `wrangler.toml` for password-reset and email-verification emails (team invites and platform admin need a verified email). Login, register and password reset are rate limited by the `ratelimits` bindings in `wrangler.toml`; "Sign out everywhere" (Settings) and a password reset revoke all sessions.
 

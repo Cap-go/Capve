@@ -90,7 +90,13 @@ describe("tracking performance and reliability", () => {
     const second = await click(affiliate.code, { headers: { ...headers, cookie: first.cookies } });
     expect(second.clickId).not.toBe(first.clickId);
 
-    const grouped = await queryWaeGroupedClicks(env as unknown as Env, program.id, "campaign", 0, Date.now() + 60_000, 0);
+    const now = Date.now();
+    const firstClick = await queryWaeClickById(env as unknown as Env, program.id, first.clickId, now);
+    const secondClick = await queryWaeClickById(env as unknown as Env, program.id, second.clickId, now);
+    expect(firstClick?.is_unique).toBe(true);
+    expect(secondClick?.is_unique).toBe(false);
+
+    const grouped = await queryWaeGroupedClicks(env as unknown as Env, program.id, "campaign", 0, now + 60_000, 0);
     const bucket = grouped.get(program.id);
     expect(bucket?.clicks).toBe(2);
     expect(bucket?.unique_clicks).toBe(1);

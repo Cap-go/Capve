@@ -669,7 +669,7 @@ export function groupedClickQuery(
   const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
   const clickTime = clickTimeClause(options, "c");
   const label = dim.label ?? "NULL";
-  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.is_sample = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   const sql = `SELECT ${dim.click} AS k, MAX(${label}) AS label,
           COUNT(*) AS clicks,
@@ -1636,7 +1636,7 @@ export function importedDayClickCostQuery(
   samplesOnly = false,
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
-  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.is_sample = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost

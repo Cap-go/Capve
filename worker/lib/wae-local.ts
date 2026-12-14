@@ -35,23 +35,37 @@ export function resetLocalWaeStore(): void {
   getStore().clear();
 }
 
-export function localWaeStoreSnapshot(): Map<string, number> {
-  const snap = new Map<string, number>();
+export function localWaeStoreSnapshot(): Map<string, LocalWaePoint[]> {
+  const snap = new Map<string, LocalWaePoint[]>();
   for (const [k, arr] of getStore()) {
-    snap.set(k, arr.length);
+    snap.set(
+      k,
+      arr.map((p) => ({
+        index1: p.index1,
+        blobs: [...p.blobs],
+        doubles: [...p.doubles],
+        _sample_interval: p._sample_interval,
+        timestamp: p.timestamp,
+      })),
+    );
   }
   return snap;
 }
 
-export function localWaeStoreRestore(snapshot: Map<string, number>): void {
+export function localWaeStoreRestore(snapshot: Map<string, LocalWaePoint[]>): void {
   const store = getStore();
-  for (const [k, arr] of store) {
-    const len = snapshot.get(k);
-    if (len === undefined) {
-      store.delete(k);
-    } else if (arr.length > len) {
-      arr.length = len;
-    }
+  store.clear();
+  for (const [k, arr] of snapshot) {
+    store.set(
+      k,
+      arr.map((p) => ({
+        index1: p.index1,
+        blobs: [...p.blobs],
+        doubles: [...p.doubles],
+        _sample_interval: p._sample_interval,
+        timestamp: p.timestamp,
+      })),
+    );
   }
 }
 
@@ -347,6 +361,9 @@ class Parser {
       this.next();
     }
     this.matchPunct(";");
+    if (this.peek().kind !== "eof") {
+      throw new Error(`WAE SQL query failed (422): unexpected token '${this.peek().value}'`);
+    }
     return { select, from, where, groupBy, orderBy, limit, offset };
   }
 
@@ -758,6 +775,12 @@ function evalAgg(expr: Expr, rows: LocalWaePoint[], aliases?: Map<string, Val>):
         if (expr.op === "<=") return compareVals(l, r) <= 0 ? 1 : 0;
       }
       return rows.length === 0 ? 0 : evalScalar(expr, rows[0]!, aliases);
+    case "number":
+      return expr.value;
+    case "string":
+      return expr.value;
+    case "null":
+      return null;
     default:
       return rows.length === 0 ? "" : evalScalar(expr, rows[0]!, aliases);
   }

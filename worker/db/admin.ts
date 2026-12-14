@@ -22,7 +22,7 @@ async function platformClicks(env: Env): Promise<number | null> {
   }
   // Include synthetic funnel test samples stored in converted_clicks.
   const samples = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM converted_clicks WHERE user_agent = 'Capve Funnel Test'",
+    "SELECT COUNT(*) AS n FROM converted_clicks WHERE is_sample = 1",
   ).first<number>("n");
   total += samples ?? 0;
 
