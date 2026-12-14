@@ -998,7 +998,12 @@ async function* readR2DayClicksDesc(
     let window: ArchivedRawClick[] = [];
     for (const part of parts) {
       if (part.newest && window.length === take && newestFirst(part.newest, window[take - 1]!) >= 0) break;
-      const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, part.key);
+      const rows = await readGzipNdjson<ArchivedRawClick>(
+        env.CLICKS_ARCHIVE,
+        part.key,
+        false,
+        Boolean(dayRow.legacyOnly),
+      );
       const matches = rows.filter(c =>
         !c.lp_only &&
         (!dayRow.legacyOnly || !c.id.startsWith("clk_w_")) &&

@@ -206,15 +206,6 @@ async function handleClickRedirect(
     return c.text("Service misconfigured", 503);
   }
   const ae = getWaeDataset(c.env);
-  if (offerId || landerId) {
-    let retained = await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
-    if (!retained) {
-      retained = await rememberSignedTargets(c.env.DB, program.id, offerId, landerId).catch(() => false);
-    }
-    if (!retained) {
-      return c.text("Service temporarily unavailable", 503);
-    }
-  }
 
   let clickId = await makeSignedClickId(signingSecret, {
     program_id: program.id,
@@ -311,6 +302,28 @@ async function handleClickRedirect(
 
   if ("error" in destination) {
     return c.text(destination.error, 503);
+  }
+
+  // Only retain targets actually used by the final redirect (so discarded path targets
+  // never block a campaign fallback, safe page, or creative redirect).
+  if (destination.offer_id || destination.lander_id) {
+    let retained = await rememberSignedTargets(
+      c.env.DB,
+      program.id,
+      destination.offer_id,
+      destination.lander_id,
+    ).catch(() => false);
+    if (!retained) {
+      retained = await rememberSignedTargets(
+        c.env.DB,
+        program.id,
+        destination.offer_id,
+        destination.lander_id,
+      ).catch(() => false);
+    }
+    if (!retained) {
+      return c.text("Service temporarily unavailable", 503);
+    }
   }
 
   const { is_bot: _uaBot, ...contextColumns } = clickContext;

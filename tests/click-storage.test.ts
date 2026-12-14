@@ -59,6 +59,7 @@ import {
   listCampaignReports,
 } from "../worker/db/reports";
 import { getProgramStats, listClickLog } from "../worker/db/queries";
+import { SESSION_COOKIE, signSession } from "../worker/lib/session";
 import { getPlatformOverview } from "../worker/db/admin";
 import { deleteEntity } from "../worker/db/entities";
 import { creativeHasClicks, listCampaignCreatives, creativeClickStats } from "../worker/db/creatives";
@@ -4505,29 +4506,112 @@ describe("late LP delivery and archive retention", () => {
       const overviewAfterSpoof = await getPlatformOverview(env.DB, storageEnv);
       expect(overviewAfterSpoof.clicks).toBe((overviewBeforeSpoof.clicks ?? 0) + 1);
 
-      // Clearing funnel-test samples (`is_sample = 1`) must NOT delete `clk_spoof_unarchived_1`.
+      // Exercise the real `DELETE /api/programs/:id/test-funnel` route with BOTH a synthetic sample
+      // (`is_sample = 1, local_only = 1`) and the unarchived legacy spoofed-UA click (`is_sample = 0, local_only = 1`):
+      // the route MUST delete the synthetic sample + its conversion while keeping `clk_spoof_unarchived_1` intact.
+      await seedConvertedClick(env.DB, {
+        id: "clk_test_clear_check",
+        program_id: seeded.programId,
+        affiliate_id: seeded.affId,
+        user_agent: "Capve Funnel Test",
+        is_sample: true,
+        local_only: true,
+        cost_cents: 0,
+        created_at: spoofedLegacyAt + 1_000,
+      });
       await env.DB.prepare(
-        "DELETE FROM converted_clicks WHERE program_id = ? AND is_sample = 1",
-      ).bind(seeded.programId).run();
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
+         VALUES ('cv_test_clear_check', ?, ?, 'test_clk_test_clear_check', 0, ?, 'clk_test_clear_check', 'approved', 'USD', 'test')`,
+      ).bind(seeded.programId, seeded.affId, spoofedLegacyAt + 1_000).run();
+      const ownerRow = await env.DB.prepare("SELECT email, session_version FROM users WHERE id = ?")
+        .bind(seeded.userId)
+        .first<{ email: string; session_version: number }>();
+      const sessionToken = await signSession(storageEnv, {
+        sub: seeded.userId,
+        email: ownerRow!.email,
+        sv: ownerRow!.session_version,
+      });
+      const clearRes = await fetchWorker(
+        new Request(`https://capve.app/api/programs/${seeded.programId}/test-funnel`, {
+          method: "DELETE",
+          headers: {
+            Cookie: `${SESSION_COOKIE}=${sessionToken}`,
+            Origin: "https://capve.app",
+          },
+        }),
+        storageEnv,
+      );
+      expect(clearRes.status).toBe(200);
+      expect(await clearRes.json()).toEqual({ ok: true, cleared_clicks: 1, cleared_conversions: 1 });
+      expect(
+        await env.DB.prepare("SELECT id FROM converted_clicks WHERE id = 'clk_test_clear_check'").first(),
+      ).toBeNull();
+      expect(
+        await env.DB.prepare("SELECT id FROM conversions WHERE id = 'cv_test_clear_check'").first(),
+      ).toBeNull();
       const spoofStillPresent = await env.DB.prepare(
         "SELECT id, is_sample, local_only FROM converted_clicks WHERE id = 'clk_spoof_unarchived_1'",
       ).first<{ id: string; is_sample: number; local_only: number }>();
       expect(spoofStillPresent).toEqual({ id: "clk_spoof_unarchived_1", is_sample: 0, local_only: 1 });
 
-      // Local WAE SQL emulator checks: reject unconsumed tokens and preserve numeric literals on empty aggregates.
+      // Local WAE SQL emulator checks: reject unconsumed tokens + missing clause operands,
+      // and evaluate positive and signed numeric constants on empty aggregate datasets.
       expect(() =>
         localWaeQuerySql("capve_clicks", "SELECT index1 FROM capve_clicks LIMIT 1 LIMIT 2"),
+      ).toThrow(/422/);
+      expect(() =>
+        localWaeQuerySql("capve_clicks", "SELECT index1 FROM capve_clicks LIMIT"),
+      ).toThrow(/422/);
+      expect(() =>
+        localWaeQuerySql("capve_clicks", "SELECT index1 FROM capve_clicks LIMIT 5 OFFSET"),
+      ).toThrow(/422/);
+      expect(() =>
+        localWaeQuerySql("capve_clicks", "SELECT index1 FROM"),
+      ).toThrow(/422/);
+      expect(() =>
+        localWaeQuerySql("capve_clicks", "SELECT index1 FROM capve_clicks FORMAT"),
       ).toThrow(/422/);
       expect(
         localWaeQuerySql<{ present: number }>("capve_empty_test_dataset", "SELECT if(COUNT(*) > 0, 1, 0) AS present FROM capve_empty_test_dataset"),
       ).toEqual([{ present: 0 }]);
+      expect(
+        localWaeQuerySql<{ present: number }>("capve_empty_test_dataset", "SELECT if(COUNT(*) = 0, -1, 0) AS present FROM capve_empty_test_dataset"),
+      ).toEqual([{ present: -1 }]);
 
-      // Missing raw archive object in a legacyOnly manifest must fail platform overview click count -> null (not a partial count).
+      // Missing raw archive object in a legacyOnly manifest must fail platform overview (clicks: null)
+      // AND propagate errors through legacyOnly grouped, affiliate, creative, log, and CSV readers.
       await env.DB.prepare(
         "UPDATE click_archive_days SET raw_keys_json = ? WHERE program_id = ? AND day = ?",
       ).bind(JSON.stringify(["raw/v1/missing-part.ndjson.gz"]), seeded.programId, fallbackDay).run();
       const overview = await getPlatformOverview(env.DB, storageEnv);
       expect(overview.clicks).toBeNull();
+      await expect(
+        getGroupedReport(env.DB, seeded.userId, "country", {
+          campaign_id: seeded.programId,
+          from: dayFrom,
+          to: dayTo,
+          storage_env: storageEnv,
+        }),
+      ).rejects.toThrow(/missing in R2/i);
+      await expect(getProgramStats(env.DB, programRow!, storageEnv)).rejects.toThrow(/missing in R2/i);
+      await expect(
+        creativeClickStats(env.DB, seeded.programId, null, { from: dayFrom, to: dayTo, storage_env: storageEnv }),
+      ).rejects.toThrow(/missing in R2/i);
+      await expect(
+        listClickLog(env.DB, seeded.programId, { from: dayFrom, to: dayTo, limit: 20, offset: 0 }, storageEnv),
+      ).rejects.toThrow(/missing in R2/i);
+      await expect(
+        (async () => {
+          for await (const _ of exportClickLogCsv(
+            env.DB,
+            seeded.programId,
+            seeded.userId,
+            { from: dayFrom, to: dayTo, storage_env: storageEnv },
+          )) {
+            // drain
+          }
+        })(),
+      ).rejects.toThrow(/missing in R2/i);
     } finally {
       clock.mockRestore();
       await env.DB.prepare("UPDATE click_storage_state SET cutover_at = NULL WHERE id = 1").run();
@@ -4626,5 +4710,28 @@ describe("late LP delivery and archive retention", () => {
     expect(resFail.status).toBe(503);
     expect(refAttempts).toBe(2);
     expect(writtenFail).toHaveLength(0);
+
+    // 4. When a path's lander URL fails to finalize and falls back to the campaign destination,
+    //    discarded path targets must NOT trigger target retention or return 503.
+    const seeded3 = await seedOwnerAndCampaign("retain-503c");
+    await env.DB.prepare("UPDATE landers SET url = '{sub1}' WHERE id = ?")
+      .bind(seeded3.landerId)
+      .run();
+    refAttempts = 0;
+    const writtenFallback: unknown[] = [];
+    const fallbackEnv: Env = {
+      ...env,
+      DB: makeFaultyDb(5),
+      APP_URL: "https://capve.app",
+      LOCAL_WAE_EMULATOR: "false",
+      CLICKS_AE: { writeDataPoint(p) { writtenFallback.push(p); } },
+    };
+    const ctx3 = createExecutionContext();
+    const resFallback = await worker.fetch(new Request(`https://capve.app/c/${seeded3.campaignKey}`), fallbackEnv, ctx3);
+    await waitOnExecutionContext(ctx3);
+    expect(resFallback.status).toBe(302);
+    expect(resFallback.headers.get("Location")).toContain("https://merchant.example.com/landing");
+    expect(refAttempts).toBe(0);
+    expect(writtenFallback).toHaveLength(1);
   });
 });

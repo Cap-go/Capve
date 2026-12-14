@@ -281,9 +281,18 @@ export async function readGzipNdjsonWithEtag<T>(
   return { items: out, etag: obj.etag };
 }
 
-export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLpOnly = false): Promise<T[]> {
+export async function readGzipNdjson<T>(
+  bucket: R2Bucket,
+  key: string,
+  includeLpOnly = false,
+  requirePresent = false,
+): Promise<T[]> {
   const res = await readGzipNdjsonWithEtag<T>(bucket, key);
-  return res ? (includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only)) : [];
+  if (!res) {
+    if (requirePresent) throw new Error(`Archived raw part missing in R2: ${key}`);
+    return [];
+  }
+  return includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only);
 }
 
 /**
@@ -1424,6 +1433,7 @@ export async function queryR2ArchivedGroupedClicks(
         },
         true,
         limiter,
+        Boolean(row.legacyOnly),
       );
     }
   });
@@ -1470,7 +1480,7 @@ export async function queryR2ArchivedAffiliateTotals(
         prev.clicks += w;
         prev.bots += c.is_bot ? w : 0;
         out.set(c.affiliate_id, prev);
-      }, false, limiter);
+      }, false, limiter, Boolean(row.legacyOnly));
     }
   });
   return out;
@@ -1581,10 +1591,12 @@ export async function queryR2ArchivedCreativeClicks(
             prev.bots += c.is_bot ? w : 0;
             prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
             out.set(key, prev);
-          }, false, limiter);
+          }, false, limiter, Boolean(row.legacyOnly));
         }
         return;
       }
+
+      if (row.legacyOnly) return;
 
       const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
       if (!fallbackRollup) return;

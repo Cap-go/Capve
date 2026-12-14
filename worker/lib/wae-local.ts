@@ -322,6 +322,13 @@ class Parser {
     } while (this.matchPunct(","));
 
     this.expectKeyword("FROM");
+    const fromTok = this.peek();
+    if (
+      fromTok.kind !== "ident" ||
+      ["WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "FORMAT"].includes(fromTok.upper)
+    ) {
+      throw new Error(`WAE SQL query failed (422): expected table name after FROM, got '${fromTok.value || "EOF"}'`);
+    }
     const from = this.next().value;
 
     let where: Expr | null = null;
@@ -352,12 +359,28 @@ class Parser {
     let limit: number | null = null;
     let offset = 0;
     if (this.matchKeyword("LIMIT")) {
-      limit = Math.max(0, Math.floor(Number(this.next().value)));
+      const tok = this.peek();
+      const val = tok.kind === "number" ? Number(tok.value) : NaN;
+      if (tok.kind !== "number" || !Number.isFinite(val) || !Number.isInteger(val) || val < 0) {
+        throw new Error(`WAE SQL query failed (422): expected non-negative integer after LIMIT, got '${tok.value || "EOF"}'`);
+      }
+      this.next();
+      limit = val;
     }
     if (this.matchKeyword("OFFSET")) {
-      offset = Math.max(0, Math.floor(Number(this.next().value)));
+      const tok = this.peek();
+      const val = tok.kind === "number" ? Number(tok.value) : NaN;
+      if (tok.kind !== "number" || !Number.isFinite(val) || !Number.isInteger(val) || val < 0) {
+        throw new Error(`WAE SQL query failed (422): expected non-negative integer after OFFSET, got '${tok.value || "EOF"}'`);
+      }
+      this.next();
+      offset = val;
     }
     if (this.matchKeyword("FORMAT")) {
+      const tok = this.peek();
+      if (tok.kind !== "ident") {
+        throw new Error(`WAE SQL query failed (422): expected format name after FORMAT, got '${tok.value || "EOF"}'`);
+      }
       this.next();
     }
     this.matchPunct(";");
@@ -775,6 +798,23 @@ function evalAgg(expr: Expr, rows: LocalWaePoint[], aliases?: Map<string, Val>):
         if (expr.op === "<=") return compareVals(l, r) <= 0 ? 1 : 0;
       }
       return rows.length === 0 ? 0 : evalScalar(expr, rows[0]!, aliases);
+    case "unary": {
+      if (expr.op === "-" || expr.op === "+") {
+        if (expr.arg.type === "number") {
+          return expr.op === "-" ? -expr.arg.value : expr.arg.value;
+        }
+        if (hasAggregate(expr.arg)) {
+          const v = Number(evalAgg(expr.arg, rows, aliases) ?? 0);
+          return expr.op === "-" ? -v : v;
+        }
+        return rows.length === 0 ? "" : evalScalar(expr, rows[0]!, aliases);
+      }
+      if (expr.op === "NOT" && hasAggregate(expr.arg)) {
+        const v = evalAgg(expr.arg, rows, aliases);
+        return v === null || v === 0 || v === "" ? 1 : 0;
+      }
+      return rows.length === 0 ? "" : evalScalar(expr, rows[0]!, aliases);
+    }
     case "number":
       return expr.value;
     case "string":
