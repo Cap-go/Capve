@@ -5937,8 +5937,6 @@ describe("late LP delivery and archive retention", () => {
          VALUES ('clk_z_today', ?, ?, 'ZA', 20, 0, 1, ?)`,
       ).bind(s.programId, s.affId, todayPreAt),
     ]);
-    await ensureWaeCutoverAt(env.DB, cutoverAt);
-
     const storage = {
       ...env,
       CLICK_STORAGE_MODE: "wae",
@@ -5951,12 +5949,27 @@ describe("late LP delivery and archive retention", () => {
       D1_PRUNE_AFTER_DAYS: "0",
     } as unknown as Env;
 
-    // 1. Only yesterday (< today & < cutoverDay) is archived; today/cutover day is untouched.
-    const arch = await archiveD1ClicksToR2(storage, { now: nowSameDay });
+    // 1. Before cutover is established, D1_ARCHIVE_AFTER_DAYS=0 archives yesterday to R2,
+    //    but pruning holds at >= 1 day so D1 24h visitor uniqueness stays intact.
+    const d1Mode = {
+      ...env,
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "0",
+      D1_PRUNE_AFTER_DAYS: "0",
+    } as unknown as Env;
+    const arch = await archiveD1ClicksToR2(d1Mode, { now: nowSameDay });
     expect(arch.archivedDays).toBe(1);
     expect(arch.archivedClicks).toBe(2);
 
-    // 2. Even before pruning, D1_PRUNE_AFTER_DAYS=0 routes newly archived yesterday to R2 (not intact D1).
+    const noPruneInD1 = await pruneArchivedD1Clicks(d1Mode, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(noPruneInD1.prunedClicks).toBe(0);
+    const noPruneBeforeCutover = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(noPruneBeforeCutover.prunedClicks).toBe(0);
+
+    // 2. Once WAE cutover is active, even before pruning, D1_PRUNE_AFTER_DAYS=0 routes newly
+    //    archived yesterday to R2 (not intact D1) and skips today/cutover day.
+    await ensureWaeCutoverAt(env.DB, cutoverAt);
     const { loadTieredClickPlan } = await import("../worker/lib/click-query");
     const prePrunePlan = await loadTieredClickPlan(storage, [s.programId], new Map(), {
       from: Date.parse(`${yesterday}T00:00:00Z`),
@@ -5968,7 +5981,7 @@ describe("late LP delivery and archive retention", () => {
     expect(prePart.r2Days.map((d) => d.day)).toEqual([yesterday]);
     expect(prePart.d1Ranges).toEqual([{ from: Date.parse(`${today}T00:00:00Z`), to: cutoverAt - 1 }]);
 
-    // 3. After grace window, yesterday's non-converted click is pruned while converted & today's clicks stay.
+    // 3. After cutover + grace window, yesterday's non-converted click is pruned while converted & today's clicks stay.
     const pruned = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
     expect(pruned.prunedClicks).toBe(1);
     expect(pruned.finalizedDays).toBe(1);
@@ -5977,11 +5990,13 @@ describe("late LP delivery and archive retention", () => {
     ).results.map((r) => r.id);
     expect(remainingIds).toEqual(["clk_z_today", "clk_z_yconv"]);
 
-    // 4. Blank/unset env vars still default safely to CLICK_HOT_DAYS (not 0).
+    // 4. Blank/unset env vars default safely to CLICK_HOT_DAYS; D1/hybrid clamp prune >= 1; WAE allows 0.
     const { d1ArchiveAfterDays, d1PruneAfterDays } = await import("../worker/lib/click-archive");
     expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "" } as Env)).toBe(90);
     expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_PRUNE_AFTER_DAYS: "  " } as Env)).toBe(90);
     expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0" } as Env)).toBe(0);
-    expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0", D1_PRUNE_AFTER_DAYS: "0" } as Env)).toBe(0);
+    expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0", D1_PRUNE_AFTER_DAYS: "0" } as Env)).toBe(1);
+    expect(d1PruneAfterDays({ ...storage, CLICK_STORAGE_MODE: "hybrid" } as Env)).toBe(1);
+    expect(d1PruneAfterDays(storage)).toBe(0);
   });
 });

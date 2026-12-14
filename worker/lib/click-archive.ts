@@ -670,11 +670,14 @@ export function d1ArchiveAfterDays(env: Env): number {
 
 export function d1PruneAfterDays(env: Env): number {
   const hot = hotRetentionDays(env);
+  // D1 and hybrid modes query `clicks` over the last 24h for visitor uniqueness (`recordClick`),
+  // so they must keep at least 1 completed UTC day before pruning. Only WAE mode can use 0.
+  const minPruneDays = resolveClickStorageMode(env) === "wae" ? 0 : 1;
   const str = env.D1_PRUNE_AFTER_DAYS?.trim();
   if (!str) return hot;
   const raw = Number(str);
   if (!Number.isFinite(raw) || raw < 0) return hot;
-  return Math.max(d1ArchiveAfterDays(env), Math.min(hot, Math.floor(raw)));
+  return Math.max(minPruneDays, d1ArchiveAfterDays(env), Math.min(hot, Math.floor(raw)));
 }
 
 /**
@@ -940,7 +943,14 @@ export async function pruneArchivedD1Clicks(
   if (!env.CLICKS_ARCHIVE) return { prunedClicks: 0, finalizedDays: 0 };
   const now = opts.now ?? Date.now();
   const hotDays = opts.hotDays ?? hotRetentionDays(env);
-  const d1PruneDays = opts.hotDays ?? d1PruneAfterDays(env);
+  const configuredD1PruneDays = opts.hotDays ?? d1PruneAfterDays(env);
+  // Preserve at least 1 completed UTC day in D1 whenever D1 `recordClick` is still the live
+  // click writer (D1/hybrid modes, or WAE mode before `cutover_at` is set) so 24h uniqueness works.
+  const cutoverAt =
+    configuredD1PruneDays === 0 && resolveClickStorageMode(env) === "wae"
+      ? (await getClickStorageState(env.DB)).cutover_at
+      : null;
+  const d1PruneDays = configuredD1PruneDays === 0 && cutoverAt == null ? 1 : configuredD1PruneDays;
   const batchSize = opts.batchSize ?? 1_000;
   const maxBatches = opts.maxBatches ?? 50;
   const pruneGraceMs = Math.max(0, opts.pruneGraceMs ?? 0);

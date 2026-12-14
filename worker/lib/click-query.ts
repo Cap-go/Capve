@@ -245,7 +245,8 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
-  const d1PruneDays = d1PruneAfterDays(env);
+  const configuredD1PruneDays = d1PruneAfterDays(env);
+  const d1PruneDays = configuredD1PruneDays === 0 && state.cutover_at == null ? 1 : configuredD1PruneDays;
   // Keep a 1-day safety margin before the D1 pruning boundary so a long-running read
   // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
   const safeHotCutoffDay = utcDayString(now - Math.max(0, d1PruneDays - 1) * DAY_MS);
