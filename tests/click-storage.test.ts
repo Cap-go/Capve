@@ -5581,6 +5581,22 @@ describe("late LP delivery and archive retention", () => {
     const logRows = await queryTieredClickLog(storage, s.programId, { ...range, limit: 10, offset: 0 });
     expect(logRows?.map((r) => r.id).sort()).toEqual(["clk_pr_1", "clk_pr_2"]);
 
+    // Replacing spend on a pruned day updates R2 AND keeps retained converted D1 rows synchronized without restoring pruned rows.
+    await applyCostUpdate(
+      env.DB,
+      { userId: s.userId, programId: s.programId, from: range.from, to: range.to, totalCents: 200 },
+      storage,
+    );
+    expect(
+      await env.DB.prepare("SELECT id, cost_cents FROM clicks WHERE program_id = ?")
+        .bind(s.programId)
+        .all<{ id: string; cost_cents: number }>(),
+    ).toMatchObject({ results: [{ id: "clk_pr_2", cost_cents: 100 }] });
+    const updatedRollupKey = await env.DB.prepare(
+      "SELECT rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?",
+    ).bind(s.programId, day).first<string>("rollup_key");
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, updatedRollupKey!))?.total.click_cost_cents).toBe(200);
+
     // Recent source='wae' mixed days still obey CLICK_HOT_DAYS=90 and are NOT pruned by D1_PRUNE_AFTER_DAYS=1.
     const s2 = await seedOwnerAndCampaign("wae-mixed-not-pruned");
     await env.DB.prepare(

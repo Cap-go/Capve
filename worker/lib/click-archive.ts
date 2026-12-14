@@ -2663,31 +2663,29 @@ async function rewriteCostPart(
     }
     await beforeWrite();
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
-    if (day.row.pruned_at == null) {
-      // Each allocation has at most two prices (base and the extra cent).
-      // Bound JSON binds and update only IDs still present after partial pruning.
-      const byPrice = new Map<number, string[]>();
-      for (const click of items) {
-        // WAE snapshots also contain D1 fallback rows. A pending refresh
-        // reads those prices from D1, while signed WAE events live separately.
-        if (click.id.startsWith("clk_w_") || !matchesCost(click, day)) continue;
-        const price = Math.round(click.cost_cents!);
-        const ids = byPrice.get(price) ?? [];
-        ids.push(click.id);
-        byPrice.set(price, ids);
-      }
-      const updates: D1PreparedStatement[] = [];
-      for (const [price, ids] of byPrice) {
-        for (let i = 0; i < ids.length; i += 5000) {
-          // Unary + keeps the ownership check but disqualifies the campaign
-          // index, so SQLite seeks the primary key for each supplied ID.
-          updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
-            WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
-            .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
-        }
-      }
-      if (updates.length) await db.batch(updates);
+    // Each allocation has at most two prices (base and the extra cent).
+    // Synchronize any ordinary D1 rows still present (including converted clicks retained after pruning).
+    const byPrice = new Map<number, string[]>();
+    for (const click of items) {
+      // WAE snapshots also contain D1 fallback rows. A pending refresh
+      // reads those prices from D1, while signed WAE events live separately.
+      if (click.id.startsWith("clk_w_") || !matchesCost(click, day)) continue;
+      const price = Math.round(click.cost_cents!);
+      const ids = byPrice.get(price) ?? [];
+      ids.push(click.id);
+      byPrice.set(price, ids);
     }
+    const updates: D1PreparedStatement[] = [];
+    for (const [price, ids] of byPrice) {
+      for (let i = 0; i < ids.length; i += 5000) {
+        // Unary + keeps the ownership check but disqualifies the campaign
+        // index, so SQLite seeks the primary key for each supplied ID.
+        updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
+          WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
+          .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
+      }
+    }
+    if (updates.length) await db.batch(updates);
     return;
   }
   throw new Error(`Concurrent update conflict on archived part ${part.key} after 3 retries`);
@@ -2763,7 +2761,7 @@ async function applyFencedArchivedCostDay(
               weight += clickSampleWeight(click);
               delete click.unknown_cost_weight;
               click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
-              if (current.pruned_at == null && !click.id.startsWith("clk_w_")) {
+              if (!click.id.startsWith("clk_w_")) {
                 const price = Math.round(click.cost_cents);
                 const ids = d1ByPrice.get(price) ?? [];
                 ids.push(click.id);
