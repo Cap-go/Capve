@@ -659,13 +659,19 @@ async function indexLegacyPart(db: D1Database, programId: string, key: string, l
   ).bind(programId, key, JSON.stringify(ids)).run();
 }
 
+function parseNonNegativeIntVar(value: unknown): number | null {
+  if (value == null) return null;
+  const str = String(value).trim();
+  if (!/^\d+$/.test(str)) return null;
+  const n = Number(str);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 export function d1ArchiveAfterDays(env: Env): number {
   const hot = hotRetentionDays(env);
-  const str = env.D1_ARCHIVE_AFTER_DAYS?.trim();
-  if (!str) return hot;
-  const raw = Number(str);
-  if (!Number.isFinite(raw) || raw < 0) return hot;
-  return Math.min(hot, Math.floor(raw));
+  const raw = parseNonNegativeIntVar(env.D1_ARCHIVE_AFTER_DAYS);
+  if (raw == null) return hot;
+  return Math.min(hot, raw);
 }
 
 export function d1PruneAfterDays(env: Env): number {
@@ -673,11 +679,9 @@ export function d1PruneAfterDays(env: Env): number {
   // D1 and hybrid modes query `clicks` over the last 24h for visitor uniqueness (`recordClick`),
   // so they must keep at least 1 completed UTC day before pruning. Only WAE mode can use 0.
   const minPruneDays = resolveClickStorageMode(env) === "wae" ? 0 : 1;
-  const str = env.D1_PRUNE_AFTER_DAYS?.trim();
-  if (!str) return hot;
-  const raw = Number(str);
-  if (!Number.isFinite(raw) || raw < 0) return hot;
-  return Math.max(minPruneDays, d1ArchiveAfterDays(env), Math.min(hot, Math.floor(raw)));
+  const raw = parseNonNegativeIntVar(env.D1_PRUNE_AFTER_DAYS);
+  if (raw == null) return hot;
+  return Math.max(minPruneDays, d1ArchiveAfterDays(env), Math.min(hot, raw));
 }
 
 /**

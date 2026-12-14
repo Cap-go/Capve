@@ -5990,13 +5990,18 @@ describe("late LP delivery and archive retention", () => {
     ).results.map((r) => r.id);
     expect(remainingIds).toEqual(["clk_z_today", "clk_z_yconv"]);
 
-    // 4. Blank/unset env vars default safely to CLICK_HOT_DAYS; D1/hybrid clamp prune >= 1; WAE allows 0.
+    // 4. Blank/fractional env vars default safely to CLICK_HOT_DAYS; unquoted numbers work;
+    //    D1/hybrid clamp prune >= 1; WAE allows 0.
     const { d1ArchiveAfterDays, d1PruneAfterDays } = await import("../worker/lib/click-archive");
     expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "" } as Env)).toBe(90);
     expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_PRUNE_AFTER_DAYS: "  " } as Env)).toBe(90);
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0.5" } as Env)).toBe(90);
+    expect(d1PruneAfterDays({ ...storage, D1_PRUNE_AFTER_DAYS: "0.5" } as Env)).toBe(90);
     expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0" } as Env)).toBe(0);
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: 0 } as unknown as Env)).toBe(0);
     expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0", D1_PRUNE_AFTER_DAYS: "0" } as Env)).toBe(1);
     expect(d1PruneAfterDays({ ...storage, CLICK_STORAGE_MODE: "hybrid" } as Env)).toBe(1);
+    expect(d1PruneAfterDays({ ...storage, D1_ARCHIVE_AFTER_DAYS: 0, D1_PRUNE_AFTER_DAYS: 0 } as unknown as Env)).toBe(0);
     expect(d1PruneAfterDays(storage)).toBe(0);
   });
 });
