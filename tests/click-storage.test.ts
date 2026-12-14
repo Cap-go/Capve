@@ -5909,4 +5909,99 @@ describe("late LP delivery and archive retention", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("D1_ARCHIVE_AFTER_DAYS=0 and D1_PRUNE_AFTER_DAYS=0 archive and prune yesterday while leaving today/cutover day intact", async () => {
+    const s = await seedOwnerAndCampaign("zero-day-drain");
+    const yesterday = "2026-06-09";
+    const today = "2026-06-10";
+    const yesterdayAt = Date.parse(`${yesterday}T10:00:00Z`);
+    const todayPreAt = Date.parse(`${today}T08:00:00Z`);
+    const cutoverAt = Date.parse(`${today}T12:00:00Z`);
+    const nowSameDay = Date.parse(`${today}T14:00:00Z`);
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_y1', ?, ?, 'ZA', 10, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, yesterdayAt),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_yconv', ?, ?, 'ZA', 15, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, yesterdayAt + 1000),
+      env.DB.prepare(
+        `INSERT INTO conversions (id, program_id, affiliate_id, order_id, click_id, status, amount_cents, created_at)
+         VALUES ('cnv_z_1', ?, ?, 'ord_z_1', 'clk_z_yconv', 'approved', 500, ?)`,
+      ).bind(s.programId, s.affId, yesterdayAt + 2000),
+      env.DB.prepare(
+        `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+         VALUES ('clk_z_today', ?, ?, 'ZA', 20, 0, 1, ?)`,
+      ).bind(s.programId, s.affId, todayPreAt),
+    ]);
+    const storage = {
+      ...env,
+      CLICK_STORAGE_MODE: "wae",
+      CF_ACCOUNT_ID: "acct_z",
+      CF_ANALYTICS_API_TOKEN: "tok_z",
+      CLICKS_AE_DATASET: "capve_clicks",
+      CLICKS_AE: { writeDataPoint() {} },
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "0",
+      D1_PRUNE_AFTER_DAYS: "0",
+    } as unknown as Env;
+
+    // 1. Before cutover is established, D1_ARCHIVE_AFTER_DAYS=0 archives yesterday to R2,
+    //    but pruning holds at >= 1 day so D1 24h visitor uniqueness stays intact.
+    const d1Mode = {
+      ...env,
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "0",
+      D1_PRUNE_AFTER_DAYS: "0",
+    } as unknown as Env;
+    const arch = await archiveD1ClicksToR2(d1Mode, { now: nowSameDay });
+    expect(arch.archivedDays).toBe(1);
+    expect(arch.archivedClicks).toBe(2);
+
+    const noPruneInD1 = await pruneArchivedD1Clicks(d1Mode, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(noPruneInD1.prunedClicks).toBe(0);
+    const noPruneBeforeCutover = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(noPruneBeforeCutover.prunedClicks).toBe(0);
+
+    // 2. Once WAE cutover is active, even before pruning, D1_PRUNE_AFTER_DAYS=0 routes newly
+    //    archived yesterday to R2 (not intact D1) and skips today/cutover day.
+    await ensureWaeCutoverAt(env.DB, cutoverAt);
+    const { loadTieredClickPlan } = await import("../worker/lib/click-query");
+    const prePrunePlan = await loadTieredClickPlan(storage, [s.programId], new Map(), {
+      from: Date.parse(`${yesterday}T00:00:00Z`),
+      to: nowSameDay,
+      now: nowSameDay,
+      preferD1ForUnprunedRaw: true,
+    });
+    const prePart = prePrunePlan.byProgram.get(s.programId)!;
+    expect(prePart.r2Days.map((d) => d.day)).toEqual([yesterday]);
+    expect(prePart.d1Ranges).toEqual([{ from: Date.parse(`${today}T00:00:00Z`), to: cutoverAt - 1 }]);
+
+    // 3. After cutover + grace window, yesterday's non-converted click is pruned while converted & today's clicks stay.
+    const pruned = await pruneArchivedD1Clicks(storage, { now: nowSameDay + 120_000, pruneGraceMs: 60_000 });
+    expect(pruned.prunedClicks).toBe(1);
+    expect(pruned.finalizedDays).toBe(1);
+    const remainingIds = (
+      await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ? ORDER BY id").bind(s.programId).all<{ id: string }>()
+    ).results.map((r) => r.id);
+    expect(remainingIds).toEqual(["clk_z_today", "clk_z_yconv"]);
+
+    // 4. Blank/fractional env vars default safely to CLICK_HOT_DAYS; unquoted numbers work;
+    //    D1/hybrid clamp prune >= 1; WAE allows 0.
+    const { d1ArchiveAfterDays, d1PruneAfterDays } = await import("../worker/lib/click-archive");
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "" } as Env)).toBe(90);
+    expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_PRUNE_AFTER_DAYS: "  " } as Env)).toBe(90);
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0.5" } as Env)).toBe(90);
+    expect(d1PruneAfterDays({ ...storage, D1_PRUNE_AFTER_DAYS: "0.5" } as Env)).toBe(90);
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0" } as Env)).toBe(0);
+    expect(d1ArchiveAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: 0 } as unknown as Env)).toBe(0);
+    expect(d1PruneAfterDays({ CLICK_HOT_DAYS: "90", D1_ARCHIVE_AFTER_DAYS: "0", D1_PRUNE_AFTER_DAYS: "0" } as Env)).toBe(1);
+    expect(d1PruneAfterDays({ ...storage, CLICK_STORAGE_MODE: "hybrid" } as Env)).toBe(1);
+    expect(d1PruneAfterDays({ ...storage, D1_ARCHIVE_AFTER_DAYS: 0, D1_PRUNE_AFTER_DAYS: 0 } as unknown as Env)).toBe(0);
+    expect(d1PruneAfterDays(storage)).toBe(0);
+  });
 });
