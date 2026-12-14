@@ -1,6 +1,11 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import dropLegacyMigration from "../migrations/0050_drop_legacy_d1_clicks.sql?raw";
+import {
+  retryDelayMs,
+  runVerifyR2Archives,
+  VERIFIED_ARCHIVE_CHUNK_SIZE,
+} from "../scripts/verify-r2-archives.mjs";
 
 const PRE_0050_SCHEMA = `
 CREATE TABLE users (
@@ -119,6 +124,16 @@ const PRE_0050_TRIGGERS = [
   `CREATE TRIGGER d1_click_day_insert AFTER INSERT ON clicks BEGIN INSERT OR IGNORE INTO d1_click_days (program_id, day) VALUES (NEW.program_id, strftime('%Y-%m-%d', NEW.created_at / 1000, 'unixepoch')); END`,
   `CREATE TRIGGER invalidate_d1_export AFTER UPDATE ON clicks BEGIN SELECT 1; END`,
 ];
+
+function splitStatements(sql: string): string[] {
+  return sql
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("--"))
+    .join("\n")
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 describe("migration 0050_drop_legacy_d1_clicks", () => {
   it("migrates converted and funnel-test clicks into converted_clicks, preserves conversions FK, and drops clicks + d1_click_days + legacy triggers", async () => {
@@ -402,5 +417,140 @@ describe("migration 0050_drop_legacy_d1_clicks", () => {
     expect(fkCheck.results).toEqual([]);
     const convFks = await env.DB.prepare("PRAGMA foreign_key_list(conversions)").all<{ table: string; from: string }>();
     expect(convFks.results.find((f) => f.from === "click_id")?.table).toBe("converted_clicks");
+  });
+
+  it("verify-r2-archives handles >14 campaign-days under D1's 100-bind limit without retrying permanent errors", async () => {
+    expect(VERIFIED_ARCHIVE_CHUNK_SIZE).toBe(14);
+    expect(VERIFIED_ARCHIVE_CHUNK_SIZE * 7).toBeLessThanOrEqual(100);
+
+    // Build a fresh pre-0050 schema with 20 archived campaign-days (20 * 7 = 140 params total,
+    // exercising multi-chunk staging against real workerd D1).
+    const tables = await env.DB.prepare(
+      "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'trigger') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    ).all<{ type: string; name: string }>();
+    await env.DB.prepare("PRAGMA foreign_keys = OFF").run();
+    for (const row of tables.results) {
+      await env.DB.prepare(`DROP ${row.type === "trigger" ? "TRIGGER" : "TABLE"} IF EXISTS "${row.name}"`).run();
+    }
+    await env.DB.prepare("PRAGMA foreign_keys = ON").run();
+    for (const stmt of splitStatements(PRE_0050_SCHEMA)) {
+      await env.DB.prepare(stmt).run();
+    }
+
+    const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('u1', 'v@example.com', ?)").bind(now),
+      env.DB.prepare("INSERT INTO programs (id, user_id, name, created_at) VALUES ('p1', 'u1', 'Verify Camp', ?)").bind(now),
+      env.DB.prepare("INSERT INTO affiliates (id, program_id, name, code, created_at) VALUES ('a1', 'p1', 'Aff', 'aff1', ?)").bind(now),
+    ]);
+
+    const existingKeys = new Set<string>();
+    const manifestInserts = [];
+    for (let i = 1; i <= 20; i++) {
+      const day = `2026-11-${String(i).padStart(2, "0")}`;
+      const rollupKey = `rollups/v1/p1/${day}.json.gz`;
+      const rawKey = `raw/v1/p1/${day}/part-0000.ndjson.gz`;
+      existingKeys.add(rollupKey);
+      existingKeys.add(rawKey);
+      manifestInserts.push(
+        env.DB.prepare(
+          `INSERT INTO click_archive_days
+           (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+           VALUES ('p1', ?, 'd1', 10, 10, ?, ?, ?, ?)`,
+        ).bind(day, rollupKey, JSON.stringify([rawKey]), now, now),
+      );
+    }
+    await env.DB.batch(manifestInserts);
+
+    const sleeps: number[] = [];
+    let d1Calls = 0;
+    let maxBoundParams = 0;
+    let firstKey429Pending = true;
+
+    const makeFetch = (opts?: { forcePermanentD1Error?: boolean }): typeof fetch =>
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/d1/database/") && url.endsWith("/query")) {
+          d1Calls++;
+          if (opts?.forcePermanentD1Error) {
+            return new Response(JSON.stringify({ success: false, errors: [{ message: "syntax error" }] }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          const body = JSON.parse(String(init?.body ?? "{}")) as { sql: string; params?: unknown[] };
+          const params = body.params ?? [];
+          if (params.length > maxBoundParams) maxBoundParams = params.length;
+          try {
+            const stmt = params.length ? env.DB.prepare(body.sql).bind(...params) : env.DB.prepare(body.sql);
+            const res = await stmt.all();
+            return new Response(
+              JSON.stringify({ success: true, result: [{ success: true, results: res.results }] }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          } catch (err) {
+            return new Response(
+              JSON.stringify({ success: false, errors: [{ message: String(err) }] }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+        }
+        const match = url.match(/\/r2\/buckets\/[^/]+\/objects\/(.+)$/);
+        if (match) {
+          const key = match[1].split("/").map(decodeURIComponent).join("/");
+          if (firstKey429Pending) {
+            firstKey429Pending = false;
+            return new Response("rate limited", { status: 429, headers: { "Retry-After": "3" } });
+          }
+          if (existingKeys.has(key)) {
+            return new Response("x", { status: 206 });
+          }
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("unexpected url", { status: 500 });
+      }) as typeof fetch;
+
+    // 1. Permanent D1 400 error MUST fail immediately on attempt 1 with ZERO sleeps/retries.
+    await expect(
+      runVerifyR2Archives({
+        accountId: "acc",
+        apiToken: "tok",
+        fetchImpl: makeFetch({ forcePermanentD1Error: true }),
+        sleepImpl: async (ms) => { sleeps.push(ms); },
+        log: () => {},
+        warn: () => {},
+      }),
+    ).rejects.toThrow(/D1 query failed \(400\)/);
+    expect(d1Calls).toBe(1);
+    expect(sleeps).toEqual([]);
+
+    // 2. Real 20-day run on a fresh staging table succeeds cleanly, respects Retry-After (3000ms),
+    //    stays strictly under D1's 100-bind limit, and makes zero failing ALTER TABLE retries!
+    d1Calls = 0;
+    const result = await runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch(),
+      sleepImpl: async (ms) => { sleeps.push(ms); },
+      nowFn: () => now,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(result.skipped).toBe(false);
+    expect(result.verifiedDays).toBe(20);
+    expect(result.verifiedKeys).toBe(40);
+    expect(result.runId).toBeTruthy();
+    expect(maxBoundParams).toBe(98); // 14 rows * 7 columns = 98 <= 100
+    expect(sleeps).toEqual([3000]); // only the single injected 429 Retry-After: 3
+    expect(retryDelayMs({ headers: { get: () => "120" } }, 1)).toBe(60_000);
+
+    // 3. Migration 0050 accepts the script-published snapshot and drops the staging tables.
+    for (const stmt of splitStatements(dropLegacyMigration)) {
+      await env.DB.prepare(stmt).run();
+    }
+    const leftStaging = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE name IN ('clicks', '_m0050_verified_archives', '_m0050_verified_meta')",
+    ).all();
+    expect(leftStaging.results).toEqual([]);
   });
 });

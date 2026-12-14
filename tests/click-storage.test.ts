@@ -4448,6 +4448,7 @@ describe("late LP delivery and archive retention", () => {
         cost_cents: 100,
         created_at: earlyAt,
       });
+      const overviewBeforeSpoof = await getPlatformOverview(env.DB, storageEnv);
       // An unarchived legacy unsigned click with spoofed `User-Agent: Capve Funnel Test`
       // preserved by migration 0050 (`is_sample = 0, local_only = 1`) MUST be visible in
       // grouped counts, click logs, CSV exports, program stats, and platform overview —
@@ -4501,8 +4502,8 @@ describe("late LP delivery and archive retention", () => {
       const statsWithLocal = await getProgramStats(env.DB, programRow!, storageEnv);
       expect(statsWithLocal.totals.clicks).toBe(4);
 
-      const overviewBeforeBreak = await getPlatformOverview(env.DB, storageEnv);
-      expect(overviewBeforeBreak.clicks).toBeGreaterThanOrEqual(4);
+      const overviewAfterSpoof = await getPlatformOverview(env.DB, storageEnv);
+      expect(overviewAfterSpoof.clicks).toBe((overviewBeforeSpoof.clicks ?? 0) + 1);
 
       // Clearing funnel-test samples (`is_sample = 1`) must NOT delete `clk_spoof_unarchived_1`.
       await env.DB.prepare(
