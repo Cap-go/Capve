@@ -7,6 +7,7 @@
 
 import type { ClickLogRow, Env } from "../types";
 import {
+  d1PruneAfterDays,
   firstRefreshableWaeDay,
   mapConcurrent,
   R2_READ_CONCURRENCY,
@@ -242,9 +243,10 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
-  // Keep a 1-day safety margin before the pruning boundary so a long-running D1 export
+  const d1PruneDays = d1PruneAfterDays(env);
+  // Keep a 1-day safety margin before the D1 pruning boundary so a long-running read
   // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
-  const safeHotCutoffDay = utcDayString(now - Math.max(0, hotDays - 1) * DAY_MS);
+  const safeHotCutoffDay = utcDayString(now - Math.max(0, d1PruneDays - 1) * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to

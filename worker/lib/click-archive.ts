@@ -536,10 +536,18 @@ export function d1ArchiveAfterDays(env: Env): number {
   return Math.min(hot, Math.floor(raw));
 }
 
+export function d1PruneAfterDays(env: Env): number {
+  const hot = hotRetentionDays(env);
+  const raw = Number(env.D1_PRUNE_AFTER_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return hot;
+  return Math.max(d1ArchiveAfterDays(env), Math.min(hot, Math.floor(raw)));
+}
+
 /**
  * Archives completed UTC days in D1 `clicks` older than `D1_ARCHIVE_AFTER_DAYS` (default `hotDays`)
  * to R2 (both daily rollup and lossless gzipped raw NDJSON), verifying R2 persistence before recording
- * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces `hotDays`).
+ * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces
+ * `D1_PRUNE_AFTER_DAYS` for `source = 'd1'` and `CLICK_HOT_DAYS` for `source = 'wae'`).
  */
 export async function archiveD1ClicksToR2(
   env: Env,
@@ -780,7 +788,8 @@ async function archiveGuardedDay(
 
 /**
  * Prunes non-converted raw clicks from D1 `clicks` ONLY for UTC days that already have a
- * verified R2 archive (`click_archive_days.archived_at IS NOT NULL`) and are older than `hotDays`.
+ * verified R2 archive (`click_archive_days.archived_at IS NOT NULL`) and are older than
+ * `D1_PRUNE_AFTER_DAYS` (for `source = 'd1'`, defaults to `hotDays`) or `hotDays` (for `source = 'wae'`).
  * Converted clicks stay in D1 forever so conversion attribution joins never break.
  */
 export async function pruneArchivedD1Clicks(
@@ -797,18 +806,22 @@ export async function pruneArchivedD1Clicks(
   if (!env.CLICKS_ARCHIVE) return { prunedClicks: 0, finalizedDays: 0 };
   const now = opts.now ?? Date.now();
   const hotDays = opts.hotDays ?? hotRetentionDays(env);
+  const d1PruneDays = opts.hotDays ?? d1PruneAfterDays(env);
   const batchSize = opts.batchSize ?? 1_000;
   const maxBatches = opts.maxBatches ?? 50;
   const pruneGraceMs = Math.max(0, opts.pruneGraceMs ?? 0);
-  const cutoffDay = utcDayString(now - hotDays * DAY_MS);
+  const d1CutoffDay = utcDayString(now - d1PruneDays * DAY_MS);
+  const waeCutoffDay = utcDayString(now - hotDays * DAY_MS);
   const maxArchivedAt = now - pruneGraceMs;
 
   const pending = await env.DB.prepare(
     `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
-     WHERE pruned_at IS NULL AND needs_refresh = 0 AND day < ? AND archived_at <= ?
+     WHERE pruned_at IS NULL AND needs_refresh = 0
+       AND ((source = 'd1' AND day < ?) OR (source = 'wae' AND day < ?))
+       AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
-    .bind(cutoffDay, maxArchivedAt)
+    .bind(d1CutoffDay, waeCutoffDay, maxArchivedAt)
     .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
 
   let prunedClicks = 0;
