@@ -43,10 +43,12 @@ export type Env = {
   CF_ANALYTICS_API_TOKEN?: string;
   /** WAE dataset name used in SQL queries; defaults to 'capve_clicks'. */
   CLICKS_AE_DATASET?: string;
-  /** Days kept in the hot tier before pruning non-converted D1 rows (default 90). */
+  /** Days kept in the hot tier for WAE reads and default D1 retention (default 90). */
   CLICK_HOT_DAYS?: string;
-  /** Optional days after which completed D1 days are pre-archived to R2 rollups without pruning D1 rows (defaults to CLICK_HOT_DAYS). */
+  /** Optional days after which completed D1 days are archived to R2 rollups + raw logs (defaults to CLICK_HOT_DAYS). */
   D1_ARCHIVE_AFTER_DAYS?: string;
+  /** Optional days after which verified R2-archived `source = 'd1'` days have non-converted D1 rows pruned (defaults to CLICK_HOT_DAYS; `source = 'wae'` mixed days still wait for CLICK_HOT_DAYS). */
+  D1_PRUNE_AFTER_DAYS?: string;
   ASSETS?: Fetcher;
   APP_URL: string;
   AUTH_SECRET: string;

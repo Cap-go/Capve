@@ -48,6 +48,34 @@ const WAE_INDEXING_GRACE_MS = 3_600_000;
 const RAW_PART_MAX_ROWS = 25_000;
 const MAX_ROLLUP_KEYS_PER_DIM = 5_000;
 export const R2_READ_CONCURRENCY = 12;
+export const R2_RAW_READ_CONCURRENCY = 2;
+
+export type ConcurrencyLimiter = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/**
+ * Per-request/per-report concurrency limiter. Always instantiate per call/request rather than
+ * at module scope so a failed or canceled Cloudflare Worker request can never leak slots or
+ * stall a separate request in the same isolate.
+ */
+export function createConcurrencyLimiter(limit: number): ConcurrencyLimiter {
+  const max = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= max) {
+      await new Promise<void>((resolve) => waiters.push(resolve));
+    } else {
+      active++;
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = waiters.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
 
 export const ROLLUP_DIMENSIONS = [
   "affiliate",
@@ -254,6 +282,108 @@ export async function readGzipNdjsonWithEtag<T>(
 export async function readGzipNdjson<T>(bucket: R2Bucket, key: string, includeLpOnly = false): Promise<T[]> {
   const res = await readGzipNdjsonWithEtag<T>(bucket, key);
   return res ? (includeLpOnly ? res.items : res.items.filter(r => !(r as ArchivedRawClick).lp_only)) : [];
+}
+
+/**
+ * Streams a gzipped NDJSON R2 object line-by-line with explicit chunk backpressure so raw
+ * archive scans never buffer whole 25k-row files. Pass a per-report `rawLimiter` to cap
+ * concurrent raw streams across multi-campaign/multi-day fan-outs without sharing state across
+ * Worker requests. Returning `false` from `onItem` stops reading early and cancels the underlying R2 body stream.
+ */
+export async function forEachGzipNdjson<T>(
+  bucket: R2Bucket,
+  key: string,
+  onItem: (item: T) => boolean | void,
+  includeLpOnly = false,
+  rawLimiter?: ConcurrencyLimiter,
+): Promise<void> {
+  const run = async () => {
+    const obj = await bucket.get(key);
+    if (!obj) return;
+    const rawReader = obj.body.getReader();
+    const ds = new DecompressionStream("gzip");
+    const writer = ds.writable.getWriter();
+    const outReader = ds.readable.getReader();
+    const decoder = new TextDecoder();
+    let stopped = false;
+    let pumpError: unknown = null;
+
+    const pump = (async () => {
+      try {
+        while (!stopped) {
+          await writer.ready;
+          if (stopped) break;
+          const { value, done } = await rawReader.read();
+          if (done) {
+            await writer.close();
+            return;
+          }
+          if (stopped) break;
+          await writer.write(value);
+        }
+        await writer.abort().catch(() => {});
+      } catch (err) {
+        if (!stopped) {
+          pumpError = err;
+          await writer.abort(err).catch(() => {});
+        }
+      } finally {
+        await rawReader.cancel().catch(() => {});
+        rawReader.releaseLock();
+        writer.releaseLock();
+      }
+    })();
+
+    let remainder = "";
+    const emitLines = (chunk: string) => {
+      const buf = remainder ? remainder + chunk : chunk;
+      let start = 0;
+      let nl = buf.indexOf("\n", start);
+      while (nl !== -1) {
+        if (nl > start) {
+          const item = JSON.parse(buf.slice(start, nl)) as T;
+          if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
+            if (onItem(item) === false) {
+              stopped = true;
+              return;
+            }
+          }
+        }
+        start = nl + 1;
+        nl = buf.indexOf("\n", start);
+      }
+      remainder = buf.slice(start);
+    };
+
+    try {
+      while (!stopped) {
+        const { value, done } = await outReader.read();
+        if (done) break;
+        emitLines(decoder.decode(value, { stream: true }));
+      }
+      if (!stopped) {
+        const tail = decoder.decode();
+        if (tail) emitLines(tail);
+        if (!stopped && remainder) {
+          const item = JSON.parse(remainder) as T;
+          if (includeLpOnly || !(item as ArchivedRawClick).lp_only) {
+            onItem(item);
+          }
+        }
+      }
+      if (pumpError) throw pumpError;
+    } catch (err) {
+      stopped = true;
+      throw err;
+    } finally {
+      if (stopped) {
+        await outReader.cancel().catch(() => {});
+      }
+      outReader.releaseLock();
+      await pump;
+    }
+  };
+  await (rawLimiter ? rawLimiter(run) : run());
 }
 
 export async function mapConcurrent<T, R>(
@@ -536,10 +666,18 @@ export function d1ArchiveAfterDays(env: Env): number {
   return Math.min(hot, Math.floor(raw));
 }
 
+export function d1PruneAfterDays(env: Env): number {
+  const hot = hotRetentionDays(env);
+  const raw = Number(env.D1_PRUNE_AFTER_DAYS);
+  if (!Number.isFinite(raw) || raw < 1) return hot;
+  return Math.max(d1ArchiveAfterDays(env), Math.min(hot, Math.floor(raw)));
+}
+
 /**
  * Archives completed UTC days in D1 `clicks` older than `D1_ARCHIVE_AFTER_DAYS` (default `hotDays`)
  * to R2 (both daily rollup and lossless gzipped raw NDJSON), verifying R2 persistence before recording
- * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces `hotDays`).
+ * `click_archive_days`. Never deletes any D1 rows itself (see `pruneArchivedD1Clicks`, which enforces
+ * `D1_PRUNE_AFTER_DAYS` for `source = 'd1'` and `CLICK_HOT_DAYS` for `source = 'wae'`).
  */
 export async function archiveD1ClicksToR2(
   env: Env,
@@ -780,7 +918,8 @@ async function archiveGuardedDay(
 
 /**
  * Prunes non-converted raw clicks from D1 `clicks` ONLY for UTC days that already have a
- * verified R2 archive (`click_archive_days.archived_at IS NOT NULL`) and are older than `hotDays`.
+ * verified R2 archive (`click_archive_days.archived_at IS NOT NULL`) and are older than
+ * `D1_PRUNE_AFTER_DAYS` (for `source = 'd1'`, defaults to `hotDays`) or `hotDays` (for `source = 'wae'`).
  * Converted clicks stay in D1 forever so conversion attribution joins never break.
  */
 export async function pruneArchivedD1Clicks(
@@ -797,18 +936,22 @@ export async function pruneArchivedD1Clicks(
   if (!env.CLICKS_ARCHIVE) return { prunedClicks: 0, finalizedDays: 0 };
   const now = opts.now ?? Date.now();
   const hotDays = opts.hotDays ?? hotRetentionDays(env);
+  const d1PruneDays = opts.hotDays ?? d1PruneAfterDays(env);
   const batchSize = opts.batchSize ?? 1_000;
   const maxBatches = opts.maxBatches ?? 50;
   const pruneGraceMs = Math.max(0, opts.pruneGraceMs ?? 0);
-  const cutoffDay = utcDayString(now - hotDays * DAY_MS);
+  const d1CutoffDay = utcDayString(now - d1PruneDays * DAY_MS);
+  const waeCutoffDay = utcDayString(now - hotDays * DAY_MS);
   const maxArchivedAt = now - pruneGraceMs;
 
   const pending = await env.DB.prepare(
     `SELECT program_id, day, rollup_key, raw_keys_json FROM click_archive_days
-     WHERE pruned_at IS NULL AND needs_refresh = 0 AND day < ? AND archived_at <= ?
+     WHERE pruned_at IS NULL AND needs_refresh = 0
+       AND ((source = 'd1' AND day < ?) OR (source = 'wae' AND day < ?))
+       AND archived_at <= ?
      ORDER BY day ASC LIMIT 20`,
   )
-    .bind(cutoffDay, maxArchivedAt)
+    .bind(d1CutoffDay, waeCutoffDay, maxArchivedAt)
     .all<{ program_id: string; day: string; rollup_key: string; raw_keys_json: string }>();
 
   let prunedClicks = 0;
@@ -1642,9 +1785,11 @@ export async function queryR2ArchivedGroupedClicks(
   toMs: number | undefined,
   tzOffsetMinutes: number,
   thenBy?: string[],
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string | null, ClickAggregateBucket>> {
   const out = new Map<string | null, ClickAggregateBucket>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
 
   const extraDims = thenBy?.length ? thenBy : [];
   const allDims = [dimension, ...extraDims];
@@ -1658,7 +1803,10 @@ export async function queryR2ArchivedGroupedClicks(
     !fractionalTzOffset &&
     (dimension === "campaign" || isTimeDim || ROLLUP_DIM_SET.has(rollupDim));
 
-  await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
+  await mapConcurrent(
+    archivedDays,
+    canUseRollup ? R2_READ_CONCURRENCY : R2_RAW_READ_CONCURRENCY,
+    async (row) => {
     const dayStart = utcDayStartMs(row.day);
     const dayEnd = dayStart + DAY_MS - 1;
     if (fromMs != null && dayEnd < fromMs) return;
@@ -1724,31 +1872,36 @@ export async function queryR2ArchivedGroupedClicks(
       }
     }
 
-    // Raw fallback path: stream compressed NDJSON parts for raw-only dims or exact sub-day boundaries.
+    // Raw fallback path: stream compressed NDJSON parts line-by-line (O(1) memory) for raw-only dims or exact sub-day boundaries.
     for (const partKey of rawKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, partKey, true);
-      for (const click of clicks) {
-        if (fromMs != null && click.created_at < fromMs) continue;
-        if (toMs != null && click.created_at > toMs) continue;
-        const key = isMultiDim
-          ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
-          : rawClickDimKey(click, dimension, tzOffsetMinutes);
-        const w = clickSampleWeight(click);
-        const isBot = click.is_bot ? 1 : 0;
-        const hasKnownCost =
-          typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
-        const unknownWeight = isBot ? 0 : click.unknown_cost_weight ?? (hasKnownCost ? 0 : w);
-        const b = out.get(key) ?? emptyBucket();
-        addBucket(b, {
-          clicks: w,
-          unique_clicks: (click.is_unique === false ? 0 : 1) * w,
-          bots: isBot * w,
-          lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * (click.lp_weight ?? w),
-          click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
-          ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
-        });
-        out.set(key, b);
-      }
+      await forEachGzipNdjson<ArchivedRawClick>(
+        env.CLICKS_ARCHIVE!,
+        partKey,
+        (click) => {
+          if (fromMs != null && click.created_at < fromMs) return;
+          if (toMs != null && click.created_at > toMs) return;
+          const key = isMultiDim
+            ? JSON.stringify(allDims.map((d) => rawClickDimKey(click, d, tzOffsetMinutes)))
+            : rawClickDimKey(click, dimension, tzOffsetMinutes);
+          const w = clickSampleWeight(click);
+          const isBot = click.is_bot ? 1 : 0;
+          const hasKnownCost =
+            typeof click.cost_cents === "number" && Number.isFinite(click.cost_cents) && click.cost_cents >= 0;
+          const unknownWeight = isBot ? 0 : click.unknown_cost_weight ?? (hasKnownCost ? 0 : w);
+          const b = out.get(key) ?? emptyBucket();
+          addBucket(b, {
+            clicks: w,
+            unique_clicks: (click.is_unique === false ? 0 : 1) * w,
+            bots: isBot * w,
+            lp_clicks: (isBot === 0 && click.lp_clicked_at != null ? 1 : 0) * (click.lp_weight ?? w),
+            click_cost_cents: (isBot === 0 && hasKnownCost ? click.cost_cents! : 0) * w,
+            ...(unknownWeight > 0 ? { unknown_costs: unknownWeight } : {}),
+          });
+          out.set(key, b);
+        },
+        true,
+        limiter,
+      );
     }
   });
 
@@ -1759,9 +1912,11 @@ export async function queryR2ArchivedGroupedClicks(
 export async function queryR2ArchivedAffiliateTotals(
   env: Env,
   archivedDays: ArchiveDayRow[],
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, { clicks: number; bots: number }>> {
   const out = new Map<string, { clicks: number; bots: number }>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
     const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
     if (rollup && !rollup.overflowDims?.includes("affiliate")) {
@@ -1782,15 +1937,14 @@ export async function queryR2ArchivedAffiliateTotals(
       rawKeys = [];
     }
     for (const pk of rawKeys) {
-      const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
-      for (const c of clicks) {
-        if (!c.affiliate_id) continue;
+      await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
+        if (!c.affiliate_id) return;
         const w = clickSampleWeight(c);
         const prev = out.get(c.affiliate_id) ?? { clicks: 0, bots: 0 };
         prev.clicks += w;
         prev.bots += c.is_bot ? w : 0;
         out.set(c.affiliate_id, prev);
-      }
+      }, false, limiter);
     }
   });
   return out;
@@ -1803,8 +1957,9 @@ export async function queryR2ArchivedDayClickCosts(
   fromMs: number,
   toMs: number,
   tzOffsetMinutes: number,
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, number>> {
-  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes);
+  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes, undefined, rawLimiter);
   const out = new Map<string, number>();
   for (const [day, bucket] of grouped) {
     if (day) out.set(day, bucket.click_cost_cents);
@@ -1819,71 +1974,76 @@ export async function queryR2ArchivedCreativeClicks(
   creativeSubSlot: string | null,
   fromMs: number,
   toMs: number,
+  rawLimiter?: ConcurrencyLimiter,
 ): Promise<Map<string, { clicks: number; bots: number; cost_cents: number }>> {
   const out = new Map<string, { clicks: number; bots: number; cost_cents: number }>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
-  await mapConcurrent(archivedDays, R2_READ_CONCURRENCY, async (row) => {
-    const dayStart = utcDayStartMs(row.day);
-    const dayEnd = dayStart + DAY_MS - 1;
-    if (dayEnd < fromMs || dayStart > toMs) return;
-    const isPartialDay = fromMs > dayStart || toMs < dayEnd;
-    const rawKeys: string[] = (() => {
-      try {
-        const parsed = JSON.parse(row.raw_keys_json);
-        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-      } catch {
-        return [];
+  const limiter = rawLimiter ?? createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
+  await mapConcurrent(
+    archivedDays,
+    creativeSubSlot ? R2_RAW_READ_CONCURRENCY : R2_READ_CONCURRENCY,
+    async (row) => {
+      const dayStart = utcDayStartMs(row.day);
+      const dayEnd = dayStart + DAY_MS - 1;
+      if (dayEnd < fromMs || dayStart > toMs) return;
+      const isPartialDay = fromMs > dayStart || toMs < dayEnd;
+      const rawKeys: string[] = (() => {
+        try {
+          const parsed = JSON.parse(row.raw_keys_json);
+          return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+        } catch {
+          return [];
+        }
+      })();
+
+      const rollup =
+        !creativeSubSlot && !isPartialDay
+          ? await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key)
+          : null;
+      const rollupOverflowed = Boolean(rollup?.overflowDims?.includes("creative_id"));
+
+      if (rollup && !rollupOverflowed) {
+        for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+          const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+          prev.clicks += bucket.clicks;
+          prev.bots += bucket.bots;
+          prev.cost_cents += bucket.click_cost_cents;
+          out.set(cid, prev);
+        }
+        return;
       }
-    })();
 
-    const rollup =
-      !creativeSubSlot && !isPartialDay
-        ? await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key)
-        : null;
-    const rollupOverflowed = Boolean(rollup?.overflowDims?.includes("creative_id"));
+      if (rawKeys.length > 0) {
+        for (const pk of rawKeys) {
+          await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk, (c) => {
+            if (c.created_at < fromMs || c.created_at > toMs) return;
+            const explicit = (c.creative_id ?? "").trim();
+            const fallback = creativeSubSlot
+              ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
+              : "";
+            const key = explicit || fallback;
+            const w = clickSampleWeight(c);
+            const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
+            prev.clicks += w;
+            prev.bots += c.is_bot ? w : 0;
+            prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
+            out.set(key, prev);
+          }, false, limiter);
+        }
+        return;
+      }
 
-    if (rollup && !rollupOverflowed) {
-      for (const [cid, bucket] of Object.entries(rollup.byDim.creative_id ?? {})) {
+      const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
+      if (!fallbackRollup) return;
+      for (const [cid, bucket] of Object.entries(fallbackRollup.byDim.creative_id ?? {})) {
         const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
         prev.clicks += bucket.clicks;
         prev.bots += bucket.bots;
         prev.cost_cents += bucket.click_cost_cents;
         out.set(cid, prev);
       }
-      return;
-    }
-
-    if (rawKeys.length > 0) {
-      for (const pk of rawKeys) {
-        const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, pk);
-        for (const c of clicks) {
-          if (c.created_at < fromMs || c.created_at > toMs) continue;
-          const explicit = (c.creative_id ?? "").trim();
-          const fallback = creativeSubSlot
-            ? String((c as Record<string, unknown>)[creativeSubSlot] ?? "").trim()
-            : "";
-          const key = explicit || fallback;
-          const w = clickSampleWeight(c);
-          const prev = out.get(key) ?? { clicks: 0, bots: 0, cost_cents: 0 };
-          prev.clicks += w;
-          prev.bots += c.is_bot ? w : 0;
-          prev.cost_cents += (!c.is_bot && typeof c.cost_cents === "number" ? c.cost_cents : 0) * w;
-          out.set(key, prev);
-        }
-      }
-      return;
-    }
-
-    const fallbackRollup = rollup ?? (await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key));
-    if (!fallbackRollup) return;
-    for (const [cid, bucket] of Object.entries(fallbackRollup.byDim.creative_id ?? {})) {
-      const prev = out.get(cid) ?? { clicks: 0, bots: 0, cost_cents: 0 };
-      prev.clicks += bucket.clicks;
-      prev.bots += bucket.bots;
-      prev.cost_cents += bucket.click_cost_cents;
-      out.set(cid, prev);
-    }
-  });
+    },
+  );
   return out;
 }
 
@@ -1970,8 +2130,13 @@ export async function lookupR2ArchivedClickById(
     return null;
   }
   for (const pk of rawKeys) {
-    const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk);
-    const found = clicks.find((c) => c.id === clickId);
+    let found: ArchivedRawClick | null = null;
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, pk, (c) => {
+      if (c.id === clickId) {
+        found = c;
+        return false;
+      }
+    });
     if (found) return found;
   }
   return null;
@@ -1997,8 +2162,14 @@ export async function lookupArchivedLegacyClickById(
   ).bind(clickId).first<{ program_id: string; part_key: string }>();
   if (locator) {
     if (programId && locator.program_id !== programId) return null;
-    const rows = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, locator.part_key);
-    return rows.find(row => row.id === clickId && row.program_id === locator.program_id) ?? null;
+    let found: ArchivedRawClick | null = null;
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, locator.part_key, (row) => {
+      if (row.id === clickId && row.program_id === locator.program_id) {
+        found = row;
+        return false;
+      }
+    });
+    return found;
   }
   // Compatibility scan for partitions written before the locator was introduced.
   const maxDays = Math.max(1, opts.maxDays ?? 60);
@@ -2061,19 +2232,19 @@ export async function lookupArchivedLegacyClickById(
       scannedParts += partKeys.length;
       let match: ArchivedRawClick | null = null;
       let cursor = 0;
-      const workerCount = Math.min(R2_READ_CONCURRENCY, partKeys.length);
+      const workerCount = Math.min(R2_RAW_READ_CONCURRENCY, partKeys.length);
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (!match && cursor < partKeys.length) {
             const key = partKeys[cursor++]!;
             try {
-              const clicks = await readGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key);
-              if (match) return;
-              const found = clicks.find((c) => c.id === clickId);
-              if (found) {
-                match = found;
-                return;
-              }
+              await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE!, key, (c) => {
+                if (match) return false;
+                if (c.id === clickId) {
+                  match = c;
+                  return false;
+                }
+              });
             } catch {
               // Ignore single-part read failure so other parts can still resolve the click.
             }
@@ -2650,31 +2821,29 @@ async function rewriteCostPart(
     }
     await beforeWrite();
     if (!(await putGzipNdjsonIfMatch(bucket, part.key, items.map(c => JSON.stringify(c)), etag))) continue;
-    if (day.row.pruned_at == null) {
-      // Each allocation has at most two prices (base and the extra cent).
-      // Bound JSON binds and update only IDs still present after partial pruning.
-      const byPrice = new Map<number, string[]>();
-      for (const click of items) {
-        // WAE snapshots also contain D1 fallback rows. A pending refresh
-        // reads those prices from D1, while signed WAE events live separately.
-        if (click.id.startsWith("clk_w_") || !matchesCost(click, day)) continue;
-        const price = Math.round(click.cost_cents!);
-        const ids = byPrice.get(price) ?? [];
-        ids.push(click.id);
-        byPrice.set(price, ids);
-      }
-      const updates: D1PreparedStatement[] = [];
-      for (const [price, ids] of byPrice) {
-        for (let i = 0; i < ids.length; i += 5000) {
-          // Unary + keeps the ownership check but disqualifies the campaign
-          // index, so SQLite seeks the primary key for each supplied ID.
-          updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
-            WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
-            .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
-        }
-      }
-      if (updates.length) await db.batch(updates);
+    // Each allocation has at most two prices (base and the extra cent).
+    // Synchronize any ordinary D1 rows still present (including converted clicks retained after pruning).
+    const byPrice = new Map<number, string[]>();
+    for (const click of items) {
+      // WAE snapshots also contain D1 fallback rows. A pending refresh
+      // reads those prices from D1, while signed WAE events live separately.
+      if (click.id.startsWith("clk_w_") || !matchesCost(click, day)) continue;
+      const price = Math.round(click.cost_cents!);
+      const ids = byPrice.get(price) ?? [];
+      ids.push(click.id);
+      byPrice.set(price, ids);
     }
+    const updates: D1PreparedStatement[] = [];
+    for (const [price, ids] of byPrice) {
+      for (let i = 0; i < ids.length; i += 5000) {
+        // Unary + keeps the ownership check but disqualifies the campaign
+        // index, so SQLite seeks the primary key for each supplied ID.
+        updates.push(db.prepare(`UPDATE clicks SET cost_cents = ?
+          WHERE id IN (SELECT value FROM json_each(?)) AND +program_id = ?`)
+          .bind(price, JSON.stringify(ids.slice(i, i + 5000)), day.row.program_id));
+      }
+    }
+    if (updates.length) await db.batch(updates);
     return;
   }
   throw new Error(`Concurrent update conflict on archived part ${part.key} after 3 retries`);
@@ -2750,7 +2919,7 @@ async function applyFencedArchivedCostDay(
               weight += clickSampleWeight(click);
               delete click.unknown_cost_weight;
               click.cost_cents = base + (cutoff != null && costOrder(click) <= cutoff ? 1 : 0);
-              if (current.pruned_at == null && !click.id.startsWith("clk_w_")) {
+              if (!click.id.startsWith("clk_w_")) {
                 const price = Math.round(click.cost_cents);
                 const ids = d1ByPrice.get(price) ?? [];
                 ids.push(click.id);

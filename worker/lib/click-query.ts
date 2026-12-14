@@ -7,8 +7,11 @@
 
 import type { ClickLogRow, Env } from "../types";
 import {
+  createConcurrencyLimiter,
+  d1PruneAfterDays,
   firstRefreshableWaeDay,
   mapConcurrent,
+  R2_RAW_READ_CONCURRENCY,
   R2_READ_CONCURRENCY,
   queryR2ArchivedAffiliateTotals,
   queryR2ArchivedCreativeClicks,
@@ -242,9 +245,10 @@ export async function loadTieredClickPlan(
 
   const waeReadActive = mode === "wae" && isWaeReadReady(env) && state.cutover_at != null;
   const hotDays = hotRetentionDays(env);
-  // Keep a 1-day safety margin before the pruning boundary so a long-running D1 export
+  const d1PruneDays = d1PruneAfterDays(env);
+  // Keep a 1-day safety margin before the D1 pruning boundary so a long-running read
   // started just before UTC midnight cannot race with `pruneArchivedD1Clicks`.
-  const safeHotCutoffDay = utcDayString(now - Math.max(0, hotDays - 1) * DAY_MS);
+  const safeHotCutoffDay = utcDayString(now - Math.max(0, d1PruneDays - 1) * DAY_MS);
   const firstRefreshableDay = firstRefreshableWaeDay(now);
   // Prefer verified R2 archives for completed days older than `hotDays - 2` (default 88d),
   // while keeping unarchived or stale (`needs_refresh = 1`) days readable from WAE up to
@@ -670,14 +674,15 @@ export async function queryTieredExtraGroupedClicks(
     }
   }
 
-  // Give each worker one campaign-day so the archive read limit applies to
-  // the entire report, including simultaneous raw scans across campaigns.
+  // Give each worker one campaign-day so the rollup and raw archive read limits apply across
+  // the entire report, while keeping the raw limiter scoped to this call (never module-global).
   const days = [...plan.byProgram.values()].flatMap(part => part.r2Days);
+  const rawLimiter = createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async day => {
     const range = plan.byProgram.get(day.program_id)?.effectiveRange;
     if (!range) return;
     const map = await queryR2ArchivedGroupedClicks(
-      env, [day], storageBy, range.from, range.to, tzOffset, storageThenBy,
+      env, [day], storageBy, range.from, range.to, tzOffset, storageThenBy, rawLimiter,
     );
     for (const [rawKey, bucket] of map) mergeProgramBucket(day.program_id, rawKey, bucket);
   });
@@ -746,11 +751,12 @@ export async function queryTieredImportedDayClickCosts(
     }
   }
 
+  const rawLimiter = createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
   const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async row => {
     const programId = row.program_id;
     const range = plan.byProgram.get(programId)!.effectiveRange!;
     const dates = datesByProgram.get(programId)!;
-    const byDay = await queryR2ArchivedDayClickCosts(env, [row], range.from, range.to, tz);
+    const byDay = await queryR2ArchivedDayClickCosts(env, [row], range.from, range.to, tz, rawLimiter);
     for (const [day, cents] of byDay) {
       if (cents && dates.has(day)) out.set(programId, (out.get(programId) ?? 0) + cents);
     }

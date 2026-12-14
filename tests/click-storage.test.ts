@@ -3803,7 +3803,58 @@ describe("archive generations and supplemental clicks", () => {
     expect(reads).toContain(rawPartKeyFor("p0", day, 0));
     expect(reads).toContain(rawPartKeyFor("p0", "2026-01-02", 0));
     expect(peak).toBeGreaterThan(1);
-    expect(peak).toBeLessThanOrEqual(R2_READ_CONCURRENCY);
+    const { R2_RAW_READ_CONCURRENCY } = await import("../worker/lib/click-archive");
+    expect(peak).toBeLessThanOrEqual(R2_RAW_READ_CONCURRENCY);
+
+    // Mid-report R2 failure while sibling reads remain unresolved must not leak raw-read slots
+    // or stall a subsequent independent report call (no module-global semaphore).
+    let failCount = 0;
+    const failingBucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop) {
+        if (prop === "get") {
+          return async (key: string) => {
+            failCount++;
+            if (failCount === 1) throw new Error("Injected mid-report R2 failure");
+            // Simulate a sibling read still pending when the first read fails.
+            await new Promise(() => {});
+            return target.get(key);
+          };
+        }
+        return Reflect.get(target, prop, target);
+      },
+    });
+    await expect(
+      queryTieredExtraGroupedClicks({ ...storage, CLICKS_ARCHIVE: failingBucket }, "owner", plan, "ip", {}),
+    ).rejects.toThrow("Injected mid-report R2 failure");
+
+    // Separate subsequent report succeeds immediately with exact results.
+    const recovered = await queryTieredExtraGroupedClicks(storage, "owner", plan, "ip", {});
+    expect(recovered).toHaveLength(count);
+
+    // Direct handover keeps concurrency strictly <= limit even when a new caller arrives during release.
+    const { createConcurrencyLimiter } = await import("../worker/lib/click-archive");
+    for (let delay = 0; delay < 10; delay++) {
+      const lim = createConcurrencyLimiter(1);
+      let cur = 0;
+      let maxSeen = 0;
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      const task = (wait: () => Promise<void>) =>
+        lim(async () => {
+          maxSeen = Math.max(maxSeen, ++cur);
+          await wait();
+          cur--;
+        });
+      const short = async () => {
+        for (let i = 0; i < 3; i++) await null;
+      };
+      const first = task(() => gate);
+      const queued = task(short);
+      open();
+      for (let i = 0; i < delay; i++) await null;
+      await Promise.all([first, queued, task(short)]);
+      expect(maxSeen).toBe(1);
+    }
   });
 
   it("retains spend during a final snapshot crossing midnight and removes it a day later", async () => {
@@ -5489,5 +5540,191 @@ describe("late LP delivery and archive retention", () => {
     expect(byCountry[0]!.metrics.clicks).toBe(3);
     expect(r2Reads.filter((k) => k.startsWith("rollups/"))).toHaveLength(1);
     expect(r2Reads.filter((k) => k.startsWith("raw/"))).toEqual([]);
+  });
+
+  it("prunes verified R2-archived source='d1' days via D1_PRUNE_AFTER_DAYS without losing history or pruning hot source='wae' mixed days", async () => {
+    const s = await seedOwnerAndCampaign("d1-prune-after-1d");
+    const now = Date.now();
+    const twoDaysAgo = utcDayStartMs(utcDayString(now - 2 * 86_400_000)) + 10 * 3600_000;
+    const day = utcDayString(twoDaysAgo);
+
+    // Seed 2 clicks (one non-converted, one converted) on a completed D1 day.
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, sub1, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_pr_1', ?, ?, 'ZA', 'z1', 30, 0, 1, ?),
+              ('clk_pr_2', ?, ?, 'ZA', 'z2', 50, 0, 1, ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo, s.programId, s.affId, twoDaysAgo + 1000).run();
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, currency, created_at)
+       VALUES ('cnv_pr_2', ?, ?, 'clk_pr_2', 'ord_pr_2', 1000, 'approved', 'ftd', 'USD', ?)`,
+    ).bind(s.programId, s.affId, twoDaysAgo + 5000).run();
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.1, ?, ?)`,
+    ).bind(day, day, now).run();
+
+    const storage: Env = {
+      ...env,
+      APP_URL: "https://capve.app",
+      CLICK_STORAGE_MODE: "d1",
+      CLICK_HOT_DAYS: "90",
+      D1_ARCHIVE_AFTER_DAYS: "1",
+      D1_PRUNE_AFTER_DAYS: "1",
+    };
+
+    const { d1PruneAfterDays } = await import("../worker/lib/click-archive");
+    expect(d1PruneAfterDays({ ...storage, D1_ARCHIVE_AFTER_DAYS: "7", D1_PRUNE_AFTER_DAYS: "1" })).toBe(7);
+    expect(d1PruneAfterDays(storage)).toBe(1);
+
+    // Capture exact pre-archive baseline reports.
+    const { listCampaignReports, getCampaignTrendsWithCurrency, getGroupedReport } = await import("../worker/db/reports");
+    const { getDrilldownReport } = await import("../worker/db/drilldown");
+    const { loadTieredClickPlan, queryTieredClickLog } = await import("../worker/lib/click-query");
+    const range = { from: utcDayStartMs(day), to: utcDayStartMs(day) + 86_400_000 - 1 };
+
+    const beforeCampaigns = await listCampaignReports(env.DB, s.userId, range);
+    const beforeDrill = await getDrilldownReport(env.DB, s.userId, ["sub1", "country"], {
+      ...range,
+      campaign_id: s.programId,
+    });
+
+    // Archive completed D1 day to R2.
+    expect(await archiveD1ClicksToR2(storage, { now })).toEqual({ archivedDays: 1, archivedClicks: 2 });
+
+    // Even before pruning runs, safeHotCutoffDay respects D1_PRUNE_AFTER_DAYS=1 so planners route to R2 (no race with pruning).
+    const prePrunePlan = await loadTieredClickPlan(
+      storage,
+      [s.programId],
+      new Map([[s.programId, { from: twoDaysAgo, to: twoDaysAgo + 1000 }]]),
+      { ...range, now, preferD1ForUnprunedRaw: true },
+    );
+    expect(prePrunePlan.byProgram.get(s.programId)?.r2Days).toHaveLength(1);
+    expect(prePrunePlan.byProgram.get(s.programId)?.d1Ranges).toEqual([]);
+
+    // Prune verified archived D1 day: deletes ONLY the non-converted click; converted click stays forever.
+    const pruned = await pruneArchivedD1Clicks(storage, { now });
+    expect(pruned).toEqual({ prunedClicks: 1, finalizedDays: 1 });
+    const remainingIds = (
+      await env.DB.prepare("SELECT id FROM clicks WHERE program_id = ?").bind(s.programId).all<{ id: string }>()
+    ).results.map((r) => r.id);
+    expect(remainingIds).toEqual(["clk_pr_2"]);
+    expect(
+      await env.DB.prepare("SELECT last_attempt FROM d1_click_days WHERE program_id = ? AND day = ?")
+        .bind(s.programId, day).first("last_attempt"),
+    ).toBe(-1);
+
+    // Every report, trend, breakdown, drilldown, and click log stays 100% lossless after pruning D1.
+    const afterCampaigns = await listCampaignReports(env.DB, s.userId, { ...range, storage_env: storage });
+    expect(afterCampaigns.find((c) => c.id === s.programId)?.metrics).toEqual(
+      beforeCampaigns.find((c) => c.id === s.programId)?.metrics,
+    );
+    const afterTrends = await getCampaignTrendsWithCurrency(env.DB, s.programId, s.userId, { ...range, storage_env: storage });
+    expect(afterTrends.trends.reduce((sum, t) => sum + t.clicks, 0)).toBe(2);
+    const afterGrouped = await getGroupedReport(env.DB, s.userId, "sub1", { ...range, campaign_id: s.programId, storage_env: storage });
+    expect(afterGrouped.map((r) => r.key).sort()).toEqual(["z1", "z2"]);
+    const afterDrill = await getDrilldownReport(env.DB, s.userId, ["sub1", "country"], {
+      ...range,
+      campaign_id: s.programId,
+      storage_env: storage,
+    });
+    expect(afterDrill.map((r) => ({ key: r.key, clicks: r.metrics.clicks, conv: r.metrics.leads }))).toEqual(
+      beforeDrill.map((r) => ({ key: r.key, clicks: r.metrics.clicks, conv: r.metrics.leads })),
+    );
+    const logRows = await queryTieredClickLog(storage, s.programId, { ...range, limit: 10, offset: 0 });
+    expect(logRows?.map((r) => r.id).sort()).toEqual(["clk_pr_1", "clk_pr_2"]);
+
+    // Replacing spend on a pruned day updates R2 AND keeps retained converted D1 rows synchronized without restoring pruned rows.
+    await applyCostUpdate(
+      env.DB,
+      { userId: s.userId, programId: s.programId, from: range.from, to: range.to, totalCents: 200 },
+      storage,
+    );
+    expect(
+      await env.DB.prepare("SELECT id, cost_cents FROM clicks WHERE program_id = ?")
+        .bind(s.programId)
+        .all<{ id: string; cost_cents: number }>(),
+    ).toMatchObject({ results: [{ id: "clk_pr_2", cost_cents: 100 }] });
+    const updatedRollupKey = await env.DB.prepare(
+      "SELECT rollup_key FROM click_archive_days WHERE program_id = ? AND day = ?",
+    ).bind(s.programId, day).first<string>("rollup_key");
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, updatedRollupKey!))?.total.click_cost_cents).toBe(200);
+
+    // Fenced cost update path (`applyFencedArchivedCostDay`, used in WAE mode) also keeps retained converted D1 rows synchronized on pruned days.
+    const { loadArchivedR2CostMatches, applyArchivedR2CostUpdate, forEachGzipNdjson } = await import("../worker/lib/click-archive");
+    const archRow = await env.DB.prepare("SELECT * FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<ArchiveDayRow>();
+    const { days: loadedDays } = await loadArchivedR2CostMatches(storage, [archRow!], range.from, range.to, []);
+    await applyArchivedR2CostUpdate(storage, loadedDays, 300, undefined, undefined, () => env.DB.prepare("SELECT 1"));
+    expect(
+      await env.DB.prepare("SELECT id, cost_cents FROM clicks WHERE program_id = ?")
+        .bind(s.programId)
+        .all<{ id: string; cost_cents: number }>(),
+    ).toMatchObject({ results: [{ id: "clk_pr_2", cost_cents: 150 }] });
+    const fencedRow = await env.DB.prepare("SELECT rollup_key, raw_keys_json FROM click_archive_days WHERE program_id = ? AND day = ?")
+      .bind(s.programId, day).first<{ rollup_key: string; raw_keys_json: string }>();
+    expect((await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE, fencedRow!.rollup_key))?.total.click_cost_cents).toBe(300);
+
+    // Streaming gzip NDJSON reader decodes every line, honors early-stop (`return false`),
+    // and cancels the underlying R2 body stream when stopping early.
+    const rawKey = (JSON.parse(fencedRow!.raw_keys_json) as string[])[0]!;
+    const streamedIds: string[] = [];
+    await forEachGzipNdjson<ArchivedRawClick>(env.CLICKS_ARCHIVE, rawKey, (item) => {
+      streamedIds.push(item.id);
+    });
+    expect(streamedIds.sort()).toEqual(["clk_pr_1", "clk_pr_2"]);
+    let bodyCanceled = false;
+    let chunksPulled = 0;
+    const bigLines = Array.from({ length: 2_000 }, (_, i) =>
+      JSON.stringify({ id: `clk_s_${i}`, pad: `${i}_${"x".repeat(80)}` }),
+    );
+    const bigKey = rawPartKeyFor(s.programId, day, 99);
+    await putGzipNdjson(env.CLICKS_ARCHIVE, bigKey, bigLines);
+    const bigObj = await env.CLICKS_ARCHIVE.get(bigKey);
+    const gzBytes = new Uint8Array(await bigObj!.arrayBuffer());
+    let offset = 0;
+    const chunkSize = 1024;
+    const wrappedBucket = {
+      get: async () => ({
+        body: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (offset >= gzBytes.length) {
+              controller.close();
+              return;
+            }
+            chunksPulled++;
+            controller.enqueue(gzBytes.subarray(offset, offset + chunkSize));
+            offset += chunkSize;
+          },
+          cancel() {
+            bodyCanceled = true;
+          },
+        }),
+      }),
+    } as unknown as R2Bucket;
+    const earlyIds: string[] = [];
+    await forEachGzipNdjson<{ id: string }>(wrappedBucket, bigKey, (item) => {
+      earlyIds.push(item.id);
+      return false;
+    });
+    expect(earlyIds).toEqual(["clk_s_0"]);
+    expect(bodyCanceled).toBe(true);
+    expect(chunksPulled).toBeLessThan(Math.ceil(gzBytes.length / chunkSize));
+
+    // Recent source='wae' mixed days still obey CLICK_HOT_DAYS=90 and are NOT pruned by D1_PRUNE_AFTER_DAYS=1.
+    const s2 = await seedOwnerAndCampaign("wae-mixed-not-pruned");
+    await env.DB.prepare(
+      `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, is_bot, is_unique, created_at)
+       VALUES ('clk_mix_1', ?, ?, 'ZA', 15, 0, 1, ?)`,
+    ).bind(s2.programId, s2.affId, twoDaysAgo).run();
+    const rollupKey = `rollups/v1/${s2.programId}/${day}/gen-1.json.gz`;
+    const partKey = `raw/v1/${s2.programId}/${day}/gen-1/part-0000.ndjson.gz`;
+    await env.CLICKS_ARCHIVE.put(rollupKey, new Uint8Array([1]));
+    await env.CLICKS_ARCHIVE.put(partKey, new Uint8Array([1]));
+    await env.DB.prepare(
+      `INSERT INTO click_archive_days (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at, needs_refresh)
+       VALUES (?, ?, 'wae', 1, 1, ?, ?, ?, NULL, 0)`,
+    ).bind(s2.programId, day, rollupKey, JSON.stringify([partKey]), now - 120_000).run();
+    const mixedPrune = await pruneArchivedD1Clicks(storage, { now });
+    expect(mixedPrune).toEqual({ prunedClicks: 0, finalizedDays: 0 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM clicks WHERE id = 'clk_mix_1'").first("n")).toBe(1);
   });
 });
