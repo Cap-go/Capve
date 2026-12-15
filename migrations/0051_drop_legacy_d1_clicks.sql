@@ -7,10 +7,12 @@
 --      verified `click_archive_days` manifest + matching committed `legacy_click_parts` locator
 --      (with no pending row in `pending_lp_repairs`) AND is not already preserved in
 --      `converted_clicks` with `local_only = 1`.
---   2. Whenever `click_archive_days` is non-empty, requires a published R2 verification snapshot
+--   2. Whenever remaining non-`local_only` legacy clicks in `clicks` depend on archived manifests
+--      in `click_archive_days`, requires a fresh (<= 1 hour old) published R2 verification snapshot
 --      in `_m0051_verified_meta` / `_m0051_verified_archives` (produced by
---      `scripts/verify-r2-archives.mjs`) matching every active manifest row with zero drift.
---      Fresh installs with empty `click_archive_days` migrate without requiring R2 credentials.
+--      `scripts/verify-r2-archives.mjs`) matching every dependent manifest row with zero drift.
+--      WAE-only days with no remaining legacy rows in `clicks` are excluded so live archive cron
+--      ticks cannot flake deploys, and fresh installs with empty `clicks` skip R2 verification.
 
 CREATE TABLE IF NOT EXISTS _m0051_verified_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -32,6 +34,28 @@ CREATE TABLE IF NOT EXISTS _m0051_archive_gate (
   unverified_manifests INTEGER NOT NULL CHECK (unverified_manifests = 0)
 );
 
+WITH dependent_manifests AS (
+  SELECT a.program_id, a.day, a.rollup_key, a.raw_keys_json, a.archived_at
+  FROM click_archive_days a
+  JOIN (
+    SELECT DISTINCT
+      lp.program_id,
+      strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day
+    FROM clicks c
+    JOIN legacy_click_parts lp ON lp.click_id = c.id
+    WHERE substr(c.id, 1, 6) != 'clk_w_'
+      AND substr(c.id, 1, 9) != 'clk_test_'
+      AND lp.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+      AND NOT EXISTS (
+        SELECT 1
+        FROM converted_clicks cc
+        WHERE cc.id = c.id
+          AND cc.local_only = 1
+      )
+  ) dep
+    ON dep.program_id = a.program_id
+   AND dep.day = a.day
+)
 INSERT INTO _m0051_archive_gate (unarchived_clicks, unverified_manifests)
 SELECT
   (
@@ -60,12 +84,17 @@ SELECT
       )
   ),
   CASE
-    WHEN EXISTS (SELECT 1 FROM click_archive_days) THEN
+    WHEN EXISTS (SELECT 1 FROM dependent_manifests) THEN
       CASE
-        WHEN NOT EXISTS (SELECT 1 FROM _m0051_verified_meta WHERE id = 1) THEN 1
+        WHEN NOT EXISTS (
+          SELECT 1
+          FROM _m0051_verified_meta
+          WHERE id = 1
+            AND published_at >= CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 3600000
+        ) THEN 1
         ELSE (
           SELECT COUNT(*)
-          FROM click_archive_days a
+          FROM dependent_manifests a
           WHERE NOT EXISTS (
             SELECT 1
             FROM _m0051_verified_archives v

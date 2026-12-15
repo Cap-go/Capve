@@ -331,10 +331,45 @@ export async function runVerifyR2Archives(options = {}) {
     return { skipped: true, verifiedKeys: 0, verifiedDays: 0, runId: null };
   }
 
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const manifests = await queryD1(
-      "SELECT program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days ORDER BY day, program_id",
+  // Enforce the two-step expand/contract upgrade order: never allow an install to jump straight
+  // from a pre-0050 schema into 0051 before the Phase 2a (`0050_create_converted_clicks.sql` +
+  // WAE/R2-only Worker) release has been deployed.
+  const convertedClicksTable = await queryD1(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'converted_clicks'",
+  );
+  if (convertedClicksTable.length === 0) {
+    throw new Error(
+      "ABORTING MIGRATION: legacy 'clicks' exists but 'converted_clicks' (migration 0050) has not been applied yet. Deploy the Phase 2a release (0050) first so the WAE/R2-only Worker is serving traffic before applying 0051.",
     );
+  }
+
+  // Scope verification strictly to manifests that remaining non-`local_only` legacy clicks in
+  // `clicks` actually depend on. Excluding WAE-only days prevents live archive cron ticks from
+  // invalidating the pre-0051 snapshot or blocking deploys.
+  const dependentManifestsSql = `SELECT a.program_id, a.day, a.rollup_key, a.raw_keys_json, a.archived_at
+    FROM click_archive_days a
+    JOIN (
+      SELECT DISTINCT
+        lp.program_id,
+        strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch') AS day
+      FROM clicks c
+      JOIN legacy_click_parts lp ON lp.click_id = c.id
+      WHERE substr(c.id, 1, 6) != 'clk_w_'
+        AND substr(c.id, 1, 9) != 'clk_test_'
+        AND lp.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
+        AND NOT EXISTS (
+          SELECT 1
+          FROM converted_clicks cc
+          WHERE cc.id = c.id
+            AND cc.local_only = 1
+        )
+    ) dep
+      ON dep.program_id = a.program_id
+     AND dep.day = a.day
+    ORDER BY a.day, a.program_id`;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const manifests = await queryD1(dependentManifestsSql);
     const sigBefore = manifestSignature(manifests);
     const keys = new Set();
     for (const row of manifests) {
@@ -370,35 +405,48 @@ export async function runVerifyR2Archives(options = {}) {
       );
     }
 
-    const afterManifests = await queryD1(
-      "SELECT program_id, day, rollup_key, raw_keys_json, archived_at FROM click_archive_days ORDER BY day, program_id",
-    );
+    const afterManifests = await queryD1(dependentManifestsSql);
     if (manifestSignature(afterManifests) === sigBefore) {
       let runId = null;
       if (!dryRun) {
         runId = await recordVerifiedManifests(manifests);
       }
       log(
-        `Verified ${keyList.length} active R2 archive object(s) across ${manifests.length} campaign-day(s) in '${bucket}' with zero manifest drift${dryRun ? " (dry-run)" : ""}.`,
+        `Verified ${keyList.length} legacy-dependent R2 archive object(s) across ${manifests.length} campaign-day(s) in '${bucket}' with zero manifest drift${dryRun ? " (dry-run)" : ""}.`,
       );
       return { skipped: false, verifiedKeys: keyList.length, verifiedDays: manifests.length, runId };
     }
-    warn(`click_archive_days changed during R2 verification (attempt ${attempt}/3); retrying...`);
+    warn(`Legacy-dependent click_archive_days changed during R2 verification (attempt ${attempt}/3); retrying...`);
   }
 
-  throw new Error("ABORTING MIGRATION: click_archive_days kept changing during R2 verification.");
+  throw new Error("ABORTING MIGRATION: legacy-dependent click_archive_days kept changing during R2 verification.");
 }
 
-if (isCliEntrypoint()) {
-  runVerifyR2Archives({
-    accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
-    apiToken: process.env.CLOUDFLARE_API_TOKEN,
-    dbId: process.env.D1_DATABASE_ID,
-    bucket: process.env.R2_BUCKET,
-    concurrency: process.env.R2_VERIFY_CONCURRENCY,
-    maxRetries: process.env.R2_VERIFY_RETRIES,
-    dryRun: process.argv.includes("--dry-run"),
-  }).catch((err) => {
+if (typeof process !== "undefined" && process.argv?.[1]) {
+  (async () => {
+    let argv1 = process.argv[1];
+    let moduleUrl = import.meta.url;
+    try {
+      const [{ realpathSync }, { fileURLToPath, pathToFileURL }] = await Promise.all([
+        import("node:fs"),
+        import("node:url"),
+      ]);
+      argv1 = realpathSync(argv1);
+      moduleUrl = pathToFileURL(realpathSync(fileURLToPath(moduleUrl))).href;
+    } catch {
+      // Fall back to raw path normalization when realpath cannot resolve (e.g. non-Node runtime).
+    }
+    if (!isCliEntrypoint(moduleUrl, argv1)) return;
+    await runVerifyR2Archives({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+      apiToken: process.env.CLOUDFLARE_API_TOKEN,
+      dbId: process.env.D1_DATABASE_ID,
+      bucket: process.env.R2_BUCKET,
+      concurrency: process.env.R2_VERIFY_CONCURRENCY,
+      maxRetries: process.env.R2_VERIFY_RETRIES,
+      dryRun: process.argv.includes("--dry-run"),
+    });
+  })().catch((err) => {
     console.error("Pre-0051 R2 archive verification failed:", err.message || err);
     process.exit(1);
   });

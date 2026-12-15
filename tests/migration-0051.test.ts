@@ -168,11 +168,15 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
   it("enforces single-cause archive and R2 verification gates, handles concurrent staging, and drops legacy tables + all 13 triggers", async () => {
     await resetPre0050Schema();
     const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const freshNow = Date.now();
     const day = "2026-12-14";
+    const waeOnlyDay = "2026-12-15";
     const partKey = `raw/v1/p1/${day}/part-0000.ndjson.gz`;
 
     // Seed archived clicks + valid manifest + locators for ALL ordinary clicks first so every
-    // gate test below isolates ONE exact failure condition.
+    // gate test below isolates ONE exact failure condition. Also seed a WAE-only manifest day
+    // (`2026-12-15`) with no remaining rows in `clicks` to prove live archive cron ticks do not
+    // require pre-0051 R2 verification or invalidate the snapshot.
     await env.DB.batch([
       env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('u1', 'a@example.com', ?)").bind(now),
       env.DB.prepare("INSERT INTO programs (id, user_id, name, created_at) VALUES ('p1', 'u1', 'Camp 1', ?)").bind(now),
@@ -180,8 +184,12 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
       env.DB.prepare(
         `INSERT INTO click_archive_days
          (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
-         VALUES ('p1', ?, 'wae', 3, 3, ?, ?, ?, ?)`,
-      ).bind(day, `rollups/v1/p1/${day}.json.gz`, JSON.stringify([partKey]), now, now),
+         VALUES ('p1', ?, 'wae', 3, 3, ?, ?, ?, ?),
+                ('p1', ?, 'wae', 99, 99, ?, ?, ?, ?)`,
+      ).bind(
+        day, `rollups/v1/p1/${day}.json.gz`, JSON.stringify([partKey]), now, now,
+        waeOnlyDay, `rollups/v1/p1/${waeOnlyDay}.json.gz`, JSON.stringify([`raw/v1/p1/${waeOnlyDay}/part-0000.ndjson.gz`]), now, now,
+      ),
       env.DB.prepare(
         `INSERT INTO clicks (id, program_id, affiliate_id, country, cost_cents, created_at)
          VALUES ('clk_conv_1', 'p1', 'a1', 'FR', 15, ?),
@@ -207,38 +215,41 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     // Apply Phase 2a expand migration first.
     await runSql(expandMigration);
 
-    // Gate check 1 (single cause): missing _m0051_verified_meta while click_archive_days is non-empty -> MUST abort!
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
+    // Gate check 1 (single cause): missing _m0051_verified_meta while dependent manifests exist -> MUST abort!
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unverified_manifests = 0/i);
 
-    // Publish valid verified snapshot for subsequent single-cause unarchived_clicks tests.
+    // Publish valid fresh verified snapshot for ONLY the legacy-dependent day (`day`), intentionally
+    // omitting `waeOnlyDay` so subsequent checks prove WAE-only days are ignored by the gate.
     await env.DB.batch([
-      env.DB.prepare("INSERT OR REPLACE INTO _m0051_verified_meta (id, active_run_id) VALUES (1, 'run_valid')"),
+      env.DB.prepare("INSERT OR REPLACE INTO _m0051_verified_meta (id, active_run_id, published_at) VALUES (1, 'run_valid', ?)").bind(freshNow),
       env.DB.prepare(
         `INSERT INTO _m0051_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
-         SELECT 'run_valid', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days`,
-      ).bind(now),
+         SELECT 'run_valid', program_id, day, rollup_key, raw_keys_json, archived_at, ?
+         FROM click_archive_days
+         WHERE day = ?`,
+      ).bind(freshNow, day),
     ]);
 
     // Gate check 2 (single cause): wrong part_key for clk_raw_1 -> MUST abort!
     await env.DB.prepare("UPDATE legacy_click_parts SET part_key = 'raw/v1/p1/2026-12-14/uncommitted.ndjson.gz' WHERE click_id = 'clk_raw_1'").run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unarchived_clicks = 0/i);
     await env.DB.prepare("UPDATE legacy_click_parts SET part_key = ? WHERE click_id = 'clk_raw_1'").bind(partKey).run();
 
     // Gate check 3 (single cause): needs_refresh = 1 -> MUST abort!
     await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 1 WHERE program_id = 'p1' AND day = ?").bind(day).run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unarchived_clicks = 0/i);
     await env.DB.prepare("UPDATE click_archive_days SET needs_refresh = 0 WHERE program_id = 'p1' AND day = ?").bind(day).run();
 
     // Gate check 4 (single cause): pending_lp_repairs entry -> MUST abort!
     await env.DB.prepare(
       "INSERT INTO pending_lp_repairs (click_id, program_id, created_at, visited_at, retry_at) VALUES ('clk_raw_1', 'p1', ?, ?, ?)",
     ).bind(now - 1_800_000, now, now).run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unarchived_clicks = 0/i);
     await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_raw_1'").run();
 
     // Gate check 5 (single cause): NULL user_agent click missing locator -> MUST abort (no SQL 3-valued NULL bypass)!
     await env.DB.prepare("DELETE FROM legacy_click_parts WHERE click_id = 'clk_null_ua_1'").run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unarchived_clicks = 0/i);
     await env.DB.prepare("INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_null_ua_1', 'p1', ?)").bind(partKey).run();
 
     // Gate check 5b (single cause): archived spoofed-UA click (`clk_spoof_archived`, NOT local_only)
@@ -246,15 +257,23 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     await env.DB.prepare(
       "INSERT INTO pending_lp_repairs (click_id, program_id, created_at, visited_at, retry_at) VALUES ('clk_spoof_archived', 'p1', ?, ?, ?)",
     ).bind(now - 680_000, now, now).run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unarchived_clicks = 0/i);
     await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_spoof_archived'").run();
 
-    // Gate check 6 (single cause): empty verified snapshot while manifests exist -> MUST abort!
+    // Gate check 6 (single cause): empty verified snapshot while dependent manifests exist -> MUST abort!
     await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_empty' WHERE id = 1").run();
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unverified_manifests = 0/i);
 
-    // Gate check 7: restore valid snapshot and execute 0051 cleanly!
-    await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_valid' WHERE id = 1").run();
+    // Gate check 6b (single cause): stale (>1 hour old) verified snapshot -> MUST abort!
+    await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_valid', published_at = ? WHERE id = 1")
+      .bind(freshNow - 2 * 60 * 60 * 1000)
+      .run();
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unverified_manifests = 0/i);
+
+    // Gate check 7: restore fresh valid snapshot and execute 0051 cleanly (even though `waeOnlyDay` is unverified)!
+    await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_valid', published_at = ? WHERE id = 1")
+      .bind(freshNow)
+      .run();
     await runSql(dropMigration);
 
     // Every legacy table, staging table, and all 13 compatibility + legacy triggers must be gone!
@@ -273,6 +292,16 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     expect(leftovers.results).toEqual([]);
     expect((await env.DB.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
     expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM conversions").first<number>("n")).toBe(2);
+    const convertedRows = await env.DB.prepare(
+      "SELECT id, is_sample, local_only FROM converted_clicks ORDER BY id",
+    ).all<{ id: string; is_sample: number; local_only: number }>();
+    expect(convertedRows.results).toEqual([
+      { id: "clk_conv_1", is_sample: 0, local_only: 0 },
+      { id: "clk_null_ua_1", is_sample: 0, local_only: 0 },
+      { id: "clk_spoof_archived", is_sample: 0, local_only: 0 },
+      { id: "clk_spoof_ua_1", is_sample: 0, local_only: 1 },
+      { id: "clk_test_1", is_sample: 1, local_only: 1 },
+    ]);
   });
 
   it("allows fresh installs with no legacy data or R2 verification metadata to apply 0050 + 0051 cleanly", async () => {
@@ -340,7 +369,9 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
 
     // 3. Real 20-campaign-day run against workerd D1 after 0050:
     await resetPre0050Schema();
-    const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+    // Anchor base clock 4h in the past so the final verification run (`now + 4h + 5s`) is within
+    // SQLite's 1-hour freshness window while keeping every test sub-step strictly monotonic.
+    const now = Date.now() - 4 * 60 * 60 * 1000;
     await env.DB.batch([
       env.DB.prepare("INSERT INTO users (id, email, created_at) VALUES ('u1', 'v@example.com', ?)").bind(now),
       env.DB.prepare("INSERT INTO programs (id, user_id, name, created_at) VALUES ('p1', 'u1', 'Verify Camp', ?)").bind(now),
@@ -350,6 +381,7 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     const manifestInserts = [];
     for (let i = 1; i <= 20; i++) {
       const day = `2026-11-${String(i).padStart(2, "0")}`;
+      const dayTs = Date.UTC(2026, 10, i, 12, 0, 0);
       const rollupKey = `rollups/v1/p1/${day}.json.gz`;
       const rawKey = `raw/v1/p1/${day}/part-0000.ndjson.gz`;
       existingKeys.add(rollupKey);
@@ -360,10 +392,24 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
            (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
            VALUES ('p1', ?, 'd1', 10, 10, ?, ?, ?, ?)`,
         ).bind(day, rollupKey, JSON.stringify([rawKey]), now, now),
+        env.DB.prepare(
+          "INSERT INTO clicks (id, program_id, affiliate_id, country, created_at) VALUES (?, 'p1', 'a1', 'US', ?)",
+        ).bind(`clk_d_${i}`, dayTs),
+        env.DB.prepare(
+          "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES (?, 'p1', ?)",
+        ).bind(`clk_d_${i}`, rawKey),
       );
     }
+    // Also add a WAE-only day with NO remaining rows in `clicks` and NO R2 objects in `existingKeys`
+    // to prove both `runVerifyR2Archives` and `0051` ignore live WAE-only days.
+    manifestInserts.push(
+      env.DB.prepare(
+        `INSERT INTO click_archive_days
+         (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+         VALUES ('p1', '2026-12-15', 'wae', 50, 50, 'rollups/v1/p1/2026-12-15.json.gz', '["raw/v1/p1/2026-12-15/part-0000.ndjson.gz"]', ?, ?)`,
+      ).bind(now, now),
+    );
     await env.DB.batch(manifestInserts);
-    await runSql(expandMigration);
 
     const sleeps: number[] = [];
     let d1Calls = 0;
@@ -451,6 +497,24 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
         }
         return new Response("unexpected url", { status: 500 });
       }) as typeof fetch;
+
+    // 3a. Refuses to verify before Phase 2a (`0050_create_converted_clicks.sql`) has been applied
+    //     so installs upgrading from a pre-0050 release cannot run 0050 + 0051 in one step.
+    await expect(
+      runVerifyR2Archives({
+        accountId: "acc",
+        apiToken: "tok",
+        fetchImpl: makeFetch(),
+        sleepImpl: async () => {},
+        nowFn: () => now,
+        log: () => {},
+        warn: () => {},
+      }),
+    ).rejects.toThrow(/converted_clicks.*0050/i);
+
+    await runSql(expandMigration);
+    d1Calls = 0;
+    dropFirst200Body = true;
 
     // Permanent 400 fails immediately on attempt 1 with ZERO sleeps.
     await expect(
@@ -595,7 +659,7 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
         warn: () => {},
       }),
     ).rejects.toThrow(/ABORTING MIGRATION/);
-    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed: unverified_manifests = 0/i);
 
     // Restore key, re-verify cleanly, and apply 0051!
     existingKeys.add(missingKey);
