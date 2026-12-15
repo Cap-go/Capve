@@ -35,6 +35,16 @@ import {
   type CampaignBrandFilter,
 } from "../lib/campaign-brand-filter";
 import {
+  campaignMatchesSourceFilter,
+  campaignSourceFilterPayload,
+  campaignSourceFilterStorageKey,
+  campaignSourceFromStorage,
+  NO_SOURCE_FILTER,
+  sanitizeCampaignSourceFilter,
+  type CampaignSourceFilter,
+} from "../lib/campaign-source-filter";
+import { idListFilterLabel } from "../lib/campaign-checkbox-filter";
+import {
   CAMPAIGN_STATUS_FILTER_KEY,
   campaignStatusFromStorage,
   type CampaignStatusFilter,
@@ -46,6 +56,7 @@ import {
   type CampaignSortRow,
   type SortDirection,
 } from "../lib/campaign-sort";
+import { CheckboxFilterMenu } from "./CheckboxFilterMenu";
 import {
   PeriodSelector,
   rangeFor,
@@ -55,6 +66,8 @@ import {
   type Preset,
   type PeriodRange,
 } from "./PeriodSelector";
+
+type OpenMenu = null | "brand" | "source" | "columns";
 
 const PAGE_SIZES = [25, 50, 100];
 
@@ -124,6 +137,25 @@ function saveBrandFilter(accountId: string | null | undefined, selected: Campaig
   }
 }
 
+function loadSourceFilter(accountId: string | null | undefined): CampaignSourceFilter {
+  try {
+    return campaignSourceFromStorage(localStorage.getItem(campaignSourceFilterStorageKey(accountId)));
+  } catch {
+    return [];
+  }
+}
+
+function saveSourceFilter(accountId: string | null | undefined, selected: CampaignSourceFilter) {
+  try {
+    localStorage.setItem(
+      campaignSourceFilterStorageKey(accountId),
+      campaignSourceFilterPayload(selected),
+    );
+  } catch {
+    // private mode
+  }
+}
+
 function sourceLabel(
   program: Program,
   reportById: Map<string, CampaignReportRow>,
@@ -172,6 +204,7 @@ export function CampaignList({
   sources,
   brands,
   brandsReady = true,
+  sourcesReady = true,
   accountId: accountIdProp,
   loading,
   reportsLoading,
@@ -191,6 +224,8 @@ export function CampaignList({
   brands: Brand[];
   /** False until the brands list has been loaded (cache or network) so we do not wipe filters early. */
   brandsReady?: boolean;
+  /** False until traffic sources have been loaded so we do not wipe the source filter early. */
+  sourcesReady?: boolean;
   accountId?: string | null;
   loading: boolean;
   reportsLoading: boolean;
@@ -208,15 +243,19 @@ export function CampaignList({
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState(loadStatusFilter);
   const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(() => loadBrandFilter(accountId));
-  const [brandMenuOpen, setBrandMenuOpen] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState<CampaignSourceFilter>(() => loadSourceFilter(accountId));
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [pageSize, setPageSize] = useState(25);
   const [page, setPage] = useState(0);
   const [preset, setPreset] = useState<Preset>(storedCampaignPreset);
   const [customFrom, setCustomFrom] = useState(() => storedCampaignCustom().from);
   const [customTo, setCustomTo] = useState(() => storedCampaignCustom().to);
   const [visibleColumns, setVisibleColumns] = useState<Set<CampaignColumnKey>>(loadColumnVisibility);
-  const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [sort, setSort] = useState<{ key: CampaignColumnKey; dir: SortDirection } | null>(null);
+
+  function toggleMenu(menu: Exclude<OpenMenu, null>) {
+    setOpenMenu((current) => (current === menu ? null : menu));
+  }
 
   useEffect(() => {
     const custom = { from: customFrom, to: customTo };
@@ -255,6 +294,7 @@ export function CampaignList({
   // Reload when the active account changes (AccountSwitcher).
   useEffect(() => {
     setBrandFilter(loadBrandFilter(accountId));
+    setSourceFilter(loadSourceFilter(accountId));
     setPage(0);
   }, [accountId]);
 
@@ -272,10 +312,33 @@ export function CampaignList({
     });
   }, [brandsReady, brands, accountId]);
 
+  // Drop deleted / other-account source ids once this account's sources are known.
+  useEffect(() => {
+    if (!sourcesReady) return;
+    setSourceFilter((prev) => {
+      const next = sanitizeCampaignSourceFilter(
+        prev,
+        sources.map((source) => source.id),
+      );
+      if (next.length === prev.length && next.every((id, index) => id === prev[index])) return prev;
+      saveSourceFilter(accountId, next);
+      return next;
+    });
+  }, [sourcesReady, sources, accountId]);
+
   function toggleBrandFilter(value: string) {
     setBrandFilter((prev) => {
       const next = prev.includes(value) ? prev.filter((id) => id !== value) : [...prev, value];
       saveBrandFilter(accountId, next);
+      return next;
+    });
+    setPage(0);
+  }
+
+  function toggleSourceFilter(value: string) {
+    setSourceFilter((prev) => {
+      const next = prev.includes(value) ? prev.filter((id) => id !== value) : [...prev, value];
+      saveSourceFilter(accountId, next);
       return next;
     });
     setPage(0);
@@ -287,20 +350,35 @@ export function CampaignList({
     () => [...brands].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })),
     [brands],
   );
-  const brandFilterLabel = useMemo(() => {
-    if (brandFilter.length === 0) return "All brands";
-    const names = brandFilter.map((id) =>
-      id === NO_BRAND_FILTER ? "No brand" : brandOptions.find((brand) => brand.id === id)?.name ?? id,
-    );
-    if (names.length === 1) return names[0]!;
-    return `${names.length} brands`;
-  }, [brandFilter, brandOptions]);
+  const sourceOptions = useMemo(
+    () => [...sources].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })),
+    [sources],
+  );
+  const brandFilterLabel = useMemo(
+    () =>
+      idListFilterLabel(brandFilter, brandOptions, NO_BRAND_FILTER, {
+        all: "All brands",
+        none: "No brand",
+        plural: "brands",
+      }),
+    [brandFilter, brandOptions],
+  );
+  const sourceFilterLabel = useMemo(
+    () =>
+      idListFilterLabel(sourceFilter, sourceOptions, NO_SOURCE_FILTER, {
+        all: "All sources",
+        none: "No source",
+        plural: "sources",
+      }),
+    [sourceFilter, sourceOptions],
+  );
 
   const rows = useMemo(() => {
     const term = query.trim().toLowerCase();
     return programs.filter((program) => {
       if (status && program.status !== status) return false;
       if (!campaignMatchesBrandFilter(program, brandFilter)) return false;
+      if (!campaignMatchesSourceFilter(program, sourceFilter)) return false;
       if (!term) return true;
       const report = reportById.get(program.id);
       const source = report?.traffic_source_name ?? (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : "");
@@ -308,7 +386,7 @@ export function CampaignList({
         .toLowerCase()
         .includes(term);
     });
-  }, [programs, query, status, brandFilter, reportById, sourceName]);
+  }, [programs, query, status, brandFilter, sourceFilter, reportById, sourceName]);
 
   const sorted = useMemo(() => {
     if (!sort) return rows;
@@ -379,48 +457,56 @@ export function CampaignList({
               className="btn btn-secondary"
               type="button"
               aria-label="Brand"
-              aria-expanded={brandMenuOpen}
-              onClick={() => setBrandMenuOpen((open) => !open)}
+              aria-expanded={openMenu === "brand"}
+              onClick={() => toggleMenu("brand")}
             >
               {brandFilterLabel}
             </button>
-            {brandMenuOpen && (
-              <div className="columns-menu">
-                <div className="columns-menu-backdrop" onClick={() => setBrandMenuOpen(false)} />
-                <div className="columns-menu-panel brand-filter-menu">
-                  <h3>Brand</h3>
-                  <button
-                    type="button"
-                    className="brand-filter-clear"
-                    onClick={() => {
-                      setBrandFilter([]);
-                      saveBrandFilter(accountId, []);
-                      setPage(0);
-                    }}
-                  >
-                    All brands
-                  </button>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={brandFilter.includes(NO_BRAND_FILTER)}
-                      onChange={() => toggleBrandFilter(NO_BRAND_FILTER)}
-                    />
-                    No brand
-                  </label>
-                  {brandOptions.map((brand) => (
-                    <label key={brand.id}>
-                      <input
-                        type="checkbox"
-                        checked={brandFilter.includes(brand.id)}
-                        onChange={() => toggleBrandFilter(brand.id)}
-                      />
-                      {brand.name}
-                    </label>
-                  ))}
-                </div>
-              </div>
-            )}
+            <CheckboxFilterMenu
+              open={openMenu === "brand"}
+              onClose={() => setOpenMenu(null)}
+              heading="Brand"
+              clearLabel="All brands"
+              onClear={() => {
+                setBrandFilter([]);
+                saveBrandFilter(accountId, []);
+                setPage(0);
+              }}
+              noneLabel="No brand"
+              noneChecked={brandFilter.includes(NO_BRAND_FILTER)}
+              onToggleNone={() => toggleBrandFilter(NO_BRAND_FILTER)}
+              options={brandOptions}
+              selected={brandFilter}
+              onToggle={toggleBrandFilter}
+            />
+          </div>
+          <div className="relative">
+            <button
+              className="btn btn-secondary"
+              type="button"
+              aria-label="Traffic source"
+              aria-expanded={openMenu === "source"}
+              onClick={() => toggleMenu("source")}
+            >
+              {sourceFilterLabel}
+            </button>
+            <CheckboxFilterMenu
+              open={openMenu === "source"}
+              onClose={() => setOpenMenu(null)}
+              heading="Source"
+              clearLabel="All sources"
+              onClear={() => {
+                setSourceFilter([]);
+                saveSourceFilter(accountId, []);
+                setPage(0);
+              }}
+              noneLabel="No source"
+              noneChecked={sourceFilter.includes(NO_SOURCE_FILTER)}
+              onToggleNone={() => toggleSourceFilter(NO_SOURCE_FILTER)}
+              options={sourceOptions}
+              selected={sourceFilter}
+              onToggle={toggleSourceFilter}
+            />
           </div>
           <p>
             {loading
@@ -476,14 +562,15 @@ export function CampaignList({
             <button
               className="btn btn-secondary"
               type="button"
-              onClick={() => setColumnsMenuOpen((open) => !open)}
+              onClick={() => toggleMenu("columns")}
               aria-label="Columns"
+              aria-expanded={openMenu === "columns"}
             >
               Columns
             </button>
-            {columnsMenuOpen && (
+            {openMenu === "columns" && (
               <div className="columns-menu">
-                <div className="columns-menu-backdrop" onClick={() => setColumnsMenuOpen(false)} />
+                <div className="columns-menu-backdrop" onClick={() => setOpenMenu(null)} />
                 <div className="columns-menu-panel">
                   <h3>Show columns</h3>
                   {CAMPAIGN_COLUMNS.map((col) => (

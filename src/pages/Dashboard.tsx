@@ -267,6 +267,9 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [sources, setSources] = useState<TrafficSource[]>(
     () => readCached<{ traffic_sources: TrafficSource[] }>(accountId, "/api/entities/traffic-sources")?.data.traffic_sources ?? [],
   );
+  const [sourcesReady, setSourcesReady] = useState(
+    () => Boolean(readCached<{ traffic_sources: TrafficSource[] }>(accountId, "/api/entities/traffic-sources")),
+  );
   const [groups, setGroups] = useState<Group[]>(
     () => readCached<{ groups: Group[] }>(accountId, "/api/entities/groups")?.data.groups ?? [],
   );
@@ -337,8 +340,13 @@ function DashboardContent({ page }: { page: DashboardView }) {
   useEffect(() => {
     if (!user || !accountId || page !== "campaigns") return;
     cachedRequest<{ traffic_sources: TrafficSource[] }>("/api/entities/traffic-sources")
-      .then(({ traffic_sources }) => setSources(traffic_sources))
-      .catch(() => {});
+      .then(({ traffic_sources }) => {
+        setSources(traffic_sources);
+        setSourcesReady(true);
+      })
+      .catch(() => {
+        setSourcesReady(true);
+      });
     cachedRequest<{ groups: Group[] }>("/api/entities/groups")
       .then(({ groups: items }) => setGroups(items))
       .catch(() => {});
@@ -785,6 +793,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
           sources={sources}
           brands={brands}
           brandsReady={brandsReady}
+          sourcesReady={sourcesReady}
           accountId={accountId}
           loading={!programsLoaded}
           reportsLoading={reportsLoading}
