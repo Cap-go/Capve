@@ -730,7 +730,12 @@ function DashboardContent({ page }: { page: DashboardView }) {
         ) : page === "admin" ? (
           <AdminPanel />
         ) : page === "reports" ? (
-          reportsLocked ? null : <CampaignReportPanel canWrite={canWrite} />
+          reportsLocked ? null : (
+            <CampaignReportPanel
+              canWrite={canWrite}
+              initialCampaignId={programs.find((p) => p.status !== "archived")?.id}
+            />
+          )
         ) : page === "settings" ? (
           <div className="space-y-6">
             <AccountSettingsPanel canWrite={(user.role ?? "owner") !== "viewer"} />

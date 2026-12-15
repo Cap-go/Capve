@@ -67,9 +67,15 @@ import {
   type PeriodRange,
 } from "./PeriodSelector";
 
-type OpenMenu = null | "brand" | "source" | "columns";
+import {
+  CAMPAIGN_PAGE_SIZES,
+  CAMPAIGN_PAGE_SIZE_KEY,
+  DEFAULT_CAMPAIGN_PAGE_SIZE,
+  campaignPageSizeFromStorage,
+  type CampaignPageSize,
+} from "../lib/campaign-page-size";
 
-const PAGE_SIZES = [25, 50, 100];
+type OpenMenu = null | "brand" | "source" | "columns";
 
 const STORAGE_KEY = "capve_campaigns_columns";
 
@@ -100,6 +106,22 @@ function loadStatusFilter(): CampaignStatusFilter {
 function saveStatusFilter(status: CampaignStatusFilter) {
   try {
     localStorage.setItem(CAMPAIGN_STATUS_FILTER_KEY, status);
+  } catch {
+    // private mode
+  }
+}
+
+function loadPageSize(): CampaignPageSize {
+  try {
+    return campaignPageSizeFromStorage(localStorage.getItem(CAMPAIGN_PAGE_SIZE_KEY));
+  } catch {
+    return DEFAULT_CAMPAIGN_PAGE_SIZE;
+  }
+}
+
+function savePageSize(size: CampaignPageSize) {
+  try {
+    localStorage.setItem(CAMPAIGN_PAGE_SIZE_KEY, String(size));
   } catch {
     // private mode
   }
@@ -245,7 +267,7 @@ export function CampaignList({
   const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(() => loadBrandFilter(accountId));
   const [sourceFilter, setSourceFilter] = useState<CampaignSourceFilter>(() => loadSourceFilter(accountId));
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
-  const [pageSize, setPageSize] = useState(25);
+  const [pageSize, setPageSize] = useState<CampaignPageSize>(loadPageSize);
   const [page, setPage] = useState(0);
   const [preset, setPreset] = useState<Preset>(storedCampaignPreset);
   const [customFrom, setCustomFrom] = useState(() => storedCampaignCustom().from);
@@ -515,6 +537,29 @@ export function CampaignList({
                 ? "Showing 0 of 0"
                 : `Showing ${start + 1}–${start + visible.length} of ${rows.length}`}
           </p>
+          {!loading && pageCount > 1 && (
+            <nav className="campaign-index-pager-inline" aria-label="Campaigns pagination (top)">
+              <button
+                className="btn btn-secondary btn-sm"
+                type="button"
+                disabled={safePage === 0}
+                onClick={() => setPage(safePage - 1)}
+              >
+                Previous
+              </button>
+              <span aria-live="polite">
+                {safePage + 1} / {pageCount}
+              </span>
+              <button
+                className="btn btn-secondary btn-sm"
+                type="button"
+                disabled={safePage >= pageCount - 1}
+                onClick={() => setPage(safePage + 1)}
+              >
+                Next
+              </button>
+            </nav>
+          )}
         </div>
         <div className="campaign-index-filters">
           <PeriodSelector
@@ -548,13 +593,15 @@ export function CampaignList({
             aria-label="Rows per page"
             value={pageSize}
             onChange={(event) => {
-              setPageSize(Number(event.target.value));
+              const next = campaignPageSizeFromStorage(event.target.value);
+              setPageSize(next);
+              savePageSize(next);
               setPage(0);
             }}
           >
-            {PAGE_SIZES.map((size) => (
+            {CAMPAIGN_PAGE_SIZES.map((size) => (
               <option key={size} value={size}>
-                {size}
+                {size} / page
               </option>
             ))}
           </select>
@@ -777,18 +824,33 @@ export function CampaignList({
           )}
         </table>
       </div>
-      {pageCount > 1 && (
-        <div className="campaign-index-pager">
-          <button type="button" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
-            Previous
-          </button>
-          <span>
-            {safePage + 1} / {pageCount}
+      {!loading && rows.length > 0 && (
+        <nav className="campaign-index-pager" aria-label="Campaigns pagination">
+          <span className="campaign-index-pager-summary">
+            Showing {start + 1}–{start + visible.length} of {rows.length}
           </span>
-          <button type="button" disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>
-            Next
-          </button>
-        </div>
+          <div className="campaign-index-pager-controls">
+            <button
+              className="btn btn-secondary"
+              type="button"
+              disabled={safePage === 0}
+              onClick={() => setPage(safePage - 1)}
+            >
+              Previous
+            </button>
+            <span aria-live="polite">
+              Page {safePage + 1} of {pageCount}
+            </span>
+            <button
+              className="btn btn-secondary"
+              type="button"
+              disabled={safePage >= pageCount - 1}
+              onClick={() => setPage(safePage + 1)}
+            >
+              Next
+            </button>
+          </div>
+        </nav>
       )}
     </section>
   );

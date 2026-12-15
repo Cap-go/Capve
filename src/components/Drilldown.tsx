@@ -1,12 +1,26 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { formatMoneyTotals, formatPercent, formatProfit } from "../lib/api";
+import { formatMoneyTotals, formatPercent, formatProfit, getRequestAccount } from "../lib/api";
 import { automationApi, type DrilldownNode } from "../lib/api-automation";
+import { cacheGeneration, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
 import { eventLabel, sortEvents } from "../lib/events";
 import { ErrorBox } from "./ui";
 import { REPORT_DIMENSIONS, dimensionLabel, groupOptions } from "../lib/report-dimensions";
 import { DrilldownRequestTracker } from "../lib/drilldown-load";
 
 const MAX_LEVELS = 4;
+
+function drilldownCacheKey(
+  levels: string[],
+  campaignId?: string,
+  from?: number | string,
+  to?: number | string,
+): string {
+  const params = new URLSearchParams({ by: levels.join(",") });
+  if (campaignId) params.set("campaign_id", campaignId);
+  if (from != null && from !== "") params.set("from", String(from));
+  if (to != null && to !== "") params.set("to", String(to));
+  return `/api/reports/drilldown?${params.toString()}`;
+}
 
 function collectEvents(rows: DrilldownNode[], into = new Set<string>()): Set<string> {
   for (const row of rows) {
@@ -38,38 +52,88 @@ export function DrilldownPanel({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const lastRefreshVersion = useRef(0);
   const tracker = useRef<DrilldownRequestTracker | null>(null);
   if (!tracker.current) tracker.current = new DrilldownRequestTracker();
   const events = useMemo(() => sortEvents([...collectEvents(rows)]), [rows]);
   const queryKey = `${levels.join(",")}|${campaignId ?? ""}|${from ?? ""}|${to ?? ""}`;
+  const cacheKey = useMemo(
+    () => drilldownCacheKey(levels, campaignId, from, to),
+    [levels, campaignId, from, to],
+  );
   // Only defer when we have not already loaded or started this exact query key.
   const waitingForParent = tracker.current.shouldDefer(queryKey, defer);
 
   useEffect(() => {
+    return onCacheInvalidated((invalidated, reason) => {
+      const accountId = getRequestAccount();
+      if (reason === "mutation" && (!invalidated || invalidated === accountId)) {
+        setRefreshVersion((v) => v + 1);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const forceFresh = refreshVersion !== lastRefreshVersion.current;
     const t = tracker.current!;
     const action = t.plan(queryKey, waitingForParent);
     if (action === "defer") {
       setLoading(true);
       return;
     }
-    if (action === "reuse") {
+    lastRefreshVersion.current = refreshVersion;
+    if (forceFresh) t.invalidateLoaded();
+    if (action === "reuse" && !forceFresh) {
       setLoading(false);
       setError("");
       return;
     }
+
+    const accountId = getRequestAccount();
+    const cached = !forceFresh
+      ? readCached<{ by: string[]; timezone: string; rows: DrilldownNode[] }>(accountId, cacheKey)
+      : null;
+    if (cached) {
+      setRows(cached.data.rows);
+      setTimezone(cached.data.timezone);
+      setExpanded(new Set());
+      setError("");
+      if (cached.fresh) {
+        const hitId = t.start(queryKey);
+        t.complete(hitId, queryKey);
+        setLoading(false);
+        return;
+      }
+      t.invalidateLoaded();
+    }
+
     let cancelled = false;
     const requestId = t.start(queryKey);
-    setLoading(true);
+    const gen = cacheGeneration(accountId);
+    setLoading(!cached);
     setError("");
     const load = async () => {
       try {
-        return await automationApi.drilldown({ by: levels, campaign_id: campaignId, from, to });
+        return await automationApi.drilldown({
+          by: levels,
+          campaign_id: campaignId,
+          from,
+          to,
+          fresh: forceFresh,
+        });
       } catch (err) {
         if (cancelled) throw err;
         if (err instanceof Error && err.message === "Request failed") {
           await new Promise((r) => window.setTimeout(r, 1500));
           if (!cancelled) {
-            return await automationApi.drilldown({ by: levels, campaign_id: campaignId, from, to });
+            return await automationApi.drilldown({
+              by: levels,
+              campaign_id: campaignId,
+              from,
+              to,
+              fresh: forceFresh,
+            });
           }
         }
         throw err;
@@ -78,13 +142,18 @@ export function DrilldownPanel({
     load()
       .then((data) => {
         if (cancelled) return;
+        if (cacheGeneration(accountId) === gen) {
+          writeCached(accountId, cacheKey, data, Date.now(), gen);
+        }
         t.complete(requestId, queryKey);
         setRows(data.rows);
         setTimezone(data.timezone);
         setExpanded(new Set());
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load drilldown");
+        if (!cancelled && !cached) {
+          setError(err instanceof Error ? err.message : "Failed to load drilldown");
+        }
       })
       .finally(() => {
         t.finish(requestId);
@@ -94,7 +163,7 @@ export function DrilldownPanel({
       cancelled = true;
       t.cancel(requestId);
     };
-  }, [queryKey, waitingForParent]);
+  }, [queryKey, cacheKey, waitingForParent, refreshVersion]);
 
   function setLevel(index: number, value: string) {
     setCustomLevels((prev) => {

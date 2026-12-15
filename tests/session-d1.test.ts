@@ -19,19 +19,33 @@ beforeAll(async () => {
  */
 function failUserReads(db: D1Database, error: Error): { db: D1Database; attempts: () => number } {
   let attempts = 0;
+  const userStatements = new WeakSet<object>();
+  const rawStatements = new WeakMap<object, D1PreparedStatement>();
   const wrapped = new Proxy(db, {
     get(target, prop, receiver) {
+      if (prop === "batch") {
+        const batch = target.batch.bind(target) as <T = unknown>(
+          statements: D1PreparedStatement[],
+        ) => Promise<D1Result<T>[]>;
+        return async <T = unknown>(statements: D1PreparedStatement[]) => {
+          if (statements.some((s) => userStatements.has(s))) {
+            attempts += 1;
+            if (attempts === 1) throw error;
+          }
+          return batch<T>(statements.map((s) => rawStatements.get(s) ?? s));
+        };
+      }
       if (prop !== "prepare") return Reflect.get(target, prop, receiver);
       return (sql: string) => {
         const stmt = target.prepare(sql);
         if (!/from users/i.test(sql)) return stmt;
-        return new Proxy(stmt, {
+        const stmtProxy = new Proxy(stmt, {
           get(statement, key, statementReceiver) {
             if (key !== "bind") return Reflect.get(statement, key, statementReceiver);
             const bind = statement.bind.bind(statement) as (...args: unknown[]) => D1PreparedStatement;
             return (...args: unknown[]) => {
               const bound = bind(...args);
-              return new Proxy(bound, {
+              const boundProxy = new Proxy(bound, {
                 get(boundStatement, boundKey, boundReceiver) {
                   if (boundKey !== "first" && boundKey !== "all") {
                     return Reflect.get(boundStatement, boundKey, boundReceiver);
@@ -44,9 +58,17 @@ function failUserReads(db: D1Database, error: Error): { db: D1Database; attempts
                   };
                 },
               });
+              userStatements.add(bound);
+              userStatements.add(boundProxy);
+              rawStatements.set(boundProxy, bound);
+              return boundProxy;
             };
           },
         });
+        userStatements.add(stmt);
+        userStatements.add(stmtProxy);
+        rawStatements.set(stmtProxy, stmt);
+        return stmtProxy;
       };
     },
   });

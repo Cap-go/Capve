@@ -229,6 +229,39 @@ describe("Frankfurter rate cache", () => {
     expect(later.get(friday)).toEqual({ rate: 1.155, sourceDate: thursday });
     expect(calls).toHaveLength(1);
   });
+
+  it("aborts in-flight and sequential Frankfurter fetches promptly when signal aborts", async () => {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const fetchFn: typeof fetch = (input, init) => {
+      calls.push(String(input));
+      return new Promise((_, reject) => {
+        if (init?.signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
+    };
+
+    const pending = ensureEurUsdRates(
+      env.DB,
+      ["2026-09-14", "2026-09-15"],
+      fetchFn,
+      Date.parse("2026-09-20T00:00:00Z"),
+      controller.signal,
+    );
+    await expect.poll(() => calls.length).toBe(1);
+    controller.abort();
+    const rates = await pending;
+    expect(rates.size).toBe(0);
+    // Must not start follow-up single-day fetches after the range fetch was aborted.
+    expect(calls).toHaveLength(1);
+  });
 });
 
 describe("stored spend converts without a resync", () => {

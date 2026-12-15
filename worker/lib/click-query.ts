@@ -17,6 +17,7 @@ import {
   queryR2ArchivedDayClickCosts,
   queryR2ArchivedGroupedClicks,
   readGzipNdjson,
+  type RollupCache,
   utcDayEndMs,
   utcDayStartMs,
   utcDayString,
@@ -36,8 +37,9 @@ import {
   queryWaeClickCount,
   queryWaeClickLog,
   queryWaeCreativeClicks,
-  queryWaeDayClickCosts,
+  queryWaeDayClickCostsBatch,
   queryWaeGroupedClicks,
+  queryWaeGroupedClicksBatch,
   type ClickAggregateBucket,
 } from "./wae-clicks";
 import { localWaeProgramBounds } from "./wae-local";
@@ -361,7 +363,7 @@ export async function loadTieredClickPlan(
 }
 
 /** Entity-name lookup maps used to attach human-readable labels to WAE/R2 grouped rows. */
-type LabelLookup = {
+export type LabelLookup = {
   campaign?: Map<string, string>;
   affiliate?: Map<string, string>;
   offer?: Map<string, string>;
@@ -371,12 +373,24 @@ type LabelLookup = {
   network?: Map<string, { networkId: string | null; networkName: string | null }>;
 };
 
-export function labelQueryCount(programCount: number, dimensions: string[]): number {
+export type PreloadedLabels = Partial<LabelLookup>;
+
+export function labelQueryCount(
+  programCount: number,
+  dimensions: string[],
+  preloaded?: PreloadedLabels,
+): number {
   const needed = new Set(dimensions);
   const chunks = Math.ceil(programCount / 80);
-  return ["campaign", "affiliate", "path"].filter(d => needed.has(d)).length * chunks
-    + Number(needed.has("offer") || needed.has("network"))
-    + Number(needed.has("lander")) + Number(needed.has("traffic_source"));
+  const perProgramDims = (["campaign", "affiliate", "path"] as const).filter(
+    (d) => needed.has(d) && !preloaded?.[d],
+  ).length;
+  const needOfferOrNetwork =
+    (needed.has("offer") && !preloaded?.offer) ||
+    (needed.has("network") && !preloaded?.network);
+  const needLander = needed.has("lander") && !preloaded?.lander;
+  const needSource = needed.has("traffic_source") && !preloaded?.traffic_source;
+  return perProgramDims * chunks + Number(needOfferOrNetwork) + Number(needLander) + Number(needSource);
 }
 
 async function loadLabelLookups(
@@ -384,12 +398,13 @@ async function loadLabelLookups(
   userId: string,
   programIds: string[],
   dimensions: string[],
+  preloaded?: PreloadedLabels,
 ): Promise<LabelLookup> {
   const needed = new Set(dimensions);
-  const lookup: LabelLookup = {};
+  const lookup: LabelLookup = { ...preloaded };
   const tasks: Promise<void>[] = [];
 
-  if (needed.has("campaign") && programIds.length > 0) {
+  if (needed.has("campaign") && !lookup.campaign && programIds.length > 0) {
     tasks.push(
       (async () => {
         const map = new Map<string, string>();
@@ -405,7 +420,7 @@ async function loadLabelLookups(
       })(),
     );
   }
-  if (needed.has("affiliate") && programIds.length > 0) {
+  if (needed.has("affiliate") && !lookup.affiliate && programIds.length > 0) {
     tasks.push(
       (async () => {
         const map = new Map<string, string>();
@@ -423,7 +438,7 @@ async function loadLabelLookups(
       })(),
     );
   }
-  if (needed.has("offer") || needed.has("network")) {
+  if ((needed.has("offer") && !lookup.offer) || (needed.has("network") && !lookup.network)) {
     tasks.push(
       (async () => {
         const offerMap = new Map<string, string>();
@@ -441,12 +456,12 @@ async function loadLabelLookups(
           offerMap.set(r.id, r.name);
           netMap.set(r.id, { networkId: r.network_id, networkName: r.network_name });
         }
-        if (needed.has("offer")) lookup.offer = offerMap;
-        if (needed.has("network")) lookup.network = netMap;
+        if (needed.has("offer") && !lookup.offer) lookup.offer = offerMap;
+        if (needed.has("network") && !lookup.network) lookup.network = netMap;
       })(),
     );
   }
-  if (needed.has("lander")) {
+  if (needed.has("lander") && !lookup.lander) {
     tasks.push(
       (async () => {
         const map = new Map<string, string>();
@@ -459,7 +474,7 @@ async function loadLabelLookups(
       })(),
     );
   }
-  if (needed.has("path") && programIds.length > 0) {
+  if (needed.has("path") && !lookup.path && programIds.length > 0) {
     tasks.push(
       (async () => {
         const map = new Map<string, string>();
@@ -480,7 +495,7 @@ async function loadLabelLookups(
       })(),
     );
   }
-  if (needed.has("traffic_source")) {
+  if (needed.has("traffic_source") && !lookup.traffic_source) {
     tasks.push(
       (async () => {
         const map = new Map<string, string>();
@@ -551,6 +566,30 @@ function mapKeyAndLabel(
   };
 }
 
+/** Waits for all promises to settle before rethrowing the first rejection so parallel reads never dangle. */
+export async function settleAll<T extends readonly Promise<unknown>[]>(
+  promises: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (firstRejected) throw firstRejected.reason;
+  return results.map((r) => (r as PromiseFulfilledResult<unknown>).value) as {
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  };
+}
+
+const BATCHABLE_SINGLE_WAE_DIMS = new Set([
+  "campaign",
+  "date",
+  "week",
+  "month",
+  "hour",
+  "weekday",
+  "device_type",
+  "uniqueness",
+  "bot",
+]);
+
 /**
  * Executes WAE + R2 grouped click queries for all programs in `plan` and returns
  * per-program `GroupedClickRow[]` ready to merge directly into `getGroupedReport`.
@@ -560,7 +599,12 @@ export async function queryTieredExtraGroupedClicks(
   userId: string,
   plan: TieredClickPlan,
   by: string,
-  options: { then_by?: string[]; tz_offset_minutes?: number },
+  options: {
+    then_by?: string[];
+    tz_offset_minutes?: number;
+    preloaded_labels?: PreloadedLabels;
+    rollup_cache?: RollupCache;
+  },
 ): Promise<Array<{ programId: string; rows: GroupedClickRow[] }>> {
   if (!plan.hasNonD1Data) return [];
 
@@ -572,65 +616,126 @@ export async function queryTieredExtraGroupedClicks(
   const tzOffset = options.tz_offset_minutes ?? 0;
 
   const programIds = [...plan.byProgram.keys()];
-  const lookup = await loadLabelLookups(env.DB, userId, programIds, allDims);
+  const lookupPromise = loadLabelLookups(
+    env.DB,
+    userId,
+    programIds,
+    allDims,
+    options.preloaded_labels,
+  );
 
-  const perProgramBuckets = new Map<string, Map<string, { key: string | null; label: string | null; bucket: ClickAggregateBucket }>>();
-  const mergeProgramBucket = (
-    programId: string,
-    rawKey: string | null,
-    delta: ClickAggregateBucket,
-  ) => {
-    const mapped = mapKeyAndLabel(allDims, rawKey, lookup);
-    const mapKey = mapped.key ?? "\u0000";
-    let pMap = perProgramBuckets.get(programId);
-    if (!pMap) {
-      pMap = new Map();
-      perProgramBuckets.set(programId, pMap);
+  // Per program: raw key -> merged bucket. Merge each completed read immediately so large reports
+  // do not retain one full map per archived day or WAE chunk until all reads complete.
+  const rawByProgram = new Map<string, Map<string | null, ClickAggregateBucket>>();
+  const mergeRaw = (programId: string, map: Map<string | null, ClickAggregateBucket>) => {
+    let acc = rawByProgram.get(programId);
+    if (!acc) {
+      acc = new Map();
+      rawByProgram.set(programId, acc);
     }
-    let entry = pMap.get(mapKey);
-    if (!entry) {
-      entry = { key: mapped.key, label: mapped.label, bucket: emptyBucket() };
-      pMap.set(mapKey, entry);
+    for (const [rawKey, delta] of map) {
+      let bucket = acc.get(rawKey);
+      if (!bucket) {
+        bucket = emptyBucket();
+        acc.set(rawKey, bucket);
+      }
+      addBucket(bucket, delta);
     }
-    entry.label ??= mapped.label;
-    addBucket(entry.bucket, delta);
   };
-
-  // 1. WAE hot queries (per-program & per-interval in parallel).
   const waeTasks: Promise<void>[] = [];
-  for (const part of plan.byProgram.values()) {
-    for (const wr of part.waeRanges) {
+  const canBatchWae = !storageThenBy?.length && BATCHABLE_SINGLE_WAE_DIMS.has(storageBy);
+
+  if (canBatchWae) {
+    const groups = new Map<string, { from: number; to: number; programIds: string[] }>();
+    for (const part of plan.byProgram.values()) {
+      for (const wr of part.waeRanges) {
+        const key = `${wr.from}:${wr.to}`;
+        let group = groups.get(key);
+        if (!group) {
+          group = { from: wr.from, to: wr.to, programIds: [] };
+          groups.set(key, group);
+        }
+        group.programIds.push(part.programId);
+      }
+    }
+    for (const group of groups.values()) {
       waeTasks.push(
-        queryWaeGroupedClicks(
+        queryWaeGroupedClicksBatch(
           env,
-          part.programId,
+          group.programIds,
           storageBy,
-          wr.from,
-          wr.to,
+          group.from,
+          group.to,
           tzOffset,
-          storageThenBy,
-        ).then((map) => {
-          for (const [rawKey, bucket] of map) {
-            mergeProgramBucket(part.programId, rawKey, bucket);
-          }
+        ).then((byProgram) => {
+          for (const [programId, map] of byProgram) mergeRaw(programId, map);
         }),
       );
+    }
+  } else {
+    for (const part of plan.byProgram.values()) {
+      for (const wr of part.waeRanges) {
+        waeTasks.push(
+          queryWaeGroupedClicks(
+            env,
+            part.programId,
+            storageBy,
+            wr.from,
+            wr.to,
+            tzOffset,
+            storageThenBy,
+          ).then((map) => {
+            mergeRaw(part.programId, map);
+          }),
+        );
+      }
     }
   }
 
   // Give each worker one campaign-day so the rollup and raw archive read limits apply across
   // the entire report, while keeping the raw limiter scoped to this call (never module-global).
-  const days = [...plan.byProgram.values()].flatMap(part => part.r2Days);
+  const days = [...plan.byProgram.values()].flatMap((part) => part.r2Days);
   const rawLimiter = createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
-  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async day => {
+  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async (day) => {
     const range = plan.byProgram.get(day.program_id)?.effectiveRange;
     if (!range) return;
     const map = await queryR2ArchivedGroupedClicks(
-      env, [day], storageBy, range.from, range.to, tzOffset, storageThenBy, rawLimiter,
+      env,
+      [day],
+      storageBy,
+      range.from,
+      range.to,
+      tzOffset,
+      storageThenBy,
+      rawLimiter,
+      options.rollup_cache,
     );
-    for (const [rawKey, bucket] of map) mergeProgramBucket(day.program_id, rawKey, bucket);
+    mergeRaw(day.program_id, map);
   });
-  await Promise.all([...waeTasks, archived]);
+  const [lookup] = await settleAll([lookupPromise, ...waeTasks, archived] as const);
+
+  const perProgramBuckets = new Map<
+    string,
+    Map<string, { key: string | null; label: string | null; bucket: ClickAggregateBucket }>
+  >();
+  for (const [programId, raw] of rawByProgram) {
+    for (const [rawKey, delta] of raw) {
+      const mapped = mapKeyAndLabel(allDims, rawKey, lookup);
+      const mapKey = mapped.key ?? "\u0000";
+      let pMap = perProgramBuckets.get(programId);
+      if (!pMap) {
+        pMap = new Map();
+        perProgramBuckets.set(programId, pMap);
+      }
+      let entry = pMap.get(mapKey);
+      if (!entry) {
+        entry = { key: mapped.key, label: mapped.label, bucket: emptyBucket() };
+        pMap.set(mapKey, entry);
+      }
+      entry.label ??= mapped.label;
+      addBucket(entry.bucket, delta);
+    }
+  }
 
   const out: Array<{ programId: string; rows: GroupedClickRow[] }> = [];
   for (const [programId, pMap] of perProgramBuckets) {
@@ -660,52 +765,77 @@ export async function queryTieredImportedDayClickCosts(
   plan: TieredClickPlan,
   datesByProgram: Map<string, Set<string>>,
   tzOffsetMinutes?: number,
+  rollupCache?: RollupCache,
 ): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (!plan.hasNonD1Data) return out;
   const tz = tzOffsetMinutes ?? 0;
 
   const days: ArchiveDayRow[] = [];
-  const tasks: Promise<void>[] = [];
+  const waeGroups = new Map<string, { from: number; to: number; programIds: string[] }>();
   for (const [programId, dates] of datesByProgram) {
     if (dates.size === 0) continue;
     const part = plan.byProgram.get(programId);
     if (!part || !part.effectiveRange) continue;
 
     for (const wr of part.waeRanges) {
-      tasks.push(
-        queryWaeDayClickCosts(env, programId, wr.from, wr.to, tz).then(
-          (byDay) => {
-            let sum = 0;
-            for (const [day, cents] of byDay) {
-              if (dates.has(day)) sum += cents;
-            }
-            if (sum !== 0) out.set(programId, (out.get(programId) ?? 0) + sum);
-          },
-        ),
-      );
+      const key = `${wr.from}:${wr.to}`;
+      let group = waeGroups.get(key);
+      if (!group) {
+        group = { from: wr.from, to: wr.to, programIds: [] };
+        waeGroups.set(key, group);
+      }
+      group.programIds.push(programId);
     }
 
     for (const day of part.r2Days) {
       // A UTC partition can cover two local dates, including fractional offsets.
       const from = Math.max(part.effectiveRange.from, utcDayStartMs(day.day));
       const to = Math.min(part.effectiveRange.to, utcDayEndMs(day.day));
-      if (from <= to && (dates.has(utcDayString(from + tz * 60_000)) ||
-        dates.has(utcDayString(to + tz * 60_000)))) days.push(day);
+      if (
+        from <= to &&
+        (dates.has(utcDayString(from + tz * 60_000)) || dates.has(utcDayString(to + tz * 60_000)))
+      ) {
+        days.push(day);
+      }
     }
   }
 
+  const tasks = [...waeGroups.values()].map((group) =>
+    queryWaeDayClickCostsBatch(env, group.programIds, group.from, group.to, tz).then(
+      (costByProgram) => {
+        for (const [programId, byDay] of costByProgram) {
+          const dates = datesByProgram.get(programId);
+          if (!dates) continue;
+          let sum = 0;
+          for (const [day, cents] of byDay) {
+            if (dates.has(day)) sum += cents;
+          }
+          if (sum !== 0) out.set(programId, (out.get(programId) ?? 0) + sum);
+        }
+      },
+    ),
+  );
+
   const rawLimiter = createConcurrencyLimiter(R2_RAW_READ_CONCURRENCY);
-  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async row => {
+  const archived = mapConcurrent(days, R2_READ_CONCURRENCY, async (row) => {
     const programId = row.program_id;
     const range = plan.byProgram.get(programId)!.effectiveRange!;
     const dates = datesByProgram.get(programId)!;
-    const byDay = await queryR2ArchivedDayClickCosts(env, [row], range.from, range.to, tz, rawLimiter);
+    const byDay = await queryR2ArchivedDayClickCosts(
+      env,
+      [row],
+      range.from,
+      range.to,
+      tz,
+      rawLimiter,
+      rollupCache,
+    );
     for (const [day, cents] of byDay) {
       if (cents && dates.has(day)) out.set(programId, (out.get(programId) ?? 0) + cents);
     }
   });
-  await Promise.all([...tasks, archived]);
+  await settleAll([...tasks, archived] as const);
   return out;
 }
 

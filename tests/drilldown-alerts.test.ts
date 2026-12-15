@@ -575,5 +575,26 @@ describe("drilldown, timezone, automation, tracking domains", () => {
     tracker.finish(reqB); // B failed without completing
     expect(tracker.plan("A", false)).toBe("reuse");
     expect(tracker.plan("A", true)).toBe("reuse");
+
+    // Switching A -> B with stale cached rows invalidates loadedKey so canceling B and
+    // returning to A does not spuriously reuse B's displayed rows.
+    tracker.invalidateLoaded();
+    const reqBStale = tracker.start("B");
+    expect(tracker.plan("A", false)).toBe("fetch");
+    tracker.cancel(reqBStale);
+    expect(tracker.plan("A", false)).toBe("fetch");
+
+    // Forced refresh (after mutation): complete A, then invalidateLoaded() before starting refresh.
+    // Switching away and back (or failing refresh) must require a fresh fetch rather than reusing pre-mutation A.
+    const reqA3 = tracker.start("A");
+    tracker.complete(reqA3, "A");
+    expect(tracker.plan("A", false)).toBe("reuse");
+    tracker.invalidateLoaded();
+    const reqAFresh = tracker.start("A");
+    tracker.cancel(reqAFresh);
+    expect(tracker.plan("A", false)).toBe("fetch");
+    const reqAFail = tracker.start("A");
+    tracker.finish(reqAFail);
+    expect(tracker.plan("A", false)).toBe("fetch");
   });
 });
