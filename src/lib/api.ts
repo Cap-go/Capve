@@ -1,4 +1,9 @@
-import type { OnboardingStatus, OnboardingPreferences } from "../../shared/onboarding";
+import {
+  isSetupGuideSettled,
+  resumeGettingStartedOnEntry,
+  type OnboardingStatus,
+  type OnboardingPreferences,
+} from "../../shared/onboarding";
 import type { StripeSetupStatus } from "../../shared/stripe-setup";
 import type { BillingStatus, PlanId } from "../../shared/billing";
 import { moneyEntries } from "../../shared/currency";
@@ -7,6 +12,7 @@ import {
   dedupeInFlight,
   invalidateAccountCache,
   markOnboardingDoneCached,
+  markSetupGuideSettledCached,
   readCached,
   writeCached,
   writeCachedUser,
@@ -724,7 +730,8 @@ export const api = {
   onboarding: () => request<OnboardingStatus>("/api/onboarding"),
   updateOnboarding: async (body: OnboardingPreferences) => {
     const status = await request<OnboardingStatus>("/api/onboarding", { method: "PUT", body: JSON.stringify(body) });
-    markOnboardingDoneCached(requestAccount, Boolean(status.complete || status.dismissed));
+    markOnboardingDoneCached(requestAccount, !resumeGettingStartedOnEntry(status));
+    markSetupGuideSettledCached(requestAccount, isSetupGuideSettled(status));
     return status;
   },
   billing: () => request<BillingStatus>("/api/billing"),

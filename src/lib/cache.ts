@@ -13,6 +13,8 @@ import type { User } from "./api";
 const CACHE_PREFIX = "capve.cache.v1:";
 const USER_KEY = "capve.user.v1";
 const ONBOARDING_KEY_PREFIX = "capve.onboarding.done.v1:";
+/** Nav-only: true when checklist is settled (complete or real click/conversion). Not set for dismissed-only. */
+const ONBOARDING_SETTLED_KEY_PREFIX = "capve.onboarding.settled.v1:";
 const MAX_MEM_ENTRIES = 150;
 const MAX_STORAGE_BYTES = 512 * 1024;
 
@@ -219,10 +221,17 @@ export function invalidateAccountCache(
     try {
       const toRemove: string[] = [];
       const onboardingPrefix = accountId ? `${ONBOARDING_KEY_PREFIX}${accountId}` : ONBOARDING_KEY_PREFIX;
+      const settledPrefix = accountId ? `${ONBOARDING_SETTLED_KEY_PREFIX}${accountId}` : ONBOARDING_SETTLED_KEY_PREFIX;
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
         if (k?.startsWith(prefix)) toRemove.push(k);
-        else if (reason === "auth" && k && (accountId ? k === onboardingPrefix : k.startsWith(onboardingPrefix))) {
+        else if (
+          reason === "auth" &&
+          k &&
+          (accountId
+            ? k === onboardingPrefix || k === settledPrefix
+            : k.startsWith(onboardingPrefix) || k.startsWith(settledPrefix))
+        ) {
           toRemove.push(k);
         }
       }
@@ -297,6 +306,28 @@ export function markOnboardingDoneCached(accountId: string | null | undefined, d
     if (!store) return;
     if (done) store.setItem(`${ONBOARDING_KEY_PREFIX}${accountId}`, "1");
     else store.removeItem(`${ONBOARDING_KEY_PREFIX}${accountId}`);
+  } catch {
+    // ignore
+  }
+}
+
+/** True when Getting started should stay out of Tracking (settled traffic), independent of dismiss/skip. */
+export function isSetupGuideSettledCached(accountId: string | null | undefined): boolean {
+  if (!accountId) return false;
+  try {
+    return getStorage()?.getItem(`${ONBOARDING_SETTLED_KEY_PREFIX}${accountId}`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markSetupGuideSettledCached(accountId: string | null | undefined, settled: boolean): void {
+  if (!accountId) return;
+  try {
+    const store = getStorage();
+    if (!store) return;
+    if (settled) store.setItem(`${ONBOARDING_SETTLED_KEY_PREFIX}${accountId}`, "1");
+    else store.removeItem(`${ONBOARDING_SETTLED_KEY_PREFIX}${accountId}`);
   } catch {
     // ignore
   }

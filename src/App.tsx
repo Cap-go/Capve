@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api, SESSION_RETRYING_LABEL, sessionView } from "./lib/api";
 import { useAuth } from "./lib/auth";
-import { isOnboardingDoneCached, markOnboardingDoneCached } from "./lib/cache";
+import { isOnboardingDoneCached, markOnboardingDoneCached, markSetupGuideSettledCached } from "./lib/cache";
 import { DOC_CONTENT } from "./lib/docs-content";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { DocsLayout } from "./components/DocsLayout";
 import { AuthProvider } from "./lib/auth";
+import { isSetupGuideSettled, resumeGettingStartedOnEntry } from "../shared/onboarding";
 import { DASHBOARD_PATHS, dashboardEntryHref, legacyDashboardRedirect, type DashboardView } from "./lib/dashboard-route";
 import {
   ForgotPasswordPage,
@@ -133,8 +134,9 @@ function DashboardEntry() {
     if (!accountId || isOnboardingDoneCached(accountId)) return;
     let cancelled = false;
     api.onboarding().then((status) => {
-      const showOnboarding = !status.complete && !status.dismissed;
-      if (!showOnboarding) markOnboardingDoneCached(accountId, true);
+      const showOnboarding = resumeGettingStartedOnEntry(status);
+      markOnboardingDoneCached(accountId, !showOnboarding);
+      markSetupGuideSettledCached(accountId, isSetupGuideSettled(status));
       if (!cancelled) setTarget({ accountId, showOnboarding });
     }).catch(() => { if (!cancelled) setTarget({ accountId, showOnboarding: true }); });
     return () => { cancelled = true; };

@@ -56,7 +56,16 @@ import {
   type ProgramTracking,
   type TrafficSource,
 } from "../lib/api";
-import { cacheGeneration, invalidateAccountCache, onCacheInvalidated, readCached, writeCached } from "../lib/cache";
+import {
+  cacheGeneration,
+  invalidateAccountCache,
+  isSetupGuideSettledCached,
+  markOnboardingDoneCached,
+  markSetupGuideSettledCached,
+  onCacheInvalidated,
+  readCached,
+  writeCached,
+} from "../lib/cache";
 import { recordViewReady } from "../lib/perf";
 import { sourcesApi, type SourceLink } from "../lib/sources-api";
 import { useAuth } from "../lib/auth";
@@ -83,6 +92,11 @@ import {
   type CampaignSection,
 } from "../lib/campaign-route";
 
+import {
+  isSetupGuideSettled,
+  resumeGettingStartedOnEntry,
+  showGettingStartedInNav,
+} from "../../shared/onboarding";
 import { DASHBOARD_PATHS, type DashboardView } from "../lib/dashboard-route";
 
 const DASHBOARD_NAV: AppNavItem<DashboardView>[] = [
@@ -188,9 +202,23 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [billing, setBilling] = useState<BillingStatus | null>(
     () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
   );
+  // Settled cache is separate from entry-done (dismissed): dismissed-only keeps Getting started visible.
+  const [guideInNav, setGuideInNav] = useState(() => !isSetupGuideSettledCached(accountId));
   const billingSeqRef = useRef(0);
   const billingAccountRef = useRef(accountId);
   billingAccountRef.current = accountId;
+  useEffect(() => {
+    setGuideInNav(!isSetupGuideSettledCached(accountId));
+    if (!accountId) return;
+    let cancelled = false;
+    api.onboarding().then((status) => {
+      if (cancelled) return;
+      setGuideInNav(showGettingStartedInNav(status));
+      markOnboardingDoneCached(accountId, !resumeGettingStartedOnEntry(status));
+      markSetupGuideSettledCached(accountId, isSetupGuideSettled(status));
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [accountId]);
   const refreshBilling = useCallback(async (fresh = true): Promise<BillingStatus | null> => {
     const currentAccountId = billingAccountRef.current;
     if (!currentAccountId) return null;
@@ -632,7 +660,11 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const visibleStats = !reportsLocked && stats && stats.program.id === selectedId ? stats : null;
 
   const navItems: AppNavItem<DashboardView>[] = [
-    ...DASHBOARD_NAV.filter(({ key }) => !user.impersonating || key !== "mcp"),
+    ...DASHBOARD_NAV.filter(({ key }) => {
+      if (key === "gettingStarted" && !guideInNav) return false;
+      if (user.impersonating && key === "mcp") return false;
+      return true;
+    }),
     ...(user.is_platform_admin
       ? [{ key: "admin" as const, label: "Admin", icon: "admin" as const, group: "Workspace" }]
       : []),
@@ -651,6 +683,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
       title={inCampaign ? undefined : PAGE_COPY[page].title}
       description={inCampaign ? undefined : PAGE_COPY[page].description}
       notice={user.email_verified === false ? <VerifyEmailBanner /> : undefined}
+      setupGuideHref={guideInNav ? undefined : DASHBOARD_PATHS.gettingStarted}
     >
       {page !== "billing" && <TrialBanner billing={billing} />}
       {reportsLocked && page !== "billing" && <ReportingLock billing={billing} />}

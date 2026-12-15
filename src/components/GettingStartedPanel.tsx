@@ -114,7 +114,7 @@ export function GettingStartedPanel({ user }: { user: User }) {
           <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => void preferences({ dismissed: !status.dismissed })}>
             {status.dismissed ? "Show this guide when I sign in" : "Skip this guide on sign-in"}
           </button>
-          {status.dismissed && <p className="text-sm text-[var(--velo-muted)]">You can always return from Getting started in the sidebar. Setup reminders are paused.</p>}
+          {status.dismissed && <p className="text-sm text-[var(--velo-muted)]">You can always reopen this page from Getting started in the sidebar, or Setup guide under Support once tracking is active. Setup reminders are paused.</p>}
         </>}
       </section>
     </>}

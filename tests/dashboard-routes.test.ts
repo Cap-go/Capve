@@ -1,6 +1,70 @@
 import { describe, expect, it } from "vitest";
+import {
+  isSetupGuideSettled,
+  resumeGettingStartedOnEntry,
+  showGettingStartedInNav,
+  type OnboardingStatus,
+} from "../shared/onboarding";
 import { DASHBOARD_PATHS, dashboardEntryHref, legacyDashboardRedirect, legacyDashboardHref } from "../src/lib/dashboard-route";
 import { campaignHref } from "../src/lib/campaign-route";
+
+function status(partial: Partial<OnboardingStatus> & Pick<OnboardingStatus, "steps">): OnboardingStatus {
+  return {
+    accountId: "acc",
+    campaignId: null,
+    nextStep: null,
+    complete: false,
+    dismissed: false,
+    emailTips: false,
+    ...partial,
+  };
+}
+
+describe("getting started visibility", () => {
+  it("keeps the guide for unfinished accounts without traffic", () => {
+    const early = status({
+      steps: { verify: true, campaign: true, click: false, conversion: false },
+      nextStep: "click",
+    });
+    expect(isSetupGuideSettled(early)).toBe(false);
+    expect(showGettingStartedInNav(early)).toBe(true);
+    expect(resumeGettingStartedOnEntry(early)).toBe(true);
+    expect(resumeGettingStartedOnEntry({ ...early, dismissed: true })).toBe(false);
+    expect(showGettingStartedInNav(early)).toBe(true);
+  });
+
+  it("hides the Tracking item once setup is complete or the account has clicks/conversions", () => {
+    const complete = status({
+      complete: true,
+      steps: { verify: true, campaign: true, click: true, conversion: true },
+    });
+    const withClick = status({
+      steps: { verify: true, campaign: true, click: true, conversion: false },
+      nextStep: "conversion",
+    });
+    const withConversion = status({
+      steps: { verify: false, campaign: true, click: false, conversion: true },
+      nextStep: "verify",
+    });
+    for (const settled of [complete, withClick, withConversion]) {
+      expect(isSetupGuideSettled(settled)).toBe(true);
+      expect(showGettingStartedInNav(settled)).toBe(false);
+      expect(resumeGettingStartedOnEntry(settled)).toBe(false);
+      expect(dashboardEntryHref(resumeGettingStartedOnEntry(settled), "", "")).toBe("/app/campaigns");
+    }
+  });
+
+  it("keeps nav visibility independent of dismiss: settled cache, not entry-done", () => {
+    const dismissedUnsettled = status({
+      dismissed: true,
+      steps: { verify: true, campaign: true, click: false, conversion: false },
+      nextStep: "click",
+    });
+    expect(resumeGettingStartedOnEntry(dismissedUnsettled)).toBe(false);
+    expect(showGettingStartedInNav(dismissedUnsettled)).toBe(true);
+    expect(isSetupGuideSettled(dismissedUnsettled)).toBe(false);
+  });
+});
 
 describe("dashboard URLs", () => {
   it("resumes onboarding for attribution parameters while preserving explicit legacy links", () => {
