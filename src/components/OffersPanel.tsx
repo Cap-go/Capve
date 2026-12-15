@@ -13,6 +13,7 @@ import {
 } from "../lib/api";
 import {
   calendarDay,
+  campaignNeedsOfferForDeal,
   campaignsForBrand,
   centsToAmount,
   dealPeriod,
@@ -589,6 +590,7 @@ function BrandDialog({
   const campaigns = campaignsForBrand(brand.id, programs, allOffers);
   const active = campaigns.filter((program) => program.status === "active");
   const paused = campaigns.filter((program) => program.status !== "active");
+  const needsOfferForDeal = campaigns.some((program) => campaignNeedsOfferForDeal(program, offers));
 
   useEffect(() => {
     setName(brand.name);
@@ -901,6 +903,9 @@ function BrandDialog({
             </p>
           ) : (
             <>
+              {needsOfferForDeal && (
+                <p className="hint">Pick an offer to apply this brand&apos;s deal to revenue.</p>
+              )}
               {active.length > 0 && !hasOpenDeal(brand.deals) && (
                 <p className="hint">These campaigns are active. Revenue stays zero until this brand has an FTD, registration, or RS % deal.</p>
               )}

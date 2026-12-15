@@ -96,11 +96,23 @@ programs.post("/", async (c) => {
   if (offerLocked && offerId && !(await entityBelongsTo(c.env.DB, "offer", offerId, session.account_id))) {
     return c.json({ error: "Invalid offer_id" }, 400);
   }
-  const brandLocked = body.brand_locked === true || body.brand_locked === 1 ? 1 : 0;
-  const brandId =
-    typeof body.brand_id === "string" && body.brand_id.trim() ? body.brand_id.trim() : null;
-  if (brandLocked && brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
-    return c.json({ error: "Invalid brand_id" }, 400);
+  // Same as PATCH: brand_id alone is an explicit choice (locked). brand_locked false
+  // unlocks and lets auto-link fill brand_id after create.
+  let brandLocked = 0;
+  let brandId: string | null = null;
+  if (body.brand_locked !== undefined || body.brand_id !== undefined) {
+    brandLocked =
+      body.brand_locked === undefined
+        ? 1
+        : body.brand_locked === true || body.brand_locked === 1
+          ? 1
+          : 0;
+    brandId =
+      typeof body.brand_id === "string" && body.brand_id.trim() ? body.brand_id.trim() : null;
+    if (brandLocked && brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
+      return c.json({ error: "Invalid brand_id" }, 400);
+    }
+    if (!brandLocked) brandId = null;
   }
 
   const secret = convertSecret();
@@ -113,7 +125,7 @@ programs.post("/", async (c) => {
     destination_url: destination?.toString() ?? null,
     offer_id: offerLocked ? offerId : null,
     offer_locked: offerLocked,
-    brand_id: brandLocked ? brandId : null,
+    brand_id: brandId,
     brand_locked: brandLocked,
     convert_secret: secret,
     group_id: groupId,

@@ -72,7 +72,9 @@ export function hostLabels(url: string | null | undefined): string[] {
 }
 
 /**
- * Match brands whose name appears as a hostname label (or concatenated labels).
+ * Match brands whose name equals a hostname label, or equals an exact join of
+ * adjacent labels (e.g. bet.sson → Betsson). No substring / includes matching —
+ * short brands like "Record" must not hitch onto tracker hosts.
  * Longest brand key wins per URL; conflicting brands across URLs return null.
  */
 export function brandIdFromUrls(
@@ -87,12 +89,28 @@ export function brandIdFromUrls(
 
   const matched = new Set<string>();
   for (const url of urls) {
-    const labels = hostLabels(url);
+    const labels = hostLabels(url).map((label) => brandMatchKey(label)).filter(Boolean);
     if (labels.length === 0) continue;
-    const joined = labels.join("");
     let hit: string | null = null;
     for (const row of keyed) {
-      if (labels.some((label) => label === row.key || label.includes(row.key)) || joined.includes(row.key)) {
+      if (labels.some((label) => label === row.key)) {
+        hit = row.brand.id;
+        break;
+      }
+      // Adjacent label joins only (exact equality), e.g. ["bet","sson"] → "betsson".
+      let foundAdjacent = false;
+      for (let start = 0; start < labels.length && !foundAdjacent; start++) {
+        let joined = labels[start]!;
+        for (let end = start + 1; end < labels.length; end++) {
+          joined += labels[end]!;
+          if (joined === row.key) {
+            foundAdjacent = true;
+            break;
+          }
+          if (joined.length >= row.key.length) break;
+        }
+      }
+      if (foundAdjacent) {
         hit = row.brand.id;
         break;
       }

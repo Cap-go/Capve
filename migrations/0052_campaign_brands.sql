@@ -26,24 +26,18 @@ SET brand_id = COALESCE(
 )
 WHERE brand_id IS NULL AND brand_locked = 0;
 
--- 2) Campaign name prefix: name starts with a brand name for this account, then end or a separator.
--- Prefer the longest brand name when several match. Domain-based linking runs in the Worker.
+-- 2) Campaign name prefix: same rules as brandIdFromCampaignName (prefix + end/separator).
+-- Do not use LIKE with '_' / '%' — those are wildcards. Prefer the longest brand name.
 UPDATE programs
 SET brand_id = (
   SELECT b.id
   FROM brands b
   WHERE b.user_id = programs.user_id
+    AND length(b.name) >= 2
+    AND lower(substr(programs.name, 1, length(b.name))) = lower(b.name)
     AND (
-      lower(programs.name) = lower(b.name)
-      OR lower(programs.name) LIKE lower(b.name) || ' %'
-      OR lower(programs.name) LIKE lower(b.name) || '-%'
-      OR lower(programs.name) LIKE lower(b.name) || '_%'
-      OR lower(programs.name) LIKE lower(b.name) || ':%'
-      OR lower(programs.name) LIKE lower(b.name) || '/%'
-      OR lower(programs.name) LIKE lower(b.name) || '|%'
-      OR lower(programs.name) LIKE lower(b.name) || '.%'
-      OR lower(programs.name) LIKE lower(b.name) || ',%'
-      OR lower(programs.name) LIKE lower(b.name) || '(%'
+      length(programs.name) = length(b.name)
+      OR substr(programs.name, length(b.name) + 1, 1) IN (' ', '_', '-', ':', '/', '|', '.', ',', '(')
     )
   ORDER BY length(b.name) DESC, b.name ASC
   LIMIT 1
@@ -53,16 +47,10 @@ WHERE brand_id IS NULL
   AND EXISTS (
     SELECT 1 FROM brands b
     WHERE b.user_id = programs.user_id
+      AND length(b.name) >= 2
+      AND lower(substr(programs.name, 1, length(b.name))) = lower(b.name)
       AND (
-        lower(programs.name) = lower(b.name)
-        OR lower(programs.name) LIKE lower(b.name) || ' %'
-        OR lower(programs.name) LIKE lower(b.name) || '-%'
-        OR lower(programs.name) LIKE lower(b.name) || '_%'
-        OR lower(programs.name) LIKE lower(b.name) || ':%'
-        OR lower(programs.name) LIKE lower(b.name) || '/%'
-        OR lower(programs.name) LIKE lower(b.name) || '|%'
-        OR lower(programs.name) LIKE lower(b.name) || '.%'
-        OR lower(programs.name) LIKE lower(b.name) || ',%'
-        OR lower(programs.name) LIKE lower(b.name) || '(%'
+        length(programs.name) = length(b.name)
+        OR substr(programs.name, length(b.name) + 1, 1) IN (' ', '_', '-', ':', '/', '|', '.', ',', '(')
       )
   );

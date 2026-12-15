@@ -16,8 +16,38 @@ type ProgramBrandRow = {
 };
 
 /**
+ * One-shot Worker host-label backfill that SQL migration 0052 cannot do.
+ * Runs at most once per account (account_settings.campaign_brands_host_backfilled).
+ */
+export async function ensureCampaignBrandHostBackfill(
+  db: D1Database,
+  accountId: string,
+): Promise<void> {
+  const row = await db
+    .prepare(
+      "SELECT campaign_brands_host_backfilled AS done FROM account_settings WHERE user_id = ?",
+    )
+    .bind(accountId)
+    .first<{ done: number | null }>();
+  if (row && Number(row.done) === 1) return;
+
+  await relinkUnlockedCampaignBrands(db, accountId);
+  await db
+    .prepare(
+      `INSERT INTO account_settings (user_id, timezone, updated_at, campaign_brands_host_backfilled)
+       VALUES (?, 'UTC', ?, 1)
+       ON CONFLICT(user_id) DO UPDATE SET
+         campaign_brands_host_backfilled = 1,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(accountId, Date.now())
+    .run();
+}
+
+/**
  * Fill brand_id on unlocked campaigns (brand_locked = 0) from offer, URL host, then name.
  * Idempotent: skips rows that already hold the inferred brand; never touches locked brands.
+ * Call from write paths that change inference inputs — not from listPrograms.
  */
 export async function relinkUnlockedCampaignBrands(
   db: D1Database,

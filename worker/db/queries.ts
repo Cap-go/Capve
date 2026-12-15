@@ -113,8 +113,6 @@ export async function markEmailVerified(db: D1Database, userId: string) {
 }
 
 export async function listPrograms(db: D1Database, userId: string): Promise<Program[]> {
-  // Idempotent backfill so existing installs pick up brands after deploy without a job.
-  await relinkUnlockedCampaignBrands(db, userId);
   const { results } = await db
     .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.user_id = ? ORDER BY p.created_at DESC`)
     .bind(userId)

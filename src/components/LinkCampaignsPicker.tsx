@@ -85,8 +85,14 @@ export function LinkCampaignsPicker({
   return (
     <div className="link-campaigns-picker">
       <p className="hint">
-        Link campaigns to {brandName}. A manual link is never overwritten by auto-link.
+        Link campaigns to {brandName} for the list. Deal revenue still needs an offer of this brand. A manual link
+        is never overwritten by auto-link.
       </p>
+      {brandOffers.length === 1 && (
+        <p className="hint">
+          Using offer “{brandOffers[0]!.name}” so this brand’s deal can price conversions.
+        </p>
+      )}
       {brandOffers.length > 1 && (
         <label className="block space-y-2">
           <span className="text-sm font-medium text-[var(--velo-muted)]">Offer for deal revenue</span>
@@ -95,6 +101,7 @@ export function LinkCampaignsPicker({
             value={offerId}
             onChange={(event) => setOfferId(event.target.value)}
             aria-label="Offer for deal revenue"
+            required
           >
             <option value="">Select an offer…</option>
             {brandOffers.map((offer) => (
@@ -107,8 +114,8 @@ export function LinkCampaignsPicker({
       )}
       {brandOffers.length === 0 && (
         <p className="hint">
-          This brand has no offer yet. Campaigns will be branded for the list; add an offer later so deal revenue
-          can apply.
+          This brand has no offer yet. Campaigns will show the brand on the list only; add an offer later and link
+          again (or set the offer on the campaign) before deal revenue applies.
         </p>
       )}
       <input

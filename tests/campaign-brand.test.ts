@@ -30,6 +30,34 @@ describe("campaign brand inference", () => {
         ],
       ),
     ).toBeNull();
+    // Adjacent label join (exact), e.g. bet.sson → Betsson
+    expect(
+      brandIdFromUrls(["https://go.bet.sson.com/x"], [{ id: "brd_bet", name: "Betsson" }]),
+    ).toBe("brd_bet");
+  });
+
+  it("does not match host label substrings (old includes() false positives)", () => {
+    // "Rec" used to match via label.includes("rec") on "record"; exact-only must not.
+    expect(
+      brandIdFromUrls(["https://record.betsson.co/offer"], [{ id: "brd_rec", name: "Rec" }]),
+    ).toBeNull();
+    // "Click" inside a longer label (myclicks) must not match.
+    expect(
+      brandIdFromUrls(["https://myclicks.tracker.example/x"], [{ id: "brd_click", name: "Click" }]),
+    ).toBeNull();
+    // Full joined host substring (recordbetssonco.includes("record")) must not match without
+    // an exact label or exact adjacent join.
+    expect(
+      brandIdFromUrls(["https://go.xxrecordyy.example/x"], [{ id: "brd_rec", name: "Record" }]),
+    ).toBeNull();
+    // Exact label still matches
+    expect(
+      brandIdFromUrls(["https://record.example/x"], [{ id: "brd_rec", name: "Record" }]),
+    ).toBe("brd_rec");
+    // Exact adjacent join still matches
+    expect(
+      brandIdFromUrls(["https://go.rec.ord.example/x"], [{ id: "brd_rec", name: "Record" }]),
+    ).toBe("brd_rec");
   });
 
   it("matches a campaign name prefix and prefers the longest brand", () => {
@@ -204,6 +232,21 @@ describe("campaign brand API", () => {
     });
     // Host would otherwise suggest Inkabet; locked Betsson must stay.
     expect(body.program?.brand_id).not.toBe(inkabet.id);
+
+    // brand_id alone (no brand_locked) also locks — same as PATCH.
+    const implied = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+      body: JSON.stringify({
+        name: "Implied lock create",
+        destination_url: "https://go.inkabet.pe/land2",
+        brand_id: betsson.id,
+      }),
+    });
+    expect(implied.status).toBe(201);
+    expect(
+      (await implied.json<{ program: { brand_id: string; brand_locked: number } }>()).program,
+    ).toMatchObject({ brand_id: betsson.id, brand_locked: 1 });
   });
 
   it("links and unlinks campaigns on a brand with a locked brand_id", async () => {
@@ -269,7 +312,7 @@ describe("campaign brand API", () => {
     });
   });
 
-  it("links from a creative destination host on create", async () => {
+  it("links from a creative destination host on creative create (not on list GET)", async () => {
     const { authHeaders } = await auth();
     const betsson = await createBrand(authHeaders, "Betsson");
     const created = await SELF.fetch("http://localhost/api/programs", {
@@ -291,13 +334,57 @@ describe("campaign brand API", () => {
     });
     expect(creative.status).toBe(201);
 
+    const after = await SELF.fetch(`http://localhost/api/programs/${program.id}`, {
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+    });
+    expect(after.status).toBe(200);
+    expect((await after.json<{ program: { brand_id: string | null } }>()).program.brand_id).toBe(
+      betsson.id,
+    );
+  });
+
+  it("relinks unlocked campaigns when a brand is created or renamed", async () => {
+    const { authHeaders } = await auth();
+    const created = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+      body: JSON.stringify({
+        name: "NewBrand Push CO",
+        destination_url: "https://go.newbrand.example/land",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const program = (await created.json<{ program: { id: string; brand_id: string | null } }>()).program;
+    expect(program.brand_id).toBeNull();
+
+    const brand = await createBrand(authHeaders, "NewBrand");
+    const afterCreate = await SELF.fetch(`http://localhost/api/programs/${program.id}`, {
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+    });
+    expect(
+      (await afterCreate.json<{ program: { brand_id: string | null } }>()).program.brand_id,
+    ).toBe(brand.id);
+
+    const renamed = await SELF.fetch(`http://localhost/api/entities/brands/${brand.id}`, {
+      method: "PATCH",
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+      body: JSON.stringify({ name: "RenamedBrand" }),
+    });
+    expect(renamed.status).toBe(200);
+
+    const other = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers: { ...authHeaders, ...BROWSER_HEADERS },
+      body: JSON.stringify({ name: "RenamedBrand Native" }),
+    });
+    expect(other.status).toBe(201);
+    // createProgram relinks by name; rename also relinks existing unlocked rows.
     const listed = await SELF.fetch("http://localhost/api/programs", {
       headers: { ...authHeaders, ...BROWSER_HEADERS },
     });
-    expect(listed.status).toBe(200);
-    const row = (await listed.json<{ programs: Array<{ id: string; brand_id: string | null }> }>()).programs.find(
-      (item) => item.id === program.id,
-    );
-    expect(row?.brand_id).toBe(betsson.id);
+    const programs = (await listed.json<{ programs: Array<{ id: string; name: string; brand_id: string | null }> }>())
+      .programs;
+    expect(programs.find((row) => row.id === program.id)?.brand_id).toBeNull();
+    expect(programs.find((row) => row.name === "RenamedBrand Native")?.brand_id).toBe(brand.id);
   });
 });
