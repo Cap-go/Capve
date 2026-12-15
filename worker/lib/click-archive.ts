@@ -237,8 +237,20 @@ export async function putGzipJsonIfMatch(
 }
 
 export type RollupSummary = Pick<DailyClickRollup, "total" | "byHour">;
-export type RollupCache = Map<string, Promise<RollupSummary | null>>;
+export type RollupCache = {
+  inFlight: Map<string, Promise<RollupSummary | null>>;
+  completed: Map<string, RollupSummary | null>;
+  maxCompleted: number;
+};
 const MAX_ROLLUP_CACHE_ENTRIES = 512;
+
+export function createRollupCache(maxCompleted = MAX_ROLLUP_CACHE_ENTRIES): RollupCache {
+  return {
+    inFlight: new Map(),
+    completed: new Map(),
+    maxCompleted: Math.max(0, Math.trunc(maxCompleted)),
+  };
+}
 
 export async function getGzipJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   const obj = await bucket.get(key);
@@ -257,17 +269,37 @@ async function getCachedDailyRollupSummary(
       full ? { total: full.total, byHour: full.byHour } : null,
     );
   if (!cache) return loadSummary();
-  const hit = cache.get(key);
-  if (hit) return hit;
-  if (cache.size >= MAX_ROLLUP_CACHE_ENTRIES) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+  if (cache.completed.has(key)) {
+    const val = cache.completed.get(key) ?? null;
+    cache.completed.delete(key);
+    cache.completed.set(key, val);
+    return val;
   }
-  const promise = loadSummary().catch((err) => {
-    if (cache.get(key) === promise) cache.delete(key);
-    throw err;
-  });
-  cache.set(key, promise);
+  const hit = cache.inFlight.get(key);
+  if (hit) return hit;
+  const promise = loadSummary().then(
+    (summary) => {
+      if (cache.maxCompleted > 0) {
+        if (cache.completed.has(key)) {
+          cache.completed.delete(key);
+        } else {
+          while (cache.completed.size >= cache.maxCompleted) {
+            const oldest = cache.completed.keys().next().value;
+            if (oldest === undefined) break;
+            cache.completed.delete(oldest);
+          }
+        }
+        cache.completed.set(key, summary);
+      }
+      if (cache.inFlight.get(key) === promise) cache.inFlight.delete(key);
+      return summary;
+    },
+    (err) => {
+      if (cache.inFlight.get(key) === promise) cache.inFlight.delete(key);
+      throw err;
+    },
+  );
+  cache.inFlight.set(key, promise);
   return promise;
 }
 

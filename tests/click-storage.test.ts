@@ -4863,6 +4863,15 @@ describe("late LP delivery and archive retention", () => {
       expect(batchSqls[0]).not.toContain("GROUP BY index1");
       expect(batchSqls[1]).toContain("GROUP BY program_id, k0");
       expect(batchSqls[5]).toContain("GROUP BY program_id, day");
+
+      // Over a 90-day span, `week` queries group by daily buckets in WAE SQL, so 50 campaigns
+      // must split into 3 chunks (floor(2000 / 91) = 21 campaigns/query) to stay under the 2,000-row cap.
+      batchSqls.length = 0;
+      const fiftyIds = Array.from({ length: 50 }, (_, idx) => `prg_90d_${idx + 1}`);
+      const from90 = Date.UTC(2026, 8, 1, 0, 0, 0);
+      const to90 = from90 + 90 * 86_400_000 - 1;
+      await queryWaeGroupedClicksBatch(remoteEnv, fiftyIds, "week", from90, to90, 0);
+      expect(batchSqls).toHaveLength(3);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -4919,25 +4928,144 @@ describe("late LP delivery and archive retention", () => {
     expect(rowA?.profit_by_currency?.EUR).toBe(-300);
     expect(r2Gets.get(rKey)).toBe(1);
 
-    const { queryR2ArchivedGroupedClicks, queryR2ArchivedDayClickCosts } = await import("../worker/lib/click-archive");
-    const archiveRow = {
+    const { createRollupCache, queryR2ArchivedGroupedClicks, queryR2ArchivedDayClickCosts } = await import(
+      "../worker/lib/click-archive"
+    );
+    const makeArchiveRow = (day: string, rollupKey: string) => ({
       program_id: seededA.programId,
-      day: archiveDay,
+      day,
       source: "d1" as const,
       clicks_count: 5,
       real_clicks_count: 5,
-      rollup_key: rKey,
+      rollup_key: rollupKey,
       raw_keys_json: "[]",
       archived_at: Date.now(),
       pruned_at: Date.now(),
-    };
-    const cache = new Map();
+    });
+    const archiveRow = makeArchiveRow(archiveDay, rKey);
+    const cache = createRollupCache();
     const countedEnv = { ...testEnv, CLICKS_ARCHIVE: countingBucket };
     await queryR2ArchivedGroupedClicks(countedEnv, [archiveRow], "campaign", undefined, undefined, 0, undefined, undefined, cache);
     await queryR2ArchivedDayClickCosts(countedEnv, [archiveRow], Date.UTC(2025, 9, 1, 0, 0, 0), Date.UTC(2025, 9, 1, 23, 59, 59, 999), 0, undefined, cache);
     expect(r2Gets.get(rKey)).toBe(2);
-    const cachedSummary = await cache.get(rKey);
+    const cachedSummary = cache.completed.get(rKey)!;
     expect(Object.keys(cachedSummary).sort()).toEqual(["byHour", "total"]);
     expect("byDim" in cachedSummary).toBe(false);
+
+    // Cache churn must never evict slow in-flight reads, and rejected reads must not stick.
+    const churnDays = ["2025-10-02", "2025-10-03", "2025-10-04", "2025-10-05", "2025-10-06"] as const;
+    const churnKeys = churnDays.map((d) => rollupKeyFor(seededA.programId, d));
+    for (let i = 0; i < churnDays.length; i++) {
+      const r = createEmptyRollup(seededA.programId, churnDays[i]!, "d1");
+      r.total = { clicks: i + 1, unique_clicks: i + 1, bots: 0, lp_clicks: 0, click_cost_cents: 10 };
+      await putGzipJson(env.CLICKS_ARCHIVE, churnKeys[i]!, r);
+    }
+
+    const slowKey = churnKeys[0]!;
+    const failKey = churnKeys[4]!;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let failOnce = true;
+    const churnEnv = {
+      ...testEnv,
+      CLICKS_ARCHIVE: new Proxy(countingBucket, {
+        get(target, prop, receiver) {
+          if (prop === "get") {
+            return async (key: string, ...rest: unknown[]) => {
+              if (key === slowKey) await slowGate;
+              if (key === failKey && failOnce) {
+                failOnce = false;
+                throw new Error("transient R2 error");
+              }
+              return (target.get as (k: string, ...args: unknown[]) => Promise<R2ObjectBody | null>)(key, ...rest);
+            };
+          }
+          const v = Reflect.get(target, prop, receiver);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      }),
+    };
+
+    const boundedCache = createRollupCache(2);
+    const slowPromise1 = queryR2ArchivedGroupedClicks(
+      churnEnv,
+      [makeArchiveRow(churnDays[0]!, slowKey)],
+      "campaign",
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      boundedCache,
+    );
+    await expect.poll(() => boundedCache.inFlight.has(slowKey)).toBe(true);
+
+    // Churn through 3 distinct completed keys (> maxCompleted = 2) while `slowKey` is pending.
+    for (let i = 1; i <= 3; i++) {
+      await queryR2ArchivedGroupedClicks(
+        churnEnv,
+        [makeArchiveRow(churnDays[i]!, churnKeys[i]!)],
+        "campaign",
+        undefined,
+        undefined,
+        0,
+        undefined,
+        undefined,
+        boundedCache,
+      );
+    }
+    expect(boundedCache.completed.size).toBe(2);
+    expect(boundedCache.inFlight.has(slowKey)).toBe(true);
+
+    // Second concurrent reader for `slowKey` must reuse the same in-flight promise.
+    const slowPromise2 = queryR2ArchivedGroupedClicks(
+      churnEnv,
+      [makeArchiveRow(churnDays[0]!, slowKey)],
+      "campaign",
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      boundedCache,
+    );
+    releaseSlow();
+    const [res1, res2] = await Promise.all([slowPromise1, slowPromise2]);
+    expect(res1.get(seededA.programId)?.clicks).toBe(1);
+    expect(res2.get(seededA.programId)?.clicks).toBe(1);
+    expect(r2Gets.get(slowKey)).toBe(1);
+    expect(boundedCache.inFlight.has(slowKey)).toBe(false);
+    expect(boundedCache.completed.size).toBe(2);
+
+    // Rejected read clears `inFlight` and does not enter `completed`, allowing subsequent retry.
+    await expect(
+      queryR2ArchivedGroupedClicks(
+        churnEnv,
+        [makeArchiveRow(churnDays[4]!, failKey)],
+        "campaign",
+        undefined,
+        undefined,
+        0,
+        undefined,
+        undefined,
+        boundedCache,
+      ),
+    ).rejects.toThrow("transient R2 error");
+    expect(boundedCache.inFlight.has(failKey)).toBe(false);
+    expect(boundedCache.completed.has(failKey)).toBe(false);
+    const recovered = await queryR2ArchivedGroupedClicks(
+      churnEnv,
+      [makeArchiveRow(churnDays[4]!, failKey)],
+      "campaign",
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      boundedCache,
+    );
+    expect(recovered.get(seededA.programId)?.clicks).toBe(5);
   });
 });

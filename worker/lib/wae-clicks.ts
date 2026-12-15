@@ -1430,8 +1430,8 @@ function maxRowsPerProgramForDim(dimension: string, spanDays: number): number | 
     case "month":
       return Math.max(1, Math.ceil(spanDays / 28) + 1);
     case "week":
-      return Math.max(1, Math.ceil(spanDays / 7) + 1);
     case "date":
+      // `week` groups by local YYYY-MM-DD in WAE SQL and collapses into weeks in JS afterwards.
       return spanDays;
     default:
       return null;

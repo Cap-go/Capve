@@ -1,6 +1,6 @@
 import { HTTPException } from "hono/http-exception";
 import type { Env, Program } from "../types";
-import type { RollupCache } from "../lib/click-archive";
+import { createRollupCache, type RollupCache } from "../lib/click-archive";
 import {
   exportTieredClickLogCsvPages,
   hasTieredClickStorage,
@@ -1989,7 +1989,7 @@ export async function listCampaignReports(
   budget.assertAvailable(groupedCalls + importedPlan.d1Calls + fxCalls);
   budget.reserve(importedPlan.d1Calls + fxCalls);
 
-  const rollupCache: RollupCache = new Map();
+  const rollupCache = createRollupCache();
   const preloadedLabels: PreloadedLabels = {
     campaign: new Map(programs.map((program) => [program.id, program.name])),
   };
