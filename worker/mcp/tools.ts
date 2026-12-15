@@ -237,6 +237,8 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         group_id: str("Group used to organize this campaign; take its id from list_groups. Omit to leave it ungrouped."),
         offer_id: str("Offer for a direct link. Omit to match the destination URL. The offer's brand deal prices a missing or zero postback payout."),
         offer_locked: bool("True to keep offer_id. False or omitted matches the destination URL and may replace offer_id."),
+        brand_id: str("Brand for the campaigns list. Take its id from list_brands. Sending brand_id locks it (same as update_campaign) unless brand_locked is false. Omit with brand_locked omitted to let Capve infer."),
+        brand_locked: bool("True, or omitted when brand_id is sent, keeps that brand (including none). False lets Capve infer from the offer, URL host, or name prefix."),
       },
       ["name"],
     ),
@@ -244,14 +246,14 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "POST",
       path: "/api/programs",
-      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "offer_id", "offer_locked"]),
+      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "offer_id", "offer_locked", "brand_id", "brand_locked"]),
     }),
   },
   {
     name: "update_campaign",
     title: "Update campaign",
     description:
-      "Rename a campaign, change its default destination, traffic source or group, or pause/resume it. Postbacks: see create_postback.",
+      "Rename a campaign, change its default destination, traffic source, group or brand, or pause/resume it. Postbacks: see create_postback.",
     inputSchema: schema(
       {
         campaign_id: campaignId,
@@ -262,6 +264,8 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         status: enumOf(["active", "paused"], "active = links redirect; paused = links return 404."),
         offer_id: nullableStr("Offer for a direct link. Null clears it when offer_locked is true. The offer's brand deal prices a missing or zero postback payout."),
         offer_locked: bool("True, or omitted when offer_id is sent, keeps that offer. False matches the destination URL instead."),
+        brand_id: nullableStr("Brand for the campaigns list. Null clears it when brand_locked is true. Take the id from list_brands."),
+        brand_locked: bool("True, or omitted when brand_id is sent, keeps that brand. False lets Capve infer from the offer, URL host, or name prefix."),
       },
       ["campaign_id"],
     ),
@@ -269,7 +273,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     call: (a) => ({
       method: "PATCH",
       path: `/api/programs/${id(a, "campaign_id")}`,
-      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "status", "offer_id", "offer_locked"]),
+      body: pick(a, ["name", "destination_url", "traffic_source_id", "group_id", "status", "offer_id", "offer_locked", "brand_id", "brand_locked"]),
     }),
   },
   {

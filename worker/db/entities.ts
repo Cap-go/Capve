@@ -10,6 +10,7 @@ import type {
 } from "../types-entities";
 import { normalizeCurrency } from "../../shared/currency";
 import { relinkUnlockedCampaigns } from "./brands";
+import { relinkUnlockedCampaignBrands } from "./campaign-brands";
 import { urlToken } from "../lib/url-token";
 import { id } from "../lib/utils";
 
@@ -198,6 +199,7 @@ export async function createOffer(
     )
     .run();
   await relinkUnlockedCampaigns(db, userId);
+  await relinkUnlockedCampaignBrands(db, userId);
   const offer = (await listOffers(db, userId)).find((row) => row.id === offerId);
   if (!offer) throw new Error("Could not save the offer");
   return offer;
@@ -471,6 +473,7 @@ export async function updateOffer(
   }
   if (input.url !== undefined || input.brand_id !== undefined) {
     await relinkUnlockedCampaigns(db, userId);
+    await relinkUnlockedCampaignBrands(db, userId);
   }
   return (await listOffers(db, userId)).find((row) => row.id === offerId) ?? null;
 }

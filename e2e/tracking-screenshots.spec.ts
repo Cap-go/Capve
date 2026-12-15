@@ -44,6 +44,9 @@ const program = {
   group_id: null,
   offer_id: null,
   offer_locked: 0,
+  brand_id: null,
+  brand_locked: 0,
+  brand_name: null,
   tags: null,
   lenient_postbacks: 0,
   created_at: Date.now(),
@@ -149,6 +152,7 @@ async function mockTrackingApi(page: Page) {
       });
     }
     if (apiPath === "/api/entities/groups") return route.fulfill({ json: { groups: [] } });
+    if (apiPath === "/api/entities/brands") return route.fulfill({ json: { timezone: "UTC", brands: [] } });
     if (apiPath === "/api/entities/offers") return route.fulfill({ json: { offers: [] } });
     if (apiPath === "/api/postbacks") return route.fulfill({ json: { postbacks: [] } });
     if (apiPath === "/api/ops/postback-key") {

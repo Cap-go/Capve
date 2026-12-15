@@ -21,7 +21,9 @@ const fixtures: Record<string, unknown> = {
   "/api/programs": { programs: [] },
   "/api/entities/traffic-sources": { traffic_sources: [] },
   "/api/entities/groups": { groups: [] },
+  "/api/entities/brands": { timezone: "UTC", brands: [] },
   "/api/reports/campaigns": { campaigns: [] },
+  "/api/notifications": { unread: 0, items: [] },
 };
 
 const isSplitChunk = (url: string) => /\/assets\/(AssistantChat|Dashboard)-[^/]+\.js$/.test(url);

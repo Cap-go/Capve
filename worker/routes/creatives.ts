@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { relinkUnlockedCampaignBrands } from "../db/campaign-brands";
 import { getProgram } from "../db/queries";
 import {
   createCampaignCreative,
@@ -86,6 +87,9 @@ creatives.post("/:id/creatives", async (c) => {
     destinationUrl: destination,
     now: Date.now(),
   });
+  if (Number(program.brand_locked) === 0) {
+    await relinkUnlockedCampaignBrands(c.env.DB, session.account_id);
+  }
   const base = await trackingBase(c.env.DB, c.env.APP_URL, program);
   return c.json({
     creative: {
@@ -126,6 +130,9 @@ creatives.patch("/:id/creatives/:creativeId", async (c) => {
     creativeClickHint(c.env.DB, program.id, current.id, c.env),
   ]);
   const creative = await updateCampaignCreative(c.env.DB, current, { ...patch, now: Date.now() });
+  if (patch.destinationUrl !== undefined && Number(program.brand_locked) === 0) {
+    await relinkUnlockedCampaignBrands(c.env.DB, session.account_id);
+  }
   return c.json({
     creative: {
       ...creative,

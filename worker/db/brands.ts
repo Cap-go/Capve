@@ -1,5 +1,9 @@
 import { id } from "../lib/utils";
 import { urlToken } from "../lib/url-token";
+import {
+  ensureCampaignBrandHostBackfill,
+  relinkUnlockedCampaignBrands,
+} from "./campaign-brands";
 import { getAccountTimezone } from "./settings";
 import { listDealsForAccount, type Deal } from "./deals";
 
@@ -32,6 +36,8 @@ export async function listBrands(
   db: D1Database,
   accountId: string,
 ): Promise<{ timezone: string; brands: BrandWithDeals[] }> {
+  // One-shot host-label backfill (SQL migrate cannot parse URLs). Cheap after the flag is set.
+  await ensureCampaignBrandHostBackfill(db, accountId);
   const [timezone, listed, deals] = await Promise.all([
     getAccountTimezone(db, accountId),
     db
@@ -73,6 +79,7 @@ export async function createBrand(db: D1Database, accountId: string, name: strin
     if (isNameConflict(error)) throw new BrandError(`A brand named "${brand.name}" already exists`, 409);
     throw error;
   }
+  await relinkUnlockedCampaignBrands(db, accountId);
   return brand;
 }
 
@@ -94,6 +101,7 @@ export async function updateBrand(
     if (isNameConflict(error)) throw new BrandError(`A brand named "${next}" already exists`, 409);
     throw error;
   }
+  if (next !== existing.name) await relinkUnlockedCampaignBrands(db, accountId);
   return { ...existing, name: next };
 }
 
@@ -117,6 +125,9 @@ export async function deleteBrand(
     };
   }
   await db.batch([
+    db
+      .prepare("UPDATE programs SET brand_id = NULL WHERE brand_id = ? AND user_id = ?")
+      .bind(brandId, accountId),
     db.prepare("DELETE FROM deals WHERE brand_id = ?").bind(brandId),
     db.prepare("DELETE FROM brands WHERE id = ? AND user_id = ?").bind(brandId, accountId),
   ]);

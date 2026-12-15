@@ -2,15 +2,21 @@ import type { Deal, Offer, Program } from "./api";
 import { urlToken } from "../../worker/lib/url-token";
 
 /**
- * Brand a campaign uses for deal revenue.
- * Same order as campaignListBrandIdSql in worker/lib/deal-revenue.ts:
- * the selected offer's brand, otherwise an unlocked destination-URL token
- * when every branded offer with that token belongs to one brand.
+ * Brand shown on the campaigns list / Offers Campaigns card.
+ * Stored program.brand_id wins (including a user-locked choice). Otherwise the
+ * same order as campaignListBrandIdSql: selected offer brand, then unlocked
+ * destination-URL token when every branded offer with that token is one brand.
+ *
+ * Server deal revenue still uses offer / destination-token SQL (joinedBrandIdSql),
+ * not this stored brand alone — an offer-less brand link brands the list only.
  */
 export function brandIdForCampaign(
-  program: Pick<Program, "offer_id" | "offer_locked" | "destination_url">,
+  program: Pick<Program, "offer_id" | "offer_locked" | "destination_url" | "brand_id" | "brand_locked">,
   offers: Pick<Offer, "id" | "brand_id" | "url">[],
 ): string | null {
+  if (program.brand_id) return program.brand_id;
+  // Explicit user choice (including Unlink / None) skips offer and URL inference.
+  if (Number(program.brand_locked) === 1) return null;
   if (program.offer_id) {
     const selected = offers.find((offer) => offer.id === program.offer_id);
     if (selected?.brand_id) return selected.brand_id;
@@ -24,6 +30,15 @@ export function brandIdForCampaign(
     if (urlToken(offer.url) === token) brands.add(offer.brand_id);
   }
   return brands.size === 1 ? [...brands][0] : null;
+}
+
+/** True when the campaign is on the brand for the list but has no offer for deal revenue. */
+export function campaignNeedsOfferForDeal(
+  program: Pick<Program, "offer_id">,
+  brandOffers: Pick<Offer, "id">[],
+): boolean {
+  if (!program.offer_id) return true;
+  return !brandOffers.some((offer) => offer.id === program.offer_id);
 }
 
 export function campaignsForBrand(

@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS programs (
   offer_id TEXT,
   offer_locked INTEGER NOT NULL DEFAULT 0,
   destination_token TEXT,
+  brand_id TEXT,
+  brand_locked INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 
@@ -496,7 +498,8 @@ CREATE TABLE IF NOT EXISTS campaign_traffic_filters (
 CREATE TABLE IF NOT EXISTS account_settings (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   timezone TEXT NOT NULL DEFAULT 'UTC',
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  campaign_brands_host_backfilled INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS automation_rules (

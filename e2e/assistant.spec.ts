@@ -42,6 +42,7 @@ for (const scrollReturn of ["native", "promise", "void"] as const) {
           "/api/programs": { programs: [] },
           "/api/entities/traffic-sources": { traffic_sources: [] },
           "/api/entities/groups": { groups: [] },
+          "/api/entities/brands": { timezone: "UTC", brands: [] },
           "/api/reports/campaigns": { campaigns: [] },
           "/api/assistant/mcp": { result: { tools: [] } },
           "/api/assistant/models": { models: [] },

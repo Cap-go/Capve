@@ -126,6 +126,12 @@ export type Program = {
   offer_id: string | null;
   /** 1 keeps offer_id. 0 matches the destination URL. */
   offer_locked: number;
+  /** Brand shown on the campaigns list. Null when unbranded. */
+  brand_id: string | null;
+  /** 1 when the user set the brand (including none). Auto-link skips these. */
+  brand_locked: number;
+  /** Display name for brand_id. */
+  brand_name: string | null;
   campaign_key: string | null;
   group_id: string | null;
   traffic_source_id: string | null;
@@ -791,6 +797,8 @@ export const api = {
     group_id?: string;
     offer_id?: string | null;
     offer_locked?: number;
+    brand_id?: string | null;
+    brand_locked?: number;
   }) =>
     request<{ program: Program; convert_secret: string }>("/api/programs", {
       method: "POST",
@@ -801,6 +809,8 @@ export const api = {
         group_id: data.group_id || undefined,
         offer_id: data.offer_id,
         offer_locked: data.offer_locked,
+        brand_id: data.brand_id,
+        brand_locked: data.brand_locked,
       }),
     }),
   updateProgram: (
@@ -814,6 +824,8 @@ export const api = {
       lenient_postbacks?: number;
       offer_id?: string | null;
       offer_locked?: number;
+      brand_id?: string | null;
+      brand_locked?: number;
     },
   ) =>
     request<{ program: Program }>(`/api/programs/${programId}`, {

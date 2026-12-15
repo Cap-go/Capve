@@ -94,6 +94,12 @@ export type Program = {
   offer_id: string | null;
   /** 1 when the offer was chosen on the campaign. 0 follows the destination URL. */
   offer_locked: number;
+  /** Brand for list/filter; inferred unless brand_locked. */
+  brand_id: string | null;
+  /** 1 when the user set brand_id (including explicit none). Auto-link skips these. */
+  brand_locked: number;
+  /** Display name of brand_id when joined; null when unbranded or not selected. */
+  brand_name?: string | null;
   campaign_key: string | null;
   group_id: string | null;
   traffic_source_id: string | null;
