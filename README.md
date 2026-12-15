@@ -140,11 +140,12 @@ https://capve.app is this project’s public homepage and demo deployment on the
 
 CI deploys on merge to `main` (after tests pass). Build uses `CLOUDFLARE_ENV=production` so custom domains stay in `dist/velo/wrangler.json`.
 
-Manual deploy:
+Manual deploy (if upgrading an install from a pre-`0050` release, deploy the Phase 2a `0050` release first so the WAE/R2-only Worker is serving all traffic before applying `0051`; always chain `verify-r2-archives.mjs` with `&&` and set both `D1_DATABASE_ID` and `R2_BUCKET` for self-hosted installs):
 
 ```bash
-bun run build
-bunx wrangler d1 migrations apply velo-db --remote --env production
+bun run build && \
+CLOUDFLARE_ACCOUNT_ID=<account_id> CLOUDFLARE_API_TOKEN=<api_token> bun run scripts/verify-r2-archives.mjs && \
+bunx wrangler d1 migrations apply velo-db --remote --env production && \
 bun run deploy
 ```
 
