@@ -210,7 +210,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. Your account's postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. Your account's postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate traffic sources",
@@ -364,7 +364,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. The postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. The postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate traffic sources",
@@ -503,7 +503,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. The postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. The postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate traffic channels as sources",
@@ -647,7 +647,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. The postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. The postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate sources, networks, offers and landers",
@@ -773,7 +773,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. The postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. The postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate sources, networks, offers and landers",
@@ -893,7 +893,7 @@ export const COMPETITORS: Competitor[] = [
       steps: [
         {
           title: "Start a trial and copy your postback key",
-          body: "Create an account at capve.app. The postback key is in any campaign's **Tracking & postback** card.",
+          body: "Create an account at capve.app. The postback key is in any campaign's **Set up tracking** card (Step 2).",
         },
         {
           title: "Recreate sources, networks, offers and landers",

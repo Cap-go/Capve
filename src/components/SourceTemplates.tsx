@@ -1035,7 +1035,7 @@ export function CampaignSourcePanel({ programId, canWrite }: { programId: string
       {link?.tracking_url && (
         <div className="mt-4 space-y-2">
           <p className="text-sm text-[var(--velo-muted)]">
-            Paste this into the ad campaign. The source fills the macros, and{" "}
+            Put this on the creative in the advertising platform. The platform fills the macros, and{" "}
             <span className="mono">cost=</span> is the price of that visit. The offer URL stays in
             the offer.
           </p>

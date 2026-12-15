@@ -13,7 +13,7 @@ export function DocsConvertApi() {
       </p>
       <h2>Authentication</h2>
       <p>
-        Header <code>X-Program-Secret</code> — campaign secret from the dashboard (shown once
+        Header <code>X-Program-Secret</code> — campaign secret from Tracking → Advanced (shown once
         at creation).
       </p>
       <h2>Request body</h2>

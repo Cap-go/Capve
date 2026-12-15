@@ -317,7 +317,7 @@ export function DocsNetworks() {
         <li>
           <strong>Paste the postback in the network</strong>
           <p>
-            Add your account key from the campaign's <em>Tracking &amp; postback</em> card. For
+            Add your account key from the campaign&apos;s <em>Set up tracking</em> card (Step 2). For
             several funnel steps, add one postback per event:
           </p>
           <CodeBlock label="Registration postback">{`${base}/click?cnv_id={aff_sub}&payout={payout}&event=registration&key=YOUR_POSTBACK_KEY`}</CodeBlock>
@@ -419,7 +419,7 @@ export function DocsNetworks() {
               <code>403 invalid postback key</code>
             </td>
             <td>Key enforcement is on and the key is missing or old</td>
-            <td>Copy the current key from Tracking &amp; postback; it changes when rotated.</td>
+            <td>Copy the current key from Set up tracking (Step 2); it changes when rotated.</td>
           </tr>
           <tr>
             <td>Conversion recorded, wrong amount</td>

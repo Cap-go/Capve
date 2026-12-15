@@ -873,7 +873,6 @@ function OverviewPanel({
   const origin = trackingOrigin(tracking);
   const eventNames = sortEvents(Object.keys(visibleStats?.totals.events ?? {}));
   const save = useSaveState();
-  const trafficSourceName = sources.find((s) => s.id === selectedProgram.traffic_source_id)?.name;
   const statusSave = useSaveState();
   const [offers, setOffers] = useState<Offer[]>([]);
   const [draft, setDraft] = useState({
@@ -998,6 +997,24 @@ function OverviewPanel({
   const hasHiddenCampaignAffiliate = affiliateRows.some(
     (a) => a.name === "Campaign traffic",
   );
+  const hasMacroCreativeLink = Boolean(
+    sourceLink?.tracking_url &&
+      tracking?.campaign_url &&
+      sourceLink.tracking_url !== tracking.campaign_url,
+  );
+  const creativeUrl = hasMacroCreativeLink
+    ? sourceLink!.tracking_url
+    : tracking?.campaign_url ?? null;
+  const showsCreativeIdNote = Boolean(
+    hasMacroCreativeLink && sourceLink?.tokens.some((token) => token.param === "creativeid"),
+  );
+  const sourceHasNoMacros = Boolean(
+    sourceLink?.traffic_source_id && !sourceLink.tokens.some((token) => token.macro),
+  );
+  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(secretOnce));
+  useEffect(() => {
+    if (secretOnce) setAdvancedOpen(true);
+  }, [secretOnce]);
 
   return (
     <div className="campaign-edit">
@@ -1035,7 +1052,7 @@ function OverviewPanel({
         )}
       </div>
       {paused && <p className="text-sm text-[var(--velo-muted)]">Links return 404 until resumed.</p>}
-      {secretOnce && (
+      {secretOnce && section !== "tracking" && (
         <SecretBox title="Campaign secret (shown once — server-side only)" value={secretOnce} />
       )}
       <div className="campaign-steps-bar">
@@ -1132,7 +1149,10 @@ function OverviewPanel({
 
       {section === "tracking" && (
       <div className="card min-w-0 p-5">
-        <h2 className="font-semibold">Tracking &amp; postback</h2>
+        <h2 className="font-semibold">Set up tracking</h2>
+        <p className="mt-1 text-sm text-[var(--velo-muted)]">
+          Three places, in order: creative → brand postback → advertising platform conversions.
+        </p>
         <div className="mt-3 flex flex-wrap gap-3 text-sm">
           <Link className="underline" to="/docs/postback">
             Postback docs
@@ -1142,113 +1162,197 @@ function OverviewPanel({
           </Link>
         </div>
         {tracking ? (
-          <div className="mt-4 space-y-3">
-            {tracking.campaign_url && (
-              <>
-                <h3 className="text-sm font-semibold">Campaign tracking link</h3>
-                <p className="text-sm text-[var(--velo-muted)]">
-                  Campaign click URL (clicks are counted under &quot;Campaign traffic&quot;):
-                </p>
-                <CodeBlock>{tracking.campaign_url}</CodeBlock>
-                {sourceLink?.tracking_url && sourceLink.tracking_url !== tracking.campaign_url && (
-                  <>
-                    <p className="text-sm text-[var(--velo-muted)]">
-                      <strong>Paste this into {trafficSourceName || "your traffic source"}</strong> (e.g. Adcash, PropellerAds creative):
+          <ol className="tracking-setup-steps mt-5 list-none space-y-0 p-0">
+            <li className="tracking-setup-step">
+              <h3 className="text-sm font-semibold">
+                Step 1 — You: put this link on the creative in the advertising platform
+              </h3>
+              <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                In the advertising platform, paste this URL as the destination on your ad or creative.
+                Leave the placeholders as they are — the platform fills them when someone clicks.
+              </p>
+              {creativeUrl && (
+                <>
+                  <div className="mt-3">
+                    <CodeBlock label="Creative / ad destination URL">{creativeUrl}</CodeBlock>
+                  </div>
+                  {showsCreativeIdNote && (
+                    <p className="mt-2 text-sm text-[var(--velo-muted)]">
+                      <span className="mono">creativeid</span> is filled by the advertising platform&apos;s
+                      own creative macro (already in the URL). For a landing page of your own, add it on
+                      the Creatives tab — each one gets this link plus <span className="mono">cr=</span>{" "}
+                      and its id. If the format has no creative macro, mark copies with{" "}
+                      <span className="mono">creative=A</span>, <span className="mono">creative=B</span> or{" "}
+                      <span className="mono">creative=C</span> and compare them on Creatives.
                     </p>
-                    <CodeBlock>{sourceLink.tracking_url}</CodeBlock>
-                    {sourceLink.tokens.some((token) => token.param === "creativeid") && (
-                      <p className="text-sm text-[var(--velo-muted)]">
-                        Creative id is the <span className="mono">creativeid</span> parameter. Adcash replaces{" "}
-                        <span className="mono">[ban]</span>, PropellerAds replaces{" "}
-                        <span className="mono">{"{bannerid}"}</span>. For a landing page of your own, add it
-                        on the Creatives tab. Each one gets this link plus <span className="mono">cr=</span> and
-                        its id. If the format has no creative macro, you can still mark a copy with{" "}
-                        <span className="mono">creative=A</span>, <span className="mono">creative=B</span> or{" "}
-                        <span className="mono">creative=C</span>. Compare them on the Creatives tab.
-                      </p>
-                    )}
-                  </>
-                )}
-                {sourceLink && sourceLink.traffic_source_id && !sourceLink.tokens.some((token) => token.macro) && (
-                  <p className="text-sm text-[var(--velo-muted)]">
-                    The traffic source has no macros configured. Use the campaign click URL above in your creative.
-                  </p>
-                )}
-              </>
-            )}
+                  )}
+                  {sourceHasNoMacros && (
+                    <p className="mt-2 text-sm text-[var(--velo-muted)]">
+                      This traffic source has no macros configured. Use the URL above as the creative
+                      destination in the advertising platform.
+                    </p>
+                  )}
+                  {!selectedProgram.traffic_source_id && (
+                    <p className="mt-2 text-sm text-[var(--velo-muted)]">
+                      No traffic source on this campaign yet. Set one under General to get a URL with
+                      that platform&apos;s macros.
+                    </p>
+                  )}
+                </>
+              )}
+            </li>
 
-            {canWrite && (
-              <div className="rounded-xl border border-[var(--velo-border)] bg-[#fafaf8] p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold">Preview reporting in one click</p>
-                    <p className="text-xs text-[var(--velo-muted)]">
-                      Records 1 $0 sample click and conversion (no spend or outgoing postbacks). Still test your live link and network postback before sending paid traffic.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      className="btn btn-secondary"
-                      disabled={testFunnelBusy}
-                      onClick={runTestFunnel}
-                      type="button"
-                    >
-                      {testFunnelBusy ? "Working…" : "Send sample click & conversion"}
-                    </button>
-                    <button
-                      className="btn btn-ghost"
-                      disabled={testFunnelBusy}
-                      onClick={clearTestFunnel}
-                      type="button"
-                    >
-                      Clear sample data
-                    </button>
-                  </div>
-                </div>
-                {testFunnelResult && (
-                  <p className="mt-2.5 text-xs text-[var(--velo-ink)]" role="status">
-                    Recorded test click <span className="mono">{testFunnelResult.click_id}</span> and conversion{" "}
-                    <span className="mono">{testFunnelResult.conversion_id}</span>.{" "}
-                    <Link className="underline font-medium" to={campaignHref(selectedId, "performance")}>
-                      View performance →
-                    </Link>
-                  </p>
-                )}
-                {testFunnelCleared && (
-                  <p className="mt-2.5 text-xs text-[var(--velo-muted)]" role="status">
-                    {testFunnelCleared}
-                  </p>
-                )}
+            <li className="tracking-setup-step">
+              <h3 className="text-sm font-semibold">
+                Step 2 — Brand: give them this postback so Capve gets registrations and FTDs
+              </h3>
+              <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                Send these URLs to the brand / affiliate network. They paste them into their postback
+                settings so Capve is notified when someone registers or deposits.{" "}
+                <span className="mono">payout</span> and <span className="mono">cnv_status</span> are
+                optional.{" "}
+                <Link className="underline" to="/docs/networks">
+                  Cheat sheet per network
+                </Link>
+              </p>
+              <div className="mt-3 space-y-3">
+                <PostbackLinkBuilder
+                  key={selectedId}
+                  baseUrl={origin}
+                  postbackKey={decodePostbackKey(tracking.postback_url)}
+                  inferredNetwork={tracking.inferred_network}
+                  campaignId={selectedId}
+                />
+                {canWrite ? <PostbackKeyControls onChange={handleTrackingChanged} /> : null}
               </div>
-            )}
+            </li>
 
-            <TrackingDomainPicker
-              campaignId={selectedId}
-              currentId={tracking.tracking_domain?.id ?? null}
-              canWrite={canWrite}
-              onChanged={handleTrackingChanged}
-            />
-            <h3 className="pt-2 text-sm font-semibold">Postback URL for affiliate network</h3>
-            <p className="text-sm text-[var(--velo-muted)]">
-              Configure this URL in your affiliate network (e.g. YesPlay, Affilka) to receive conversions.{" "}
-              <span className="mono">payout</span> and <span className="mono">cnv_status</span> are optional.{" "}
-              <Link className="underline" to="/docs/networks">
-                Cheat sheet per network
-              </Link>
-            </p>
-            <PostbackLinkBuilder
-              key={selectedId}
-              baseUrl={origin}
-              postbackKey={decodePostbackKey(tracking.postback_url)}
-              inferredNetwork={tracking.inferred_network}
-              campaignId={selectedId}
-            />
-            {canWrite ? <PostbackKeyControls onChange={handleTrackingChanged} /> : null}
-            <p className="text-sm text-[var(--velo-muted)]">Attribution snippet for your merchant site:</p>
-            <CodeBlock>{snippetScriptTag(base)}</CodeBlock>
-          </div>
+            <li className="tracking-setup-step">
+              <h3 className="text-sm font-semibold">
+                Step 3 — You: tell the advertising platform about conversions
+              </h3>
+              <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                Capve calls the advertising platform when a conversion is approved. Paste the
+                platform&apos;s conversion / postback URL here (with{" "}
+                <span className="mono">{"{external_id}"}</span> for their click id). Templates often
+                already create these on the traffic source — check{" "}
+                <Link className="underline" to="/app/traffic-sources">
+                  Traffic sources
+                </Link>{" "}
+                if this list is empty.
+              </p>
+              <div className="mt-3">
+                <PostbackList
+                  owner={{ campaign_id: selectedId }}
+                  canWrite={canWrite}
+                  hint="Add one row per event (registration, FTD, …) when the advertising platform uses a different conversion key per event. Leave the event empty to fire on every conversion of this campaign, including status changes."
+                />
+              </div>
+            </li>
+          </ol>
         ) : (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Loading tracking…</p>
+        )}
+
+        {tracking && (
+          <details
+            className="tracking-advanced mt-6"
+            open={advancedOpen}
+            onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+          >
+            <summary className="cursor-pointer text-sm font-semibold">
+              Advanced — you usually don&apos;t need this
+            </summary>
+            <div className="mt-4 space-y-4">
+              {secretOnce && (
+                <SecretBox title="Campaign secret (shown once — server-side only)" value={secretOnce} />
+              )}
+              {hasMacroCreativeLink && tracking.campaign_url && (
+                  <div>
+                    <h3 className="text-sm font-semibold">Plain campaign click URL</h3>
+                    <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                      Same campaign without advertising-platform macros. Clicks still count under
+                      &quot;Campaign traffic&quot;. Prefer the Step 1 URL for paid creatives.
+                    </p>
+                    <div className="mt-2">
+                      <CodeBlock>{tracking.campaign_url}</CodeBlock>
+                    </div>
+                  </div>
+              )}
+              <div>
+                <h3 className="text-sm font-semibold">Attribution snippet</h3>
+                <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                  Optional browser snippet for a merchant site. Most brand deals use Step 2 postbacks
+                  instead.
+                </p>
+                <div className="mt-2">
+                  <CodeBlock>{snippetScriptTag(base)}</CodeBlock>
+                </div>
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold">Convert API secret</h3>
+                <p className="mt-1 text-sm text-[var(--velo-muted)]">
+                  Server-side JSON convert uses the campaign secret (header{" "}
+                  <span className="mono">X-Program-Secret</span>). It is shown once when the campaign
+                  is created — never put it in a postback URL.{" "}
+                  <Link className="underline" to="/docs/server-conversions">
+                    Convert API docs
+                  </Link>
+                </p>
+              </div>
+              <TrackingDomainPicker
+                campaignId={selectedId}
+                currentId={tracking.tracking_domain?.id ?? null}
+                canWrite={canWrite}
+                onChanged={handleTrackingChanged}
+              />
+              {canWrite && (
+                <div className="rounded-xl border border-[var(--velo-border)] bg-[#fafaf8] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold">Preview reporting in one click</p>
+                      <p className="text-xs text-[var(--velo-muted)]">
+                        Records 1 $0 sample click and conversion (no spend or outgoing postbacks).
+                        Still test your live link and brand postback before sending paid traffic.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        className="btn btn-secondary"
+                        disabled={testFunnelBusy}
+                        onClick={runTestFunnel}
+                        type="button"
+                      >
+                        {testFunnelBusy ? "Working…" : "Send sample click & conversion"}
+                      </button>
+                      <button
+                        className="btn btn-ghost"
+                        disabled={testFunnelBusy}
+                        onClick={clearTestFunnel}
+                        type="button"
+                      >
+                        Clear sample data
+                      </button>
+                    </div>
+                  </div>
+                  {testFunnelResult && (
+                    <p className="mt-2.5 text-xs text-[var(--velo-ink)]" role="status">
+                      Recorded test click <span className="mono">{testFunnelResult.click_id}</span> and
+                      conversion <span className="mono">{testFunnelResult.conversion_id}</span>.{" "}
+                      <Link className="underline font-medium" to={campaignHref(selectedId, "performance")}>
+                        View performance →
+                      </Link>
+                    </p>
+                  )}
+                  {testFunnelCleared && (
+                    <p className="mt-2.5 text-xs text-[var(--velo-muted)]" role="status">
+                      {testFunnelCleared}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </details>
         )}
       </div>
       )}
@@ -1281,7 +1385,7 @@ function OverviewPanel({
                 ) : affiliateRows.length === 0 && (
                   <tr>
                     <td colSpan={visibleStats ? 6 + eventNames.length : 2} className="text-[var(--velo-muted)]">
-                      No partner links yet. Use the campaign tracking link above for paid traffic, or add an affiliate below.
+                      No partner links yet. Use the Step 1 creative URL for paid traffic, or add an affiliate below.
                     </td>
                   </tr>
                 )}
@@ -1455,19 +1559,6 @@ function OverviewPanel({
       )}
       {section === "general" && (
         <NotesPanel canWrite={canWrite} entityId={selectedId} entityType="program" />
-      )}
-
-      {section === "tracking" && (
-        <div className="card min-w-0 p-5">
-          <h2 className="font-semibold">Outgoing postbacks</h2>
-          <div className="mt-4">
-            <PostbackList
-              owner={{ campaign_id: selectedId }}
-              canWrite={canWrite}
-              hint="Called on every conversion of this campaign, including status changes. Add one per event (registration, FTD, ...) to report each to your traffic source."
-            />
-          </div>
-        </div>
       )}
 
       {section === "optimization" && <><BiddingPanel key={selectedId} campaignId={selectedId} canWrite={canWrite} /><AutomationPanel campaignId={selectedId} canWrite={canWrite} /></>}

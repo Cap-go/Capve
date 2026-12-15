@@ -81,7 +81,7 @@ export function PostbackLinkBuilder({ baseUrl, postbackKey, inferredNetwork, cam
       <div className="flex flex-wrap items-end gap-4">
         <div className="min-w-52">
           <SelectField
-            label="Network"
+            label="Brand / network platform"
             value={selectedNetwork}
             onChange={setSelectedNetwork}
             options={NETWORKS.map((template) => ({ value: template.id, label: template.name }))}
@@ -106,10 +106,10 @@ export function PostbackLinkBuilder({ baseUrl, postbackKey, inferredNetwork, cam
         </label>
       </div>
 
-      <CodeBlock>{link()}</CodeBlock>
+      <CodeBlock label="General postback">{link()}</CodeBlock>
       <p className="text-sm text-[var(--velo-muted)]">
-        Several events per campaign? Add one postback per event in the network. Each event is
-        counted on its own in stats:
+        Prefer one URL per event when the brand tracks registration and FTD separately. Leave
+        macros the brand / affiliate network fills in as they are:
       </p>
       <CodeBlock label="Registration postback">{link("registration")}</CodeBlock>
       <CodeBlock label="FTD postback">{link("ftd")}</CodeBlock>
