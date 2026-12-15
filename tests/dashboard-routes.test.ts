@@ -53,6 +53,17 @@ describe("getting started visibility", () => {
       expect(dashboardEntryHref(resumeGettingStartedOnEntry(settled), "", "")).toBe("/app/campaigns");
     }
   });
+
+  it("keeps nav visibility independent of dismiss: settled cache, not entry-done", () => {
+    const dismissedUnsettled = status({
+      dismissed: true,
+      steps: { verify: true, campaign: true, click: false, conversion: false },
+      nextStep: "click",
+    });
+    expect(resumeGettingStartedOnEntry(dismissedUnsettled)).toBe(false);
+    expect(showGettingStartedInNav(dismissedUnsettled)).toBe(true);
+    expect(isSetupGuideSettled(dismissedUnsettled)).toBe(false);
+  });
 });
 
 describe("dashboard URLs", () => {

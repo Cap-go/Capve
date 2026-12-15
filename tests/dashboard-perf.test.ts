@@ -11,7 +11,9 @@ import {
   cacheGeneration,
   invalidateAccountCache,
   isOnboardingDoneCached,
+  isSetupGuideSettledCached,
   markOnboardingDoneCached,
+  markSetupGuideSettledCached,
   onCacheInvalidated,
   readCached,
   readCachedTrends,
@@ -20,6 +22,7 @@ import {
   writeCachedUser,
 } from "../src/lib/cache";
 import { api, request, setRequestAccount } from "../src/lib/api";
+import { isSetupGuideSettled, resumeGettingStartedOnEntry, showGettingStartedInNav } from "../shared/onboarding";
 import { initSql } from "./schema";
 import { seedConvertedClick, seedWaeClick } from "./wae-helpers";
 
@@ -564,6 +567,71 @@ describe("dashboard performance, caching & telemetry", () => {
     }
   });
 
+  it("keeps setup-guide settled cache separate from entry-done so dismissed accounts keep Getting started", async () => {
+    const backing = new Map<string, string>();
+    const mockStorage = {
+      get length() { return backing.size; },
+      key: (i: number) => [...backing.keys()][i] ?? null,
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, v); },
+      removeItem: (k: string) => { backing.delete(k); },
+      clear: () => { backing.clear(); },
+    } as Storage;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+    (globalThis as { window?: unknown }).window = { sessionStorage: mockStorage };
+    setRequestAccount("acc_dismissed");
+    try {
+      const dismissedUnsettled = {
+        complete: false,
+        dismissed: true,
+        steps: { verify: true, campaign: true, click: false, conversion: false },
+      };
+      expect(resumeGettingStartedOnEntry(dismissedUnsettled)).toBe(false);
+      expect(showGettingStartedInNav(dismissedUnsettled)).toBe(true);
+      expect(isSetupGuideSettled(dismissedUnsettled)).toBe(false);
+
+      // Entry-done alone must not hide the nav item (old bug used done cache for guideInNav).
+      markOnboardingDoneCached("acc_dismissed", true);
+      expect(isOnboardingDoneCached("acc_dismissed")).toBe(true);
+      expect(isSetupGuideSettledCached("acc_dismissed")).toBe(false);
+      expect(!isSetupGuideSettledCached("acc_dismissed")).toBe(true);
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(dismissedUnsettled), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      await api.updateOnboarding({ dismissed: true });
+      expect(isOnboardingDoneCached("acc_dismissed")).toBe(true);
+      expect(isSetupGuideSettledCached("acc_dismissed")).toBe(false);
+
+      const settled = {
+        complete: true,
+        dismissed: false,
+        steps: { verify: true, campaign: true, click: true, conversion: true },
+      };
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(settled), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      await api.updateOnboarding({ dismissed: false });
+      expect(isOnboardingDoneCached("acc_dismissed")).toBe(true);
+      expect(isSetupGuideSettledCached("acc_dismissed")).toBe(true);
+      expect(!isSetupGuideSettledCached("acc_dismissed")).toBe(false);
+
+      invalidateAccountCache("acc_dismissed", "auth");
+      expect(isOnboardingDoneCached("acc_dismissed")).toBe(false);
+      expect(isSetupGuideSettledCached("acc_dismissed")).toBe(false);
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+      invalidateAccountCache();
+    }
+  });
+
   it("401 during a detail load clears auth/cache without triggering mutation-restart listeners", async () => {
     const backing = new Map<string, string>();
     const mockStorage = {
@@ -594,6 +662,7 @@ describe("dashboard performance, caching & telemetry", () => {
     writeCachedUser({ id: "acc_401", email: "u@example.com", email_verified: true });
     writeCached("acc_401", "/api/programs/p1/stats", { cached: true });
     markOnboardingDoneCached("acc_401", true);
+    markSetupGuideSettledCached("acc_401", true);
 
     let mutationRestarts = 0;
     let authInvalidations = 0;
@@ -610,17 +679,25 @@ describe("dashboard performance, caching & telemetry", () => {
       expect(readCachedUser()).toBeNull();
       expect(readCached("acc_401", "/api/programs/p1/stats")).toBeNull();
       expect(isOnboardingDoneCached("acc_401")).toBe(false);
+      expect(isSetupGuideSettledCached("acc_401")).toBe(false);
 
       // Re-enabling onboarding via updateOnboarding({ dismissed: false }) clears the onboarding hint
       markOnboardingDoneCached("acc_401", true);
+      markSetupGuideSettledCached("acc_401", true);
       expect(isOnboardingDoneCached("acc_401")).toBe(true);
+      expect(isSetupGuideSettledCached("acc_401")).toBe(true);
       globalThis.fetch = (async () =>
-        new Response(JSON.stringify({ complete: false, dismissed: false }), {
+        new Response(JSON.stringify({
+          complete: false,
+          dismissed: false,
+          steps: { verify: true, campaign: false, click: false, conversion: false },
+        }), {
           status: 200,
           headers: { "content-type": "application/json" },
         })) as typeof fetch;
       await api.updateOnboarding({ dismissed: false });
       expect(isOnboardingDoneCached("acc_401")).toBe(false);
+      expect(isSetupGuideSettledCached("acc_401")).toBe(false);
 
       // Late 401 from a superseded session must not evict or expire a newly signed-in session
       let releaseSecond!: () => void;

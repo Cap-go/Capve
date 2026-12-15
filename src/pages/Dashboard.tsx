@@ -59,8 +59,9 @@ import {
 import {
   cacheGeneration,
   invalidateAccountCache,
-  isOnboardingDoneCached,
+  isSetupGuideSettledCached,
   markOnboardingDoneCached,
+  markSetupGuideSettledCached,
   onCacheInvalidated,
   readCached,
   writeCached,
@@ -91,7 +92,11 @@ import {
   type CampaignSection,
 } from "../lib/campaign-route";
 
-import { resumeGettingStartedOnEntry, showGettingStartedInNav } from "../../shared/onboarding";
+import {
+  isSetupGuideSettled,
+  resumeGettingStartedOnEntry,
+  showGettingStartedInNav,
+} from "../../shared/onboarding";
 import { DASHBOARD_PATHS, type DashboardView } from "../lib/dashboard-route";
 
 const DASHBOARD_NAV: AppNavItem<DashboardView>[] = [
@@ -197,18 +202,20 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [billing, setBilling] = useState<BillingStatus | null>(
     () => readCached<BillingStatus>(accountId, "/api/billing")?.data ?? null,
   );
-  // Settled accounts (complete or with clicks/conversions) hide Getting started; dismissed-only still shows it.
-  const [guideInNav, setGuideInNav] = useState(() => !isOnboardingDoneCached(accountId));
+  // Settled cache is separate from entry-done (dismissed): dismissed-only keeps Getting started visible.
+  const [guideInNav, setGuideInNav] = useState(() => !isSetupGuideSettledCached(accountId));
   const billingSeqRef = useRef(0);
   const billingAccountRef = useRef(accountId);
   billingAccountRef.current = accountId;
   useEffect(() => {
+    setGuideInNav(!isSetupGuideSettledCached(accountId));
     if (!accountId) return;
     let cancelled = false;
     api.onboarding().then((status) => {
       if (cancelled) return;
       setGuideInNav(showGettingStartedInNav(status));
       markOnboardingDoneCached(accountId, !resumeGettingStartedOnEntry(status));
+      markSetupGuideSettledCached(accountId, isSetupGuideSettled(status));
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [accountId]);
