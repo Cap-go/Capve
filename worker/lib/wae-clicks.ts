@@ -1425,18 +1425,23 @@ async function runWaeBatch<T>(
   tasks: Array<(signal: AbortSignal) => Promise<T>>,
 ): Promise<T[]> {
   const ac = new AbortController();
+  let hasError = false;
+  let firstError: unknown;
   const settled = await Promise.allSettled(
-    tasks.map((task) =>
-      task(ac.signal).catch((err) => {
+    tasks.map(async (task) => {
+      try {
+        return await task(ac.signal);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
         ac.abort();
         throw err;
-      }),
-    ),
+      }
+    }),
   );
-  const firstRejected = settled.find(
-    (r): r is PromiseRejectedResult => r.status === "rejected",
-  );
-  if (firstRejected) throw firstRejected.reason;
+  if (hasError) throw firstError;
   return settled.map((r) => (r as PromiseFulfilledResult<T>).value);
 }
 

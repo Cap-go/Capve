@@ -5109,6 +5109,47 @@ describe("late LP delivery and archive retention", () => {
       drainSpy.mockRestore();
     }
 
+    // runWaeBatch preserves the first error in time even if an earlier chunk aborts later.
+    let chunkOrderCalls = 0;
+    let chunk0Aborted = false;
+    let chunk0Drained = false;
+    const orderSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      chunkOrderCalls += 1;
+      if (chunkOrderCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              chunk0Aborted = true;
+              setTimeout(() => {
+                chunk0Drained = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              }, 15);
+            },
+            { once: true },
+          );
+        });
+      }
+      return new Response("wae unavailable", { status: 503 });
+    });
+    try {
+      const fiftyOneIds = Array.from({ length: 51 }, (_, i) => `prg_order_${i + 1}`);
+      const remoteEnv = {
+        ...testEnv,
+        LOCAL_WAE_EMULATOR: "false",
+        CF_ACCOUNT_ID: "acct_order",
+        CF_ANALYTICS_API_TOKEN: "tok_order",
+        CLICKS_AE_DATASET: "capve_clicks",
+      } as Env;
+      await expect(
+        queryWaeGroupedClicksBatch(remoteEnv, fiftyOneIds, "campaign", from, to, 0),
+      ).rejects.toThrow("WAE SQL query failed (503)");
+      expect(chunk0Aborted).toBe(true);
+      expect(chunk0Drained).toBe(true);
+    } finally {
+      orderSpy.mockRestore();
+    }
+
     // mapConcurrent rejects promptly when a worker fails and stops pulling queued items.
     const { mapConcurrent } = await import("../worker/lib/click-archive");
     const startedItems: number[] = [];
