@@ -1251,7 +1251,7 @@ function OverviewPanel({
         )}
 
         {tracking && (
-          <details className="tracking-advanced mt-6">
+          <details className="tracking-advanced mt-6" defaultOpen={Boolean(secretOnce)}>
             <summary className="cursor-pointer text-sm font-semibold">
               Advanced — you usually don&apos;t need this
             </summary>
