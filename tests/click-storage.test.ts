@@ -41,7 +41,7 @@ import {
 } from "../worker/lib/click-archive";
 import { enqueueAdjustments, resumeCostBatches, serializeCostUpdate } from "../worker/lib/wae-cost-batches";
 import { visiblePoints } from "../worker/lib/wae-cost-receipts";
-import { computeWaeLpClicks, getWaeDataset, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeGroupedClicks, queryWaeReconciledCostPerClick, writeLpClickDataPoint } from "../worker/lib/wae-clicks";
+import { computeWaeLpClicks, getWaeDataset, queryWaeClickLog, queryWaeCostGroupsForAdjustment, queryWaeDayClickCosts, queryWaeDayClickCostsBatch, queryWaeGroupedClicks, queryWaeGroupedClicksBatch, queryWaeReconciledCostPerClick, writeLpClickDataPoint } from "../worker/lib/wae-clicks";
 import { exportTieredClickLogCsvPages, queryTieredAffiliateTotals, queryTieredExtraGroupedClicks, queryTieredImportedDayClickCosts, type TieredClickPlan } from "../worker/lib/click-query";
 import { runCostWork, syncSourceCost } from "../worker/cron/cost-sync";
 import { COST_PROVIDERS } from "../worker/cron/cost-providers";
@@ -4767,5 +4767,150 @@ describe("late LP delivery and archive retention", () => {
     expect(resFallback.headers.get("Location")).toContain("https://merchant.example.com/landing");
     expect(refAttempts).toBe(0);
     expect(writtenFallback).toHaveLength(1);
+  });
+
+  it("batches WAE grouped and daily-cost queries across campaigns and deduplicates R2 rollups per report", async () => {
+    const seededA = await seedOwnerAndCampaign("wae-batch-a");
+    const seededB = await seedOwnerAndCampaign("wae-batch-b");
+    const seededEmpty = await seedOwnerAndCampaign("wae-batch-empty");
+
+    // Put all three campaigns under seededA's account so listCampaignReports spans them together.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE programs SET user_id = ? WHERE id IN (?, ?)").bind(seededA.userId, seededB.programId, seededEmpty.programId),
+      env.DB.prepare("UPDATE traffic_sources SET currency = 'EUR' WHERE user_id = ?").bind(seededA.userId),
+    ]);
+
+    const testEnv = { ...env, APP_URL: "https://capve.app" } as Env;
+    const t1 = Date.UTC(2026, 11, 10, 22, 30, 0);
+    const t2 = Date.UTC(2026, 11, 12, 10, 15, 0);
+    seedWaeClick({
+      id: "clk_w_batch_a1",
+      program_id: seededA.programId,
+      affiliate_id: seededA.affId,
+      country: "DE",
+      cost_cents: 40,
+      is_unique: true,
+      is_bot: false,
+      created_at: t1,
+      lp_clicked_at: t1 + 1000,
+    });
+    seedWaeClick({
+      id: "clk_w_batch_a2",
+      program_id: seededA.programId,
+      affiliate_id: seededA.affId,
+      country: "FR",
+      cost_cents: 0,
+      is_unique: false,
+      is_bot: true,
+      created_at: t2,
+    });
+    seedWaeClick({
+      id: "clk_w_batch_b1",
+      program_id: seededB.programId,
+      affiliate_id: seededB.affId,
+      country: "DE",
+      cost_cents: 75,
+      is_unique: true,
+      is_bot: false,
+      created_at: t1 + 60_000,
+    });
+
+    const ids = [seededA.programId, seededB.programId, seededEmpty.programId];
+    const from = t1 - 3_600_000;
+    const to = t2 + 3_600_000;
+    for (const dim of ["campaign", "country", "week"] as const) {
+      const batched = await queryWaeGroupedClicksBatch(testEnv, ids, dim, from, to, 120);
+      for (const pid of ids) {
+        const single = await queryWaeGroupedClicks(testEnv, pid, dim, from, to, 120);
+        const batchMap = batched.get(pid) ?? new Map();
+        expect([...batchMap.entries()].sort()).toEqual([...single.entries()].sort());
+      }
+    }
+
+    const batchedCosts = await queryWaeDayClickCostsBatch(testEnv, ids, from, to, 120);
+    for (const pid of ids) {
+      const single = await queryWaeDayClickCosts(testEnv, pid, from, to, 120);
+      const batchMap = batchedCosts.get(pid) ?? new Map();
+      expect([...batchMap.entries()].sort()).toEqual([...single.entries()].sort());
+    }
+
+    // Verify remote WAE SQL issues 1 batched query (not N per-campaign queries) with GROUP BY program_id alias.
+    const batchSqls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/analytics_engine/sql")) {
+        const sql = String(init?.body ?? "");
+        batchSqls.push(sql);
+        return Response.json({ data: [] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    try {
+      const remoteEnv = {
+        ...testEnv,
+        LOCAL_WAE_EMULATOR: "false",
+        CF_ACCOUNT_ID: "acct_batch",
+        CF_ANALYTICS_API_TOKEN: "tok_batch",
+        CLICKS_AE_DATASET: "capve_clicks",
+      } as Env;
+      await queryWaeGroupedClicksBatch(remoteEnv, ids, "campaign", from, to, 0);
+      await queryWaeDayClickCostsBatch(remoteEnv, ids, from, to, 0);
+      expect(batchSqls).toHaveLength(2);
+      expect(batchSqls[0]).toContain("GROUP BY program_id");
+      expect(batchSqls[0]).not.toContain("GROUP BY index1");
+      expect(batchSqls[1]).toContain("GROUP BY program_id, day");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Verify listCampaignReports deduplicates archived R2 rollup reads across grouped + imported-cost phases.
+    const archiveDay = "2025-10-01";
+    const rollup = createEmptyRollup(seededA.programId, archiveDay, "d1");
+    rollup.total = { clicks: 5, unique_clicks: 5, bots: 0, lp_clicks: 1, click_cost_cents: 120 };
+    rollup.byHour["12"] = { clicks: 5, unique_clicks: 5, bots: 0, lp_clicks: 1, click_cost_cents: 120 };
+    const rKey = rollupKeyFor(seededA.programId, archiveDay);
+    await putGzipJson(env.CLICKS_ARCHIVE, rKey, rollup);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO click_archive_days (program_id, day, source, clicks_count, real_clicks_count, rollup_key, raw_keys_json, archived_at, pruned_at)
+         VALUES (?, ?, 'd1', 5, 5, ?, '[]', ?, ?)`,
+      ).bind(seededA.programId, archiveDay, rKey, Date.now(), Date.now()),
+      env.DB.prepare(
+        `INSERT INTO traffic_source_daily_stats (id, user_id, traffic_source_id, program_id, date, impressions, spend_cents, currency, created_at, updated_at)
+         VALUES ('ds_r2_dedup', ?, ?, ?, ?, 1000, 300, 'EUR', ?, ?)`,
+      ).bind(seededA.userId, seededA.sourceId, seededA.programId, archiveDay, Date.now(), Date.now()),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO fx_rates (rate_date, pair, rate, source_date, fetched_at) VALUES (?, 'EURUSD', 1.1, ?, ?)`,
+      ).bind(archiveDay, archiveDay, Date.now()),
+    ]);
+
+    const r2Gets = new Map<string, number>();
+    const countingBucket = new Proxy(env.CLICKS_ARCHIVE, {
+      get(target, prop, receiver) {
+        if (prop === "get") {
+          return async (key: string, ...rest: unknown[]) => {
+            r2Gets.set(key, (r2Gets.get(key) ?? 0) + 1);
+            return (target.get as (k: string, ...args: unknown[]) => Promise<R2ObjectBody | null>)(key, ...rest);
+          };
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const reportRows = await listCampaignReports(env.DB, seededA.userId, {
+      from: Date.UTC(2025, 9, 1, 0, 0, 0),
+      to: Date.UTC(2025, 9, 1, 23, 59, 59, 999),
+      from_date: archiveDay,
+      to_date: archiveDay,
+      timezone: "UTC",
+      tz_offset_minutes: 0,
+      storage_env: { ...testEnv, CLICKS_ARCHIVE: countingBucket },
+    });
+    const rowA = reportRows.find((r) => r.id === seededA.programId);
+    expect(rowA?.metrics.clicks).toBe(5);
+    expect(rowA?.metrics.cost_cents).toBe(120);
+    expect(rowA?.spend_eur_cents).toBe(300);
+    expect(rowA?.profit_by_currency?.EUR).toBe(-300);
+    expect(r2Gets.get(rKey)).toBe(1);
   });
 });

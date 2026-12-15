@@ -379,8 +379,9 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(() => simBudget.reserve(MAX_REPORT_D1_QUERIES + 1)).toThrow();
     expect(maxFxRateD1Calls(365)).toBe(Math.ceil(365 / 80) + Math.ceil((365 * 2) / 40));
 
-    // Baseline auth/me was 2 sequential waves; now concurrent in 1 wave
-    expect(summary["GET /api/auth/me"]!.sequentialWaves).toBeLessThanOrEqual(2);
+    // Baseline auth/me was 2 sequential waves; now single batched/single-query RPC in 1 wave
+    expect(summary["GET /api/auth/me"]!.rpcCalls).toBe(1);
+    expect(summary["GET /api/auth/me"]!.sequentialWaves).toBe(1);
     // Baseline billing was 5 waves + 1 write; now <=3 waves + 0 writes
     expect(summary["GET /api/billing"]!.sequentialWaves).toBeLessThanOrEqual(3);
   }, 120_000);
@@ -394,14 +395,14 @@ describe("dashboard performance, caching & telemetry", () => {
     expect(miss.res.headers.get("X-Capve-Cache")).toBe("MISS");
     expect(miss.res.headers.get("Server-Timing")).toContain('cache;desc="miss"');
 
-    // 2. Second call (page reload!) hits server cache (HIT) with <=3 D1 RPCs (auth + billing only, 0 analytics queries!)
+    // 2. Second call (page reload!) hits server cache (HIT) with <=2 D1 RPCs (auth + billing only, 0 analytics queries!)
     const hit = await apiFetch("/api/reports/campaigns", { cacheTtl: "60" });
     expect(hit.res.status).toBe(200);
     expect(hit.res.headers.get("X-Capve-Cache")).toBe("HIT");
     expect(hit.res.headers.get("Server-Timing")).toContain('cache;desc="hit"');
     expect(hit.body).toEqual(miss.body);
-    expect(hit.metrics.rpcCalls).toBeLessThanOrEqual(3);
-    expect(hit.metrics.sequentialWaves).toBeLessThanOrEqual(3);
+    expect(hit.metrics.rpcCalls).toBeLessThanOrEqual(2);
+    expect(hit.metrics.sequentialWaves).toBeLessThanOrEqual(2);
     expect(hit.metrics.writes).toBe(0);
 
     console.log("\n=== WARM SERVER CACHE HIT (RELOAD) ===");

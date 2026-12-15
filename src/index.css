@@ -1259,7 +1259,7 @@ select:disabled:not(.status-select) {
 }
 .app-main {
   min-width: 0;
-  padding: 28px 36px 64px;
+  padding: 28px 36px 88px;
 }
 .app-page-header {
   display: flex;
@@ -1670,7 +1670,7 @@ select:disabled:not(.status-select) {
     font-size: 16px;
   }
   .app-main {
-    padding: 20px 16px 48px;
+    padding: 20px 16px 84px;
   }
   .impersonation-banner {
     flex-wrap: wrap;
@@ -2042,7 +2042,7 @@ a.campaign-item {
   background-size: 12px 12px;
 }
 .campaign-index-filters select[aria-label="Rows per page"] {
-  min-width: 76px;
+  min-width: 112px;
   text-align: left;
 }
 .campaign-index-filters input {
@@ -2462,20 +2462,26 @@ a.campaign-item {
 }
 .campaign-index-pager {
   display: flex;
-  justify-content: flex-end;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--velo-border);
+  font-size: 13px;
+  color: var(--velo-muted);
+}
+.campaign-index-pager-controls {
+  display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding-top: 12px;
-  font-size: 13px;
 }
-.campaign-index-pager button {
-  border: 1px solid var(--velo-border);
-  border-radius: 6px;
-  background: white;
-  padding: 4px 10px;
-}
-.campaign-index-pager button:disabled {
-  opacity: 0.4;
+.campaign-index-pager-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--velo-muted);
 }
 .columns-menu {
   position: relative;

@@ -1318,6 +1318,41 @@ export function computeWaeLpClicks(r: Record<string, unknown>): number {
   return Math.round(distinctLp * (lpWeighted / lpRows));
 }
 
+const WAE_GROUPED_AGG_SELECT = `
+    SUM(double2 * _sample_interval) AS clicks,
+    SUM(double3 * _sample_interval) AS unique_clicks,
+    SUM(double4 * _sample_interval) AS bots,
+    COUNT(DISTINCT if(double5 > 0, blob17, '')) AS lp_distinct_raw,
+    MAX(if(double5 <= 0 OR blob17 = '', 1, 0)) AS lp_has_empty,
+    SUM(double5) AS lp_rows,
+    SUM(double5 * _sample_interval) AS lp_weighted,
+    SUM(double6 * _sample_interval) AS click_cost_cents
+  `;
+
+function waeBucketFromRow(r: Record<string, unknown>): ClickAggregateBucket {
+  return {
+    clicks: Math.round(Number(r.clicks ?? 0)),
+    unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
+    bots: Math.round(Number(r.bots ?? 0)),
+    lp_clicks: computeWaeLpClicks(r),
+    click_cost_cents: Number(r.click_cost_cents ?? 0),
+  };
+}
+
+function mergeWaeBucket(
+  out: Map<string | null, ClickAggregateBucket>,
+  key: string | null,
+  row: Record<string, unknown>,
+): void {
+  const delta = waeBucketFromRow(row);
+  if (delta.clicks === 0 && delta.lp_clicks === 0 && delta.click_cost_cents === 0 && delta.bots === 0) return;
+  const existing = out.get(key) ?? emptyBucket();
+  addBucket(existing, delta);
+  if (existing.clicks > 0 || existing.lp_clicks > 0 || existing.click_cost_cents !== 0) {
+    out.set(key, existing);
+  }
+}
+
 /**
  * Queries Workers Analytics Engine for grouped click aggregates over [fromMs, toMs]
  * for one campaign (`programId`). Always applies `_sample_interval` weighting.
@@ -1334,34 +1369,19 @@ export async function queryWaeGroupedClicks(
   const dataset = waeDatasetName(env);
   const where = `index1 = ${sqlLiteral(programId)} AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
 
-  const aggSelect = `
-    SUM(double2 * _sample_interval) AS clicks,
-    SUM(double3 * _sample_interval) AS unique_clicks,
-    SUM(double4 * _sample_interval) AS bots,
-    COUNT(DISTINCT if(double5 > 0, blob17, '')) AS lp_distinct_raw,
-    MAX(if(double5 <= 0 OR blob17 = '', 1, 0)) AS lp_has_empty,
-    SUM(double5) AS lp_rows,
-    SUM(double5 * _sample_interval) AS lp_weighted,
-    SUM(double6 * _sample_interval) AS click_cost_cents
-  `;
-
   const extraDims = thenBy?.length ? thenBy : [];
   if (dimension === "campaign" && extraDims.length === 0) {
     const rows = await queryWaeSql<Record<string, unknown>>(
       env,
-      `SELECT ${aggSelect} FROM ${dataset} WHERE ${where}`,
+      `SELECT ${WAE_GROUPED_AGG_SELECT} FROM ${dataset} WHERE ${where}`,
     );
     const out = new Map<string | null, ClickAggregateBucket>();
     const r = rows[0];
-    const lpClicks = r ? computeWaeLpClicks(r) : 0;
-    if (r && (Number(r.clicks ?? 0) > 0 || lpClicks > 0 || Number(r.click_cost_cents ?? 0) !== 0)) {
-      out.set(programId, {
-        clicks: Math.round(Number(r.clicks ?? 0)),
-        unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
-        bots: Math.round(Number(r.bots ?? 0)),
-        lp_clicks: lpClicks,
-        click_cost_cents: Number(r.click_cost_cents ?? 0),
-      });
+    if (r) {
+      const bucket = waeBucketFromRow(r);
+      if (bucket.clicks > 0 || bucket.lp_clicks > 0 || bucket.click_cost_cents !== 0) {
+        out.set(programId, bucket);
+      }
     }
     return out;
   }
@@ -1376,7 +1396,7 @@ export async function queryWaeGroupedClicks(
 
   const rows = await queryWaeSql<Record<string, unknown>>(
     env,
-    `SELECT ${selectCols}, ${aggSelect} FROM ${dataset} WHERE ${where} GROUP BY ${groupCols}`,
+    `SELECT ${selectCols}, ${WAE_GROUPED_AGG_SELECT} FROM ${dataset} WHERE ${where} GROUP BY ${groupCols}`,
   );
 
   const out = new Map<string | null, ClickAggregateBucket>();
@@ -1386,16 +1406,114 @@ export async function queryWaeGroupedClicks(
       return s.decode(raw);
     });
     const key = decoded.length === 1 ? decoded[0]! : JSON.stringify(decoded);
-    const existing = out.get(key) ?? emptyBucket();
-    addBucket(existing, {
-      clicks: Math.round(Number(r.clicks ?? 0)),
-      unique_clicks: Math.round(Number(r.unique_clicks ?? 0)),
-      bots: Math.round(Number(r.bots ?? 0)),
-      lp_clicks: computeWaeLpClicks(r),
-      click_cost_cents: Number(r.click_cost_cents ?? 0),
-    });
-    if (existing.clicks > 0 || existing.lp_clicks > 0 || existing.click_cost_cents !== 0) {
-      out.set(key, existing);
+    mergeWaeBucket(out, key, r);
+  }
+  return out;
+}
+
+/**
+ * Queries Workers Analytics Engine for grouped click aggregates over [fromMs, toMs]
+ * across many campaigns in batched SQL queries (`index1 IN (...) GROUP BY program_id...`),
+ * cutting multi-campaign WAE HTTP round trips by up to 50x.
+ */
+export async function queryWaeGroupedClicksBatch(
+  env: Env,
+  programIds: string[],
+  dimension: string,
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+  thenBy?: string[],
+): Promise<Map<string, Map<string | null, ClickAggregateBucket>>> {
+  const uniqueIds = [...new Set(programIds.filter(Boolean))];
+  const out = new Map<string, Map<string | null, ClickAggregateBucket>>();
+  if (uniqueIds.length === 0) return out;
+  if (uniqueIds.length === 1) {
+    const pid = uniqueIds[0]!;
+    out.set(pid, await queryWaeGroupedClicks(env, pid, dimension, fromMs, toMs, tzOffsetMinutes, thenBy));
+    return out;
+  }
+
+  const dataset = waeDatasetName(env);
+  const timeWhere = `double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
+  const extraDims = thenBy?.length ? thenBy : [];
+
+  if (dimension === "campaign" && extraDims.length === 0) {
+    const chunkSize = 50;
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
+    const rowSets = await Promise.all(
+      chunks.map((chunk) => {
+        const inList = chunk.map(sqlLiteral).join(", ");
+        return queryWaeSql<Record<string, unknown>>(
+          env,
+          `SELECT index1 AS program_id, ${WAE_GROUPED_AGG_SELECT}
+           FROM ${dataset}
+           WHERE index1 IN (${inList}) AND ${timeWhere}
+           GROUP BY program_id`,
+        );
+      }),
+    );
+    for (const rows of rowSets) {
+      for (const r of rows) {
+        const pid = String(r.program_id ?? "");
+        if (!pid) continue;
+        const bucket = waeBucketFromRow(r);
+        if (bucket.clicks > 0 || bucket.lp_clicks > 0 || bucket.click_cost_cents !== 0) {
+          out.set(pid, new Map([[pid, bucket]]));
+        }
+      }
+    }
+    return out;
+  }
+
+  if (extraDims.length > 0) {
+    const results = await Promise.all(
+      uniqueIds.map(async (pid) => ({
+        pid,
+        map: await queryWaeGroupedClicks(env, pid, dimension, fromMs, toMs, tzOffsetMinutes, thenBy),
+      })),
+    );
+    for (const { pid, map } of results) out.set(pid, map);
+    return out;
+  }
+
+  const spec = waeDimSpec(dimension, "", tzOffsetMinutes);
+  if (!spec) return out;
+
+  const spanDays = Math.max(1, Math.ceil((Math.max(toMs, fromMs) - fromMs) / 86_400_000) + 1);
+  const chunkSize =
+    dimension === "date" || dimension === "week"
+      ? Math.max(1, Math.min(30, Math.floor(2000 / spanDays)))
+      : 20;
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
+
+  const rowSets = await Promise.all(
+    chunks.map((chunk) => {
+      const inList = chunk.map(sqlLiteral).join(", ");
+      return queryWaeSql<Record<string, unknown>>(
+        env,
+        `SELECT index1 AS program_id, ${spec.expr} AS k0, ${WAE_GROUPED_AGG_SELECT}
+         FROM ${dataset}
+         WHERE index1 IN (${inList}) AND ${timeWhere}
+         GROUP BY program_id, k0`,
+      );
+    }),
+  );
+
+  for (const rows of rowSets) {
+    for (const r of rows) {
+      const pid = String(r.program_id ?? "");
+      if (!pid) continue;
+      const raw = r.k0 == null ? "" : String(r.k0);
+      const key = spec.decode(raw);
+      let pMap = out.get(pid);
+      if (!pMap) {
+        pMap = new Map<string | null, ClickAggregateBucket>();
+        out.set(pid, pMap);
+      }
+      mergeWaeBucket(pMap, key, r);
     }
   }
   return out;
@@ -1450,6 +1568,62 @@ export async function queryWaeDayClickCosts(
   for (const r of rows) {
     const day = String(r.day ?? "");
     if (day) out.set(day, Number(r.cost_cents ?? 0));
+  }
+  return out;
+}
+
+/**
+ * Batched version of `queryWaeDayClickCosts` across multiple campaigns sharing the same
+ * `[fromMs, toMs]` window. Preserves `GROUP BY program_id, day` aliases for WAE SQL.
+ */
+export async function queryWaeDayClickCostsBatch(
+  env: Env,
+  programIds: string[],
+  fromMs: number,
+  toMs: number,
+  tzOffsetMinutes: number,
+): Promise<Map<string, Map<string, number>>> {
+  const uniqueIds = [...new Set(programIds.filter(Boolean))];
+  const out = new Map<string, Map<string, number>>();
+  if (uniqueIds.length === 0) return out;
+  if (uniqueIds.length === 1) {
+    const pid = uniqueIds[0]!;
+    out.set(pid, await queryWaeDayClickCosts(env, pid, fromMs, toMs, tzOffsetMinutes));
+    return out;
+  }
+
+  const dataset = waeDatasetName(env);
+  const shifted = `toDateTime(intDiv(double1, 1000) + (${Math.trunc(tzOffsetMinutes) * 60}))`;
+  const spanDays = Math.max(1, Math.ceil((Math.max(toMs, fromMs) - fromMs) / 86_400_000) + 1);
+  const chunkSize = Math.max(1, Math.min(50, Math.floor(2000 / spanDays)));
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
+
+  const rowSets = await Promise.all(
+    chunks.map((chunk) => {
+      const inList = chunk.map(sqlLiteral).join(", ");
+      return queryWaeSql<Record<string, unknown>>(
+        env,
+        `SELECT index1 AS program_id, formatDateTime(${shifted}, '%Y-%m-%d') AS day, SUM(double6 * _sample_interval) AS cost_cents
+         FROM ${dataset}
+         WHERE index1 IN (${inList}) AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}
+         GROUP BY program_id, day`,
+      );
+    }),
+  );
+
+  for (const rows of rowSets) {
+    for (const r of rows) {
+      const pid = String(r.program_id ?? "");
+      const day = String(r.day ?? "");
+      if (!pid || !day) continue;
+      let byDay = out.get(pid);
+      if (!byDay) {
+        byDay = new Map<string, number>();
+        out.set(pid, byDay);
+      }
+      byDay.set(day, Number(r.cost_cents ?? 0));
+    }
   }
   return out;
 }

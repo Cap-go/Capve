@@ -104,44 +104,43 @@ async function resolveOperatorUncached(c: RequestLike): Promise<SessionUser | nu
 
   const userSql =
     "SELECT id, email, name, email_verified, is_platform_admin, session_version, created_at FROM users WHERE id = ?";
-  const userPromise = c.env.DB.prepare(userSql).bind(claims.sub).first<User>();
+  const userStmt = c.env.DB.prepare(userSql).bind(claims.sub);
 
-  // Run the optional impersonation/team lookup concurrently with the user lookup (1 sequential wave).
+  // Batch user + impersonation/team lookup into a single D1 RPC round trip.
   type MembershipRow = { owner_user_id: string; role: "admin" | "viewer"; owner_email: string | null };
-  let targetPromise: Promise<User | null> = Promise.resolve(null);
-  let membershipPromise: Promise<MembershipRow | null> = Promise.resolve(null);
+  let user: User | null = null;
+  let target: User | null = null;
+  let rawMembership: MembershipRow | null = null;
 
   if (context?.kind === "impersonation") {
-    targetPromise = c.env.DB.prepare(userSql).bind(context.account_id).first<User>();
+    const [userRes, targetRes] = await c.env.DB.batch([
+      userStmt,
+      c.env.DB.prepare(userSql).bind(context.account_id),
+    ]);
+    user = (userRes?.results?.[0] as User | undefined) ?? null;
+    target = (targetRes?.results?.[0] as User | undefined) ?? null;
   } else if (context?.account_id !== claims.sub) {
     const accountFilter = context?.account_id ? "AND tm.owner_user_id = ?" : "";
     const binds = context?.account_id
       ? [claims.email.toLowerCase(), context.account_id]
       : [claims.email.toLowerCase()];
-    membershipPromise = c.env.DB
-      .prepare(
-        `SELECT tm.owner_user_id, tm.role, u.email AS owner_email
-         FROM team_members tm
-         LEFT JOIN users u ON u.id = tm.owner_user_id
-         WHERE tm.email = ? AND tm.accepted_at IS NOT NULL ${accountFilter}
-         ORDER BY tm.accepted_at ASC, tm.id ASC LIMIT 1`,
-      )
-      .bind(...binds)
-      .first<MembershipRow>();
+    const [userRes, membershipRes] = await c.env.DB.batch([
+      userStmt,
+      c.env.DB
+        .prepare(
+          `SELECT tm.owner_user_id, tm.role, u.email AS owner_email
+           FROM team_members tm
+           LEFT JOIN users u ON u.id = tm.owner_user_id
+           WHERE tm.email = ? AND tm.accepted_at IS NOT NULL ${accountFilter}
+           ORDER BY tm.accepted_at ASC, tm.id ASC LIMIT 1`,
+        )
+        .bind(...binds),
+    ]);
+    user = (userRes?.results?.[0] as User | undefined) ?? null;
+    rawMembership = (membershipRes?.results?.[0] as MembershipRow | undefined) ?? null;
+  } else {
+    user = await userStmt.first<User>();
   }
-
-  // Wait for every parallel D1 lookup to settle before propagating an error so no D1 read stays dangling.
-  const [userRes, targetRes, membershipRes] = await Promise.allSettled([
-    userPromise,
-    targetPromise,
-    membershipPromise,
-  ]);
-  if (userRes.status === "rejected") throw userRes.reason;
-  if (targetRes.status === "rejected") throw targetRes.reason;
-  if (membershipRes.status === "rejected") throw membershipRes.reason;
-  const user = userRes.value;
-  const target = targetRes.value;
-  const rawMembership = membershipRes.value;
   if (
     !user ||
     user.email !== claims.email ||

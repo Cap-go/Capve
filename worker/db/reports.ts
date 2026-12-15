@@ -1,5 +1,6 @@
 import { HTTPException } from "hono/http-exception";
 import type { Env, Program } from "../types";
+import type { RollupCache } from "../lib/click-archive";
 import {
   exportTieredClickLogCsvPages,
   hasTieredClickStorage,
@@ -7,6 +8,7 @@ import {
   loadTieredClickPlan,
   queryTieredExtraGroupedClicks,
   queryTieredImportedDayClickCosts,
+  type PreloadedLabels,
   type TieredClickPlan,
 } from "../lib/click-query";
 import {
@@ -460,6 +462,10 @@ export type GroupedReportOptions = ReportFilters & {
    * attach profit per day). Skips the extra revenue-by-day scan.
    */
   defer_cross_currency_profit?: boolean;
+  /** Optional preloaded dimension label maps (avoids redundant label D1 lookups). */
+  preloaded_labels?: PreloadedLabels;
+  /** Per-request R2 daily rollup cache to deduplicate reads across report phases. */
+  rollup_cache?: RollupCache;
 };
 
 /**
@@ -759,19 +765,30 @@ export function groupedConvertedQuery(
   };
 }
 
-async function reportProgramIds(
+async function reportProgramsWithCurrencies(
   db: D1Database,
   userId: string,
   options: GroupedReportOptions,
-): Promise<string[]> {
+): Promise<{ programIds: string[]; costCurrencies: Map<string, string> }> {
   const where = programWhere(userId, options, "p", Boolean(options.campaign_id));
   const campaignSql = options.campaign_id ? " AND p.id = ?" : "";
   const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
   const { results } = await db
-    .prepare(`SELECT p.id AS id FROM programs p WHERE ${where.sql}${campaignSql}`)
+    .prepare(
+      `SELECT p.id AS id, UPPER(COALESCE(ts.currency, 'USD')) AS currency
+       FROM programs p
+       LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
+       WHERE ${where.sql}${campaignSql}`,
+    )
     .bind(...where.binds, ...campaignBinds)
-    .all<{ id: string }>();
-  return (results ?? []).map((row) => row.id);
+    .all<{ id: string; currency: string }>();
+  const programIds: string[] = [];
+  const costCurrencies = new Map<string, string>();
+  for (const row of results ?? []) {
+    programIds.push(row.id);
+    costCurrencies.set(row.id, row.currency || "USD");
+  }
+  return { programIds, costCurrencies };
 }
 
 /**
@@ -1145,12 +1162,17 @@ export async function prepareGroupedReportContext(
   costCurrencies: Map<string, string>;
   perLevelCalls: number;
 }> {
-  if (!options.preloaded_program_ids) budget.reserve(1);
-  const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
+  let loadedPrograms: { programIds: string[]; costCurrencies: Map<string, string> } | undefined;
+  if (!options.preloaded_program_ids) {
+    budget.reserve(1);
+    loadedPrograms = await reportProgramsWithCurrencies(db, userId, options);
+  }
+  const programIds = options.preloaded_program_ids ?? loadedPrograms!.programIds;
   if (programIds.length === 0) {
     return { programIds: [], bounds: [], costCurrencies: new Map(), perLevelCalls: 0 };
   }
-  const costCurrencyCalls = options.preloaded_cost_currencies
+  const preloadedCurrencies = options.preloaded_cost_currencies ?? loadedPrograms?.costCurrencies;
+  const costCurrencyCalls = preloadedCurrencies
     ? 0
     : Math.ceil(programIds.length / D1_BIND_CHUNK);
   budget.reserve(costCurrencyCalls);
@@ -1158,8 +1180,8 @@ export async function prepareGroupedReportContext(
     options.preloaded_click_bounds
       ? Promise.resolve(options.preloaded_click_bounds)
       : programsClickBounds(db, programIds, options, budget),
-    options.preloaded_cost_currencies
-      ? Promise.resolve(options.preloaded_cost_currencies)
+    preloadedCurrencies
+      ? Promise.resolve(preloadedCurrencies)
       : programCostCurrencies(db, programIds),
   ]);
   const storageEnv = options.storage_env ? { ...options.storage_env, DB: db } : undefined;
@@ -1208,9 +1230,14 @@ export async function getGroupedReport(
   const convTime = conversionTimeClause(options, "cv");
   const label = dim.label ?? "NULL";
   const budget = options.query_budget ?? new D1QueryBudget();
-  if (!options.preloaded_program_ids) budget.reserve(1);
-  const programIds = options.preloaded_program_ids ?? (await reportProgramIds(db, userId, options));
+  let loadedPrograms: { programIds: string[]; costCurrencies: Map<string, string> } | undefined;
+  if (!options.preloaded_program_ids) {
+    budget.reserve(1);
+    loadedPrograms = await reportProgramsWithCurrencies(db, userId, options);
+  }
+  const programIds = options.preloaded_program_ids ?? loadedPrograms!.programIds;
   if (programIds.length === 0) return [];
+  const preloadedCurrencies = options.preloaded_cost_currencies ?? loadedPrograms?.costCurrencies;
   const bounds =
     options.preloaded_click_bounds ?? (await programsClickBounds(db, programIds, options, budget));
 
@@ -1264,11 +1291,17 @@ export async function getGroupedReport(
 
   // Reserve the entire grouped-report phase up front before launching parallel D1 calls so an
   // oversized all-time query fails cleanly with 400 before issuing any heavy click scans.
-  const costCurrencyCalls = options.preloaded_cost_currencies
+  const costCurrencyCalls = preloadedCurrencies
     ? 0
     : Math.ceil(programIds.length / D1_BIND_CHUNK);
   const tieredLabelCalls =
-    storageEnv && clickPlan?.hasNonD1Data ? labelQueryCount(clickPlan.byProgram.size, [by, ...(options.then_by ?? [])]) : 0;
+    storageEnv && clickPlan?.hasNonD1Data
+      ? labelQueryCount(
+          clickPlan.byProgram.size,
+          [by, ...(options.then_by ?? [])],
+          options.preloaded_labels,
+        )
+      : 0;
   budget.reserve(
     clickQueries.length +
       Math.ceil(programIds.length / D1_META_BATCH_SIZE) +
@@ -1291,6 +1324,8 @@ export async function getGroupedReport(
       ? queryTieredExtraGroupedClicks(storageEnv, userId, clickPlan, by, {
           then_by: options.then_by,
           tz_offset_minutes: options.tz_offset_minutes,
+          preloaded_labels: options.preloaded_labels,
+          rollup_cache: options.rollup_cache,
         })
       : Promise.resolve([]),
     db
@@ -1323,8 +1358,8 @@ export async function getGroupedReport(
         cpa_cost: number;
         cost_cur: string | null;
       }>(),
-    options.preloaded_cost_currencies
-      ? Promise.resolve(options.preloaded_cost_currencies)
+    preloadedCurrencies
+      ? Promise.resolve(preloadedCurrencies)
       : programCostCurrencies(db, programIds),
   ]);
 
@@ -1808,34 +1843,13 @@ function planImportedClickCost(
   return { windows, clickQueries, cpaEntries, tzOffsetMinutes: filters.tz_offset_minutes, d1Calls };
 }
 
-async function runImportedClickCost(
-  db: D1Database,
+function mergeImportedClickCosts(
   plan: ImportedClickCostPlan,
-  clicksByProgram: Map<string, number>,
-  storageEnv?: Env,
-  clickPlan?: TieredClickPlan,
-  datesByProgram?: Map<string, Set<string>>,
-): Promise<Map<string, number>> {
+  clickRowSets: Array<Array<{ day: string | null; cost: number }>>,
+  tieredCosts: Map<string, number>,
+  cpaRowSets: Array<Array<{ day: string | null; cost: number }>>,
+): Map<string, number> {
   const replaced = new Map<string, number>();
-  if (plan.windows.length === 0 && plan.cpaEntries.length === 0) return replaced;
-
-  const activeCpaEntries = plan.cpaEntries;
-  const cpaQueries = activeCpaEntries.map(([programId, span]) => {
-    const strategy: ConvertedScanStrategy =
-      (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD
-        ? "clicks"
-        : "conversions";
-    return importedDayCpaQuery(programId, span.from, span.to, plan.tzOffsetMinutes, strategy);
-  });
-
-  const [clickRowSets, cpaRowSets, tieredCosts] = await Promise.all([
-    runClickScanQueries<{ day: string | null; cost: number }>(db, plan.clickQueries),
-    batchAll<{ day: string | null; cost: number }>(db, cpaQueries),
-    storageEnv && clickPlan?.hasNonD1Data && datesByProgram
-      ? queryTieredImportedDayClickCosts(storageEnv, clickPlan, datesByProgram, plan.tzOffsetMinutes)
-      : Promise.resolve(new Map<string, number>()),
-  ]);
-
   plan.windows.forEach((window, index) => {
     for (const row of clickRowSets[index] ?? []) {
       if (!row.day || !window.dates.has(row.day)) continue;
@@ -1845,7 +1859,7 @@ async function runImportedClickCost(
   for (const [programId, cost] of tieredCosts) {
     replaced.set(programId, (replaced.get(programId) ?? 0) + cost);
   }
-  activeCpaEntries.forEach(([programId, span], index) => {
+  plan.cpaEntries.forEach(([programId, span], index) => {
     for (const row of cpaRowSets[index] ?? []) {
       if (!row.day || !span.dates.has(row.day)) continue;
       replaced.set(programId, (replaced.get(programId) ?? 0) + row.cost);
@@ -1899,24 +1913,42 @@ export async function listCampaignReports(
   const storageEnv = filters.storage_env ? { ...filters.storage_env, DB: db } : undefined;
   const needsTieredPlan = Boolean(storageEnv && hasTieredClickStorage(storageEnv));
   const dailyStatsCalls = Math.ceil(programIds.length / D1_BIND_CHUNK);
-  const boundsCalls =
-    filters.from != null && filters.to != null
-      ? 0
-      : Math.ceil(programIds.length / D1_META_BATCH_SIZE);
+  const hasStaticRange = filters.from != null && filters.to != null;
+  const boundsCalls = hasStaticRange ? 0 : Math.ceil(programIds.length / D1_META_BATCH_SIZE);
   budget.assertAvailable(dailyStatsCalls + boundsCalls + (needsTieredPlan ? 1 : 0));
   budget.reserve(dailyStatsCalls + (needsTieredPlan ? 1 : 0));
-  const [bounds, dailyStatsMap] = await Promise.all([
-    programsClickBounds(db, programIds, filters, budget),
-    loadDailyStats(db, programIds, filters),
-  ]);
-  const clickPlan = needsTieredPlan
-    ? await loadTieredClickPlan(
-        storageEnv!,
-        programIds,
-        new Map(bounds.map((b) => [b.programId, b.bounds])),
-        { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
-      )
-    : undefined;
+
+  let bounds: ProgramClickBound[];
+  let dailyStatsMap: Map<string, DailyStats>;
+  let clickPlan: TieredClickPlan | undefined;
+  if (hasStaticRange) {
+    bounds = await programsClickBounds(db, programIds, filters, budget);
+    const boundsMap = new Map(bounds.map((b) => [b.programId, b.bounds]));
+    [clickPlan, dailyStatsMap] = await Promise.all([
+      needsTieredPlan
+        ? loadTieredClickPlan(storageEnv!, programIds, boundsMap, {
+            from: filters.from,
+            to: filters.to,
+            allowUnprunedD1PartialRead: true,
+          })
+        : Promise.resolve(undefined),
+      loadDailyStats(db, programIds, filters),
+    ]);
+  } else {
+    [bounds, dailyStatsMap] = await Promise.all([
+      programsClickBounds(db, programIds, filters, budget),
+      loadDailyStats(db, programIds, filters),
+    ]);
+    clickPlan = needsTieredPlan
+      ? await loadTieredClickPlan(
+          storageEnv!,
+          programIds,
+          new Map(bounds.map((b) => [b.programId, b.bounds])),
+          { from: filters.from, to: filters.to, allowUnprunedD1PartialRead: true },
+        )
+      : undefined;
+  }
+
   // Imported-spend day matching groups by local `date`; fractional-hour timezones (+5:30/+5:45)
   // cannot use hourly R2 rollups, so keep intact pre-archived days on D1 while campaign totals still use rollups.
   const needsImportedRawPlan =
@@ -1954,32 +1986,50 @@ export async function listCampaignReports(
   const fxCalls = maxFxRateD1Calls(rateDates.size);
   // Check the complete campaign plan before starting grouped scans so oversized requests fail fast.
   budget.assertAvailable(groupedCalls + importedPlan.d1Calls + fxCalls);
+  budget.reserve(importedPlan.d1Calls + fxCalls);
 
-  // Run grouped stats first, then replaced click-cost scans + FX lookups so two heavy
-  // click-scan pools do not pile onto D1 simultaneously.
-  const grouped = await getGroupedReport(db, userId, "campaign", {
-    ...filters,
-    preloaded_program_ids: programIds,
-    preloaded_cost_currencies: costCurrencies,
-    preloaded_click_bounds: bounds,
-    preloaded_click_plan: clickPlan,
-    query_budget: budget,
-    defer_cross_currency_profit: true,
-  });
+  const rollupCache: RollupCache = new Map();
+  const preloadedLabels: PreloadedLabels = {
+    campaign: new Map(programs.map((program) => [program.id, program.name])),
+  };
+  const datesByProgram = new Map<string, Set<string>>();
+  for (const [programId, stats] of dailyStatsMap) {
+    if (stats.dates.size > 0) datesByProgram.set(programId, stats.dates);
+  }
+
+  // Overlap grouped WAE/R2/D1 analytics with imported-day click scans, R2/WAE daily costs, and FX sync.
+  const [grouped, importedClickRowSets, tieredImportedCosts, fxRates] = await Promise.all([
+    getGroupedReport(db, userId, "campaign", {
+      ...filters,
+      preloaded_program_ids: programIds,
+      preloaded_cost_currencies: costCurrencies,
+      preloaded_click_bounds: bounds,
+      preloaded_click_plan: clickPlan,
+      preloaded_labels: preloadedLabels,
+      rollup_cache: rollupCache,
+      query_budget: budget,
+      defer_cross_currency_profit: true,
+    }),
+    importedPlan.clickQueries.length > 0
+      ? runClickScanQueries<{ day: string | null; cost: number }>(db, importedPlan.clickQueries)
+      : Promise.resolve([]),
+    storageEnv && importedClickPlan?.hasNonD1Data && datesByProgram.size > 0
+      ? queryTieredImportedDayClickCosts(
+          storageEnv,
+          importedClickPlan,
+          datesByProgram,
+          filters.tz_offset_minutes,
+          rollupCache,
+        )
+      : Promise.resolve(new Map<string, number>()),
+    rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
+  ]);
+
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const clicksByProgram = new Map<string, number>();
   for (const row of grouped) {
     if (row.key != null) clicksByProgram.set(row.key, row.metrics.clicks);
   }
-  const datesByProgram = new Map<string, Set<string>>();
-  for (const [programId, stats] of dailyStatsMap) {
-    if (stats.dates.size > 0) datesByProgram.set(programId, stats.dates);
-  }
-  budget.reserve(importedPlan.d1Calls + fxCalls);
-  const [replacedClickCost, fxRates] = await Promise.all([
-    runImportedClickCost(db, importedPlan, clicksByProgram, storageEnv, importedClickPlan, datesByProgram),
-    rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
-  ]);
   const empty = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: 0 });
   const currency = grouped[0]?.currency ?? "USD";
   const fxIds = programs
@@ -1990,14 +2040,34 @@ export async function listCampaignReports(
       return needsEuroFx(revenueBy, {}) || costCurrency !== "EUR";
     })
     .map((program) => program.id);
-  let revenueDays: RevenueDayMap = new Map();
+  const cpaQueries = importedPlan.cpaEntries.map(([programId, span]) => {
+    const strategy: ConvertedScanStrategy =
+      (clicksByProgram.get(programId) ?? 0) <= SELECTIVE_CONVERTED_CLICK_THRESHOLD
+        ? "clicks"
+        : "conversions";
+    return importedDayCpaQuery(programId, span.from, span.to, importedPlan.tzOffsetMinutes, strategy);
+  });
+  const fxRevChunks = fxIds.length > 0 ? Math.ceil(fxIds.length / D1_BIND_CHUNK) : 0;
+  const canLoadRevenueDays = fxRevChunks > 0 && budget.canReserve(fxRevChunks);
+  if (canLoadRevenueDays) budget.reserve(fxRevChunks);
+
+  const [cpaRowSets, revenueDays] = await Promise.all([
+    cpaQueries.length > 0
+      ? batchAll<{ day: string | null; cost: number }>(db, cpaQueries)
+      : Promise.resolve([]),
+    canLoadRevenueDays
+      ? loadProgramRevenueByDay(db, userId, fxIds, filters)
+      : Promise.resolve<RevenueDayMap>(new Map()),
+  ]);
+  const replacedClickCost = mergeImportedClickCosts(
+    importedPlan,
+    importedClickRowSets,
+    tieredImportedCosts,
+    cpaRowSets,
+  );
+
   let storedRate: EurUsdRate | null = null;
   if (fxIds.length > 0) {
-    const chunks = Math.ceil(fxIds.length / D1_BIND_CHUNK);
-    if (budget.canReserve(chunks)) {
-      budget.reserve(chunks);
-      revenueDays = await loadProgramRevenueByDay(db, userId, fxIds, filters);
-    }
     const revenueDates: string[] = [];
     for (const slices of revenueDays.values()) for (const slice of slices) revenueDates.push(slice.date);
     const loaded = await ratesForDates(db, revenueDates, budget, fxRates);
@@ -2203,26 +2273,32 @@ export async function getCampaignTrendsWithCurrency(
   const fxCalls = maxFxRateD1Calls(dailyStatsMap.size);
   budget.assertAvailable(groupedCalls + fxCalls + 1);
 
-  const rows = await getGroupedReport(db, userId, "date", {
-    from: filters.from,
-    to: filters.to,
-    campaign_id: programId,
-    tz_offset_minutes: filters.tz_offset_minutes,
-    preloaded_program_ids: [programId],
-    preloaded_cost_currencies: new Map([[programId, costCurrency]]),
-    preloaded_click_bounds: bounds,
-    preloaded_click_plan: clickPlan,
-    storage_env: filters.storage_env,
-    query_budget: budget,
-    defer_cross_currency_profit: true,
-  });
-
-  const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
-  budget.reserve(fxCalls + (hasPeriodRevenue ? 0 : 1));
-  const [fxRates, histCurrencyRow] = await Promise.all([
+  budget.reserve(fxCalls);
+  const [rows, fxRates] = await Promise.all([
+    getGroupedReport(db, userId, "date", {
+      from: filters.from,
+      to: filters.to,
+      campaign_id: programId,
+      tz_offset_minutes: filters.tz_offset_minutes,
+      preloaded_program_ids: [programId],
+      preloaded_cost_currencies: new Map([[programId, costCurrency]]),
+      preloaded_click_bounds: bounds,
+      preloaded_click_plan: clickPlan,
+      storage_env: filters.storage_env,
+      query_budget: budget,
+      defer_cross_currency_profit: true,
+    }),
     dailyStatsMap.size > 0
       ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])
       : Promise.resolve(new Map()),
+  ]);
+
+  const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
+  if (!hasPeriodRevenue) budget.reserve(1);
+  const revenueDates = rows
+    .filter((row) => row.key && (costCurrency !== "EUR" || needsEuroFx(row.revenue_by_currency, {})))
+    .map((row) => row.key as string);
+  const [histCurrencyRow, profitRates] = await Promise.all([
     hasPeriodRevenue
       ? Promise.resolve(null)
       : db
@@ -2239,14 +2315,11 @@ export async function getCampaignTrendsWithCurrency(
           )
           .bind(programId, userId)
           .first<{ cur: string | null }>(),
+    ratesForDates(db, revenueDates, budget, fxRates),
   ]);
   const revenueCurrency = hasPeriodRevenue
     ? (rows[0]?.currency || "USD")
     : (histCurrencyRow?.cur || "USD");
-  const revenueDates = rows
-    .filter((row) => row.key && (costCurrency !== "EUR" || needsEuroFx(row.revenue_by_currency, {})))
-    .map((row) => row.key as string);
-  const profitRates = await ratesForDates(db, revenueDates, budget, fxRates);
   const dayView = (stats: DailyStats | undefined) => spendFromDaily(stats, fxRates);
   const dayProfit = (date: string, revenueBy: Record<string, number>, costCents: number) => {
     const base = computeMetrics({ clicks: 0, lp_clicks: 0, leads: 0, revenue_cents: 0, cost_cents: costCents });

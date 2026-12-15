@@ -104,9 +104,15 @@ function qs(params: Record<string, string | number | undefined>): string {
 const json = (body: unknown) => JSON.stringify(body);
 
 export const automationApi = {
-  drilldown: (params: { by: string[]; campaign_id?: string; from?: number | string; to?: number | string }) =>
+  drilldown: (params: { by: string[]; campaign_id?: string; from?: number | string; to?: number | string; fresh?: boolean }) =>
     request<{ by: string[]; timezone: string; rows: DrilldownNode[] }>(
-      `/api/reports/drilldown?${qs({ ...params, by: params.by.join(",") })}`,
+      `/api/reports/drilldown?${qs({
+        by: params.by.join(","),
+        campaign_id: params.campaign_id,
+        from: params.from,
+        to: params.to,
+        fresh: params.fresh ? "1" : undefined,
+      })}`,
     ),
 
   settings: () => request<{ settings: AccountSettings }>("/api/settings"),

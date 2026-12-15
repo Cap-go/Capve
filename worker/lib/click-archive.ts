@@ -236,11 +236,29 @@ export async function putGzipJsonIfMatch(
   return res != null;
 }
 
+export type RollupCache = Map<string, Promise<DailyClickRollup | null>>;
+
 export async function getGzipJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   const obj = await bucket.get(key);
   if (!obj) return null;
   const text = await gunzipText(obj.body);
   return JSON.parse(text) as T;
+}
+
+async function getCachedDailyRollup(
+  bucket: R2Bucket,
+  key: string,
+  cache?: RollupCache,
+): Promise<DailyClickRollup | null> {
+  if (!cache) return getGzipJson<DailyClickRollup>(bucket, key);
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const promise = getGzipJson<DailyClickRollup>(bucket, key).catch((err) => {
+    if (cache.get(key) === promise) cache.delete(key);
+    throw err;
+  });
+  cache.set(key, promise);
+  return promise;
 }
 
 export async function putGzipNdjson(bucket: R2Bucket, key: string, lines: string[]): Promise<void> {
@@ -1315,6 +1333,7 @@ export async function queryR2ArchivedGroupedClicks(
   tzOffsetMinutes: number,
   thenBy?: string[],
   rawLimiter?: ConcurrencyLimiter,
+  rollupCache?: RollupCache,
 ): Promise<Map<string | null, ClickAggregateBucket>> {
   const out = new Map<string | null, ClickAggregateBucket>();
   if (!env.CLICKS_ARCHIVE || archivedDays.length === 0) return out;
@@ -1356,7 +1375,7 @@ export async function queryR2ArchivedGroupedClicks(
 
     // Fast path: read the compact daily rollup (~2-25 KB gzipped).
     if (canUseRollup && !row.legacyOnly && (fullDayInsideRange || rawKeys.length === 0)) {
-      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
+      const rollup = await getCachedDailyRollup(env.CLICKS_ARCHIVE!, row.rollup_key, rollupCache);
       if (!rollup) return;
 
       if (dimension === "campaign") {
@@ -1520,8 +1539,9 @@ export async function queryR2ArchivedDayClickCosts(
   toMs: number,
   tzOffsetMinutes: number,
   rawLimiter?: ConcurrencyLimiter,
+  rollupCache?: RollupCache,
 ): Promise<Map<string, number>> {
-  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes, undefined, rawLimiter);
+  const grouped = await queryR2ArchivedGroupedClicks(env, archivedDays, "date", fromMs, toMs, tzOffsetMinutes, undefined, rawLimiter, rollupCache);
   const out = new Map<string, number>();
   for (const [day, bucket] of grouped) {
     if (day) out.set(day, bucket.click_cost_cents);
