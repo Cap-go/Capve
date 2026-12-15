@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type Brand, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
+import {
+  formatMoney,
+  formatMoneyTotals,
+  formatPercent,
+  formatProfit,
+  getRequestAccount,
+  type Brand,
+  type CampaignReportRow,
+  type Program,
+  type TrafficSource,
+} from "../lib/api";
 import { combinedRoi } from "../../shared/currency";
 import { totalEventCostCents } from "../../shared/event-cost";
 import { campaignCountTotals, formatCount, formatImportedCount } from "../lib/campaign-totals";
@@ -17,9 +27,11 @@ import {
 import {
   CAMPAIGN_BRAND_FILTER_KEY,
   campaignBrandFilterPayload,
+  campaignBrandFilterStorageKey,
   campaignBrandFromStorage,
   campaignMatchesBrandFilter,
   NO_BRAND_FILTER,
+  sanitizeCampaignBrandFilter,
   type CampaignBrandFilter,
 } from "../lib/campaign-brand-filter";
 import {
@@ -80,17 +92,33 @@ function saveStatusFilter(status: CampaignStatusFilter) {
   }
 }
 
-function loadBrandFilter(): CampaignBrandFilter {
+function loadBrandFilter(accountId: string | null | undefined): CampaignBrandFilter {
   try {
-    return campaignBrandFromStorage(localStorage.getItem(CAMPAIGN_BRAND_FILTER_KEY));
+    const key = campaignBrandFilterStorageKey(accountId);
+    const raw = localStorage.getItem(key);
+    if (raw != null) return campaignBrandFromStorage(raw);
+    // Migrate legacy global key into the per-account key once.
+    if (accountId && key !== CAMPAIGN_BRAND_FILTER_KEY) {
+      const legacy = localStorage.getItem(CAMPAIGN_BRAND_FILTER_KEY);
+      if (legacy != null) {
+        const parsed = campaignBrandFromStorage(legacy);
+        localStorage.setItem(key, campaignBrandFilterPayload(parsed));
+        localStorage.removeItem(CAMPAIGN_BRAND_FILTER_KEY);
+        return parsed;
+      }
+    }
+    return [];
   } catch {
     return [];
   }
 }
 
-function saveBrandFilter(selected: CampaignBrandFilter) {
+function saveBrandFilter(accountId: string | null | undefined, selected: CampaignBrandFilter) {
   try {
-    localStorage.setItem(CAMPAIGN_BRAND_FILTER_KEY, campaignBrandFilterPayload(selected));
+    localStorage.setItem(
+      campaignBrandFilterStorageKey(accountId),
+      campaignBrandFilterPayload(selected),
+    );
   } catch {
     // private mode
   }
@@ -143,6 +171,8 @@ export function CampaignList({
   reports,
   sources,
   brands,
+  brandsReady = true,
+  accountId: accountIdProp,
   loading,
   reportsLoading,
   canWrite,
@@ -159,6 +189,9 @@ export function CampaignList({
   reports: CampaignReportRow[] | null;
   sources: TrafficSource[];
   brands: Brand[];
+  /** False until the brands list has been loaded (cache or network) so we do not wipe filters early. */
+  brandsReady?: boolean;
+  accountId?: string | null;
   loading: boolean;
   reportsLoading: boolean;
   canWrite: boolean;
@@ -171,9 +204,10 @@ export function CampaignList({
   refreshDisabled: boolean;
   reportsError: string;
 }) {
+  const accountId = accountIdProp ?? getRequestAccount();
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState(loadStatusFilter);
-  const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(loadBrandFilter);
+  const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(() => loadBrandFilter(accountId));
   const [brandMenuOpen, setBrandMenuOpen] = useState(false);
   const [pageSize, setPageSize] = useState(25);
   const [page, setPage] = useState(0);
@@ -218,10 +252,30 @@ export function CampaignList({
     });
   }
 
+  // Reload when the active account changes (AccountSwitcher).
+  useEffect(() => {
+    setBrandFilter(loadBrandFilter(accountId));
+    setPage(0);
+  }, [accountId]);
+
+  // Drop deleted / other-account brand ids once this account's brands are known.
+  useEffect(() => {
+    if (!brandsReady) return;
+    setBrandFilter((prev) => {
+      const next = sanitizeCampaignBrandFilter(
+        prev,
+        brands.map((brand) => brand.id),
+      );
+      if (next.length === prev.length && next.every((id, index) => id === prev[index])) return prev;
+      saveBrandFilter(accountId, next);
+      return next;
+    });
+  }, [brandsReady, brands, accountId]);
+
   function toggleBrandFilter(value: string) {
     setBrandFilter((prev) => {
       const next = prev.includes(value) ? prev.filter((id) => id !== value) : [...prev, value];
-      saveBrandFilter(next);
+      saveBrandFilter(accountId, next);
       return next;
     });
     setPage(0);
@@ -340,7 +394,7 @@ export function CampaignList({
                     className="brand-filter-clear"
                     onClick={() => {
                       setBrandFilter([]);
-                      saveBrandFilter([]);
+                      saveBrandFilter(accountId, []);
                       setPage(0);
                     }}
                   >

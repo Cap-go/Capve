@@ -245,6 +245,9 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [brands, setBrands] = useState<Brand[]>(
     () => readCached<{ brands: Brand[] }>(accountId, "/api/entities/brands")?.data.brands ?? [],
   );
+  const [brandsReady, setBrandsReady] = useState(
+    () => Boolean(readCached<{ brands: Brand[] }>(accountId, "/api/entities/brands")),
+  );
   const selectedId = campaignId;
   const [stats, setStats] = useState<ProgramStats | null>(null);
   const [tracking, setTracking] = useState<ProgramTracking | null>(null);
@@ -312,8 +315,13 @@ function DashboardContent({ page }: { page: DashboardView }) {
       .then(({ groups: items }) => setGroups(items))
       .catch(() => {});
     cachedRequest<{ brands: Brand[] }>("/api/entities/brands")
-      .then(({ brands: items }) => setBrands(items))
-      .catch(() => {});
+      .then(({ brands: items }) => {
+        setBrands(items);
+        setBrandsReady(true);
+      })
+      .catch(() => {
+        setBrandsReady(true);
+      });
   }, [user, accountId, page]);
 
   // A stale error from another section or campaign must not linger.
@@ -743,6 +751,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
           reports={reportsLocked ? null : reportRows}
           sources={sources}
           brands={brands}
+          brandsReady={brandsReady}
+          accountId={accountId}
           loading={!programsLoaded}
           reportsLoading={reportsLoading}
           canWrite={canWrite}

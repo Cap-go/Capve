@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  CAMPAIGN_BRAND_FILTER_KEY,
+  campaignBrandFilterStorageKey,
   campaignBrandFromStorage,
   campaignMatchesBrandFilter,
   NO_BRAND_FILTER,
+  sanitizeCampaignBrandFilter,
 } from "../src/lib/campaign-brand-filter";
 import { COLUMN_PREFS_VERSION, visibleColumnsFromStorage } from "../src/lib/campaign-columns";
 
@@ -16,6 +19,23 @@ describe("campaign brand filter storage", () => {
     ]);
     expect(campaignBrandFromStorage("{")).toEqual([]);
     expect(campaignBrandFromStorage(JSON.stringify({ brands: ["x"] }))).toEqual([]);
+  });
+
+  it("keys storage per account", () => {
+    expect(campaignBrandFilterStorageKey("usr_a")).toBe(`${CAMPAIGN_BRAND_FILTER_KEY}:usr_a`);
+    expect(campaignBrandFilterStorageKey(null)).toBe(CAMPAIGN_BRAND_FILTER_KEY);
+    expect(campaignBrandFilterStorageKey("")).toBe(CAMPAIGN_BRAND_FILTER_KEY);
+  });
+
+  it("drops deleted or other-account brand ids but keeps No brand", () => {
+    expect(
+      sanitizeCampaignBrandFilter(
+        ["brd_gone", NO_BRAND_FILTER, "brd_ok", "brd_other"],
+        ["brd_ok"],
+      ),
+    ).toEqual([NO_BRAND_FILTER, "brd_ok"]);
+    expect(sanitizeCampaignBrandFilter(["brd_gone"], [])).toEqual([]);
+    expect(sanitizeCampaignBrandFilter([NO_BRAND_FILTER], [])).toEqual([NO_BRAND_FILTER]);
   });
 
   it("filters campaigns by selected brands including No brand", () => {
