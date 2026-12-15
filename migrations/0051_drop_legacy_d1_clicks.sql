@@ -14,7 +14,8 @@
 
 CREATE TABLE IF NOT EXISTS _m0051_verified_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  active_run_id TEXT NOT NULL
+  active_run_id TEXT NOT NULL,
+  published_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS _m0051_verified_archives (
   run_id TEXT NOT NULL,
@@ -38,7 +39,6 @@ SELECT
     FROM clicks c
     WHERE substr(c.id, 1, 6) != 'clk_w_'
       AND substr(c.id, 1, 9) != 'clk_test_'
-      AND COALESCE(c.user_agent, '') != 'Capve Funnel Test'
       AND NOT EXISTS (
         SELECT 1
         FROM converted_clicks cc
@@ -168,7 +168,9 @@ SELECT
           WHERE a.program_id = COALESCE(c.program_id, (SELECT af.program_id FROM affiliates af WHERE af.id = c.affiliate_id))
             AND a.day = strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch')
             AND a.archived_at IS NOT NULL
+            AND a.needs_refresh = 0
             AND EXISTS (SELECT 1 FROM json_each(a.raw_keys_json) je WHERE je.value = lp.part_key)
+            AND NOT EXISTS (SELECT 1 FROM pending_lp_repairs r WHERE r.click_id = c.id)
         )
       )
     THEN 1

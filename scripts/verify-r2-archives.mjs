@@ -7,10 +7,10 @@
  * target Cloudflare R2 bucket before `wrangler d1 migrations apply` drops `clicks`.
  *
  * Uses documented `GET` with `Range: bytes=0-0` (canceling response bodies immediately), respects
- * `Retry-After` headers with exponential backoff on 429/5xx/network errors (never retrying
- * permanent 4xx/SQL errors), stages chunks idempotently (`ON CONFLICT DO NOTHING` + post-stage
- * verification), and publishes each verified snapshot under a unique `run_id` switched atomically
- * via `_m0051_verified_meta`.
+ * `Retry-After` headers with exponential backoff on 429/5xx/network/mid-body transport errors
+ * (never retrying permanent 4xx/SQL errors), stages chunks idempotently (`ON CONFLICT DO NOTHING`
+ * + post-stage readback), and publishes each verified snapshot atomically and monotonically via
+ * `_m0051_verified_meta` only while its full staged snapshot is intact.
  */
 
 const D1_MAX_BIND_PARAMS = 100;
@@ -82,7 +82,6 @@ export function isCliEntrypoint(
     const parsed = new URL(moduleUrl);
     if (parsed.protocol !== "file:") return false;
     selfPath = decodeURIComponent(parsed.pathname);
-    // Strip leading slash before Windows drive letter (`/C:/...` -> `C:/...`).
     if (/^\/[A-Za-z]:\//.test(selfPath)) selfPath = selfPath.slice(1);
   } catch {
     return false;
@@ -101,11 +100,18 @@ export function isCliEntrypoint(
 export async function runVerifyR2Archives(options = {}) {
   const accountId = options.accountId;
   const apiToken = options.apiToken;
+  const dryRun = Boolean(options.dryRun);
+  const hasDbOverride = Boolean(options.dbId);
+  const hasBucketOverride = Boolean(options.bucket);
+  if (!dryRun && hasDbOverride !== hasBucketOverride) {
+    throw new Error(
+      "Refusing to publish verification snapshot with only one of D1_DATABASE_ID / R2_BUCKET overridden; set both for a non-production environment, omit both for production, or pass --dry-run.",
+    );
+  }
   const dbId = options.dbId || "eb916c67-6e45-4798-a6d9-c0e47f99cb8d";
   const bucket = options.bucket || "capve-clicks-archive";
   const concurrency = parsePositiveInt(options.concurrency, 12, "R2_VERIFY_CONCURRENCY");
   const maxRetries = parsePositiveInt(options.maxRetries, 6, "R2_VERIFY_RETRIES");
-  const dryRun = Boolean(options.dryRun);
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleepImpl = options.sleepImpl ?? defaultSleep;
   const nowFn = options.nowFn ?? (() => Date.now());
@@ -143,9 +149,25 @@ export async function runVerifyR2Archives(options = {}) {
         continue;
       }
       if (!res.ok) {
-        throw new Error(`D1 query failed (${res.status}): ${await res.text()}`);
+        let errText = "";
+        try {
+          errText = await res.text();
+        } catch {
+          errText = "<unreadable body>";
+        }
+        throw new Error(`D1 query failed (${res.status}): ${errText}`);
       }
-      const json = await res.json();
+      let json;
+      try {
+        json = await res.json();
+      } catch (err) {
+        // Retry mid-body transport drops after HTTP 200 headers arrive.
+        if (attempt < maxRetries) {
+          await sleepImpl(retryDelayMs(null, attempt, nowFn()));
+          continue;
+        }
+        throw err;
+      }
       if (!json.success || !Array.isArray(json.result) || !json.result[0]?.success) {
         throw new Error(`D1 query unsuccessful: ${JSON.stringify(json.errors ?? json)}`);
       }
@@ -171,7 +193,6 @@ export async function runVerifyR2Archives(options = {}) {
         }
         throw err;
       }
-      // Immediately release the body stream so we never buffer object contents.
       await res.body?.cancel?.().catch(() => {});
       if (res.status === 200 || res.status === 206) return true;
       if (res.status === 404) return false;
@@ -206,9 +227,16 @@ export async function runVerifyR2Archives(options = {}) {
     await queryD1(
       `CREATE TABLE IF NOT EXISTS _m0051_verified_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        active_run_id TEXT NOT NULL
+        active_run_id TEXT NOT NULL,
+        published_at INTEGER NOT NULL DEFAULT 0
       )`,
     );
+    const metaCols = await queryD1("PRAGMA table_info(_m0051_verified_meta)");
+    if (!metaCols.some((c) => c.name === "published_at")) {
+      await queryD1(
+        "ALTER TABLE _m0051_verified_meta ADD COLUMN published_at INTEGER NOT NULL DEFAULT 0",
+      );
+    }
     await queryD1(
       `CREATE TABLE IF NOT EXISTS _m0051_verified_archives (
         run_id TEXT NOT NULL,
@@ -259,15 +287,33 @@ export async function runVerifyR2Archives(options = {}) {
     if (manifestSignature(stagedRows) !== manifestSignature(manifests)) {
       throw new Error(`Staged manifest mismatch for run_id '${runId}'; refusing to publish verification snapshot`);
     }
-    // Atomically publish this run_id (including when manifests.length === 0, representing an empty snapshot).
+    // Atomically publish this run_id ONLY IF:
+    //  1. All staged rows for `runId` are still intact (not collected by a concurrent cleanup), AND
+    //  2. No newer snapshot (`published_at > publishedAt`) has already superseded this run (so a
+    //     network retry of an older publication never clobbers a newer active snapshot).
+    const publishedAt = nowFn();
     await queryD1(
-      `INSERT INTO _m0051_verified_meta (id, active_run_id) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET active_run_id = excluded.active_run_id`,
-      [runId],
+      `INSERT INTO _m0051_verified_meta (id, active_run_id, published_at)
+       SELECT 1, ?, ?
+       WHERE (SELECT COUNT(*) FROM _m0051_verified_archives WHERE run_id = ?) = ?
+       ON CONFLICT(id) DO UPDATE SET
+         active_run_id = excluded.active_run_id,
+         published_at = excluded.published_at
+       WHERE _m0051_verified_meta.published_at < excluded.published_at
+          OR _m0051_verified_meta.active_run_id = excluded.active_run_id`,
+      [runId, publishedAt, runId, manifests.length],
     );
+    const activeRows = await queryD1(
+      "SELECT active_run_id FROM _m0051_verified_meta WHERE id = 1",
+    );
+    if (activeRows[0]?.active_run_id !== runId) {
+      throw new Error(
+        `Failed to publish verification snapshot '${runId}': staged rows were collected or superseded by a newer run ('${activeRows[0]?.active_run_id ?? "none"}')`,
+      );
+    }
     // Best-effort cleanup of abandoned runs older than 1 hour so a concurrent deploy staging its
     // own run_id never loses in-progress rows before publishing.
-    const staleBefore = stagedAt - 60 * 60 * 1000;
+    const staleBefore = publishedAt - 60 * 60 * 1000;
     await queryD1(
       `DELETE FROM _m0051_verified_archives
        WHERE run_id != (SELECT active_run_id FROM _m0051_verified_meta WHERE id = 1)
@@ -313,6 +359,11 @@ export async function runVerifyR2Archives(options = {}) {
     const keyList = [...keys];
     const missing = await verifyKeysExist(keyList);
     if (missing.length > 0) {
+      if (!dryRun) {
+        // Invalidate any stale prior verification marker so a subsequent unchained migration run
+        // cannot reuse an outdated snapshot after R2 objects went missing.
+        await queryD1("DELETE FROM _m0051_verified_meta WHERE id = 1").catch(() => {});
+      }
       const sample = missing.slice(0, 20).map((k) => `  - ${k}`).join("\n");
       throw new Error(
         `ABORTING MIGRATION: ${missing.length} active R2 archive object(s) missing in bucket '${bucket}':\n${sample}`,

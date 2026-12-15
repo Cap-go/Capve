@@ -191,16 +191,17 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
       env.DB.prepare(
         `INSERT INTO clicks (id, program_id, affiliate_id, user_agent, country, created_at)
          VALUES ('clk_test_1', 'p1', 'a1', 'Capve Funnel Test', 'DE', ?),
-                ('clk_spoof_ua_1', 'p1', 'a1', 'Capve Funnel Test', 'GB', ?)`,
-      ).bind(now - 900_000, now - 700_000),
+                ('clk_spoof_ua_1', 'p1', 'a1', 'Capve Funnel Test', 'GB', ?),
+                ('clk_spoof_archived', 'p1', 'a1', 'Capve Funnel Test', 'CA', ?)`,
+      ).bind(now - 900_000, now - 700_000, now - 680_000),
       env.DB.prepare(
         `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, created_at, click_id, status, currency, event)
          VALUES ('cv1', 'p1', 'a1', 'ord1', 5000, ?, 'clk_conv_1', 'approved', 'USD', 'ftd'),
                 ('cv2', 'p1', 'a1', 'test_clk_null_ua_1', 0, ?, 'clk_null_ua_1', 'approved', 'USD', 'test')`,
       ).bind(now - 600_000, now - 649_000),
       env.DB.prepare(
-        "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_conv_1', 'p1', ?), ('clk_raw_1', 'p1', ?), ('clk_null_ua_1', 'p1', ?)",
-      ).bind(partKey, partKey, partKey),
+        "INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_conv_1', 'p1', ?), ('clk_raw_1', 'p1', ?), ('clk_null_ua_1', 'p1', ?), ('clk_spoof_archived', 'p1', ?)",
+      ).bind(partKey, partKey, partKey, partKey),
     ]);
 
     // Apply Phase 2a expand migration first.
@@ -240,31 +241,20 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
     await env.DB.prepare("INSERT INTO legacy_click_parts (click_id, program_id, part_key) VALUES ('clk_null_ua_1', 'p1', ?)").bind(partKey).run();
 
+    // Gate check 5b (single cause): archived spoofed-UA click (`clk_spoof_archived`, NOT local_only)
+    // with a pending LP repair MUST still abort the gate (no blanket user_agent bypass!).
+    await env.DB.prepare(
+      "INSERT INTO pending_lp_repairs (click_id, program_id, created_at, visited_at, retry_at) VALUES ('clk_spoof_archived', 'p1', ?, ?, ?)",
+    ).bind(now - 680_000, now, now).run();
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unarchived_clicks/i);
+    await env.DB.prepare("DELETE FROM pending_lp_repairs WHERE click_id = 'clk_spoof_archived'").run();
+
     // Gate check 6 (single cause): empty verified snapshot while manifests exist -> MUST abort!
     await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_empty' WHERE id = 1").run();
     await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
 
-    // Gate check 7: interleaved concurrent staging run (abandoned >1h run pruned, in-progress run preserved & published) -> SUCCEEDS!
-    const oldStagedAt = now - 2 * 60 * 60 * 1000;
-    const staleBefore = now - 60 * 60 * 1000;
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO _m0051_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
-         SELECT 'run_old', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days`,
-      ).bind(oldStagedAt),
-      env.DB.prepare(
-        `INSERT INTO _m0051_verified_archives (run_id, program_id, day, rollup_key, raw_keys_json, archived_at, staged_at)
-         SELECT 'run_in_progress', program_id, day, rollup_key, raw_keys_json, archived_at, ? FROM click_archive_days`,
-      ).bind(now),
-      env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_valid' WHERE id = 1"),
-      env.DB.prepare(
-        "DELETE FROM _m0051_verified_archives WHERE run_id != (SELECT active_run_id FROM _m0051_verified_meta WHERE id = 1) AND staged_at < ?",
-      ).bind(staleBefore),
-    ]);
-    const remainingRuns = await env.DB.prepare("SELECT DISTINCT run_id FROM _m0051_verified_archives ORDER BY run_id").all<{ run_id: string }>();
-    expect(remainingRuns.results.map((r) => r.run_id)).toEqual(["run_in_progress", "run_valid"]);
-
-    await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_in_progress' WHERE id = 1").run();
+    // Gate check 7: restore valid snapshot and execute 0051 cleanly!
+    await env.DB.prepare("UPDATE _m0051_verified_meta SET active_run_id = 'run_valid' WHERE id = 1").run();
     await runSql(dropMigration);
 
     // Every legacy table, staging table, and all 13 compatibility + legacy triggers must be gone!
@@ -338,6 +328,14 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
         runVerifyR2Archives({ accountId: "acc", apiToken: "tok", maxRetries: bad as never, fetchImpl: guardFetch }),
       ).rejects.toThrow(/Invalid R2_VERIFY_RETRIES/);
     }
+    // 2b. Partial D1/R2 overrides without dryRun MUST throw BEFORE any fetch call (prevents
+    //     verifying one environment's bucket and publishing into another environment's D1).
+    await expect(
+      runVerifyR2Archives({ accountId: "acc", apiToken: "tok", bucket: "staging-bucket", fetchImpl: guardFetch }),
+    ).rejects.toThrow(/only one of D1_DATABASE_ID \/ R2_BUCKET/);
+    await expect(
+      runVerifyR2Archives({ accountId: "acc", apiToken: "tok", dbId: "staging-db", fetchImpl: guardFetch }),
+    ).rejects.toThrow(/only one of D1_DATABASE_ID \/ R2_BUCKET/);
     expect(fetchCalled).toBe(0);
 
     // 3. Real 20-campaign-day run against workerd D1 after 0050:
@@ -372,8 +370,13 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     let maxBoundParams = 0;
     let firstKey429Pending = true;
     let dropFirstStageResponse = true;
+    let dropFirst200Body = true;
 
-    const makeFetch = (opts?: { forcePermanentD1Error?: boolean }): typeof fetch =>
+    const makeFetch = (opts?: {
+      forcePermanentD1Error?: boolean;
+      pauseBeforePublish?: { ready: () => void; wait: Promise<void> };
+      dropFirstPublishResponse?: { committed: () => void; wait: Promise<void> };
+    }): typeof fetch =>
       (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url.includes("/d1/database/") && url.endsWith("/query")) {
@@ -390,18 +393,47 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
           try {
             const stmt = params.length ? env.DB.prepare(body.sql).bind(...params) : env.DB.prepare(body.sql);
             const res = await stmt.all();
+            // Pause right after the post-stage readback so `publishedAt = nowFn()` is sampled
+            // after any concurrent run finishes (genuinely exercising both the 1h survival window
+            // and the atomic `COUNT(*) = manifests.length` guard even with a newer `publishedAt`).
+            if (opts?.pauseBeforePublish && body.sql.includes("FROM _m0051_verified_archives")) {
+              const hook = opts.pauseBeforePublish;
+              opts.pauseBeforePublish = undefined;
+              hook.ready();
+              await hook.wait;
+            }
+            // Simulate a mid-body HTTP 200 stream drop (res.json() rejects -> MUST retry!).
+            if (dropFirst200Body && body.sql.includes("FROM sqlite_master")) {
+              dropFirst200Body = false;
+              return {
+                ok: true,
+                status: 200,
+                headers: new Headers(),
+                async json() {
+                  throw new Error("simulated truncated 200 response body");
+                },
+              } as unknown as Response;
+            }
             // Simulate a dropped connection AFTER D1 commits the first staging chunk:
             // retrying the same chunk MUST succeed idempotently via ON CONFLICT DO NOTHING!
             if (dropFirstStageResponse && body.sql.includes("INSERT INTO _m0051_verified_archives")) {
               dropFirstStageResponse = false;
               throw new Error("simulated socket hang up after D1 commit");
             }
+            // Simulate a dropped response AFTER publication commits so another run can supersede it!
+            if (opts?.dropFirstPublishResponse && body.sql.includes("INSERT INTO _m0051_verified_meta")) {
+              const hook = opts.dropFirstPublishResponse;
+              opts.dropFirstPublishResponse = undefined;
+              hook.committed();
+              await hook.wait;
+              throw new Error("simulated drop after publication commit");
+            }
             return new Response(
               JSON.stringify({ success: true, result: [{ success: true, results: res.results }] }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             );
           } catch (err) {
-            if (String(err).includes("simulated socket hang up")) throw err;
+            if (String(err).includes("simulated ")) throw err;
             return new Response(
               JSON.stringify({ success: false, errors: [{ message: String(err) }] }),
               { status: 400, headers: { "Content-Type": "application/json" } },
@@ -434,7 +466,7 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     expect(d1Calls).toBe(1);
     expect(sleeps).toEqual([]);
 
-    // Full 20-day run succeeds despite 429 Retry-After: 3 AND simulated dropped response after committed chunk!
+    // Full 20-day run succeeds despite mid-body 200 drop, 429 Retry-After: 3, AND dropped chunk response!
     d1Calls = 0;
     const result = await runVerifyR2Archives({
       accountId: "acc",
@@ -450,10 +482,132 @@ describe("migration 0051_drop_legacy_d1_clicks (contract) + verify-r2-archives",
     expect(result.verifiedKeys).toBe(40);
     expect(result.runId).toBeTruthy();
     expect(maxBoundParams).toBe(98);
-    expect(sleeps).toEqual([3000, 1000]); // 429 Retry-After: 3 + retry after dropped chunk response
+    expect(sleeps).toEqual([1000, 3000, 1000]); // mid-body 200 retry + 429 Retry-After: 3 + chunk retry
     expect(retryDelayMs({ headers: { get: () => "120" } }, 1)).toBe(60_000);
 
-    // Migration 0051 accepts the script-published snapshot and drops clicks + staging tables cleanly!
+    // 4. Real concurrent verifier interleavings (exercising runVerifyR2Archives directly):
+    // 4a. Run A pauses right before publication; Run B completes within 1h; Run A's rows survive and publish!
+    let aReady!: () => void;
+    const aPaused = new Promise<void>((r) => { aReady = r; });
+    let releaseA!: () => void;
+    const waitA = new Promise<void>((r) => { releaseA = r; });
+    let clockA = now + 1000;
+    const runAPromise = runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch({ pauseBeforePublish: { ready: aReady, wait: waitA } }),
+      sleepImpl: async () => {},
+      nowFn: () => clockA,
+      log: () => {},
+      warn: () => {},
+    });
+    await aPaused;
+    const runB = await runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch(),
+      sleepImpl: async () => {},
+      nowFn: () => now + 2000,
+      log: () => {},
+      warn: () => {},
+    });
+    clockA = now + 3000;
+    releaseA();
+    const runA = await runAPromise;
+    expect(runA.runId).not.toBe(runB.runId);
+
+    // 4b. Run C pauses before publication; Run D runs >1h later and cleans up C's staged rows ->
+    //     Run C MUST reject explicitly instead of reporting false success, leaving Run D active!
+    let cReady!: () => void;
+    const cPaused = new Promise<void>((r) => { cReady = r; });
+    let releaseC!: () => void;
+    const waitC = new Promise<void>((r) => { releaseC = r; });
+    let clockC = now + 4000;
+    const runCPromise = runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch({ pauseBeforePublish: { ready: cReady, wait: waitC } }),
+      sleepImpl: async () => {},
+      nowFn: () => clockC,
+      log: () => {},
+      warn: () => {},
+    });
+    await cPaused;
+    const runD = await runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch(),
+      sleepImpl: async () => {},
+      nowFn: () => now + 2 * 60 * 60 * 1000,
+      log: () => {},
+      warn: () => {},
+    });
+    clockC = now + 2 * 60 * 60 * 1000 + 1000;
+    releaseC();
+    await expect(runCPromise).rejects.toThrow(/staged rows were collected or superseded/i);
+    expect(
+      await env.DB.prepare("SELECT active_run_id FROM _m0051_verified_meta WHERE id = 1").first<{ active_run_id: string }>(),
+    ).toEqual({ active_run_id: runD.runId });
+
+    // 4c. Run E commits publication at t1, response drops; Run F publishes newer snapshot at t2 > t1;
+    //     Run E retries publication with t1 -> MUST NOT overwrite Run F!
+    let eCommitted!: () => void;
+    const eDone = new Promise<void>((r) => { eCommitted = r; });
+    let releaseE!: () => void;
+    const waitE = new Promise<void>((r) => { releaseE = r; });
+    const runEPromise = runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch({ dropFirstPublishResponse: { committed: eCommitted, wait: waitE } }),
+      sleepImpl: async () => {},
+      nowFn: () => now + 3 * 60 * 60 * 1000,
+      log: () => {},
+      warn: () => {},
+    });
+    await eDone;
+    const runF = await runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch(),
+      sleepImpl: async () => {},
+      nowFn: () => now + 3 * 60 * 60 * 1000 + 5000,
+      log: () => {},
+      warn: () => {},
+    });
+    releaseE();
+    await expect(runEPromise).rejects.toThrow(/staged rows were collected or superseded/i);
+    expect(
+      await env.DB.prepare("SELECT active_run_id FROM _m0051_verified_meta WHERE id = 1").first<{ active_run_id: string }>(),
+    ).toEqual({ active_run_id: runF.runId });
+
+    // 5. Missing R2 object invalidates the prior active verification snapshot so an unchained
+    //    `migrations apply` cannot drop `clicks` using a stale verified marker!
+    const missingKey = "raw/v1/p1/2026-11-01/part-0000.ndjson.gz";
+    existingKeys.delete(missingKey);
+    await expect(
+      runVerifyR2Archives({
+        accountId: "acc",
+        apiToken: "tok",
+        fetchImpl: makeFetch(),
+        sleepImpl: async () => {},
+        nowFn: () => now + 4 * 60 * 60 * 1000,
+        log: () => {},
+        warn: () => {},
+      }),
+    ).rejects.toThrow(/ABORTING MIGRATION/);
+    await expect(runSql(dropMigration)).rejects.toThrow(/CHECK constraint failed|unverified_manifests/i);
+
+    // Restore key, re-verify cleanly, and apply 0051!
+    existingKeys.add(missingKey);
+    await runVerifyR2Archives({
+      accountId: "acc",
+      apiToken: "tok",
+      fetchImpl: makeFetch(),
+      sleepImpl: async () => {},
+      nowFn: () => now + 4 * 60 * 60 * 1000 + 5000,
+      log: () => {},
+      warn: () => {},
+    });
     await runSql(dropMigration);
     const leftTables = await env.DB.prepare(
       "SELECT name FROM sqlite_master WHERE name IN ('clicks', 'd1_click_days', '_m0051_verified_archives', '_m0051_verified_meta')",
