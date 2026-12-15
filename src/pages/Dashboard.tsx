@@ -1011,6 +1011,10 @@ function OverviewPanel({
   const sourceHasNoMacros = Boolean(
     sourceLink?.traffic_source_id && !sourceLink.tokens.some((token) => token.macro),
   );
+  const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(secretOnce));
+  useEffect(() => {
+    if (secretOnce) setAdvancedOpen(true);
+  }, [secretOnce]);
 
   return (
     <div className="campaign-edit">
@@ -1251,7 +1255,11 @@ function OverviewPanel({
         )}
 
         {tracking && (
-          <details className="tracking-advanced mt-6" defaultOpen={Boolean(secretOnce)}>
+          <details
+            className="tracking-advanced mt-6"
+            open={advancedOpen}
+            onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+          >
             <summary className="cursor-pointer text-sm font-semibold">
               Advanced — you usually don&apos;t need this
             </summary>
