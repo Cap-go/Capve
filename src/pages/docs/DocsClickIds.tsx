@@ -113,7 +113,7 @@ export function DocsClickIds() {
           <CodeBlock>{`${base}/click?cnv_id=clk_example&event=ftd&payout=80&cnv_status=approved&key=YOUR_POSTBACK_KEY`}</CodeBlock>
           <p>
             Use a real click from your test visit and the account key from the
-            campaign's Tracking &amp; postback card. Keep the key on the
+            campaign&apos;s <strong>Set up tracking</strong> card (Step 2). Keep the key on the
             network's server, away from visitor-facing URLs.
           </p>
         </li>

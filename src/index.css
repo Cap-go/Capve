@@ -1854,6 +1854,38 @@ a.campaign-item {
   text-decoration: none;
 }
 
+.tracking-setup-steps {
+  counter-reset: tracking-step;
+}
+.tracking-setup-step {
+  position: relative;
+  padding: 0 0 1.5rem 0;
+  border-bottom: 1px solid var(--velo-border);
+  margin-bottom: 1.5rem;
+}
+.tracking-setup-step:last-child {
+  border-bottom: 0;
+  margin-bottom: 0;
+  padding-bottom: 0;
+}
+.tracking-advanced {
+  border-top: 1px solid var(--velo-border);
+  padding-top: 1rem;
+}
+.tracking-advanced > summary {
+  list-style: none;
+}
+.tracking-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.tracking-advanced > summary::before {
+  content: "▸ ";
+  color: var(--velo-muted);
+}
+.tracking-advanced[open] > summary::before {
+  content: "▾ ";
+}
+
 .campaign-edit {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -98,7 +98,8 @@ export function DocsStartCampaign() {
             {"https://network.example/offer?subid1={click_id}"}
           </CodeBlock>
           <p>
-            Capve opens <strong>Tracking</strong>. A campaign secret is shown once, for{" "}
+            Capve opens <strong>Tracking</strong>. The campaign secret lives under{" "}
+            <strong>Advanced</strong> (shown once) for{" "}
             <Link to="/docs/server-conversions">server-side conversions</Link>. Do not
             put that secret in a postback.
           </p>
@@ -106,10 +107,9 @@ export function DocsStartCampaign() {
         <li>
           <h2>Paste the tracking link into the ad</h2>
           <p>
-            On <strong>Tracking</strong>, under{" "}
-            <strong>Ad creative link for traffic source</strong>, copy the URL on the
-            line <strong>Paste this into</strong> your traffic source. Put that URL in
-            the ad as the creative URL. Leave the click-id macro as it is.
+            On <strong>Tracking</strong>, <strong>Step 1</strong>, copy{" "}
+            <strong>Creative / ad destination URL</strong>. Put that URL on the creative
+            in the advertising platform. Leave the click-id macro as it is.
           </p>
           <table className="table">
             <thead>
@@ -144,19 +144,19 @@ export function DocsStartCampaign() {
         <li>
           <h2>Send the registration and FTD postbacks</h2>
           <p>
-            Still on <strong>Tracking</strong>, under{" "}
-            <strong>Postback URL for affiliate network</strong>, set{" "}
-            <strong>Network</strong> to the brand&apos;s platform. Copy{" "}
+            Still on <strong>Tracking</strong>, <strong>Step 2</strong>, set{" "}
+            <strong>Brand / network platform</strong> to the brand&apos;s platform. Copy{" "}
             <strong>Registration postback</strong> and <strong>FTD postback</strong>{" "}
-            and send both. A later deposit is the FTD URL with{" "}
-            <code>event=deposit</code>. Copy <strong>Postback key</strong> into{" "}
+            and send both to the brand / affiliate network. A later deposit is the FTD
+            URL with <code>event=deposit</code>. Copy <strong>Postback key</strong> into{" "}
             <code>key=</code>. Leave <code>payout</code> and <code>cnv_status</code>{" "}
             unticked unless you want them.
           </p>
           <p>
-            <strong>Network</strong> fills <code>cnv_id</code>. YesPlay, which matches
-            the <code>subid1</code> example above, looks like this. Another platform
-            uses another macro. Do not put <code>{"{click_id}"}</code> in these URLs.
+            <strong>Brand / network platform</strong> fills <code>cnv_id</code>. YesPlay,
+            which matches the <code>subid1</code> example above, looks like this. Another
+            platform uses another macro. Do not put <code>{"{click_id}"}</code> in these
+            URLs.
           </p>
           <CodeBlock label="Registration postback">{`${host}/click?cnv_id=\${subid1}&event=registration&key=YOUR_POSTBACK_KEY`}</CodeBlock>
           <CodeBlock label="FTD postback">{`${host}/click?cnv_id=\${subid1}&event=ftd&key=YOUR_POSTBACK_KEY`}</CodeBlock>
@@ -164,7 +164,7 @@ export function DocsStartCampaign() {
         <li>
           <h2>Test the click, then reject the test conversion</h2>
           <p>
-            Open the <strong>Paste this into</strong> link in a private window. You
+            Open the <strong>Step 1</strong> creative URL in a private window. You
             should land on the brand URL with a <code>clk_…</code> value in the
             parameter you set, and the same value in <code>click_id</code>.
           </p>

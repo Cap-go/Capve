@@ -51,8 +51,8 @@ export function DocsPostback() {
       <h3>Postback key</h3>
       <p>
         Click IDs end up in visitors&apos; URLs, so anyone could call the postback with one. Each
-        account has a postback key, shown in the campaign&apos;s <em>Tracking &amp; postback</em>{" "}
-        card (owners and admins), where you can also rotate it. Pass it as <code>key</code>:
+        account has a postback key, shown in the campaign&apos;s <em>Set up tracking</em> card
+        Step 2 (owners and admins), where you can also rotate it. Pass it as <code>key</code>:
       </p>
       <ul>
         <li>
