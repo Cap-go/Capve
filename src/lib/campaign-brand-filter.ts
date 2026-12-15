@@ -1,4 +1,12 @@
 /** Campaigns list brand filter. Prefer per-account localStorage keys. */
+import {
+  accountScopedStorageKey,
+  idListFilterPayload,
+  idListFromStorage,
+  matchesIdListFilter,
+  sanitizeIdListFilter,
+} from "./campaign-checkbox-filter";
+
 export const CAMPAIGN_BRAND_FILTER_KEY = "capve_campaigns_brand";
 
 /** Sentinel for campaigns with no brand. Stored alongside real brand ids. */
@@ -8,8 +16,7 @@ export type CampaignBrandFilter = string[];
 
 /** Storage key for one account. Falls back to the legacy global key when accountId is missing. */
 export function campaignBrandFilterStorageKey(accountId: string | null | undefined): string {
-  const id = accountId?.trim();
-  return id ? `${CAMPAIGN_BRAND_FILTER_KEY}:${id}` : CAMPAIGN_BRAND_FILTER_KEY;
+  return accountScopedStorageKey(CAMPAIGN_BRAND_FILTER_KEY, accountId);
 }
 
 /**
@@ -17,18 +24,11 @@ export function campaignBrandFilterStorageKey(accountId: string | null | undefin
  * `__none__` means include unbranded campaigns.
  */
 export function campaignBrandFromStorage(raw: string | null): CampaignBrandFilter {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((value): value is string => typeof value === "string" && value.length > 0);
-  } catch {
-    return [];
-  }
+  return idListFromStorage(raw);
 }
 
 export function campaignBrandFilterPayload(selected: CampaignBrandFilter): string {
-  return JSON.stringify(selected);
+  return idListFilterPayload(selected);
 }
 
 /**
@@ -39,8 +39,7 @@ export function sanitizeCampaignBrandFilter(
   selected: CampaignBrandFilter,
   brandIds: Iterable<string>,
 ): CampaignBrandFilter {
-  const known = brandIds instanceof Set ? brandIds : new Set(brandIds);
-  return selected.filter((id) => id === NO_BRAND_FILTER || known.has(id));
+  return sanitizeIdListFilter(selected, brandIds, NO_BRAND_FILTER);
 }
 
 /** True when the campaign matches the active brand filter (empty = All). */
@@ -48,7 +47,5 @@ export function campaignMatchesBrandFilter(
   program: { brand_id: string | null },
   selected: CampaignBrandFilter,
 ): boolean {
-  if (selected.length === 0) return true;
-  if (!program.brand_id) return selected.includes(NO_BRAND_FILTER);
-  return selected.includes(program.brand_id);
+  return matchesIdListFilter(program.brand_id, selected, NO_BRAND_FILTER);
 }
