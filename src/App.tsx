@@ -6,6 +6,7 @@ import { DOC_CONTENT } from "./lib/docs-content";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { DocsLayout } from "./components/DocsLayout";
 import { AuthProvider } from "./lib/auth";
+import { resumeGettingStartedOnEntry } from "../shared/onboarding";
 import { DASHBOARD_PATHS, dashboardEntryHref, legacyDashboardRedirect, type DashboardView } from "./lib/dashboard-route";
 import {
   ForgotPasswordPage,
@@ -133,7 +134,7 @@ function DashboardEntry() {
     if (!accountId || isOnboardingDoneCached(accountId)) return;
     let cancelled = false;
     api.onboarding().then((status) => {
-      const showOnboarding = !status.complete && !status.dismissed;
+      const showOnboarding = resumeGettingStartedOnEntry(status);
       if (!showOnboarding) markOnboardingDoneCached(accountId, true);
       if (!cancelled) setTarget({ accountId, showOnboarding });
     }).catch(() => { if (!cancelled) setTarget({ accountId, showOnboarding: true }); });

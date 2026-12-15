@@ -27,6 +27,7 @@ export function AppShell<K extends string>({
   description,
   actions,
   notice,
+  setupGuideHref,
   children,
 }: {
   items: (AppNavItem<K> & { href: string })[];
@@ -37,6 +38,8 @@ export function AppShell<K extends string>({
   description?: string;
   actions?: ReactNode;
   notice?: ReactNode;
+  /** Discreet re-entry when Getting started is hidden from Tracking nav. */
+  setupGuideHref?: string;
   children: ReactNode;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -111,6 +114,12 @@ export function AppShell<K extends string>({
                 <Icon name="docs" />
                 <span className="nav-label">Documentation</span>
               </Link>
+              {setupGuideHref ? (
+                <Link className="app-nav-link" to={setupGuideHref} title={navCollapsed ? "Setup guide" : undefined}>
+                  <Icon name="docs" />
+                  <span className="nav-label">Setup guide</span>
+                </Link>
+              ) : null}
               <div className="app-user">
                 <AccountAvatar label={email} tone="light" />
                 <span className="nav-label" title={email}>{email}</span>
