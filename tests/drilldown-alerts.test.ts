@@ -583,5 +583,18 @@ describe("drilldown, timezone, automation, tracking domains", () => {
     expect(tracker.plan("A", false)).toBe("fetch");
     tracker.cancel(reqBStale);
     expect(tracker.plan("A", false)).toBe("fetch");
+
+    // Forced refresh (after mutation): complete A, then invalidateLoaded() before starting refresh.
+    // Switching away and back (or failing refresh) must require a fresh fetch rather than reusing pre-mutation A.
+    const reqA3 = tracker.start("A");
+    tracker.complete(reqA3, "A");
+    expect(tracker.plan("A", false)).toBe("reuse");
+    tracker.invalidateLoaded();
+    const reqAFresh = tracker.start("A");
+    tracker.cancel(reqAFresh);
+    expect(tracker.plan("A", false)).toBe("fetch");
+    const reqAFail = tracker.start("A");
+    tracker.finish(reqAFail);
+    expect(tracker.plan("A", false)).toBe("fetch");
   });
 });

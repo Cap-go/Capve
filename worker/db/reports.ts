@@ -2003,32 +2003,46 @@ export async function listCampaignReports(
   const overlapImportedClickScans =
     groupedClickWindowCount === 0 && importedPlan.clickQueries.length > 0;
   const emptyImportedRows: Array<{ day: string | null; cost: number }[]> = [];
+  const fxAbort = new AbortController();
+  const abortFxOnError = <T>(p: Promise<T>): Promise<T> =>
+    p.catch((err) => {
+      fxAbort.abort();
+      throw err;
+    });
 
   const [grouped, wave1ImportedClickRowSets, tieredImportedCosts, fxRates] = await settleAll([
-    getGroupedReport(db, userId, "campaign", {
-      ...filters,
-      preloaded_program_ids: programIds,
-      preloaded_cost_currencies: costCurrencies,
-      preloaded_click_bounds: bounds,
-      preloaded_click_plan: clickPlan,
-      preloaded_labels: preloadedLabels,
-      rollup_cache: rollupCache,
-      query_budget: budget,
-      defer_cross_currency_profit: true,
-    }),
-    overlapImportedClickScans
-      ? runClickScanQueries<{ day: string | null; cost: number }>(db, importedPlan.clickQueries)
-      : Promise.resolve(emptyImportedRows),
-    storageEnv && importedClickPlan?.hasNonD1Data && datesByProgram.size > 0
-      ? queryTieredImportedDayClickCosts(
-          storageEnv,
-          importedClickPlan,
-          datesByProgram,
-          filters.tz_offset_minutes,
-          rollupCache,
-        )
-      : Promise.resolve(new Map<string, number>()),
-    rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
+    abortFxOnError(
+      getGroupedReport(db, userId, "campaign", {
+        ...filters,
+        preloaded_program_ids: programIds,
+        preloaded_cost_currencies: costCurrencies,
+        preloaded_click_bounds: bounds,
+        preloaded_click_plan: clickPlan,
+        preloaded_labels: preloadedLabels,
+        rollup_cache: rollupCache,
+        query_budget: budget,
+        defer_cross_currency_profit: true,
+      }),
+    ),
+    abortFxOnError(
+      overlapImportedClickScans
+        ? runClickScanQueries<{ day: string | null; cost: number }>(db, importedPlan.clickQueries)
+        : Promise.resolve(emptyImportedRows),
+    ),
+    abortFxOnError(
+      storageEnv && importedClickPlan?.hasNonD1Data && datesByProgram.size > 0
+        ? queryTieredImportedDayClickCosts(
+            storageEnv,
+            importedClickPlan,
+            datesByProgram,
+            filters.tz_offset_minutes,
+            rollupCache,
+          )
+        : Promise.resolve(new Map<string, number>()),
+    ),
+    rateDates.size > 0
+      ? ensureEurUsdRates(db, [...rateDates], fetch, Date.now(), fxAbort.signal)
+      : Promise.resolve(new Map()),
   ] as const);
 
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
@@ -2283,6 +2297,7 @@ export async function getCampaignTrendsWithCurrency(
   budget.assertAvailable(groupedCalls + fxCalls + 1);
 
   budget.reserve(fxCalls);
+  const fxAbort = new AbortController();
   const [rows, fxRates] = await settleAll([
     getGroupedReport(db, userId, "date", {
       from: filters.from,
@@ -2296,9 +2311,12 @@ export async function getCampaignTrendsWithCurrency(
       storage_env: filters.storage_env,
       query_budget: budget,
       defer_cross_currency_profit: true,
+    }).catch((err) => {
+      fxAbort.abort();
+      throw err;
     }),
     dailyStatsMap.size > 0
-      ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])
+      ? ensureEurUsdRates(db, [...dailyStatsMap.keys()], fetch, Date.now(), fxAbort.signal)
       : Promise.resolve(new Map()),
   ] as const);
 

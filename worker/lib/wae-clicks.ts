@@ -1365,6 +1365,7 @@ export async function queryWaeGroupedClicks(
   toMs: number,
   tzOffsetMinutes: number,
   thenBy?: string[],
+  signal?: AbortSignal,
 ): Promise<Map<string | null, ClickAggregateBucket>> {
   const dataset = waeDatasetName(env);
   const where = `index1 = ${sqlLiteral(programId)} AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}`;
@@ -1374,6 +1375,7 @@ export async function queryWaeGroupedClicks(
     const rows = await queryWaeSql<Record<string, unknown>>(
       env,
       `SELECT ${WAE_GROUPED_AGG_SELECT} FROM ${dataset} WHERE ${where}`,
+      signal,
     );
     const out = new Map<string | null, ClickAggregateBucket>();
     const r = rows[0];
@@ -1397,6 +1399,7 @@ export async function queryWaeGroupedClicks(
   const rows = await queryWaeSql<Record<string, unknown>>(
     env,
     `SELECT ${selectCols}, ${WAE_GROUPED_AGG_SELECT} FROM ${dataset} WHERE ${where} GROUP BY ${groupCols}`,
+    signal,
   );
 
   const out = new Map<string | null, ClickAggregateBucket>();
@@ -1413,6 +1416,29 @@ export async function queryWaeGroupedClicks(
 
 const WAE_BATCH_MAX_ROWS = 2000;
 const WAE_BATCH_MAX_PROGRAMS = 50;
+
+/**
+ * Runs WAE chunk queries in parallel while aborting siblings on the first failure
+ * and draining all remaining tasks before rethrowing.
+ */
+async function runWaeBatch<T>(
+  tasks: Array<(signal: AbortSignal) => Promise<T>>,
+): Promise<T[]> {
+  const ac = new AbortController();
+  const settled = await Promise.allSettled(
+    tasks.map((task) =>
+      task(ac.signal).catch((err) => {
+        ac.abort();
+        throw err;
+      }),
+    ),
+  );
+  const firstRejected = settled.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected",
+  );
+  if (firstRejected) throw firstRejected.reason;
+  return settled.map((r) => (r as PromiseFulfilledResult<T>).value);
+}
 
 function maxRowsPerProgramForDim(dimension: string, spanDays: number): number | null {
   switch (dimension) {
@@ -1469,8 +1495,8 @@ export async function queryWaeGroupedClicksBatch(
     const chunkSize = WAE_BATCH_MAX_PROGRAMS;
     const chunks: string[][] = [];
     for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
-    const rowSets = await Promise.all(
-      chunks.map((chunk) => {
+    const rowSets = await runWaeBatch(
+      chunks.map((chunk) => (signal) => {
         const inList = chunk.map(sqlLiteral).join(", ");
         return queryWaeSql<Record<string, unknown>>(
           env,
@@ -1478,6 +1504,7 @@ export async function queryWaeGroupedClicksBatch(
            FROM ${dataset}
            WHERE index1 IN (${inList}) AND ${timeWhere}
            GROUP BY program_id`,
+          signal,
         );
       }),
     );
@@ -1503,10 +1530,10 @@ export async function queryWaeGroupedClicksBatch(
 
   // Unbounded/high-cardinality dims or >2,000-row spans fall back to per-campaign queries to avoid truncation.
   if (chunkSize <= 1) {
-    const results = await Promise.all(
-      uniqueIds.map(async (pid) => ({
+    const results = await runWaeBatch(
+      uniqueIds.map((pid) => async (signal) => ({
         pid,
-        map: await queryWaeGroupedClicks(env, pid, dimension, fromMs, toMs, tzOffsetMinutes, thenBy),
+        map: await queryWaeGroupedClicks(env, pid, dimension, fromMs, toMs, tzOffsetMinutes, thenBy, signal),
       })),
     );
     for (const { pid, map } of results) out.set(pid, map);
@@ -1519,8 +1546,8 @@ export async function queryWaeGroupedClicksBatch(
   const chunks: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
 
-  const rowSets = await Promise.all(
-    chunks.map((chunk) => {
+  const rowSets = await runWaeBatch(
+    chunks.map((chunk) => (signal) => {
       const inList = chunk.map(sqlLiteral).join(", ");
       return queryWaeSql<Record<string, unknown>>(
         env,
@@ -1528,6 +1555,7 @@ export async function queryWaeGroupedClicksBatch(
          FROM ${dataset}
          WHERE index1 IN (${inList}) AND ${timeWhere}
          GROUP BY program_id, k0`,
+        signal,
       );
     }),
   );
@@ -1584,6 +1612,7 @@ export async function queryWaeDayClickCosts(
   fromMs: number,
   toMs: number,
   tzOffsetMinutes: number,
+  signal?: AbortSignal,
 ): Promise<Map<string, number>> {
   const dataset = waeDatasetName(env);
   const shifted = `toDateTime(intDiv(double1, 1000) + (${Math.trunc(tzOffsetMinutes) * 60}))`;
@@ -1593,6 +1622,7 @@ export async function queryWaeDayClickCosts(
      FROM ${dataset}
      WHERE index1 = ${sqlLiteral(programId)} AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}
      GROUP BY day`,
+    signal,
   );
   const out = new Map<string, number>();
   for (const r of rows) {
@@ -1629,8 +1659,8 @@ export async function queryWaeDayClickCostsBatch(
   const chunks: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
 
-  const rowSets = await Promise.all(
-    chunks.map((chunk) => {
+  const rowSets = await runWaeBatch(
+    chunks.map((chunk) => (signal) => {
       const inList = chunk.map(sqlLiteral).join(", ");
       return queryWaeSql<Record<string, unknown>>(
         env,
@@ -1638,6 +1668,7 @@ export async function queryWaeDayClickCostsBatch(
          FROM ${dataset}
          WHERE index1 IN (${inList}) AND double1 >= ${Math.floor(fromMs)} AND double1 <= ${Math.floor(toMs)}
          GROUP BY program_id, day`,
+        signal,
       );
     }),
   );

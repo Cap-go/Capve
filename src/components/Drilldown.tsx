@@ -83,6 +83,7 @@ export function DrilldownPanel({
       return;
     }
     lastRefreshVersion.current = refreshVersion;
+    if (forceFresh) t.invalidateLoaded();
     if (action === "reuse" && !forceFresh) {
       setLoading(false);
       setError("");

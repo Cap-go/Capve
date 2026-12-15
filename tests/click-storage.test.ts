@@ -5067,5 +5067,67 @@ describe("late LP delivery and archive retention", () => {
       boundedCache,
     );
     expect(recovered.get(seededA.programId)?.clicks).toBe(5);
+
+    // WAE batch aborts sibling chunks and waits for all chunks to drain before rejecting.
+    let chunkCalls = 0;
+    let chunk2Aborted = false;
+    let chunk2Drained = false;
+    const drainSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      chunkCalls += 1;
+      if (chunkCalls === 1) {
+        return new Response("wae unavailable", { status: 503 });
+      }
+      return new Promise((resolve) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            chunk2Aborted = true;
+            setTimeout(() => {
+              chunk2Drained = true;
+              resolve(Response.json({ data: [] }));
+            }, 15);
+          },
+          { once: true },
+        );
+      });
+    });
+    try {
+      const fiftyOneIds = Array.from({ length: 51 }, (_, i) => `prg_drain_${i + 1}`);
+      const remoteEnv = {
+        ...testEnv,
+        LOCAL_WAE_EMULATOR: "false",
+        CF_ACCOUNT_ID: "acct_drain",
+        CF_ANALYTICS_API_TOKEN: "tok_drain",
+        CLICKS_AE_DATASET: "capve_clicks",
+      } as Env;
+      await expect(
+        queryWaeGroupedClicksBatch(remoteEnv, fiftyOneIds, "campaign", from, to, 0),
+      ).rejects.toThrow("WAE SQL query failed (503)");
+      expect(chunk2Aborted).toBe(true);
+      expect(chunk2Drained).toBe(true);
+    } finally {
+      drainSpy.mockRestore();
+    }
+
+    // mapConcurrent rejects promptly when a worker fails and stops pulling queued items.
+    const { mapConcurrent } = await import("../worker/lib/click-archive");
+    const startedItems: number[] = [];
+    let worker2Finished = false;
+    await expect(
+      mapConcurrent([1, 2, 3, 4], 2, async (item) => {
+        startedItems.push(item);
+        if (item === 1) {
+          await new Promise((r) => setTimeout(r, 5));
+          throw new Error("worker 1 failed");
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        worker2Finished = true;
+        return item;
+      }),
+    ).rejects.toThrow("worker 1 failed");
+    expect(worker2Finished).toBe(false);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(worker2Finished).toBe(true);
+    expect(startedItems.sort()).toEqual([1, 2]);
   });
 });

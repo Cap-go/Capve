@@ -131,12 +131,18 @@ function buildStoreRateStmt(db: D1Database, rateDate: string, rate: EurUsdRate, 
   return db.prepare(sql).bind(rateDate, PAIR, rate.rate, rate.sourceDate, now);
 }
 
-async function fetchSingle(fetchFn: FetchLike, date: string): Promise<EurUsdRate | null> {
+function fxSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
+async function fetchSingle(fetchFn: FetchLike, date: string, signal?: AbortSignal): Promise<EurUsdRate | null> {
   let cursor = date;
   for (let step = 0; step < LOOKBACK_DAYS; step++) {
+    if (signal?.aborted) return null;
     let res: Response;
     try {
-      res = await fetchFn(`${FRANKFURTER}/${cursor}?from=EUR&to=USD`, { signal: AbortSignal.timeout(8000) });
+      res = await fetchFn(`${FRANKFURTER}/${cursor}?from=EUR&to=USD`, { signal: fxSignal(8000, signal) });
     } catch {
       return null;
     }
@@ -151,12 +157,13 @@ async function fetchSingle(fetchFn: FetchLike, date: string): Promise<EurUsdRate
   return null;
 }
 
-async function fetchRange(fetchFn: FetchLike, from: string, to: string): Promise<Map<string, number>> {
+async function fetchRange(fetchFn: FetchLike, from: string, to: string, signal?: AbortSignal): Promise<Map<string, number>> {
+  if (signal?.aborted) return new Map();
   let cursor = from;
   for (let step = 0; step < 7; step++) cursor = previousIsoDay(cursor);
   let res: Response;
   try {
-    res = await fetchFn(`${FRANKFURTER}/${cursor}..${to}?from=EUR&to=USD`, { signal: AbortSignal.timeout(8000) });
+    res = await fetchFn(`${FRANKFURTER}/${cursor}..${to}?from=EUR&to=USD`, { signal: fxSignal(8000, signal) });
   } catch {
     return new Map();
   }
@@ -179,6 +186,7 @@ export async function ensureEurUsdRates(
   dates: string[],
   fetchFn: FetchLike = fetch,
   now = Date.now(),
+  signal?: AbortSignal,
 ): Promise<Map<string, EurUsdRate>> {
   const wanted = [...new Set(dates.filter(isIsoDay))].sort();
   const cachedMap = await readCached(db, wanted);
@@ -192,13 +200,14 @@ export async function ensureEurUsdRates(
     if (!provisionalWeekday(date, cached.sourceDate, now)) return false;
     return now - cached.fetchedAt >= PROVISIONAL_RECHECK_MS;
   });
-  if (missing.length === 0) return out;
+  if (missing.length === 0 || signal?.aborted) return out;
 
-  const series = missing.length > 1 ? await fetchRange(fetchFn, missing[0]!, missing[missing.length - 1]!) : new Map<string, number>();
+  const series = missing.length > 1 ? await fetchRange(fetchFn, missing[0]!, missing[missing.length - 1]!, signal) : new Map<string, number>();
   const writeStmts: D1PreparedStatement[] = [];
   for (const date of missing) {
+    if (signal?.aborted) return out;
     let rate = rateOnOrBefore(series, date);
-    if (!rate) rate = await fetchSingle(fetchFn, date);
+    if (!rate) rate = await fetchSingle(fetchFn, date, signal);
     if (!rate) continue;
     writeStmts.push(buildStoreRateStmt(db, date, rate, true, now));
     if (rate.sourceDate !== date) {
@@ -206,6 +215,7 @@ export async function ensureEurUsdRates(
     }
     out.set(date, rate);
   }
+  if (signal?.aborted) return out;
   for (let offset = 0; offset < writeStmts.length; offset += FX_WRITE_BATCH_SIZE) {
     await db.batch(writeStmts.slice(offset, offset + FX_WRITE_BATCH_SIZE));
   }
