@@ -1411,6 +1411,33 @@ export async function queryWaeGroupedClicks(
   return out;
 }
 
+const WAE_BATCH_MAX_ROWS = 2000;
+const WAE_BATCH_MAX_PROGRAMS = 50;
+
+function maxRowsPerProgramForDim(dimension: string, spanDays: number): number | null {
+  switch (dimension) {
+    case "campaign":
+      return 1;
+    case "uniqueness":
+    case "bot":
+      return 2;
+    case "weekday":
+      return 7;
+    case "device_type":
+      return 10;
+    case "hour":
+      return 24;
+    case "month":
+      return Math.max(1, Math.ceil(spanDays / 28) + 1);
+    case "week":
+      return Math.max(1, Math.ceil(spanDays / 7) + 1);
+    case "date":
+      return spanDays;
+    default:
+      return null;
+  }
+}
+
 /**
  * Queries Workers Analytics Engine for grouped click aggregates over [fromMs, toMs]
  * across many campaigns in batched SQL queries (`index1 IN (...) GROUP BY program_id...`),
@@ -1439,7 +1466,7 @@ export async function queryWaeGroupedClicksBatch(
   const extraDims = thenBy?.length ? thenBy : [];
 
   if (dimension === "campaign" && extraDims.length === 0) {
-    const chunkSize = 50;
+    const chunkSize = WAE_BATCH_MAX_PROGRAMS;
     const chunks: string[][] = [];
     for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
     const rowSets = await Promise.all(
@@ -1467,7 +1494,15 @@ export async function queryWaeGroupedClicksBatch(
     return out;
   }
 
-  if (extraDims.length > 0) {
+  const spanDays = Math.max(1, Math.ceil((Math.max(toMs, fromMs) - fromMs) / 86_400_000) + 1);
+  const maxPerProgram = extraDims.length > 0 ? null : maxRowsPerProgramForDim(dimension, spanDays);
+  const chunkSize =
+    maxPerProgram == null
+      ? 1
+      : Math.min(WAE_BATCH_MAX_PROGRAMS, Math.floor(WAE_BATCH_MAX_ROWS / maxPerProgram));
+
+  // Unbounded/high-cardinality dims or >2,000-row spans fall back to per-campaign queries to avoid truncation.
+  if (chunkSize <= 1) {
     const results = await Promise.all(
       uniqueIds.map(async (pid) => ({
         pid,
@@ -1481,11 +1516,6 @@ export async function queryWaeGroupedClicksBatch(
   const spec = waeDimSpec(dimension, "", tzOffsetMinutes);
   if (!spec) return out;
 
-  const spanDays = Math.max(1, Math.ceil((Math.max(toMs, fromMs) - fromMs) / 86_400_000) + 1);
-  const chunkSize =
-    dimension === "date" || dimension === "week"
-      ? Math.max(1, Math.min(30, Math.floor(2000 / spanDays)))
-      : 20;
   const chunks: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
 
@@ -1595,7 +1625,7 @@ export async function queryWaeDayClickCostsBatch(
   const dataset = waeDatasetName(env);
   const shifted = `toDateTime(intDiv(double1, 1000) + (${Math.trunc(tzOffsetMinutes) * 60}))`;
   const spanDays = Math.max(1, Math.ceil((Math.max(toMs, fromMs) - fromMs) / 86_400_000) + 1);
-  const chunkSize = Math.max(1, Math.min(50, Math.floor(2000 / spanDays)));
+  const chunkSize = Math.max(1, Math.min(WAE_BATCH_MAX_PROGRAMS, Math.floor(WAE_BATCH_MAX_ROWS / spanDays)));
   const chunks: string[][] = [];
   for (let i = 0; i < uniqueIds.length; i += chunkSize) chunks.push(uniqueIds.slice(i, i + chunkSize));
 

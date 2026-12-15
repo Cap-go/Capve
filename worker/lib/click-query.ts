@@ -566,6 +566,18 @@ function mapKeyAndLabel(
   };
 }
 
+/** Waits for all promises to settle before rethrowing the first rejection so parallel reads never dangle. */
+export async function settleAll<T extends readonly Promise<unknown>[]>(
+  promises: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (firstRejected) throw firstRejected.reason;
+  return results.map((r) => (r as PromiseFulfilledResult<unknown>).value) as {
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  };
+}
+
 const BATCHABLE_SINGLE_WAE_DIMS = new Set([
   "campaign",
   "date",
@@ -573,18 +585,9 @@ const BATCHABLE_SINGLE_WAE_DIMS = new Set([
   "month",
   "hour",
   "weekday",
-  "country",
   "device_type",
-  "os",
-  "browser",
   "uniqueness",
   "bot",
-  "traffic_source",
-  "affiliate",
-  "offer",
-  "lander",
-  "path",
-  "network",
 ]);
 
 /**
@@ -621,7 +624,24 @@ export async function queryTieredExtraGroupedClicks(
     options.preloaded_labels,
   );
 
-  const rawParts: Array<{ programId: string; map: Map<string | null, ClickAggregateBucket> }> = [];
+  // Per program: raw key -> merged bucket. Merge each completed read immediately so large reports
+  // do not retain one full map per archived day or WAE chunk until all reads complete.
+  const rawByProgram = new Map<string, Map<string | null, ClickAggregateBucket>>();
+  const mergeRaw = (programId: string, map: Map<string | null, ClickAggregateBucket>) => {
+    let acc = rawByProgram.get(programId);
+    if (!acc) {
+      acc = new Map();
+      rawByProgram.set(programId, acc);
+    }
+    for (const [rawKey, delta] of map) {
+      let bucket = acc.get(rawKey);
+      if (!bucket) {
+        bucket = emptyBucket();
+        acc.set(rawKey, bucket);
+      }
+      addBucket(bucket, delta);
+    }
+  };
   const waeTasks: Promise<void>[] = [];
   const canBatchWae = !storageThenBy?.length && BATCHABLE_SINGLE_WAE_DIMS.has(storageBy);
 
@@ -648,7 +668,7 @@ export async function queryTieredExtraGroupedClicks(
           group.to,
           tzOffset,
         ).then((byProgram) => {
-          for (const [programId, map] of byProgram) rawParts.push({ programId, map });
+          for (const [programId, map] of byProgram) mergeRaw(programId, map);
         }),
       );
     }
@@ -665,7 +685,7 @@ export async function queryTieredExtraGroupedClicks(
             tzOffset,
             storageThenBy,
           ).then((map) => {
-            rawParts.push({ programId: part.programId, map });
+            mergeRaw(part.programId, map);
           }),
         );
       }
@@ -690,22 +710,22 @@ export async function queryTieredExtraGroupedClicks(
       rawLimiter,
       options.rollup_cache,
     );
-    rawParts.push({ programId: day.program_id, map });
+    mergeRaw(day.program_id, map);
   });
-  const [lookup] = await Promise.all([lookupPromise, ...waeTasks, archived]);
+  const [lookup] = await settleAll([lookupPromise, ...waeTasks, archived] as const);
 
   const perProgramBuckets = new Map<
     string,
     Map<string, { key: string | null; label: string | null; bucket: ClickAggregateBucket }>
   >();
-  for (const part of rawParts) {
-    for (const [rawKey, delta] of part.map) {
+  for (const [programId, raw] of rawByProgram) {
+    for (const [rawKey, delta] of raw) {
       const mapped = mapKeyAndLabel(allDims, rawKey, lookup);
       const mapKey = mapped.key ?? "\u0000";
-      let pMap = perProgramBuckets.get(part.programId);
+      let pMap = perProgramBuckets.get(programId);
       if (!pMap) {
         pMap = new Map();
-        perProgramBuckets.set(part.programId, pMap);
+        perProgramBuckets.set(programId, pMap);
       }
       let entry = pMap.get(mapKey);
       if (!entry) {
@@ -815,7 +835,7 @@ export async function queryTieredImportedDayClickCosts(
       if (cents && dates.has(day)) out.set(programId, (out.get(programId) ?? 0) + cents);
     }
   });
-  await Promise.all([...tasks, archived]);
+  await settleAll([...tasks, archived] as const);
   return out;
 }
 

@@ -206,7 +206,8 @@ export function CampaignReportPanel({
     const cached = readCached<{ campaigns: CampaignReportRow[] }>(accountId, cacheKey);
     if (cached) {
       setCampaigns(cached.data.campaigns);
-      if (!selectedId && cached.data.campaigns[0]) selectCampaign(cached.data.campaigns[0].id);
+      const firstId = cached.data.campaigns[0]?.id;
+      if (firstId) setSelectedId((prev) => prev || firstId);
       if (cached.fresh) {
         setBusy(false);
         return;
@@ -233,7 +234,8 @@ export function CampaignReportPanel({
         if (!cancelled && cacheGeneration(accountId) === gen) {
           writeCached(accountId, cacheKey, payload, Date.now(), gen);
           setCampaigns(payload.campaigns);
-          if (!selectedId && payload.campaigns[0]) selectCampaign(payload.campaigns[0].id);
+          const firstId = payload.campaigns[0]?.id;
+          if (firstId) setSelectedId((prev) => prev || firstId);
         }
       })
       .catch((err) => {
@@ -637,7 +639,7 @@ export function CampaignReportPanel({
 
       <DrilldownPanel
         campaignId={selectedId || undefined}
-        defer={!selectedId && busy}
+        defer={busy}
         from={filters.from}
         to={filters.to}
       />

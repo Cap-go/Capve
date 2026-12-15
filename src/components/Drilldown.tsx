@@ -104,6 +104,7 @@ export function DrilldownPanel({
         setLoading(false);
         return;
       }
+      t.invalidateLoaded();
     }
 
     let cancelled = false;

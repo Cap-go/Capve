@@ -8,6 +8,7 @@ import {
   loadTieredClickPlan,
   queryTieredExtraGroupedClicks,
   queryTieredImportedDayClickCosts,
+  settleAll,
   type PreloadedLabels,
   type TieredClickPlan,
 } from "../lib/click-query";
@@ -1310,7 +1311,7 @@ export async function getGroupedReport(
       tieredLabelCalls,
   );
 
-  const [clickRowSets, extraClickParts, convRows, costCurrencies] = await Promise.all([
+  const [clickRowSets, extraClickParts, convRows, costCurrencies] = await settleAll([
     runClickScanQueries<{
       k: string | null;
       label: string | null;
@@ -1361,7 +1362,7 @@ export async function getGroupedReport(
     preloadedCurrencies
       ? Promise.resolve(preloadedCurrencies)
       : programCostCurrencies(db, programIds),
-  ]);
+  ] as const);
 
   const clickParts = [
     ...windows.map((window, index) => ({
@@ -1997,8 +1998,13 @@ export async function listCampaignReports(
     if (stats.dates.size > 0) datesByProgram.set(programId, stats.dates);
   }
 
-  // Overlap grouped WAE/R2/D1 analytics with imported-day click scans, R2/WAE daily costs, and FX sync.
-  const [grouped, importedClickRowSets, tieredImportedCosts, fxRates] = await Promise.all([
+  // Keep D1 click-scan concurrency bounded at REPORT_QUERY_CONCURRENCY (4): only overlap
+  // imported-day D1 click scans with wave 1 when getGroupedReport uses WAE/R2 without D1 click scans.
+  const overlapImportedClickScans =
+    groupedClickWindowCount === 0 && importedPlan.clickQueries.length > 0;
+  const emptyImportedRows: Array<{ day: string | null; cost: number }[]> = [];
+
+  const [grouped, wave1ImportedClickRowSets, tieredImportedCosts, fxRates] = await settleAll([
     getGroupedReport(db, userId, "campaign", {
       ...filters,
       preloaded_program_ids: programIds,
@@ -2010,9 +2016,9 @@ export async function listCampaignReports(
       query_budget: budget,
       defer_cross_currency_profit: true,
     }),
-    importedPlan.clickQueries.length > 0
+    overlapImportedClickScans
       ? runClickScanQueries<{ day: string | null; cost: number }>(db, importedPlan.clickQueries)
-      : Promise.resolve([]),
+      : Promise.resolve(emptyImportedRows),
     storageEnv && importedClickPlan?.hasNonD1Data && datesByProgram.size > 0
       ? queryTieredImportedDayClickCosts(
           storageEnv,
@@ -2023,7 +2029,7 @@ export async function listCampaignReports(
         )
       : Promise.resolve(new Map<string, number>()),
     rateDates.size > 0 ? ensureEurUsdRates(db, [...rateDates]) : Promise.resolve(new Map()),
-  ]);
+  ] as const);
 
   const byCampaign = new Map(grouped.map((row) => [row.key, row]));
   const clicksByProgram = new Map<string, number>();
@@ -2051,14 +2057,17 @@ export async function listCampaignReports(
   const canLoadRevenueDays = fxRevChunks > 0 && budget.canReserve(fxRevChunks);
   if (canLoadRevenueDays) budget.reserve(fxRevChunks);
 
-  const [cpaRowSets, revenueDays] = await Promise.all([
+  const [importedClickRowSets, cpaRowSets, revenueDays] = await settleAll([
+    !overlapImportedClickScans && importedPlan.clickQueries.length > 0
+      ? runClickScanQueries<{ day: string | null; cost: number }>(db, importedPlan.clickQueries)
+      : Promise.resolve(wave1ImportedClickRowSets),
     cpaQueries.length > 0
       ? batchAll<{ day: string | null; cost: number }>(db, cpaQueries)
       : Promise.resolve([]),
     canLoadRevenueDays
       ? loadProgramRevenueByDay(db, userId, fxIds, filters)
       : Promise.resolve<RevenueDayMap>(new Map()),
-  ]);
+  ] as const);
   const replacedClickCost = mergeImportedClickCosts(
     importedPlan,
     importedClickRowSets,
@@ -2274,7 +2283,7 @@ export async function getCampaignTrendsWithCurrency(
   budget.assertAvailable(groupedCalls + fxCalls + 1);
 
   budget.reserve(fxCalls);
-  const [rows, fxRates] = await Promise.all([
+  const [rows, fxRates] = await settleAll([
     getGroupedReport(db, userId, "date", {
       from: filters.from,
       to: filters.to,
@@ -2291,14 +2300,14 @@ export async function getCampaignTrendsWithCurrency(
     dailyStatsMap.size > 0
       ? ensureEurUsdRates(db, [...dailyStatsMap.keys()])
       : Promise.resolve(new Map()),
-  ]);
+  ] as const);
 
   const hasPeriodRevenue = rows.some((row) => Object.keys(row.revenue_by_currency).length > 0);
   if (!hasPeriodRevenue) budget.reserve(1);
   const revenueDates = rows
     .filter((row) => row.key && (costCurrency !== "EUR" || needsEuroFx(row.revenue_by_currency, {})))
     .map((row) => row.key as string);
-  const [histCurrencyRow, profitRates] = await Promise.all([
+  const [histCurrencyRow, profitRates] = await settleAll([
     hasPeriodRevenue
       ? Promise.resolve(null)
       : db
@@ -2316,7 +2325,7 @@ export async function getCampaignTrendsWithCurrency(
           .bind(programId, userId)
           .first<{ cur: string | null }>(),
     ratesForDates(db, revenueDates, budget, fxRates),
-  ]);
+  ] as const);
   const revenueCurrency = hasPeriodRevenue
     ? (rows[0]?.currency || "USD")
     : (histCurrencyRow?.cur || "USD");

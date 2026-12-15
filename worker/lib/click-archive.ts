@@ -236,7 +236,9 @@ export async function putGzipJsonIfMatch(
   return res != null;
 }
 
-export type RollupCache = Map<string, Promise<DailyClickRollup | null>>;
+export type RollupSummary = Pick<DailyClickRollup, "total" | "byHour">;
+export type RollupCache = Map<string, Promise<RollupSummary | null>>;
+const MAX_ROLLUP_CACHE_ENTRIES = 512;
 
 export async function getGzipJson<T>(bucket: R2Bucket, key: string): Promise<T | null> {
   const obj = await bucket.get(key);
@@ -245,15 +247,23 @@ export async function getGzipJson<T>(bucket: R2Bucket, key: string): Promise<T |
   return JSON.parse(text) as T;
 }
 
-async function getCachedDailyRollup(
+async function getCachedDailyRollupSummary(
   bucket: R2Bucket,
   key: string,
   cache?: RollupCache,
-): Promise<DailyClickRollup | null> {
-  if (!cache) return getGzipJson<DailyClickRollup>(bucket, key);
+): Promise<RollupSummary | null> {
+  const loadSummary = () =>
+    getGzipJson<DailyClickRollup>(bucket, key).then((full) =>
+      full ? { total: full.total, byHour: full.byHour } : null,
+    );
+  if (!cache) return loadSummary();
   const hit = cache.get(key);
   if (hit) return hit;
-  const promise = getGzipJson<DailyClickRollup>(bucket, key).catch((err) => {
+  if (cache.size >= MAX_ROLLUP_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const promise = loadSummary().catch((err) => {
     if (cache.get(key) === promise) cache.delete(key);
     throw err;
   });
@@ -1375,10 +1385,9 @@ export async function queryR2ArchivedGroupedClicks(
 
     // Fast path: read the compact daily rollup (~2-25 KB gzipped).
     if (canUseRollup && !row.legacyOnly && (fullDayInsideRange || rawKeys.length === 0)) {
-      const rollup = await getCachedDailyRollup(env.CLICKS_ARCHIVE!, row.rollup_key, rollupCache);
-      if (!rollup) return;
-
       if (dimension === "campaign") {
+        const rollup = await getCachedDailyRollupSummary(env.CLICKS_ARCHIVE!, row.rollup_key, rollupCache);
+        if (!rollup) return;
         if (fullDayInsideRange) {
           const b = out.get(row.program_id) ?? emptyBucket();
           addBucket(b, rollup.total);
@@ -1397,6 +1406,8 @@ export async function queryR2ArchivedGroupedClicks(
       }
 
       if (isTimeDim) {
+        const rollup = await getCachedDailyRollupSummary(env.CLICKS_ARCHIVE!, row.rollup_key, rollupCache);
+        if (!rollup) return;
         for (const [hr, bucket] of Object.entries(rollup.byHour)) {
           const hrStart = dayStart + Number(hr) * 3_600_000;
           const hrEnd = hrStart + 3_599_999;
@@ -1408,6 +1419,9 @@ export async function queryR2ArchivedGroupedClicks(
         }
         return;
       }
+
+      const rollup = await getGzipJson<DailyClickRollup>(env.CLICKS_ARCHIVE!, row.rollup_key);
+      if (!rollup) return;
 
       // If this high-cardinality dimension hit MAX_ROLLUP_KEYS_PER_DIM, fall through to raw NDJSON.
       if (!(rollup.overflowDims?.includes(rollupDim) && rawKeys.length > 0)) {

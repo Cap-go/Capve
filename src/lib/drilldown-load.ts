@@ -37,6 +37,11 @@ export class DrilldownRequestTracker {
     }
   }
 
+  /** Clear loaded identity when displaying stale rows for another query before revalidation finishes. */
+  invalidateLoaded(): void {
+    this.loadedKey = "";
+  }
+
   finish(id: number): void {
     if (this.active?.id === id) this.active = null;
   }

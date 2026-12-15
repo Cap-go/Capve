@@ -154,8 +154,8 @@ test.describe("campaigns pagination & reports parallel load", () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/app/campaigns");
 
-    const bottomPager = page.getByLabel("Campaigns pagination", { exact: true });
-    const topPager = page.getByLabel("Campaigns pagination (top)");
+    const bottomPager = page.getByRole("navigation", { name: "Campaigns pagination", exact: true });
+    const topPager = page.getByRole("navigation", { name: "Campaigns pagination (top)" });
 
     await expect(bottomPager).toContainText("Showing 1–25 of 60");
     await expect(bottomPager).toContainText("Page 1 of 3");
@@ -199,16 +199,16 @@ test.describe("campaigns pagination & reports parallel load", () => {
     await mockCommonApi(page, rows);
     await page.goto("/app/campaigns");
 
-    const bottomPager = page.getByLabel("Campaigns pagination", { exact: true });
+    const bottomPager = page.getByRole("navigation", { name: "Campaigns pagination", exact: true });
     await expect(bottomPager).toBeVisible();
     await expect(bottomPager).toContainText("Showing 1–24 of 24");
     await expect(bottomPager).toContainText("Page 1 of 1");
     await expect(bottomPager.getByRole("button", { name: "Previous" })).toBeDisabled();
     await expect(bottomPager.getByRole("button", { name: "Next" })).toBeDisabled();
-    await expect(page.getByLabel("Campaigns pagination (top)")).toBeHidden();
+    await expect(page.getByRole("navigation", { name: "Campaigns pagination (top)" })).toBeHidden();
   });
 
-  test("loads /app/reports drilldown in parallel with campaigns report and serves drilldown from SWR cache", async ({ page }) => {
+  test("starts trends & grouped in parallel while deferring drilldown until campaigns report finishes, then serves drilldown from SWR cache", async ({ page }) => {
     const rows = makeCampaigns(3);
     await mockCommonApi(page, rows);
 
@@ -267,19 +267,21 @@ test.describe("campaigns pagination & reports parallel load", () => {
 
     await page.goto("/app/reports");
 
-    // Drilldown, grouped, and trends must all start BEFORE /api/reports/campaigns completes.
-    await expect.poll(() => requested.has("/api/reports/drilldown")).toBe(true);
+    // Grouped and trends start immediately BEFORE /api/reports/campaigns completes, while
+    // below-the-fold drilldown stays deferred until /api/reports/campaigns settles (#125 stagger).
     await expect.poll(() => requested.has("/api/reports/grouped")).toBe(true);
     await expect.poll(() => [...requested].some((p) => p.endsWith("/trends"))).toBe(true);
-    await expect(page.getByText("zone_a")).toBeVisible();
+    expect(drilldownRequests).toBe(0);
 
     releaseCampaignsReport();
     await expect(page.getByRole("button", { name: /Campaign 01/ })).toBeVisible();
+    await expect.poll(() => requested.has("/api/reports/drilldown")).toBe(true);
+    await expect(page.getByText("zone_a")).toBeVisible();
     expect(drilldownRequests).toBe(1);
 
     // Navigating away and back uses the client SWR cache without re-fetching drilldown.
     await page.getByRole("link", { name: "Campaigns" }).click();
-    await expect(page.getByLabel("Campaigns pagination", { exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation", { name: "Campaigns pagination", exact: true })).toBeVisible();
     await page.getByRole("link", { name: "Reports" }).click();
     await expect(page.getByText("zone_a")).toBeVisible();
     expect(drilldownRequests).toBe(1);

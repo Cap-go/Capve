@@ -452,7 +452,7 @@ export function CampaignList({
                 : `Showing ${start + 1}–${start + visible.length} of ${rows.length}`}
           </p>
           {!loading && pageCount > 1 && (
-            <div className="campaign-index-pager-inline" aria-label="Campaigns pagination (top)">
+            <nav className="campaign-index-pager-inline" aria-label="Campaigns pagination (top)">
               <button
                 className="btn btn-secondary btn-sm"
                 type="button"
@@ -461,7 +461,7 @@ export function CampaignList({
               >
                 Previous
               </button>
-              <span>
+              <span aria-live="polite">
                 {safePage + 1} / {pageCount}
               </span>
               <button
@@ -472,7 +472,7 @@ export function CampaignList({
               >
                 Next
               </button>
-            </div>
+            </nav>
           )}
         </div>
         <div className="campaign-index-filters">
@@ -738,7 +738,7 @@ export function CampaignList({
         </table>
       </div>
       {!loading && rows.length > 0 && (
-        <div className="campaign-index-pager" aria-label="Campaigns pagination">
+        <nav className="campaign-index-pager" aria-label="Campaigns pagination">
           <span className="campaign-index-pager-summary">
             Showing {start + 1}–{start + visible.length} of {rows.length}
           </span>
@@ -751,7 +751,7 @@ export function CampaignList({
             >
               Previous
             </button>
-            <span>
+            <span aria-live="polite">
               Page {safePage + 1} of {pageCount}
             </span>
             <button
@@ -763,7 +763,7 @@ export function CampaignList({
               Next
             </button>
           </div>
-        </div>
+        </nav>
       )}
     </section>
   );

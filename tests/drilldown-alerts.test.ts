@@ -575,5 +575,13 @@ describe("drilldown, timezone, automation, tracking domains", () => {
     tracker.finish(reqB); // B failed without completing
     expect(tracker.plan("A", false)).toBe("reuse");
     expect(tracker.plan("A", true)).toBe("reuse");
+
+    // Switching A -> B with stale cached rows invalidates loadedKey so canceling B and
+    // returning to A does not spuriously reuse B's displayed rows.
+    tracker.invalidateLoaded();
+    const reqBStale = tracker.start("B");
+    expect(tracker.plan("A", false)).toBe("fetch");
+    tracker.cancel(reqBStale);
+    expect(tracker.plan("A", false)).toBe("fetch");
   });
 });
