@@ -6,6 +6,7 @@ const loadSuite = process.env.CAPVE_SPEND_LOAD_SUITE === "1";
 
 export default defineWorkersConfig({
   test: {
+    setupFiles: ["./tests/setup-wae.ts"],
     poolOptions: {
       workers: {
         // scripts/test-workers.mjs runs each file in a fresh runtime, sequentially.

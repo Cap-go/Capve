@@ -7,6 +7,7 @@ import { modelDecisions, parseBiddingConfig, ruleDecision, type ZoneEvidence } f
 import { analyzeBidding, latestBiddingRun } from "../worker/db/bidding";
 import { initSql } from "./schema";
 import { registerTestUser } from "./helpers";
+import { seedConvertedClick, seedWaeClick } from "./wae-helpers";
 import migration from "../migrations/0030_bidding_beta.sql?raw";
 import { TOOLS_BY_NAME } from "../worker/mcp/tools";
 
@@ -40,11 +41,23 @@ async function enable(base: string) {
 }
 async function seed(c: { id: string; affiliate: string }, options: { zone?: string; age?: number; bot?: number; cost?: number | null; currency?: string; status?: string; events?: number } = {}) {
   const now = Date.now();
+  const events = options.events ?? 1;
   for (let i = 0; i < 10; i++) {
     const id = crypto.randomUUID();
-    await env.DB.prepare(`INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, created_at, is_bot) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, c.id, c.affiliate, options.zone ?? "zone-123", options.cost === undefined ? 100 : options.cost, now - (options.age ?? 48) * 3600_000, options.bot ?? 0).run();
-    for (let j = 0; j < (options.events ?? 1); j++) {
+    const click = {
+      id,
+      program_id: c.id,
+      affiliate_id: c.affiliate,
+      sub1: options.zone ?? "zone-123",
+      cost_cents: options.cost === undefined ? 100 : options.cost,
+      created_at: now - (options.age ?? 48) * 3600_000,
+      is_bot: Boolean(options.bot ?? 0),
+    };
+    seedWaeClick(click);
+    if (events > 0) {
+      await seedConvertedClick(env.DB, click);
+    }
+    for (let j = 0; j < events; j++) {
       await env.DB.prepare(`INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, currency, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(crypto.randomUUID(), c.id, c.affiliate, id, crypto.randomUUID(), 200, options.currency ?? "USD", options.status ?? "sale", now - 1000).run();
     }
@@ -202,9 +215,16 @@ describe("bidding API and D1 integration", () => {
     expect((await call(`${c.base}/analyze`, { method: "POST" })).status).toBe(409);
     expect((await call(`${c.base}/settings`, {}, bindings, { ...headers, "X-Capve-Account": "wrong-account" })).status).toBe(409);
     await env.DB.prepare("UPDATE programs SET status = 'active' WHERE id = ?").bind(c.id).run();
-    await env.DB.batch(Array.from({ length: 101 }, (_, i) => env.DB.prepare(
-      "INSERT INTO clicks (id, program_id, affiliate_id, sub1, cost_cents, created_at) VALUES (?, ?, ?, ?, 100, ?)"
-    ).bind(crypto.randomUUID(), c.id, c.affiliate, String(i), Date.now() - 48 * 3600_000)));
+    for (let i = 0; i < 101; i++) {
+      seedWaeClick({
+        id: crypto.randomUUID(),
+        program_id: c.id,
+        affiliate_id: c.affiliate,
+        sub1: String(i),
+        cost_cents: 100,
+        created_at: Date.now() - 48 * 3600_000,
+      });
+    }
     expect((await call(`${c.base}/analyze`, { method: "POST" })).status).toBe(400);
     expect(ai.run).not.toHaveBeenCalled();
     expect(await latestBiddingRun(env.DB, c.id)).toBeNull();

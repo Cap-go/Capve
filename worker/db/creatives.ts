@@ -1,4 +1,4 @@
-import { queryWaeCreativeClicks, resolveClickStorageMode } from "../lib/wae-clicks";
+import { isWaeReadReady, queryWaeCreativeClicks, useLocalWaeEmulator } from "../lib/wae-clicks";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedConversionBrandIdSql } from "../lib/deal-revenue";
 import { approvedStatusSql } from "../lib/metrics";
 import type { CreativeStatus } from "../lib/creatives";
@@ -65,17 +65,17 @@ async function creativeReferences(env: Env, programId: string, ids: string[]) {
       "SELECT entity_id FROM archived_click_refs WHERE program_id = ? AND kind = 'creative' AND entity_id IN (SELECT value FROM json_each(?))",
     ).bind(programId, JSON.stringify(ids)).all<{ entity_id: string }>();
     for (const row of refs.results) found.add(row.entity_id);
-    if (found.size === ids.length || !await env.DB.prepare(
-      "SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL",
-    ).first()) return { found, unavailable };
-    if (resolveClickStorageMode(env) === "wae") {
+    if (found.size === ids.length) return { found, unavailable };
+    if (isWaeReadReady(env)) {
       const live = await queryWaeCreativeClicks(env, programId, null, 0, Date.now());
       for (const id of ids) if (live.get(id)?.clicks) found.add(id);
+      // Local WAE emulator is unsampled so missing IDs have genuinely 0 clicks.
+      if (useLocalWaeEmulator(env)) return { found, unavailable };
     }
   } catch {
     console.warn("[creatives] Click history unavailable");
   }
-  // After cutover, sampling can hide the only click even when SQL succeeds.
+  // On live WAE, burst sampling can hide the only click even when SQL succeeds.
   for (const id of ids) if (!found.has(id)) unavailable.add(id);
   return { found, unavailable };
 }
@@ -274,28 +274,24 @@ function creativeKeySql(slot: string | null): string {
 /** One creative id, via the partial index. Empty when the id is null. */
 export function creativeIdLookupQuery(programId: string, creativeId: string) {
   return {
-    sql: `SELECT 1 AS hit FROM clicks
+    sql: `SELECT 1 AS hit FROM converted_clicks
           WHERE program_id = ? AND creative_id = ? AND creative_id IS NOT NULL
           LIMIT 1`,
     binds: [programId, creativeId] as Array<string | number>,
   };
 }
 
-/** Per-creative click counts. `creative_id IN` implies the partial index predicate. */
+/** Per-creative converted click counts. */
 export function creativeClickCountQuery(programId: string, creativeIds: string[]) {
   const marks = creativeIds.map(() => "?").join(",");
   return {
-    sql: `SELECT creative_id AS id, COUNT(*) AS n FROM clicks
+    sql: `SELECT creative_id AS id, COUNT(*) AS n FROM converted_clicks
           WHERE program_id = ? AND creative_id IS NOT NULL AND creative_id IN (${marks})
           GROUP BY creative_id`,
     binds: [programId, ...creativeIds] as Array<string | number>,
   };
 }
 
-/**
- * Clicks that stored a Capve creative id, for one time window.
- * Reads only columns in idx_clicks_creative_stats. Exported so tests explain this SQL.
- */
 export function creativeIdClickQuery(
   programId: string,
   from: number,
@@ -303,13 +299,13 @@ export function creativeIdClickQuery(
   excludeMaterializedWae = false,
   samplesOnly = false,
 ) {
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.local_only = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT c.creative_id AS k,
            COUNT(*) AS clicks,
            COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
            COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
+         FROM converted_clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
            AND ${CREATIVE_SET}${waeFilter}
@@ -318,11 +314,6 @@ export function creativeIdClickQuery(
   };
 }
 
-/**
- * Every click in the window, grouped by the network creative slot.
- * Does not read creative_id or cpa_cost_cents. With no slot the key is null and
- * the aggregate stays on idx_clicks_program_created_stats.
- */
 export function networkCreativeClickQuery(
   programId: string,
   slot: string | null,
@@ -333,13 +324,13 @@ export function networkCreativeClickQuery(
 ) {
   const chosen = safeSlot(slot);
   const key = chosen ? `NULLIF(TRIM(c.${chosen}), '')` : "NULL";
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.local_only = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT ${key} AS k,
            COUNT(*) AS clicks,
            COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
            COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
+         FROM converted_clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?${waeFilter}
          GROUP BY k`,
@@ -347,11 +338,6 @@ export function networkCreativeClickQuery(
   };
 }
 
-/**
- * Network-slot totals of clicks that already have a Capve creative id.
- * Subtracting these from networkCreativeClickQuery counts each click once.
- * The slot columns are in idx_clicks_creative_stats, and the predicate matches it.
- */
 export function creativeShadowClickQuery(
   programId: string,
   slot: string,
@@ -362,13 +348,13 @@ export function creativeShadowClickQuery(
 ) {
   const chosen = safeSlot(slot);
   if (!chosen) throw new Error("invalid creative slot");
-  const waeFilter = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeFilter = samplesOnly ? " AND c.local_only = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT NULLIF(TRIM(c.${chosen}), '') AS k,
            COUNT(*) AS clicks,
            COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
            COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
+         FROM converted_clicks c
          WHERE c.program_id = ?
            AND c.created_at >= ? AND c.created_at <= ?
            AND ${CREATIVE_SET}${waeFilter}
@@ -377,11 +363,6 @@ export function creativeShadowClickQuery(
   };
 }
 
-/**
- * Registrations, FTDs and revenue for one conversion-time window.
- * CROSS JOIN keeps the click lookup on the primary key. The planner must not
- * turn this into a scan of clicks.
- */
 export function creativeEventQuery(
   programId: string,
   slot: string | null,
@@ -399,7 +380,7 @@ export function creativeEventQuery(
            cv.click_id AS click_id,
            COALESCE(SUM(${revenue}), 0) AS revenue
          FROM conversions cv
-         CROSS JOIN clicks c ON c.id = cv.click_id
+         CROSS JOIN converted_clicks c ON c.id = cv.click_id
          WHERE cv.program_id = ? AND c.program_id = cv.program_id
            AND ${approvedStatusSql("cv")}
            AND cv.created_at >= ? AND cv.created_at <= ?
@@ -408,11 +389,6 @@ export function creativeEventQuery(
   };
 }
 
-/**
- * CPA for conversions in one window whose click falls in the report's click range.
- * One row per click. Callers add each click_id once, so a postback split across
- * windows does not charge CPA twice. CROSS JOIN keeps the outer scan on conversions.
- */
 export function creativeCpaQuery(
   programId: string,
   slot: string | null,
@@ -426,7 +402,7 @@ export function creativeCpaQuery(
     sql: `SELECT MAX(${key}) AS k, cv.click_id AS click_id,
            MAX(CASE WHEN c.is_bot = 0 THEN COALESCE(c.cpa_cost_cents, 0) ELSE 0 END) AS cpa
          FROM conversions cv
-         CROSS JOIN clicks c ON c.id = cv.click_id
+         CROSS JOIN converted_clicks c ON c.id = cv.click_id
          WHERE cv.program_id = ?
            AND c.program_id = cv.program_id
            AND ${approvedStatusSql("cv")}
@@ -485,7 +461,7 @@ export async function creativeClickStats(
       )
       .bind(programId)
       .first<{ currency: string }>(),
-    programTimeBounds(db, "clicks", programId, range),
+    programTimeBounds(db, "converted_clicks", programId, range),
     programTimeBounds(db, "conversions", programId, range),
     // Full conversion span. A postback can arrive after the click window, and CPA
     // still belongs to the click. Chunks of this span stay bounded.

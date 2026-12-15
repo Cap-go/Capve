@@ -11,6 +11,7 @@ import {
 import { mockAdcashFetch } from "./adcash-fetch";
 import { registerTestUser, BROWSER_HEADERS } from "./helpers";
 import { initSql } from "./schema";
+import { seedWaeClick } from "./wae-helpers";
 
 const MERCHANT = "https://merchant.example.com/casino";
 let authHeaders: Record<string, string>;
@@ -291,11 +292,46 @@ describe("traffic source daily stats and campaign mappings", () => {
       affiliateId = affiliates[0].id;
     }
     
-    await env.DB.prepare(
-      "INSERT INTO clicks (id, program_id, affiliate_id, created_at, cost_cents, is_bot, user_agent) VALUES (?, ?, ?, ?, 100, 0, ?)",
-    )
-      .bind("click-1", program.id, affiliateId, Date.parse(`${yesterday}T12:00:00Z`), BROWSER_HEADERS["User-Agent"])
-      .run();
+    seedWaeClick({
+      id: "click-1",
+      program_id: program.id,
+      affiliate_id: affiliateId,
+      created_at: Date.parse(`${yesterday}T12:00:00Z`),
+      cost_cents: 100,
+      is_bot: false,
+      is_unique: true,
+      user_agent: BROWSER_HEADERS["User-Agent"],
+      traffic_source_id: source.id,
+      ip: null,
+      path_id: null,
+      lander_id: null,
+      offer_id: null,
+      creative_id: null,
+      external_id: null,
+      country: null,
+      continent: null,
+      region: null,
+      city: null,
+      isp: null,
+      language: null,
+      connection: null,
+      referrer_domain: null,
+      device_type: null,
+      os: null,
+      browser: null,
+      sub1: null,
+      sub2: null,
+      sub3: null,
+      sub4: null,
+      sub5: null,
+      sub6: null,
+      sub7: null,
+      sub8: null,
+      sub9: null,
+      sub10: null,
+      asn: null,
+      cpa_cost_cents: null,
+    });
 
     // Day 2: clicks with cost param + daily stats
     await click(program.campaign_key, "campaignid=459729072&cost=0.50");

@@ -376,14 +376,14 @@ export async function deleteEntity(
       UNION SELECT path_id FROM path_${kind}s WHERE ${column} = ?
     )`, entityId, entityId);
     if (paths) blockers.push(`used by ${plural(paths, "path")}`);
-    const clicks = await count(db, `SELECT COUNT(*) AS n FROM clicks WHERE ${column} = ?`, entityId);
+    const clicks = await count(db, `SELECT COUNT(*) AS n FROM converted_clicks WHERE ${column} = ?`, entityId);
     if (clicks) blockers.push(`has ${plural(clicks, "tracked click")}`);
     if (!blockers.length && env) {
       const archived = await db.prepare(
         "SELECT 1 FROM archived_click_refs WHERE kind = ? AND entity_id = ? LIMIT 1",
       ).bind(kind, entityId).first();
       if (archived) blockers.push("has signed or archived clicks");
-      else if (await db.prepare("SELECT 1 FROM click_storage_state WHERE id = 1 AND cutover_at IS NOT NULL").first()) {
+      else {
         const live = await liveEntityHasClicks(env, kind, entityId).catch(() => null);
         if (live == null) return { ok: false, status: 503, error: "Click history unavailable. Retry later." };
         if (live) blockers.push("has tracked clicks");

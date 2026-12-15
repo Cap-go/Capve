@@ -2,7 +2,7 @@ import { costFence, spendBusy, withCostLease } from "./wae-cost-lease";
 import type { Env } from "../types";
 import { pointId, visiblePoints } from "./wae-cost-receipts";
 import { utcDayString } from "./click-archive";
-import { DEFAULT_HOT_DAYS, clickCostGroupKey, clickCostMetadataKey, MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode, writeCostAdjustmentDataPoint } from "./wae-clicks";
+import { DEFAULT_HOT_DAYS, clickCostGroupKey, clickCostMetadataKey, getWaeDataset, isWaeReadReady, MAX_WAE_COST_WRITES_PER_INVOCATION, writeCostAdjustmentDataPoint } from "./wae-clicks";
 
 type Adjustment = Parameters<typeof writeCostAdjustmentDataPoint>[1];
 type PendingPoint = Adjustment & { accepted?: boolean; owner?: string };
@@ -66,7 +66,8 @@ export async function serializeCostUpdate<T>(env: Env, scope: CostScope, run: (l
 }
 
 async function publish(env: Env, batch: Batch, budget: CostWriteBudget, lease?: string) {
-  if (!env.CLICKS_AE) return false;
+  const ae = getWaeDataset(env);
+  if (!ae) return false;
   const writes = JSON.parse(batch.payload) as PendingPoint[];
   // The account lease excludes concurrent publishers. A previous attempt can have
   // stopped anywhere, including after the last append but before committing sent_at.
@@ -85,7 +86,7 @@ async function publish(env: Env, batch: Batch, budget: CostWriteBudget, lease?: 
   budget.remaining -= missing.length;
   try {
     for (const { point, id } of missing) {
-      writeCostAdjustmentDataPoint(env.CLICKS_AE, { ...point, batch_id: id });
+      writeCostAdjustmentDataPoint(ae, { ...point, batch_id: id });
       point.accepted = true;
     }
   } catch (error) {
@@ -256,7 +257,7 @@ export async function enqueueAdjustments(env: Env, scope: CostScope, writes: Adj
 }
 
 export async function resumeCostBatches(env: Env, budget: CostWriteBudget) {
-  if (resolveClickStorageMode(env) !== "wae") return;
+  if (!getWaeDataset(env) || !isWaeReadReady(env)) return;
   // Allow the SQL index time to catch up before checking an interrupted attempt.
   const retryBefore = Date.now() - 5 * 60_000;
   const pending = await env.DB.prepare(

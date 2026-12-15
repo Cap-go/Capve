@@ -69,12 +69,12 @@ function unlockedDestinationBrandSql(programAlias: string): string {
 }
 
 /**
- * Brand of a click's offer (primary key on clicks.id), then the campaign offer,
+ * Brand of a click's offer (primary key on converted_clicks.id), then the campaign offer,
  * then an unlocked destination-URL match.
  */
 export function conversionBrandIdSql(alias = "cv"): string {
   return `COALESCE(
-    (SELECT o.brand_id FROM clicks cl
+    (SELECT o.brand_id FROM converted_clicks cl
        JOIN offers o ON o.id = cl.offer_id
       WHERE cl.id = ${alias}.click_id AND o.brand_id IS NOT NULL),
     (SELECT o.brand_id FROM programs pr

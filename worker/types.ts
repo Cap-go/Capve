@@ -30,25 +30,21 @@ export type Env = {
   BENTO_PUBLISHABLE_KEY?: string;
   BENTO_SECRET_KEY?: string;
   DB: D1Database;
-  /** Optional Workers Analytics Engine dataset for hot 90-day click analytics. */
+  /** Workers Analytics Engine dataset for hot 90-day click analytics. */
   CLICKS_AE?: AnalyticsEngineDataset;
   COST_WORK?: Queue<"drain">;
-  /** Optional R2 bucket for lossless >90-day daily rollups and compressed raw click archives. */
+  /** R2 bucket for lossless >90-day daily rollups and compressed raw click archives. */
   CLICKS_ARCHIVE?: R2Bucket;
-  /** Click storage mode: 'd1' (default), 'hybrid' (dual-write D1+WAE), or 'wae' (WAE hot + R2 archive). */
-  CLICK_STORAGE_MODE?: string;
   /** Cloudflare account ID for querying Workers Analytics Engine SQL API. */
   CF_ACCOUNT_ID?: string;
   /** Secret: Cloudflare API token with Account Analytics: Read permission for WAE SQL API. */
   CF_ANALYTICS_API_TOKEN?: string;
   /** WAE dataset name used in SQL queries; defaults to 'capve_clicks'. */
   CLICKS_AE_DATASET?: string;
-  /** Days kept in the hot tier for WAE reads and default D1 retention (default 90). */
+  /** Days kept in the hot WAE tier before preferring R2 archives (default 90). */
   CLICK_HOT_DAYS?: string;
-  /** Optional days after which completed D1 days are archived to R2 rollups + raw logs (defaults to CLICK_HOT_DAYS). */
-  D1_ARCHIVE_AFTER_DAYS?: string;
-  /** Optional days after which verified R2-archived `source = 'd1'` days have non-converted D1 rows pruned (defaults to CLICK_HOT_DAYS; `source = 'wae'` mixed days still wait for CLICK_HOT_DAYS). */
-  D1_PRUNE_AFTER_DAYS?: string;
+  /** Local dev & Vitest only: set to 'true' to run the in-memory WAE emulator when CF_ANALYTICS_API_TOKEN is unset. Never set in production. */
+  LOCAL_WAE_EMULATOR?: string;
   ASSETS?: Fetcher;
   APP_URL: string;
   AUTH_SECRET: string;
@@ -62,8 +58,6 @@ export type Env = {
   /** Workers Rate Limiting bindings for /api/auth; missing = no limit (tests, old installs). */
   AUTH_IP_LIMITER?: RateLimit;
   AUTH_EMAIL_LIMITER?: RateLimit;
-  /** Days to keep raw clicks without conversions; unset/0 = keep forever. */
-  RAW_CLICK_RETENTION_DAYS?: string;
   /** Seconds to cache read-only analytics/report responses per account; unset/0 = disabled. */
   REPORT_CACHE_TTL_SECONDS?: string;
   /** Max D1 calls per report request; defaults to 850 (Workers Paid). Set e.g. 35 on Workers Free (50-query limit). */

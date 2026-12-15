@@ -13,7 +13,7 @@ import {
   listCampaignMappings,
   replaceSourceDailyStats,
 } from "../db/traffic-source-stats";
-import { MAX_WAE_COST_WRITES_PER_INVOCATION, resolveClickStorageMode } from "../lib/wae-clicks";
+import { isWaeReadReady, MAX_WAE_COST_WRITES_PER_INVOCATION, useLocalWaeEmulator } from "../lib/wae-clicks";
 import { resumeCostBatches, wakeCostWorkers, type CostWriteBudget } from "../lib/wae-cost-batches";
 import { openSecret } from "../lib/secret-box";
 import type { SourceToken } from "../lib/source-templates";
@@ -190,7 +190,7 @@ export async function syncSourceCost(
   const budget = options.budget ?? { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   const storage = env as Env;
   const work = [...groups.values()];
-  const stage = resolveClickStorageMode(storage) === "wae";
+  const stage = !useLocalWaeEmulator(storage) || Boolean(storage.COST_WORK);
   // Replace each synced day in full so a dropped zone cannot keep yesterday's cents.
   const spendCurrency = providerSpendCurrency(provider.id) ?? "USD";
   await replaceSourceDailyStats(env.DB, {
@@ -333,7 +333,7 @@ const CLAIMABLE_SOURCE_JOBS = `SELECT j.id FROM source_cost_jobs j WHERE j.retry
 ORDER BY j.retry_at, j.position`;
 
 export async function runCostWork(env: Env) {
-  if (resolveClickStorageMode(env) !== "wae") return;
+  if (!isWaeReadReady(env)) return;
   const now = Date.now();
   const budget = { remaining: MAX_WAE_COST_WRITES_PER_INVOCATION };
   await resumeCostAllocation(env, budget);

@@ -2,6 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { registerTestUser } from "./helpers";
 import { initSql } from "./schema";
+import { seedConvertedClick, seedWaeClick, type SeedClickInput } from "./wae-helpers";
 import { getAutomationRule } from "../worker/db/automation";
 import { evaluateAutomationRule, runAutomationRules } from "../worker/cron/alerts";
 import { parseRangeBoundary, timeZoneOffsetMinutes, zonedMidnightMs } from "../worker/lib/timezone";
@@ -55,31 +56,33 @@ async function createCampaign(name: string, costCents = 10) {
 }
 
 let seq = 0;
+const seededClicks = new Map<string, SeedClickInput>();
 async function insertClick(
   programId: string,
   affiliateId: string,
   fields: { sub1?: string; country?: string; created_at: number },
 ) {
   const clickId = `clk_t${++seq}`;
-  // Same source + CPC/CPM cost snapshot as recordClick (cost is stored on the click).
-  await env.DB.prepare(
-    `INSERT INTO clicks (id, program_id, affiliate_id, sub1, country, created_at, traffic_source_id, cost_cents)
-     VALUES (?, ?, ?, ?, ?, ?, (SELECT traffic_source_id FROM programs WHERE id = ?),
-       (SELECT CASE ts.cost_type WHEN 'cpc' THEN ts.default_cost_cents
-          WHEN 'cpm' THEN ts.default_cost_cents / 1000.0 END
-        FROM programs p JOIN traffic_sources ts ON ts.id = p.traffic_source_id WHERE p.id = ?))`,
+  const meta = await env.DB.prepare(
+    `SELECT p.traffic_source_id,
+       CASE ts.cost_type WHEN 'cpc' THEN ts.default_cost_cents
+         WHEN 'cpm' THEN ts.default_cost_cents / 1000.0 END AS cost_cents
+     FROM programs p LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id WHERE p.id = ?`,
   )
-    .bind(
-      clickId,
-      programId,
-      affiliateId,
-      fields.sub1 ?? null,
-      fields.country ?? null,
-      fields.created_at,
-      programId,
-      programId,
-    )
-    .run();
+    .bind(programId)
+    .first<{ traffic_source_id: string | null; cost_cents: number | null }>();
+  const click: SeedClickInput = {
+    id: clickId,
+    program_id: programId,
+    affiliate_id: affiliateId,
+    sub1: fields.sub1 ?? null,
+    country: fields.country ?? null,
+    created_at: fields.created_at,
+    traffic_source_id: meta?.traffic_source_id ?? null,
+    cost_cents: meta?.cost_cents ?? null,
+  };
+  seededClicks.set(clickId, click);
+  seedWaeClick(click);
   return clickId;
 }
 
@@ -91,6 +94,8 @@ async function insertConversion(
   amountCents: number,
   createdAt: number,
 ) {
+  const click = seededClicks.get(clickId);
+  if (click) await seedConvertedClick(env.DB, click);
   await env.DB.prepare(
     `INSERT INTO conversions (id, program_id, affiliate_id, click_id, order_id, amount_cents, status, event, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?)`,
@@ -233,24 +238,22 @@ describe("drilldown, timezone, automation, tracking domains", () => {
       method: "POST",
       body: JSON.stringify({ name: "Offer A", url: MERCHANT, network_id: net.network.id }),
     });
-    const insert = (id: string, fields: Record<string, string | number | null>) =>
-      env.DB.prepare(
-        `INSERT INTO clicks (id, program_id, affiliate_id, created_at, ip, user_agent, is_unique, is_bot, external_id, offer_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-        .bind(
-          id,
-          program.id,
-          affiliateId,
-          fields.created_at,
-          fields.ip,
-          "UA",
-          fields.is_unique ?? 1,
-          fields.is_bot ?? 0,
-          fields.external_id ?? null,
-          fields.offer_id ?? null,
-        )
-        .run();
+    const insert = async (id: string, fields: Record<string, string | number | null>) => {
+      const click: SeedClickInput = {
+        id,
+        program_id: program.id,
+        affiliate_id: affiliateId,
+        created_at: Number(fields.created_at),
+        ip: (fields.ip as string | null) ?? null,
+        user_agent: "UA",
+        is_unique: (fields.is_unique ?? 1) !== 0,
+        is_bot: Boolean(fields.is_bot ?? 0),
+        external_id: (fields.external_id as string | null) ?? null,
+        offer_id: (fields.offer_id as string | null) ?? null,
+      };
+      seededClicks.set(id, click);
+      seedWaeClick(click);
+    };
     // Europe/Paris is UTC+2 in July: hours and weekdays follow the account timezone.
     await api("/api/settings", { method: "PUT", body: JSON.stringify({ timezone: "Europe/Paris" }) });
     await insert("clk_g1", {

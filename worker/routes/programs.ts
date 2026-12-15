@@ -8,7 +8,7 @@ import {
   listClickLog,
   listConversionLog,
   listPrograms,
-  recordClick,
+  recordSampleClick,
   updateProgram,
   type LogPage,
 } from "../db/queries";
@@ -382,7 +382,7 @@ programs.post("/:id/test-funnel", async (c) => {
 
   const now = Date.now();
   const clickId = id("clk");
-  await recordClick(c.env.DB, {
+  await recordSampleClick(c.env.DB, {
     id: clickId,
     program_id: program.id,
     affiliate_id: affiliate.id,
@@ -428,12 +428,12 @@ programs.delete("/:id/test-funnel", async (c) => {
   const deletedConversions = await c.env.DB.prepare(
     `DELETE FROM conversions
      WHERE program_id = ?
-       AND click_id IN (SELECT id FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test')`,
+       AND click_id IN (SELECT id FROM converted_clicks WHERE program_id = ? AND is_sample = 1)`,
   )
     .bind(program.id, program.id)
     .run();
   const deletedClicks = await c.env.DB.prepare(
-    "DELETE FROM clicks WHERE program_id = ? AND user_agent = 'Capve Funnel Test'",
+    "DELETE FROM converted_clicks WHERE program_id = ? AND is_sample = 1",
   )
     .bind(program.id)
     .run();

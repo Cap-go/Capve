@@ -5,6 +5,9 @@ import { initSql } from "./schema";
 import { ipMatches } from "../worker/lib/ip";
 import { localTime, parseConditions, ruleMatches, type RuleContext } from "../worker/lib/rules";
 import { blocklistMatch } from "../worker/lib/antifraud";
+import { queryWaeClickById } from "../worker/lib/wae-clicks";
+import { localWaePoints } from "../worker/lib/wae-local";
+import type { Env } from "../worker/types";
 
 const DEFAULT_URL = "https://casino.example.com/default";
 const DE_MOBILE_URL = "https://casino.example.com/de-mobile";
@@ -70,11 +73,23 @@ function target(res: Response): string {
 }
 
 async function lastClick(programId: string) {
-  return env.DB.prepare(
-    "SELECT id, is_bot, path_id, lander_id, offer_id FROM clicks WHERE program_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-  )
-    .bind(programId)
-    .first<{ id: string; is_bot: number; path_id: string | null; lander_id: string | null; offer_id: string | null }>();
+  const pts = localWaePoints().filter((p) => p.index1 === programId && p.blobs[0] === "click");
+  const last = pts[pts.length - 1];
+  if (!last) return null;
+  const rec = await queryWaeClickById(env as unknown as Env, programId, last.blobs[16], last.doubles[0]);
+  if (!rec) return null;
+  return {
+    id: rec.id,
+    is_bot: rec.is_bot ? 1 : 0,
+    path_id: rec.path_id,
+    lander_id: rec.lander_id,
+    offer_id: rec.offer_id,
+    continent: rec.continent,
+    asn: rec.asn,
+    language: rec.language,
+    connection: rec.connection,
+    ip: rec.ip,
+  };
 }
 
 function ctx(overrides: Partial<RuleContext> = {}): RuleContext {
@@ -339,9 +354,11 @@ describe("routing rules + anti-fraud (integration)", () => {
 
     const landersSeen = new Set<string>();
     const offersSeen = new Set<string>();
+    let lastNextUrl = "";
     for (let i = 0; i < 40; i++) {
       const res = await click(code);
       const url = new URL(res.headers.get("Location")!);
+      lastNextUrl = url.searchParams.get("next")!;
       const row = await lastClick(programId);
       expect(url.pathname).toBe(row?.lander_id === l1 ? "/a" : "/b");
       landersSeen.add(row!.lander_id!);
@@ -350,9 +367,9 @@ describe("routing rules + anti-fraud (integration)", () => {
     expect(landersSeen).toEqual(new Set([l1, l2]));
     expect(offersSeen).toEqual(new Set([o1, o2]));
 
-    // LP click follows the offer recorded on the click.
+    // LP click follows the offer recorded on the click via its signed LP URL.
     const row = await lastClick(programId);
-    const lp = await SELF.fetch(`http://localhost/lp/${row!.id}`, { redirect: "manual" });
+    const lp = await SELF.fetch(lastNextUrl, { redirect: "manual" });
     expect(new URL(lp.headers.get("Location")!).pathname).toBe(row!.offer_id === o1 ? "/x" : "/y");
 
     // Another account's lander is rejected.
@@ -434,14 +451,16 @@ describe("routing rules + anti-fraud (integration)", () => {
 
   it("stores continent, ASN, language and connection on the click for reports", async () => {
     const { programId, code } = await setupCampaign();
-    await click(code, { ip: "192.0.2.20", cf: { asn: 3320, continent: "EU", asOrganization: "Deutsche Telekom" }, lang: "de-DE,de;q=0.9" });
+    const firstRes = await click(code, { ip: "192.0.2.20", cf: { asn: 3320, continent: "EU", asOrganization: "Deutsche Telekom" }, lang: "de-DE,de;q=0.9" });
+    const firstClickId = new URL(firstRes.headers.get("Location")!).searchParams.get("click_id")!;
     await click(code, { ip: "192.0.2.21", cf: { asn: 16509, continent: "NA", asOrganization: "Amazon" }, lang: "en-US" });
-    const row = await env.DB.prepare(
-      "SELECT continent, asn, language, connection FROM clicks WHERE program_id = ? AND ip = ?",
-    )
-      .bind(programId, "192.0.2.20")
-      .first();
-    expect(row).toEqual({ continent: "EU", asn: 3320, language: "de-de", connection: "residential" });
+    const rec = await queryWaeClickById(env as unknown as Env, programId, firstClickId, Date.now());
+    expect({
+      continent: rec?.continent,
+      asn: rec?.asn,
+      language: rec?.language,
+      connection: rec?.connection,
+    }).toEqual({ continent: "EU", asn: 3320, language: "de-de", connection: "residential" });
 
     const grouped = async (by: string) =>
       (await api<{ rows: Array<{ key: string | number | null; label: string; metrics: { clicks: number } }> }>(
@@ -449,8 +468,12 @@ describe("routing rules + anti-fraud (integration)", () => {
         `/api/reports/grouped?by=${by}&campaign_id=${programId}`,
       )).data.rows.map((r) => [String(r.key), r.label]).sort();
     expect(await grouped("asn")).toEqual([
-      ["16509", "AS16509 · Amazon"],
-      ["3320", "AS3320 · Deutsche Telekom"],
+      ["16509", "AS16509"],
+      ["3320", "AS3320"],
+    ]);
+    expect(await grouped("isp")).toEqual([
+      ["Amazon", "Amazon"],
+      ["Deutsche Telekom", "Deutsche Telekom"],
     ]);
     expect(await grouped("connection")).toEqual([
       ["datacenter", "datacenter"],

@@ -669,7 +669,7 @@ export function groupedClickQuery(
   const campaignBinds = options.campaign_id ? [options.campaign_id] : [];
   const clickTime = clickTimeClause(options, "c");
   const label = dim.label ?? "NULL";
-  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.local_only = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
 
   const sql = `SELECT ${dim.click} AS k, MAX(${label}) AS label,
           COUNT(*) AS clicks,
@@ -677,7 +677,7 @@ export function groupedClickQuery(
           COALESCE(SUM(c.is_bot), 0) AS bot_clicks,
           SUM(CASE WHEN c.lp_clicked_at IS NOT NULL AND c.is_bot = 0 THEN 1 ELSE 0 END) AS lp_clicks,
           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
+         FROM converted_clicks c
          JOIN programs p ON p.id = c.program_id
          ${dim.clickJoin ?? ""}
          WHERE ${where.sql}${campaignSql} AND c.program_id = ?${clickTime.sql}${waeExcludeSql}
@@ -725,10 +725,10 @@ export function groupedConvertedQuery(
 
   const fromJoin =
     strategy === "clicks"
-      ? `FROM clicks cf
+      ? `FROM converted_clicks cf
            CROSS JOIN conversions cv ON cv.click_id = cf.id`
       : `FROM conversions cv
-           CROSS JOIN clicks cf ON cf.id = cv.click_id`;
+           CROSS JOIN converted_clicks cf ON cf.id = cv.click_id`;
   // In clicks-first mode, `+cv.program_id` disables index selection on `cv.program_id` so SQLite
   // always probes `idx_conversions_click (click_id=?)` instead of scanning `idx_conversions_program_created`.
   const convProgramFilter =
@@ -782,7 +782,7 @@ async function reportProgramIds(
  */
 export async function programTimeBounds(
   db: D1Database,
-  table: "clicks" | "conversions",
+  table: "converted_clicks" | "conversions",
   programId: string,
   range: { from?: number; to?: number },
 ): Promise<{ from: number; to: number } | null> {
@@ -814,7 +814,7 @@ async function programsClickBounds(
   const rowsByProgram = await batchAll<{ lo: number | null; hi: number | null }>(
     db,
     programIds.map((programId) => ({
-      sql: "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM clicks WHERE program_id = ?",
+      sql: "SELECT MIN(created_at) AS lo, MAX(created_at) AS hi FROM converted_clicks WHERE program_id = ?",
       binds: [programId],
     })),
     budget,
@@ -931,7 +931,7 @@ async function loadProgramRevenueByDay(
           COALESCE(SUM(${effectiveRevenueCentsSql(tz, "cv", joinedBrandIdSql())}), 0) AS revenue
          FROM conversions cv
          JOIN programs p ON p.id = cv.program_id
-         LEFT JOIN clicks c ON c.id = cv.click_id
+         LEFT JOIN converted_clicks c ON c.id = cv.click_id
          WHERE p.user_id = ? AND cv.program_id IN (${ids.map(() => "?").join(",")})
            AND ${approvedStatusSql("cv")}${time.sql}
          GROUP BY cv.program_id, day, cur`,
@@ -967,7 +967,7 @@ async function loadDimensionRevenueByDay(
         COALESCE(SUM(${effectiveRevenueCentsSql(tzOffsetMinutes, "cv", joinedBrandIdSql())}), 0) AS revenue
        FROM conversions cv
        JOIN programs p ON p.id = cv.program_id
-       LEFT JOIN clicks c ON c.id = cv.click_id
+       LEFT JOIN converted_clicks c ON c.id = cv.click_id
        LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        ${dim.convJoin ?? ""}
        WHERE ${where.sql}${campaignSql} AND ${approvedStatusSql("cv")}${convTime.sql}
@@ -1305,7 +1305,7 @@ export async function getGroupedReport(
             ELSE 0 END), 0) AS cpa_cost
          FROM conversions cv
          JOIN programs p ON p.id = cv.program_id
-         LEFT JOIN clicks c ON c.id = cv.click_id
+         LEFT JOIN converted_clicks c ON c.id = cv.click_id
          LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
          ${dim.convJoin ?? ""}
          WHERE ${where.sql}${campaignSql} AND ${approvedStatusSql("cv")}${convTime.sql}
@@ -1636,11 +1636,11 @@ export function importedDayClickCostQuery(
   samplesOnly = false,
 ): { sql: string; binds: Array<string | number> } {
   const tz = tzModifier(tzOffsetMinutes);
-  const waeExcludeSql = samplesOnly ? " AND c.user_agent = 'Capve Funnel Test'" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
+  const waeExcludeSql = samplesOnly ? " AND c.local_only = 1" : excludeMaterializedWae ? " AND substr(c.id, 1, 6) != 'clk_w_'" : "";
   return {
     sql: `SELECT strftime('%Y-%m-%d', c.created_at / 1000, 'unixepoch'${tz}) AS day,
           COALESCE(SUM(CASE WHEN c.is_bot = 0 THEN c.cost_cents END), 0) AS cost
-         FROM clicks c
+         FROM converted_clicks c
          WHERE c.program_id = ? AND c.created_at >= ? AND c.created_at <= ?${waeExcludeSql}
          GROUP BY day`,
     binds: [programId, from, to],
@@ -1662,10 +1662,10 @@ export function importedDayCpaQuery(
   const day = `strftime('%Y-%m-%d', cf.created_at / 1000, 'unixepoch'${tz})`;
   const fromJoin =
     strategy === "clicks"
-      ? `FROM clicks cf
+      ? `FROM converted_clicks cf
            CROSS JOIN conversions cv ON cv.click_id = cf.id`
       : `FROM conversions cv
-           CROSS JOIN clicks cf ON cf.id = cv.click_id`;
+           CROSS JOIN converted_clicks cf ON cf.id = cv.click_id`;
   const convProgramFilter =
     strategy === "clicks"
       ? "AND +cv.program_id = cf.program_id"
@@ -2231,7 +2231,7 @@ export async function getCampaignTrendsWithCurrency(
                COUNT(DISTINCT COALESCE(cv.click_id, cv.id)) AS units
              FROM conversions cv
              JOIN programs p ON p.id = cv.program_id
-             LEFT JOIN clicks c ON c.id = cv.click_id
+             LEFT JOIN converted_clicks c ON c.id = cv.click_id
              WHERE cv.program_id = ? AND p.user_id = ? AND ${approvedStatusSql("cv")}
              GROUP BY cur
              ORDER BY units DESC, CASE WHEN cur = 'USD' THEN 0 ELSE 1 END ASC, cur ASC
@@ -2409,7 +2409,7 @@ export async function* exportClickLogCsv(
           c.id AS row_key, c.created_at, a.code AS affiliate_code, a.name AS affiliate_name,
           c.ip, c.lander_id, c.offer_id, c.path_id,
           EXISTS(SELECT 1 FROM conversions cv WHERE cv.click_id = c.id) AS converted
-         FROM clicks c
+         FROM converted_clicks c
          JOIN affiliates a ON a.id = c.affiliate_id
          WHERE c.program_id = ?${clickTime.sql}${cursorSql}
          ORDER BY c.created_at DESC, c.id DESC

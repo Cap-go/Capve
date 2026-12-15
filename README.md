@@ -14,7 +14,7 @@ Capve is also an **MCP server**: connect Claude, ChatGPT, Cursor, VS Code, Claud
 
 - **Frontend**: React + Vite + Tailwind (homepage + dashboard)
 - **Backend**: Cloudflare Worker (Hono)
-- **Database & click storage**: Cloudflare D1 (transactional/conversions) + optional Workers Analytics Engine (hot 90d clicks) + R2 (lossless >90d rollups & raw archive) — see [click storage](docs/click-storage.md)
+- **Database & click storage**: Cloudflare D1 (transactional/conversions + `converted_clicks`) + Workers Analytics Engine (hot 90d clicks) + R2 (lossless >90d rollups & raw archive) — see [click storage](docs/click-storage.md)
 - **Auth**: email/password sessions for `/app` and dashboard APIs
 - **Deploy**: One Worker + static assets (`wrangler.toml`)
 
@@ -81,7 +81,8 @@ See [MCP testing](docs/mcp-testing.md) for Inspector, Manufact, Cloudflare, MCPJ
 
 1. Click **Deploy to Cloudflare** above (or use the [deploy button docs](https://developers.cloudflare.com/workers/platform/deploy-buttons/)).
 2. Set `APP_URL` to your hostname in Worker vars / `wrangler.toml`.
-3. Open `/app` — create a program (save the **convert secret** shown once), add affiliates.
+3. Set `CF_ACCOUNT_ID` to your Cloudflare account ID in Worker vars, and set `CF_ANALYTICS_API_TOKEN` as a Worker secret (`bunx wrangler secret put CF_ANALYTICS_API_TOKEN`) using an API token with **Account → Account Analytics → Read** permission (see [Production Configuration](docs/click-storage.md#production-configuration-capveapp--self-hosted)).
+4. Open `/app` — create a program (save the **convert secret** shown once), add affiliates, visit the new tracking link once, and run a recent report to confirm WAE read credentials and metrics work before sending live traffic.
 
 **Auth:** The dashboard uses email/password sessions (`/register`, `/login`). In production, set `AUTH_SECRET` (random, at least 32 characters) as a Worker secret — never in `wrangler.toml`: `bunx wrangler secret put AUTH_SECRET --env production`. The Worker refuses to sign sessions without it. Configure the `EMAIL` send binding in `wrangler.toml` for password-reset and email-verification emails (team invites and platform admin need a verified email). Login, register and password reset are rate limited by the `ratelimits` bindings in `wrangler.toml`; "Sign out everywhere" (Settings) and a password reset revoke all sessions.
 
@@ -101,7 +102,7 @@ See [MCP testing](docs/mcp-testing.md) for Inspector, Manufact, Cloudflare, MCPJ
 
 **Campaign status:** A daily cron (`41 5 * * *`, separate from the hourly cost sync) reads each linked Adcash and PropellerAds campaign and sets the Capve campaign to active or paused to match. PropellerAds uses the Spending API token (`GET /v5/adv/campaigns/{id}`). Adcash's Reporting API does not return status; save the long-lived Client API token as `status_api_key` on the traffic source (Traffic sources → Spending API, or `PUT /api/sources/:id/settings`). Capve exchanges it for a 15-minute access token and `GET`s `/client-api/v1/campaigns/{id}`. Campaigns with no network campaign id are left alone. A manual status change stands until the next successful read. The sync never pauses, resumes or edits anything on the networks, and it never archives a Capve campaign. See [Adcash cost import](docs/adcash-cost-import.md).
 
-**Data retention & >90-day archive:** A daily cron (`17 3 * * *`, see `[triggers]` in `wrangler.toml`) prunes the outgoing postback delivery log after 30 days. When the R2 archive bucket (`CLICKS_ARCHIVE`) is bound, completed D1 days older than `D1_ARCHIVE_AFTER_DAYS` (default `CLICK_HOT_DAYS`, 90) are archived to R2 (daily rollups + gzipped raw NDJSON) and verified before non-converted rows are pruned from D1 after `D1_PRUNE_AFTER_DAYS` (default `CLICK_HOT_DAYS`, 90; WAE mixed days wait for `CLICK_HOT_DAYS`) — preserving 100% of historical reports, logs, and CSV exports with zero data loss; see [click storage](docs/click-storage.md). Without `CLICKS_ARCHIVE`, raw clicks are kept in D1 forever unless `RAW_CLICK_RETENTION_DAYS` is set.
+**Data retention & >90-day archive:** A daily cron (`17 3 * * *`, see `[triggers]` in `wrangler.toml`) prunes the outgoing postback delivery log after 30 days. Raw click analytics run on Workers Analytics Engine (90-day hot window) and are archived continuously to R2 (`CLICKS_ARCHIVE`, daily rollups + gzipped raw NDJSON) every 10 minutes — preserving 100% of historical reports, logs, and CSV exports with zero data loss while keeping D1 compact (`converted_clicks` only); see [click storage](docs/click-storage.md).
 
 **Outgoing postbacks** run after the response (`waitUntil`) with a 5 s timeout; non-2xx or network errors are retried once. Every attempt is logged (`GET /api/postbacks/:id/deliveries`, "Last deliveries" in the dashboard, MCP `list_postback_deliveries`).
 
