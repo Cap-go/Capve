@@ -44,6 +44,7 @@ import {
   formatPercent,
   otherCurrencies,
   type Affiliate,
+  type Brand,
   type CampaignReportRow,
   type ClickLogRow,
   type ConversionLogRow,
@@ -63,6 +64,7 @@ import { useAuth } from "../lib/auth";
 import { appBaseUrl } from "../lib/constants";
 import { eventLabel, eventName, sortEvents } from "../lib/events";
 import { CampaignSourcePanel } from "../components/SourceTemplates";
+import { BrandPicker, type BrandPickerValue } from "../components/BrandPicker";
 import { CampaignList } from "../components/CampaignList";
 import {
   campaignReportPeriodKey,
@@ -240,6 +242,9 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [groups, setGroups] = useState<Group[]>(
     () => readCached<{ groups: Group[] }>(accountId, "/api/entities/groups")?.data.groups ?? [],
   );
+  const [brands, setBrands] = useState<Brand[]>(
+    () => readCached<{ brands: Brand[] }>(accountId, "/api/entities/brands")?.data.brands ?? [],
+  );
   const selectedId = campaignId;
   const [stats, setStats] = useState<ProgramStats | null>(null);
   const [tracking, setTracking] = useState<ProgramTracking | null>(null);
@@ -247,6 +252,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [destinationUrl, setDestinationUrl] = useState("");
   const [newSourceId, setNewSourceId] = useState("");
   const [newGroupId, setNewGroupId] = useState("");
+  const [newBrand, setNewBrand] = useState<BrandPickerValue>({ brandId: "", locked: false });
   const [affiliateName, setAffiliateName] = useState("");
   const [lastLink, setLastLink] = useState<AffiliateLink | null>(null);
   const [secretOnce, setSecretOnce] = useState<CampaignSecret | null>(null);
@@ -296,7 +302,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
     };
   }, [user, accountId]);
 
-  // Source and group pickers; backed by client SWR cache so navigating back to campaigns is instant.
+  // Source, group and brand pickers; backed by client SWR cache so navigating back to campaigns is instant.
   useEffect(() => {
     if (!user || !accountId || page !== "campaigns") return;
     cachedRequest<{ traffic_sources: TrafficSource[] }>("/api/entities/traffic-sources")
@@ -304,6 +310,9 @@ function DashboardContent({ page }: { page: DashboardView }) {
       .catch(() => {});
     cachedRequest<{ groups: Group[] }>("/api/entities/groups")
       .then(({ groups: items }) => setGroups(items))
+      .catch(() => {});
+    cachedRequest<{ brands: Brand[] }>("/api/entities/brands")
+      .then(({ brands: items }) => setBrands(items))
       .catch(() => {});
   }, [user, accountId, page]);
 
@@ -544,6 +553,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
         destination_url: destinationUrl,
         traffic_source_id: newSourceId,
         group_id: newGroupId,
+        brand_id: newBrand.locked ? newBrand.brandId || null : null,
+        brand_locked: newBrand.locked ? 1 : 0,
       });
       setPrograms((prev) => [program, ...prev]);
       trackGoal("campaign_created");
@@ -553,6 +564,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
       setDestinationUrl("");
       setNewSourceId("");
       setNewGroupId("");
+      setNewBrand({ brandId: "", locked: false });
       setCreating(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not create campaign");
@@ -707,6 +719,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
           selectedProgram={selectedProgram}
           sources={sources}
           groups={groups}
+          brands={brands}
           tracking={tracking}
           visibleStats={visibleStats}
           affiliateName={affiliateName}
@@ -729,6 +742,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
           programs={programs}
           reports={reportsLocked ? null : reportRows}
           sources={sources}
+          brands={brands}
           loading={!programsLoaded}
           reportsLoading={reportsLoading}
           canWrite={canWrite}
@@ -778,6 +792,14 @@ function DashboardContent({ page }: { page: DashboardView }) {
                     options={[{ value: "", label: "None" }, ...groups.map((g) => ({ value: g.id, label: g.name }))]}
                   />
                 </div>
+                <BrandPicker
+                  brands={brands}
+                  value={newBrand}
+                  onChange={setNewBrand}
+                  onBrandsChange={setBrands}
+                  disabled={busy}
+                  hint="Optional. Leave on Auto to link from the offer, link host, or name. A chosen brand stays until you change it."
+                />
                 <button className="btn btn-primary" disabled={busy} type="submit">
                   {busy ? "Creating…" : "Create campaign"}
                 </button>
@@ -809,6 +831,7 @@ function OverviewPanel({
   selectedProgram,
   sources,
   groups,
+  brands,
   tracking,
   visibleStats,
   affiliateName,
@@ -831,6 +854,7 @@ function OverviewPanel({
   selectedProgram: Program;
   sources: TrafficSource[];
   groups: Group[];
+  brands: Brand[];
   tracking: ProgramTracking | null;
   visibleStats: ProgramStats | null;
   affiliateName: string;
@@ -882,6 +906,7 @@ function OverviewPanel({
     groupId: selectedProgram.group_id ?? "",
     lenientPostbacks: selectedProgram.lenient_postbacks === 1,
     offerChoice: selectedProgram.offer_locked ? (selectedProgram.offer_id ?? "none") : "auto",
+    brandChoice: selectedProgram.brand_locked ? (selectedProgram.brand_id ?? "none") : "auto",
   });
   useEffect(() => {
     if (section !== "general") return;
@@ -899,6 +924,7 @@ function OverviewPanel({
       groupId: selectedProgram.group_id ?? "",
       lenientPostbacks: selectedProgram.lenient_postbacks === 1,
       offerChoice: selectedProgram.offer_locked ? (selectedProgram.offer_id ?? "none") : "auto",
+      brandChoice: selectedProgram.brand_locked ? (selectedProgram.brand_id ?? "none") : "auto",
     });
   }, [selectedProgram]);
   const paused = selectedProgram.status === "paused";
@@ -916,6 +942,8 @@ function OverviewPanel({
           lenient_postbacks: draft.lenientPostbacks ? 1 : 0,
           offer_locked: draft.offerChoice === "auto" ? 0 : 1,
           offer_id: draft.offerChoice === "auto" || draft.offerChoice === "none" ? null : draft.offerChoice,
+          brand_locked: draft.brandChoice === "auto" ? 0 : 1,
+          brand_id: draft.brandChoice === "auto" || draft.brandChoice === "none" ? null : draft.brandChoice,
         }),
       );
       onProgramSaved(program);
@@ -1502,6 +1530,27 @@ function OverviewPanel({
                   : "This campaign uses the selected offer brand deal when the postback payout is missing or zero, even if the destination URL does not match."}
             </p>
             <SelectField
+              label="Brand"
+              value={draft.brandChoice}
+              onChange={(value) => setDraft({ ...draft, brandChoice: value })}
+              options={[
+                { value: "auto", label: "Auto (offer, link host, or name)" },
+                { value: "none", label: "None" },
+                ...brands.map((brand) => ({ value: brand.id, label: brand.name })),
+              ]}
+            />
+            <p className="text-sm text-[var(--velo-muted)]">
+              {draft.brandChoice === "auto"
+                ? `Capve sets the brand from the offer, then the affiliate link host, then a matching name prefix${
+                    selectedProgram.brand_id
+                      ? ` (currently ${selectedProgram.brand_name ?? "a brand"})`
+                      : ""
+                  }. A manual choice is never overwritten.`
+                : draft.brandChoice === "none"
+                  ? "No brand is linked. Auto-link stays off until you choose Auto or a brand."
+                  : "This brand stays on the campaign until you change it. Auto-link will not replace it."}
+            </p>
+            <SelectField
               label="Traffic source"
               value={draft.sourceId}
               onChange={(v) => setDraft({ ...draft, sourceId: v })}
@@ -1552,6 +1601,16 @@ function OverviewPanel({
                   : selectedProgram.offer_id
                     ? `Matched from the destination URL (${offers.find((offer) => offer.id === selectedProgram.offer_id)?.name ?? "offer"})`
                     : "No matching offer"}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[var(--velo-muted)]">Brand</dt>
+              <dd>
+                {selectedProgram.brand_locked
+                  ? (selectedProgram.brand_name ?? "None")
+                  : selectedProgram.brand_name
+                    ? `Auto (${selectedProgram.brand_name})`
+                    : "Auto (none matched)"}
               </dd>
             </div>
           </dl>

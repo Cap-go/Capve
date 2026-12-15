@@ -17,6 +17,7 @@ import { campaignKeyFromName } from "./entities";
 import { affiliateCode, id, isUniqueConstraintError } from "../lib/utils";
 import { effectiveRevenueCentsSql, effectiveRevenueCurrencySql, joinedBrandIdSql } from "../lib/deal-revenue";
 import { destinationToken, relinkUnlockedCampaigns } from "./brands";
+import { relinkUnlockedCampaignBrands } from "./campaign-brands";
 import {
   approvedStatusSql,
   computeEventMetrics,
@@ -27,7 +28,9 @@ import { getAccountTimezone } from "./settings";
 import { timeZoneOffsetMinutes } from "../lib/timezone";
 
 const PROGRAM_COLUMNS =
-  "id, user_id, name, slug, api_key, destination_url, offer_id, offer_locked, campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at";
+  "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.brand_id, p.brand_locked, b.name AS brand_name, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.lenient_postbacks, p.created_at";
+
+const PROGRAM_FROM = "programs p LEFT JOIN brands b ON b.id = p.brand_id";
 
 const USER_COLUMNS =
   "id, email, name, email_verified, is_platform_admin, session_version, created_at";
@@ -110,8 +113,10 @@ export async function markEmailVerified(db: D1Database, userId: string) {
 }
 
 export async function listPrograms(db: D1Database, userId: string): Promise<Program[]> {
+  // Idempotent backfill so existing installs pick up brands after deploy without a job.
+  await relinkUnlockedCampaignBrands(db, userId);
   const { results } = await db
-    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs WHERE user_id = ? ORDER BY created_at DESC`)
+    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.user_id = ? ORDER BY p.created_at DESC`)
     .bind(userId)
     .all<Program>();
   return results ?? [];
@@ -119,21 +124,21 @@ export async function listPrograms(db: D1Database, userId: string): Promise<Prog
 
 export async function getProgram(db: D1Database, programId: string, userId: string) {
   return db
-    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs WHERE id = ? AND user_id = ?`)
+    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.id = ? AND p.user_id = ?`)
     .bind(programId, userId)
     .first<Program>();
 }
 
 export async function getProgramById(db: D1Database, programId: string) {
   return db
-    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs WHERE id = ?`)
+    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.id = ?`)
     .bind(programId)
     .first<Program>();
 }
 
 export async function getProgramByConvertSecret(db: D1Database, secret: string) {
   return db
-    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM programs WHERE convert_secret = ?`)
+    .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.convert_secret = ?`)
     .bind(secret)
     .first<Program>();
 }
@@ -145,9 +150,10 @@ export async function createProgram(
   await db
     .prepare(
       `INSERT INTO programs (
-        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked, convert_secret,
+        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked,
+        brand_id, brand_locked, convert_secret,
         campaign_key, group_id, traffic_source_id, tags, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       program.id,
@@ -159,6 +165,8 @@ export async function createProgram(
       destinationToken(program.destination_url),
       program.offer_id ?? null,
       program.offer_locked ?? 0,
+      program.brand_id ?? null,
+      program.brand_locked ?? 0,
       program.convert_secret,
       program.campaign_key ?? null,
       program.group_id ?? null,
@@ -169,6 +177,7 @@ export async function createProgram(
     )
     .run();
   if ((program.offer_locked ?? 0) === 0) await relinkUnlockedCampaigns(db, program.user_id);
+  if ((program.brand_locked ?? 0) === 0) await relinkUnlockedCampaignBrands(db, program.user_id);
 }
 
 export async function updateProgram(
@@ -185,6 +194,8 @@ export async function updateProgram(
     lenient_postbacks?: number;
     offer_id?: string | null;
     offer_locked?: number;
+    brand_id?: string | null;
+    brand_locked?: number;
   },
 ): Promise<Program | null> {
   const existing = await getProgram(db, programId, userId);
@@ -206,12 +217,15 @@ export async function updateProgram(
     lenient_postbacks: updates.lenient_postbacks ?? existing.lenient_postbacks,
     offer_id: updates.offer_id === undefined ? existing.offer_id : updates.offer_id,
     offer_locked: updates.offer_locked === undefined ? existing.offer_locked : updates.offer_locked,
+    brand_id: updates.brand_id === undefined ? existing.brand_id : updates.brand_id,
+    brand_locked:
+      updates.brand_locked === undefined ? existing.brand_locked : updates.brand_locked,
   };
 
   await db
     .prepare(
       `UPDATE programs SET name = ?, destination_url = ?, destination_token = ?,
-       offer_id = ?, offer_locked = ?,
+       offer_id = ?, offer_locked = ?, brand_id = ?, brand_locked = ?,
        group_id = ?, traffic_source_id = ?, tags = ?, status = ?, lenient_postbacks = ?
        WHERE id = ? AND user_id = ?`,
     )
@@ -221,6 +235,8 @@ export async function updateProgram(
       destinationToken(next.destination_url),
       next.offer_locked === 0 ? null : next.offer_id,
       next.offer_locked,
+      next.brand_id,
+      next.brand_locked,
       next.group_id,
       next.traffic_source_id,
       next.tags,
@@ -232,6 +248,8 @@ export async function updateProgram(
     .run();
 
   if (next.offer_locked === 0) await relinkUnlockedCampaigns(db, userId);
+  // Re-infer only when the brand is still unlocked (user did not lock it this save).
+  if (next.brand_locked === 0) await relinkUnlockedCampaignBrands(db, userId);
   return getProgram(db, programId, userId);
 }
 

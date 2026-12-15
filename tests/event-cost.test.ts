@@ -54,6 +54,7 @@ function sortRow(patch: Partial<CampaignSortRow> & Pick<CampaignSortRow, "id" | 
   return {
     status: "active",
     createdAt: 0,
+    brand: "",
     source: "Adcash",
     clicks: 0,
     registrations: 0,
@@ -109,19 +110,22 @@ describe("campaign column sort and picker", () => {
   });
 
   it("turns the new columns on for a saved layout once, then respects a later choice", () => {
-    expect(visibleColumnsFromStorage(null)).toEqual(expect.arrayContaining(["regCost", "ftdCost", "spendEur"]));
+    expect(visibleColumnsFromStorage(null)).toEqual(
+      expect.arrayContaining(["regCost", "ftdCost", "spendEur", "brand"]),
+    );
 
     const saved = JSON.stringify({ columns: ["campaign", "spendEur", "clicks"] });
     const upgraded = visibleColumnsFromStorage(saved);
-    expect(upgraded).toEqual(expect.arrayContaining(["regCost", "ftdCost", "spendEur"]));
+    expect(upgraded).toEqual(expect.arrayContaining(["regCost", "ftdCost", "spendEur", "brand"]));
 
     const chosen = JSON.stringify({ v: COLUMN_PREFS_VERSION, columns: ["campaign", "clicks"] });
     const kept = visibleColumnsFromStorage(chosen);
     expect(kept).not.toContain("regCost");
     expect(kept).not.toContain("ftdCost");
+    expect(kept).not.toContain("brand");
 
     const legacy = visibleColumnsFromStorage(JSON.stringify(["campaign", "spend"]));
-    expect(legacy).toEqual(expect.arrayContaining(["spendEur", "spendUsd", "regCost", "ftdCost"]));
+    expect(legacy).toEqual(expect.arrayContaining(["spendEur", "spendUsd", "regCost", "ftdCost", "brand"]));
     expect(legacy).not.toContain("spend");
   });
 });

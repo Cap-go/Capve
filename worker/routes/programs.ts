@@ -26,6 +26,7 @@ import {
 import { canWrite, requireUser, requireWrite } from "../lib/access";
 import { ensurePostbackKey } from "../db/postback-key";
 import { campaignTrackingBaseUrl, getCampaignTrackingDomain } from "../db/tracking-domains";
+import { getBrand } from "../db/brands";
 import { inferNetworkId } from "../lib/network-infer";
 import { findNetworkTemplate } from "../lib/source-templates";
 
@@ -66,6 +67,8 @@ programs.post("/", async (c) => {
     group_id?: string;
     offer_id?: string | null;
     offer_locked?: boolean | number;
+    brand_id?: string | null;
+    brand_locked?: boolean | number;
   }>();
   const name = body.name?.trim();
   const destinationRaw = body.destination_url?.trim();
@@ -93,6 +96,12 @@ programs.post("/", async (c) => {
   if (offerLocked && offerId && !(await entityBelongsTo(c.env.DB, "offer", offerId, session.account_id))) {
     return c.json({ error: "Invalid offer_id" }, 400);
   }
+  const brandLocked = body.brand_locked === true || body.brand_locked === 1 ? 1 : 0;
+  const brandId =
+    typeof body.brand_id === "string" && body.brand_id.trim() ? body.brand_id.trim() : null;
+  if (brandLocked && brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
+    return c.json({ error: "Invalid brand_id" }, 400);
+  }
 
   const secret = convertSecret();
   const base = {
@@ -104,6 +113,8 @@ programs.post("/", async (c) => {
     destination_url: destination?.toString() ?? null,
     offer_id: offerLocked ? offerId : null,
     offer_locked: offerLocked,
+    brand_id: brandLocked ? brandId : null,
+    brand_locked: brandLocked,
     convert_secret: secret,
     group_id: groupId,
     traffic_source_id: trafficSourceId,
@@ -134,6 +145,8 @@ programs.patch("/:id", async (c) => {
     lenient_postbacks?: number;
     offer_id?: string | null;
     offer_locked?: boolean | number;
+    brand_id?: string | null;
+    brand_locked?: boolean | number;
   }>();
   const updates: {
     name?: string;
@@ -144,6 +157,8 @@ programs.patch("/:id", async (c) => {
     lenient_postbacks?: number;
     offer_id?: string | null;
     offer_locked?: number;
+    brand_id?: string | null;
+    brand_locked?: number;
   } = {};
 
   if (body.name !== undefined) {
@@ -209,6 +224,24 @@ programs.patch("/:id", async (c) => {
       return c.json({ error: "Invalid offer_id" }, 400);
     }
     updates.offer_id = locked ? offerId : null;
+  }
+
+  if (body.brand_locked !== undefined || body.brand_id !== undefined) {
+    // brand_id without brand_locked is an explicit choice (locked). brand_locked
+    // false unlocks and lets auto-link fill brand_id again.
+    const locked =
+      body.brand_locked === undefined
+        ? 1
+        : body.brand_locked === true || body.brand_locked === 1
+          ? 1
+          : 0;
+    updates.brand_locked = locked;
+    const brandId =
+      typeof body.brand_id === "string" && body.brand_id.trim() ? body.brand_id.trim() : null;
+    if (locked && brandId && !(await getBrand(c.env.DB, session.account_id, brandId))) {
+      return c.json({ error: "Invalid brand_id" }, 400);
+    }
+    updates.brand_id = locked ? brandId : null;
   }
 
   const program = await updateProgram(c.env.DB, c.req.param("id"), session.account_id, updates);

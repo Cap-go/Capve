@@ -201,7 +201,7 @@ function conversionTimeClause(filters: ReportFilters, alias = "cv") {
 }
 
 const PROGRAM_COLUMNS =
-  "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
+  "p.id, p.user_id, p.name, p.slug, p.api_key, p.destination_url, p.offer_id, p.offer_locked, p.brand_id, p.brand_locked, (SELECT name FROM brands WHERE id = p.brand_id) AS brand_name, p.campaign_key, p.group_id, p.traffic_source_id, p.tags, p.status, p.created_at";
 
 export const GROUP_DIMENSIONS = [
   "campaign",

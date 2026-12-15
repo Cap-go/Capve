@@ -171,6 +171,8 @@ CREATE TABLE IF NOT EXISTS programs (
   offer_id TEXT,
   offer_locked INTEGER NOT NULL DEFAULT 0,
   destination_token TEXT,
+  brand_id TEXT,
+  brand_locked INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 

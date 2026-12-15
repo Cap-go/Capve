@@ -117,6 +117,9 @@ export async function deleteBrand(
     };
   }
   await db.batch([
+    db
+      .prepare("UPDATE programs SET brand_id = NULL WHERE brand_id = ? AND user_id = ?")
+      .bind(brandId, accountId),
     db.prepare("DELETE FROM deals WHERE brand_id = ?").bind(brandId),
     db.prepare("DELETE FROM brands WHERE id = ? AND user_id = ?").bind(brandId, accountId),
   ]);

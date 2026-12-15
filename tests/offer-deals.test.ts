@@ -40,6 +40,9 @@ function program(partial: Partial<Program> & Pick<Program, "id">): Program {
     destination_url: null,
     offer_id: null,
     offer_locked: 0,
+    brand_id: null,
+    brand_locked: 0,
+    brand_name: null,
     campaign_key: null,
     group_id: null,
     traffic_source_id: null,
@@ -70,6 +73,28 @@ const poker = offer({ id: "ofr_poker", brand_id: "brd_poker", url: "https://netw
 const plain = offer({ id: "ofr_plain", url: "https://network.example/plain1" });
 
 describe("brand on a campaign", () => {
+  it("prefers a stored brand_id over the offer or destination", () => {
+    const campaign = program({
+      id: "prg_stored",
+      brand_id: "brd_poker",
+      offer_id: yes.id,
+      offer_locked: 1,
+      destination_url: "https://network.example/yesplay",
+    });
+    expect(brandIdForCampaign(campaign, [yes, poker])).toBe("brd_poker");
+  });
+
+  it("keeps an explicit unlink (locked empty brand) off the offer brand", () => {
+    const campaign = program({
+      id: "prg_unlinked",
+      brand_id: null,
+      brand_locked: 1,
+      offer_id: yes.id,
+      offer_locked: 1,
+    });
+    expect(brandIdForCampaign(campaign, [yes, poker])).toBeNull();
+  });
+
   it("uses the selected offer even when the destination token belongs to another brand", () => {
     const campaign = program({
       id: "prg_1",

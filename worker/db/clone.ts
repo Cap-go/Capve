@@ -1,4 +1,5 @@
 import { destinationToken, relinkUnlockedCampaigns } from "./brands";
+import { relinkUnlockedCampaignBrands } from "./campaign-brands";
 import { getProgram, listPrograms, updateProgram } from "../db/queries";
 import { createPath, createRule, getOrCreateRotation, getRotationConfig } from "../db/routing";
 import type { PathWithEntities } from "../types-routing";
@@ -48,6 +49,8 @@ export async function cloneProgram(
     destination_url: source.destination_url,
     offer_id: source.offer_id,
     offer_locked: source.offer_locked,
+    brand_id: source.brand_id,
+    brand_locked: source.brand_locked,
     convert_secret: secret,
     group_id: source.group_id,
     traffic_source_id: source.traffic_source_id,
@@ -119,9 +122,10 @@ async function insertClonedProgram(
   await db
     .prepare(
       `INSERT INTO programs (
-        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked, convert_secret,
+        id, user_id, name, slug, api_key, destination_url, destination_token, offer_id, offer_locked,
+        brand_id, brand_locked, convert_secret,
         campaign_key, group_id, traffic_source_id, tags, status, lenient_postbacks, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       program.id,
@@ -133,6 +137,8 @@ async function insertClonedProgram(
       destinationToken(program.destination_url),
       program.offer_locked ? program.offer_id : null,
       program.offer_locked ?? 0,
+      program.brand_id ?? null,
+      program.brand_locked ?? 0,
       program.convert_secret,
       program.campaign_key,
       program.group_id,
@@ -144,6 +150,7 @@ async function insertClonedProgram(
     )
     .run();
   if ((program.offer_locked ?? 0) === 0) await relinkUnlockedCampaigns(db, program.user_id);
+  if ((program.brand_locked ?? 0) === 0) await relinkUnlockedCampaignBrands(db, program.user_id);
 }
 
 export async function listOwnedPrograms(db: D1Database, accountUserId: string) {

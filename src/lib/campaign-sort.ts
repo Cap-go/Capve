@@ -9,6 +9,7 @@ export type CampaignSortRow = {
   name: string;
   status: string;
   createdAt: number;
+  brand: string;
   source: string;
   clicks: number | null;
   registrations: number | null;
@@ -117,6 +118,8 @@ function textValue(row: CampaignSortRow, key: CampaignColumnKey): string {
       return row.status;
     case "campaign":
       return row.name;
+    case "brand":
+      return row.brand;
     case "id":
       return row.id;
     case "source":

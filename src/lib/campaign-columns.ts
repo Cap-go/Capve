@@ -3,6 +3,7 @@ import { FTD_COST_FORMULA, REG_COST_FORMULA } from "../../shared/event-cost";
 export type CampaignColumnKey =
   | "status"
   | "campaign"
+  | "brand"
   | "id"
   | "source"
   | "created"
@@ -31,6 +32,7 @@ export type CampaignColumn = {
 export const CAMPAIGN_COLUMNS: CampaignColumn[] = [
   { key: "status", label: "Status", className: "col-status", defaultVisible: true },
   { key: "campaign", label: "Campaign", defaultVisible: true },
+  { key: "brand", label: "Brand", defaultVisible: true },
   { key: "id", label: "ID", defaultVisible: false },
   { key: "source", label: "Source", defaultVisible: true },
   { key: "created", label: "Created", defaultVisible: true },
@@ -56,7 +58,7 @@ export function isCampaignColumnKey(key: string): key is CampaignColumnKey {
 }
 
 /** Bump when a new default-on column should appear for people who already saved a layout. */
-export const COLUMN_PREFS_VERSION = 2;
+export const COLUMN_PREFS_VERSION = 3;
 
 function defaultVisible(): CampaignColumnKey[] {
   return CAMPAIGN_COLUMNS.filter((column) => column.defaultVisible).map((column) => column.key);
@@ -64,7 +66,8 @@ function defaultVisible(): CampaignColumnKey[] {
 
 /**
  * Saved layouts from before Reg cost / FTD cost gain those columns once.
- * A later save (version 2) keeps them off if the person unchecked them.
+ * Version 3 adds Brand for layouts saved before that column existed.
+ * A later save keeps them off if the person unchecked them.
  * An older list that stored one "spend" column turns on both currency columns.
  */
 export function visibleColumnsFromStorage(raw: string | null): CampaignColumnKey[] {
@@ -80,9 +83,12 @@ export function visibleColumnsFromStorage(raw: string | null): CampaignColumnKey
       visible.add("spendUsd");
     }
     const version = Array.isArray(parsed) ? 0 : typeof parsed.v === "number" ? parsed.v : 1;
-    if (version < COLUMN_PREFS_VERSION) {
+    if (version < 2) {
       visible.add("regCost");
       visible.add("ftdCost");
+    }
+    if (version < COLUMN_PREFS_VERSION) {
+      visible.add("brand");
     }
     return [...visible].filter(isCampaignColumnKey);
   } catch {

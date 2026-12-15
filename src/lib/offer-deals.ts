@@ -2,15 +2,18 @@ import type { Deal, Offer, Program } from "./api";
 import { urlToken } from "../../worker/lib/url-token";
 
 /**
- * Brand a campaign uses for deal revenue.
- * Same order as campaignListBrandIdSql in worker/lib/deal-revenue.ts:
- * the selected offer's brand, otherwise an unlocked destination-URL token
- * when every branded offer with that token belongs to one brand.
+ * Brand a campaign uses for the list/filter and deal revenue hints.
+ * Stored program.brand_id wins (including a user-locked choice). Otherwise the
+ * same order as campaignListBrandIdSql: selected offer brand, then unlocked
+ * destination-URL token when every branded offer with that token is one brand.
  */
 export function brandIdForCampaign(
-  program: Pick<Program, "offer_id" | "offer_locked" | "destination_url">,
+  program: Pick<Program, "offer_id" | "offer_locked" | "destination_url" | "brand_id" | "brand_locked">,
   offers: Pick<Offer, "id" | "brand_id" | "url">[],
 ): string | null {
+  if (program.brand_id) return program.brand_id;
+  // Explicit user choice (including Unlink / None) skips offer and URL inference.
+  if (Number(program.brand_locked) === 1) return null;
   if (program.offer_id) {
     const selected = offers.find((offer) => offer.id === program.offer_id);
     if (selected?.brand_id) return selected.brand_id;

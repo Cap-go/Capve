@@ -2310,6 +2310,59 @@ a.campaign-item {
 .offer-campaign-group a:hover {
   text-decoration: underline;
 }
+.offer-campaign-unlink {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--velo-muted);
+  font-size: 13px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.offer-campaign-unlink:hover {
+  color: inherit;
+}
+.offer-campaign-unlink:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.link-campaigns-picker {
+  display: grid;
+  gap: 10px;
+}
+.link-campaigns-list {
+  max-height: min(280px, 40vh);
+  overflow: auto;
+  border: 1px solid var(--velo-border);
+  border-radius: 8px;
+  padding: 4px;
+}
+.link-campaigns-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.link-campaigns-row:hover {
+  background: var(--velo-accent-soft);
+}
+.link-campaigns-row input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.link-campaigns-row span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.link-campaigns-row small {
+  color: var(--velo-muted);
+  font-size: 12px;
+}
 .offer-drawer-error {
   position: sticky;
   top: 0;
@@ -2469,6 +2522,115 @@ a.campaign-item {
   flex-shrink: 0;
   width: 16px;
   height: 16px;
+}
+.brand-filter-menu {
+  left: 0;
+  right: auto;
+  max-height: min(360px, 70vh);
+  overflow: auto;
+}
+.brand-filter-clear {
+  display: block;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--velo-muted);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.brand-filter-clear:hover {
+  background: var(--velo-accent-soft);
+  color: inherit;
+}
+
+.brand-picker-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.brand-picker-trigger:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.brand-picker-caret {
+  color: var(--velo-muted);
+  font-size: 12px;
+}
+.brand-picker-menu {
+  position: absolute;
+  z-index: 30;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  padding: 8px;
+  border: 1px solid var(--velo-border);
+  border-radius: 8px;
+  background: white;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+.brand-picker-search {
+  margin-bottom: 6px;
+}
+.brand-picker-options {
+  max-height: min(220px, 40vh);
+  overflow: auto;
+}
+.brand-picker-option,
+.brand-picker-create {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  text-align: left;
+  font-size: 14px;
+  cursor: pointer;
+}
+.brand-picker-option:hover,
+.brand-picker-create:hover,
+.brand-picker-option[aria-selected="true"] {
+  background: var(--velo-accent-soft);
+}
+.brand-picker-create {
+  margin-top: 4px;
+  color: var(--velo-accent, #0b6bcb);
+  font-weight: 500;
+}
+.brand-picker-empty {
+  margin: 0;
+  padding: 8px 10px;
+  color: var(--velo-muted);
+  font-size: 13px;
+}
+.brand-picker-new {
+  display: grid;
+  gap: 8px;
+}
+.brand-picker-new-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--velo-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.brand-picker-new-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.brand-picker-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 13px;
 }
 
 .perf {

@@ -9,6 +9,7 @@ import {
   type Deal,
   type Offer,
   type Program,
+  type TrafficSource,
 } from "../lib/api";
 import {
   calendarDay,
@@ -27,6 +28,7 @@ import {
   type DealKind,
 } from "../lib/offer-deals";
 import { Icon } from "./Icon";
+import { LinkCampaignsPicker } from "./LinkCampaignsPicker";
 import { ErrorBox, Field, SelectField, confirmDelete } from "./ui";
 
 const EVENTS = [
@@ -84,6 +86,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
   const [offers, setOffers] = useState<Offer[]>([]);
   const [networks, setNetworks] = useState<AffiliateNetwork[]>([]);
   const [programs, setPrograms] = useState<Program[]>([]);
+  const [sources, setSources] = useState<TrafficSource[]>([]);
   const [timezone, setTimezone] = useState("UTC");
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
@@ -95,17 +98,19 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   async function reload() {
-    const [brandRes, offerRes, networkRes, programRes] = await Promise.all([
+    const [brandRes, offerRes, networkRes, programRes, sourceRes] = await Promise.all([
       api.brands(),
       api.offers(),
       api.networks(),
       api.programs(),
+      api.trafficSources(),
     ]);
     setBrands(brandRes.brands);
     setTimezone(brandRes.timezone || "UTC");
     setOffers(offerRes.offers);
     setNetworks(networkRes.networks);
     setPrograms(programRes.programs);
+    setSources(sourceRes.traffic_sources);
     setOpenBrandId((current) =>
       current && brandRes.brands.some((brand) => brand.id === current) ? current : null,
     );
@@ -384,6 +389,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
             brands={brands}
             networks={networks}
             programs={programs}
+            sources={sources}
             timezone={timezone}
             canWrite={canWrite}
             promptAddOffer={promptOffer}
@@ -551,6 +557,7 @@ function BrandDialog({
   brands,
   networks,
   programs,
+  sources,
   timezone,
   canWrite,
   promptAddOffer,
@@ -563,6 +570,7 @@ function BrandDialog({
   brands: Brand[];
   networks: AffiliateNetwork[];
   programs: Program[];
+  sources: TrafficSource[];
   timezone: string;
   canWrite: boolean;
   promptAddOffer: boolean;
@@ -575,6 +583,7 @@ function BrandDialog({
   const [offerMode, setOfferMode] = useState<"new" | string | null>(promptAddOffer ? "new" : null);
   const [dealKey, setDealKey] = useState(0);
   const [showChange, setShowChange] = useState(() => !hasOpenDeal(brand.deals));
+  const [linkingCampaigns, setLinkingCampaigns] = useState(false);
   const promptRef = useRef(promptAddOffer);
   promptRef.current = promptAddOffer;
   const campaigns = campaignsForBrand(brand.id, programs, allOffers);
@@ -587,6 +596,7 @@ function BrandDialog({
     setOfferMode(promptRef.current ? "new" : null);
     setDealKey((key) => key + 1);
     setShowChange(!hasOpenDeal(brand.deals));
+    setLinkingCampaigns(false);
   }, [brand.id]);
 
   async function run(action: () => Promise<void>, fallback: string) {
@@ -678,6 +688,31 @@ function BrandDialog({
       await onChanged();
       onClose();
     }, "Could not delete the brand");
+  }
+
+  function linkCampaigns(programIds: string[], offerId: string | null) {
+    return run(async () => {
+      for (const programId of programIds) {
+        const patch: Parameters<typeof api.updateProgram>[1] = {
+          brand_id: brand.id,
+          brand_locked: 1,
+        };
+        if (offerId) {
+          patch.offer_id = offerId;
+          patch.offer_locked = 1;
+        }
+        await api.updateProgram(programId, patch);
+      }
+      setLinkingCampaigns(false);
+      await onChanged();
+    }, "Could not link campaigns");
+  }
+
+  function unlinkCampaign(program: Program) {
+    return run(async () => {
+      await api.updateProgram(program.id, { brand_id: null, brand_locked: 1 });
+      await onChanged();
+    }, "Could not unlink the campaign");
   }
 
   return (
@@ -834,16 +869,55 @@ function BrandDialog({
           </ul>
         </section>
         <section className="offer-section">
-          <h3>Campaigns</h3>
-          {campaigns.length === 0 ? (
-            <p className="hint">No campaign uses this brand yet. Pick one of its offers on the campaign, or match the destination URL.</p>
+          <div className="offer-section-head">
+            <h3>Campaigns</h3>
+            {canWrite && !linkingCampaigns && (
+              <button
+                className="btn btn-secondary text-sm"
+                type="button"
+                onClick={() => setLinkingCampaigns(true)}
+              >
+                Link campaigns
+              </button>
+            )}
+          </div>
+          {linkingCampaigns ? (
+            <LinkCampaignsPicker
+              brandId={brand.id}
+              brandName={brand.name}
+              brands={brands}
+              programs={programs}
+              offers={allOffers}
+              brandOffers={offers}
+              sources={sources}
+              busy={busy}
+              onCancel={() => setLinkingCampaigns(false)}
+              onLink={linkCampaigns}
+            />
+          ) : campaigns.length === 0 ? (
+            <p className="hint">
+              No campaign uses this brand yet. Use Link campaigns, or pick one of its offers on the campaign /
+              match the destination URL.
+            </p>
           ) : (
             <>
               {active.length > 0 && !hasOpenDeal(brand.deals) && (
                 <p className="hint">These campaigns are active. Revenue stays zero until this brand has an FTD, registration, or RS % deal.</p>
               )}
-              <CampaignGroup label="Active" programs={active} />
-              <CampaignGroup label="Paused" programs={paused} />
+              <CampaignGroup
+                label="Active"
+                programs={active}
+                canWrite={canWrite}
+                busy={busy}
+                onUnlink={unlinkCampaign}
+              />
+              <CampaignGroup
+                label="Paused"
+                programs={paused}
+                canWrite={canWrite}
+                busy={busy}
+                onUnlink={unlinkCampaign}
+              />
             </>
           )}
         </section>
@@ -906,7 +980,19 @@ function Term({ deal }: { deal: Deal | null }) {
   );
 }
 
-function CampaignGroup({ label, programs }: { label: string; programs: Program[] }) {
+function CampaignGroup({
+  label,
+  programs,
+  canWrite,
+  busy,
+  onUnlink,
+}: {
+  label: string;
+  programs: Program[];
+  canWrite: boolean;
+  busy: boolean;
+  onUnlink: (program: Program) => void;
+}) {
   if (programs.length === 0) return null;
   return (
     <div className="offer-campaign-group">
@@ -916,6 +1002,16 @@ function CampaignGroup({ label, programs }: { label: string; programs: Program[]
           <li key={program.id}>
             <Link to={campaignHref(program.id)}>{program.name}</Link>
             <span className={`list-status is-${program.status}`}>{program.status}</span>
+            {canWrite && (
+              <button
+                type="button"
+                className="offer-campaign-unlink"
+                disabled={busy}
+                onClick={() => onUnlink(program)}
+              >
+                Unlink
+              </button>
+            )}
           </li>
         ))}
       </ul>

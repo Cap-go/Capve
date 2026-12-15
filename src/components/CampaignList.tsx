@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
+import { formatMoney, formatMoneyTotals, formatPercent, formatProfit, type Brand, type CampaignReportRow, type Program, type TrafficSource } from "../lib/api";
 import { combinedRoi } from "../../shared/currency";
 import { totalEventCostCents } from "../../shared/event-cost";
 import { campaignCountTotals, formatCount, formatImportedCount } from "../lib/campaign-totals";
@@ -14,6 +14,14 @@ import {
   visibleColumnsFromStorage,
   type CampaignColumnKey,
 } from "../lib/campaign-columns";
+import {
+  CAMPAIGN_BRAND_FILTER_KEY,
+  campaignBrandFilterPayload,
+  campaignBrandFromStorage,
+  campaignMatchesBrandFilter,
+  NO_BRAND_FILTER,
+  type CampaignBrandFilter,
+} from "../lib/campaign-brand-filter";
 import {
   CAMPAIGN_STATUS_FILTER_KEY,
   campaignStatusFromStorage,
@@ -72,6 +80,22 @@ function saveStatusFilter(status: CampaignStatusFilter) {
   }
 }
 
+function loadBrandFilter(): CampaignBrandFilter {
+  try {
+    return campaignBrandFromStorage(localStorage.getItem(CAMPAIGN_BRAND_FILTER_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function saveBrandFilter(selected: CampaignBrandFilter) {
+  try {
+    localStorage.setItem(CAMPAIGN_BRAND_FILTER_KEY, campaignBrandFilterPayload(selected));
+  } catch {
+    // private mode
+  }
+}
+
 function sourceLabel(
   program: Program,
   reportById: Map<string, CampaignReportRow>,
@@ -88,6 +112,7 @@ function toSortRow(program: Program, report: CampaignReportRow | undefined, sour
     name: program.name,
     status: program.status,
     createdAt: program.created_at,
+    brand: program.brand_name ?? "",
     source,
     clicks: report ? report.metrics.clicks : null,
     registrations: report ? (report.events.registration ?? 0) : null,
@@ -117,6 +142,7 @@ export function CampaignList({
   programs,
   reports,
   sources,
+  brands,
   loading,
   reportsLoading,
   canWrite,
@@ -132,6 +158,7 @@ export function CampaignList({
   programs: Program[];
   reports: CampaignReportRow[] | null;
   sources: TrafficSource[];
+  brands: Brand[];
   loading: boolean;
   reportsLoading: boolean;
   canWrite: boolean;
@@ -146,6 +173,8 @@ export function CampaignList({
 }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState(loadStatusFilter);
+  const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(loadBrandFilter);
+  const [brandMenuOpen, setBrandMenuOpen] = useState(false);
   const [pageSize, setPageSize] = useState(25);
   const [page, setPage] = useState(0);
   const [preset, setPreset] = useState<Preset>(storedCampaignPreset);
@@ -189,21 +218,43 @@ export function CampaignList({
     });
   }
 
+  function toggleBrandFilter(value: string) {
+    setBrandFilter((prev) => {
+      const next = prev.includes(value) ? prev.filter((id) => id !== value) : [...prev, value];
+      saveBrandFilter(next);
+      return next;
+    });
+    setPage(0);
+  }
+
   const sourceName = useMemo(() => new Map(sources.map((source) => [source.id, source.name])), [sources]);
   const reportById = useMemo(() => new Map((reports ?? []).map((row) => [row.id, row])), [reports]);
+  const brandOptions = useMemo(
+    () => [...brands].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" })),
+    [brands],
+  );
+  const brandFilterLabel = useMemo(() => {
+    if (brandFilter.length === 0) return "All brands";
+    const names = brandFilter.map((id) =>
+      id === NO_BRAND_FILTER ? "No brand" : brandOptions.find((brand) => brand.id === id)?.name ?? id,
+    );
+    if (names.length === 1) return names[0]!;
+    return `${names.length} brands`;
+  }, [brandFilter, brandOptions]);
 
   const rows = useMemo(() => {
     const term = query.trim().toLowerCase();
     return programs.filter((program) => {
       if (status && program.status !== status) return false;
+      if (!campaignMatchesBrandFilter(program, brandFilter)) return false;
       if (!term) return true;
       const report = reportById.get(program.id);
       const source = report?.traffic_source_name ?? (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : "");
-      return `${program.name} ${program.id} ${program.campaign_key ?? ""} ${program.slug} ${source ?? ""}`
+      return `${program.name} ${program.id} ${program.campaign_key ?? ""} ${program.slug} ${source ?? ""} ${program.brand_name ?? ""}`
         .toLowerCase()
         .includes(term);
     });
-  }, [programs, query, status, reportById, sourceName]);
+  }, [programs, query, status, brandFilter, reportById, sourceName]);
 
   const sorted = useMemo(() => {
     if (!sort) return rows;
@@ -269,6 +320,54 @@ export function CampaignList({
             <option value="active">Active</option>
             <option value="paused">Paused</option>
           </select>
+          <div className="relative">
+            <button
+              className="btn btn-secondary"
+              type="button"
+              aria-label="Brand"
+              aria-expanded={brandMenuOpen}
+              onClick={() => setBrandMenuOpen((open) => !open)}
+            >
+              {brandFilterLabel}
+            </button>
+            {brandMenuOpen && (
+              <div className="columns-menu">
+                <div className="columns-menu-backdrop" onClick={() => setBrandMenuOpen(false)} />
+                <div className="columns-menu-panel brand-filter-menu">
+                  <h3>Brand</h3>
+                  <button
+                    type="button"
+                    className="brand-filter-clear"
+                    onClick={() => {
+                      setBrandFilter([]);
+                      saveBrandFilter([]);
+                      setPage(0);
+                    }}
+                  >
+                    All brands
+                  </button>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={brandFilter.includes(NO_BRAND_FILTER)}
+                      onChange={() => toggleBrandFilter(NO_BRAND_FILTER)}
+                    />
+                    No brand
+                  </label>
+                  {brandOptions.map((brand) => (
+                    <label key={brand.id}>
+                      <input
+                        type="checkbox"
+                        checked={brandFilter.includes(brand.id)}
+                        onChange={() => toggleBrandFilter(brand.id)}
+                      />
+                      {brand.name}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
           <p>
             {loading
               ? "Loading campaigns…"
@@ -416,6 +515,7 @@ export function CampaignList({
                       <small className="mono">{program.campaign_key ?? program.slug}</small>
                     </td>
                   )}
+                  {visibleColumns.has("brand") && <td>{program.brand_name || "—"}</td>}
                   {visibleColumns.has("id") && <td className="mono">{program.id}</td>}
                   {visibleColumns.has("source") && <td>{source || "—"}</td>}
                   {visibleColumns.has("created") && <td className="mono whitespace-nowrap">{formatCreated(program.created_at)}</td>}
