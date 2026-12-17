@@ -22,6 +22,7 @@ export type AutomationRule = {
   window_hours: number;
   notify_email: string | null;
   webhook_url: string | null;
+  grok_bot_key_encrypted: string | null;
   enabled: boolean;
   last_run_at: number | null;
   last_fired_at: number | null;
@@ -42,7 +43,7 @@ export type ZoneBlacklistEntry = {
 type RuleRow = Omit<AutomationRule, "enabled"> & { enabled: number };
 
 const RULE_COLUMNS =
-  "id, user_id, program_id, name, kind, dimension, min_clicks, event, roi_below, spend_above_cents, window_hours, notify_email, webhook_url, enabled, last_run_at, last_fired_at, created_at";
+  "id, user_id, program_id, name, kind, dimension, min_clicks, event, roi_below, spend_above_cents, window_hours, notify_email, webhook_url, grok_bot_key_encrypted, enabled, last_run_at, last_fired_at, created_at";
 
 function toRule(row: RuleRow): AutomationRule {
   return { ...row, enabled: row.enabled === 1 };
@@ -118,7 +119,7 @@ export async function createAutomationRule(
   };
   await db
     .prepare(
-      `INSERT INTO automation_rules (${RULE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO automation_rules (${RULE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       rule.id,
@@ -134,6 +135,7 @@ export async function createAutomationRule(
       rule.window_hours,
       rule.notify_email,
       rule.webhook_url,
+      rule.grok_bot_key_encrypted,
       rule.enabled ? 1 : 0,
       rule.last_run_at,
       rule.last_fired_at,

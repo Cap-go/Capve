@@ -516,6 +516,7 @@ CREATE TABLE IF NOT EXISTS automation_rules (
   window_hours INTEGER NOT NULL DEFAULT 24,
   notify_email TEXT,
   webhook_url TEXT,
+  grok_bot_key_encrypted TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   last_run_at INTEGER,
   last_fired_at INTEGER,

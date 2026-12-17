@@ -1224,7 +1224,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         spend_above_cents: int("alert: fire when cost in cents is above this."),
         window_hours: { ...int("Hours of recent campaign data to evaluate; defaults to 24. Also sets the cooldown between repeated alert notifications."), minimum: 1, maximum: 720 },
         notify_email: str("Email to notify."),
-        webhook_url: str("Webhook URL (http/https) receiving a JSON POST."),
+        webhook_url: str("Receiver for signed campaign.alert or zones.blacklisted JSON events. Use HTTPS. Configure the signing key privately from the dashboard."),
         enabled: bool("Enabled (default true)."),
       },
       ["campaign_id", "kind"],

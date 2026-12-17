@@ -3849,6 +3849,22 @@ a.mk-card {
     radial-gradient(ellipse, #b4f04220, transparent 70%);
   mask-image: radial-gradient(ellipse, black 35%, transparent 71%);
 }
+/* Day five is the decision point. Reveal the remaining two days after approval. */
+.mk-preview:is([data-moment="0"], [data-moment="1"]) .mk-profit-plot {
+  clip-path: inset(-8% 33.333% -8% -8%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .mk-preview[data-moment="2"] .mk-profit-plot {
+    animation: mk-profit-rise 1.6s var(--ease-out) both paused;
+  }
+  .mk-preview[data-running="true"] .mk-profit-plot {
+    animation-play-state: running;
+  }
+}
+@keyframes mk-profit-rise {
+  from { clip-path: inset(-8% 33.333% -8% -8%); }
+  to { clip-path: inset(-8%); }
+}
 .mk-btn-lg {
   min-height: 44px;
   padding: 0.6rem 1.15rem;

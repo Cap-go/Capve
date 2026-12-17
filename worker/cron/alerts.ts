@@ -13,6 +13,7 @@ import {
 } from "../db/reports";
 import { getAccountTimezone } from "../db/settings";
 import { timeZoneOffsetMinutes } from "../lib/timezone";
+import { postToGrokBot, webhookHeaders } from "../lib/agent-webhook";
 import { sendEmail } from "../lib/email";
 import { computeMetrics } from "../lib/metrics";
 import { parseHttpUrl } from "../lib/urls";
@@ -40,6 +41,7 @@ async function notify(
   env: Env,
   rule: AutomationRule,
   message: string,
+  now: number,
   payload: Record<string, unknown>,
 ): Promise<{ email: boolean; webhook: boolean }> {
   const sent = { email: false, webhook: false };
@@ -59,15 +61,34 @@ async function notify(
   }
   if (rule.webhook_url && parseHttpUrl(rule.webhook_url)) {
     try {
-      const res = await fetch(rule.webhook_url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rule_id: rule.id, rule_name: rule.name, kind: rule.kind, message, ...payload }),
-        signal: AbortSignal.timeout(5000),
-      });
-      sent.webhook = res.ok;
-    } catch (err) {
-      console.error(`[automation] webhook failed for ${rule.id}`, err);
+      const event = {
+        event_id: crypto.randomUUID(),
+        event_type: rule.kind === "alert" ? "campaign.alert" : "zones.blacklisted",
+        rule_id: rule.id,
+        campaign_id: rule.program_id,
+        window_start_ms: now - rule.window_hours * HOUR_MS,
+        window_end_ms: now,
+      };
+      if (rule.grok_bot_key_encrypted !== null) {
+        // Never feed user-supplied names, ad parameters or event labels to the bot.
+        sent.webhook = await postToGrokBot(env, rule, {
+          ...event,
+          ...(rule.kind === "alert"
+            ? { metrics: payload.metrics, thresholds: payload.thresholds }
+            : { newly_blacklisted: Array.isArray(payload.zones) ? payload.zones.length : 0, min_clicks: rule.min_clicks }),
+        });
+      } else {
+        const body = JSON.stringify({ ...event, rule_name: rule.name, kind: rule.kind, message, ...payload });
+        const res = await fetch(rule.webhook_url, {
+          method: "POST",
+          headers: await webhookHeaders(env, rule, body),
+          body,
+          signal: AbortSignal.timeout(5000),
+        });
+        sent.webhook = res.ok;
+      }
+    } catch {
+      console.error(`[automation] webhook failed for ${rule.id}`);
     }
   }
   return sent;
@@ -139,10 +160,12 @@ export async function evaluateAutomationRule(
     if (result.blacklisted.length > 0) {
       result.fired = true;
       result.message = `${rule.name}: blacklisted ${result.blacklisted.length} ${rule.dimension} value(s) with >= ${minClicks} clicks and 0 ${goal} in the last ${rule.window_hours}h:\n${result.blacklisted.join("\n")}`;
-      result.notified = await notify(env, rule, result.message, {
+      result.notified = await notify(env, rule, result.message, now, {
         campaign_id: rule.program_id,
         dimension: rule.dimension,
         zones: result.blacklisted,
+        min_clicks: minClicks,
+        conversion_event: rule.event,
       });
     }
   } else if (rule.kind === "alert") {
@@ -160,9 +183,10 @@ export async function evaluateAutomationRule(
       result.fired = true;
       const money = (cents: number) => (cents / 100).toFixed(2);
       result.message = `${rule.name}: last ${rule.window_hours}h — cost ${money(metrics.cost_cents)}, revenue ${money(metrics.revenue_cents)}, ROI ${metrics.roi ?? "n/a"}%, clicks ${metrics.clicks}, conversions ${metrics.leads}.`;
-      result.notified = await notify(env, rule, result.message, {
+      result.notified = await notify(env, rule, result.message, now, {
         campaign_id: rule.program_id,
         metrics,
+        thresholds: { roi_below: rule.roi_below, spend_above_cents: rule.spend_above_cents },
         events: row?.events ?? {},
       });
     }

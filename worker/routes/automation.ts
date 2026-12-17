@@ -8,11 +8,14 @@ import {
   listAutomationRules,
   listZoneBlacklist,
   setAutomationRuleEnabled,
+  type AutomationRule,
   type NewAutomationRule,
 } from "../db/automation";
 import { NON_ZONE_DIMENSIONS, isGroupDimension } from "../db/reports";
 import { evaluateAutomationRule } from "../cron/alerts";
-import { requireUser, requireWrite } from "../lib/access";
+import { sealSecret } from "../lib/secret-box";
+import { isGrokBotUrl, webhookKey } from "../lib/agent-webhook";
+import { readBearerToken, requireUser, requireWrite } from "../lib/access";
 import { toCsv } from "../lib/metrics";
 import { optionalHttpUrl } from "../lib/urls";
 import type { Env } from "../types";
@@ -41,6 +44,7 @@ type RuleBody = {
   window_hours?: unknown;
   notify_email?: unknown;
   webhook_url?: unknown;
+  grok_bot_key?: unknown;
   enabled?: unknown;
 };
 
@@ -72,6 +76,7 @@ export function parseRuleBody(body: RuleBody): (NewAutomationRule & { program_id
     window_hours: windowHours,
     notify_email: email || null,
     webhook_url: webhook,
+    grok_bot_key_encrypted: null,
     enabled: body.enabled !== false,
     dimension: null,
     min_clicks: null,
@@ -113,6 +118,10 @@ export function parseRuleBody(body: RuleBody): (NewAutomationRule & { program_id
   return { ...base, name: name.slice(0, 120), roi_below: roiBelow, spend_above_cents: spendAbove };
 }
 
+function publicRule({ grok_bot_key_encrypted, ...rule }: AutomationRule) {
+  return { ...rule, grok_bot: grok_bot_key_encrypted !== null };
+}
+
 automation.get("/rules", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
@@ -121,7 +130,7 @@ automation.get("/rules", async (c) => {
     session.account_id,
     c.req.query("campaign_id")?.trim() || undefined,
   );
-  return c.json({ rules });
+  return c.json({ rules: rules.map(publicRule) });
 });
 
 automation.post("/rules", async (c) => {
@@ -133,8 +142,27 @@ automation.post("/rules", async (c) => {
   if (!(await campaignBelongsTo(c.env.DB, input.program_id, session.account_id))) {
     return c.json({ error: "Invalid campaign_id" }, 400);
   }
+  if (body.grok_bot_key !== undefined || isGrokBotUrl(input.webhook_url)) {
+    if (!isGrokBotUrl(input.webhook_url)) return c.json({ error: "Use the HTTPS POST to URL from Grok Bot" }, 400);
+    const key = typeof body.grok_bot_key === "string" ? body.grok_bot_key.trim() : "";
+    if (!/^[!-~]{16,512}$/.test(key)) return c.json({ error: "Paste the Grok Bot key without the Bearer prefix" }, 400);
+    input.grok_bot_key_encrypted = await sealSecret(key, c.env.AUTH_SECRET);
+  }
   const rule = await createAutomationRule(c.env.DB, session.account_id, input);
-  return c.json({ rule }, 201);
+  return c.json({ rule: publicRule(rule) }, 201);
+});
+
+// Keep receiver credentials out of agent conversations and impersonated sessions.
+automation.post("/rules/:id/webhook-key", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  if (session.impersonating || readBearerToken(c.req.header("authorization"))) {
+    return c.json({ error: "Use a dashboard session" }, 403);
+  }
+  const rule = await getAutomationRule(c.env.DB, c.req.param("id"), session.account_id);
+  if (!rule?.webhook_url || rule.grok_bot_key_encrypted) return c.json({ error: "Webhook not found" }, 404);
+  c.header("Cache-Control", "no-store");
+  return c.json({ key: await webhookKey(c.env, rule) });
 });
 
 automation.patch("/rules/:id", async (c) => {
@@ -144,7 +172,8 @@ automation.patch("/rules/:id", async (c) => {
   if (typeof body.enabled !== "boolean") return c.json({ error: "enabled must be a boolean" }, 400);
   const ok = await setAutomationRuleEnabled(c.env.DB, c.req.param("id"), session.account_id, body.enabled);
   if (!ok) return c.json({ error: "Not found" }, 404);
-  return c.json({ rule: await getAutomationRule(c.env.DB, c.req.param("id"), session.account_id) });
+  const rule = await getAutomationRule(c.env.DB, c.req.param("id"), session.account_id);
+  return c.json({ rule: rule ? publicRule(rule) : null });
 });
 
 automation.delete("/rules/:id", async (c) => {

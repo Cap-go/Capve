@@ -49,6 +49,8 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
   const [spendAbove, setSpendAbove] = useState("");
   const [windowHours, setWindowHours] = useState("24");
   const [email, setEmail] = useState("");
+  const [grokBot, setGrokBot] = useState(false);
+  const [grokKey, setGrokKey] = useState("");
   const [webhook, setWebhook] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -90,6 +92,7 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
         window_hours: Number(windowHours),
         notify_email: email.trim() || undefined,
         webhook_url: webhook.trim() || undefined,
+        grok_bot_key: grokBot ? grokKey.trim() : undefined,
       };
       if (kind === "zone_blacklist") {
         rule.dimension = dimension;
@@ -100,6 +103,8 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
         rule.spend_above_cents = spendAbove.trim() === "" ? null : Math.round(Number(spendAbove) * 100);
       }
       await automationApi.createRule(rule);
+      setGrokKey("");
+      setWebhook("");
       await reload();
     });
   }
@@ -111,7 +116,10 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
       <h2 className="font-semibold">Automation</h2>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Checked every 15 minutes. Zone rules blacklist zones that burn clicks without converting;
-        alerts notify you by email or webhook when ROI or spend crosses a limit.
+        alerts notify you by email or webhook when ROI or spend crosses a limit.{" "}
+        <a className="underline" href="/docs/mcp#agent-alerts" target="_blank" rel="noreferrer">
+          Connect Grok Bot, T3 or another agent
+        </a>
       </p>
       <div className="mt-3">
         <ErrorBox message={error} />
@@ -143,8 +151,25 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
                   <div className="text-xs text-[var(--velo-muted)]">{describe(rule)}</div>
                 </td>
                 <td className="text-xs">
-                  {[rule.notify_email, rule.webhook_url ? "webhook" : null].filter(Boolean).join(", ") ||
+                  {[rule.notify_email, rule.grok_bot ? "Grok Bot" : rule.webhook_url ? "webhook" : null].filter(Boolean).join(", ") ||
                     "—"}
+                  {canWrite && !rule.grok_bot && rule.webhook_url && (
+                    <button className="block underline active:opacity-70" type="button" disabled={busy}
+                      onClick={() => run(async () => {
+                        // WebKit needs the write to start during the click gesture.
+                        if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+                          const text = automationApi.webhookKey(rule.id)
+                            .then(({ key }) => new Blob([key], { type: "text/plain" }));
+                          await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+                        } else {
+                          const { key } = await automationApi.webhookKey(rule.id);
+                          await navigator.clipboard.writeText(key);
+                        }
+                        setNotice("Signing key copied. Store it privately on your webhook receiver.");
+                      })}>
+                      Copy signing key
+                    </button>
+                  )}
                 </td>
                 <td className="text-xs">
                   {rule.last_fired_at ? new Date(rule.last_fired_at).toLocaleString() : "—"}
@@ -170,7 +195,10 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
                       onClick={() =>
                         run(async () => {
                           const { result } = await automationApi.runRule(rule.id);
-                          setNotice(result.message ?? "Rule checked: nothing to do.");
+                          const status = rule.webhook_url && result.fired
+                            ? result.notified.webhook ? " Webhook accepted." : " Webhook delivery failed."
+                            : "";
+                          setNotice((result.message ?? "Rule checked: nothing to do.") + status);
                           await reload();
                         })
                       }
@@ -273,13 +301,35 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
             value={email}
             onChange={(e) => setEmail(e.target.value)}
           />
+          <label className="block space-y-2">
+            <span className="text-sm font-medium text-[var(--velo-muted)]">Agent delivery</span>
+            <select className="input" value={grokBot ? "grok" : "json"} onChange={(e) => {
+              setGrokBot(e.target.value === "grok");
+              setGrokKey("");
+              setWebhook("");
+            }}>
+              <option value="json">Signed webhook (optional)</option>
+              <option value="grok">Grok Bot routine</option>
+            </select>
+          </label>
           <Field
-            label="Webhook URL"
-            placeholder="https://…"
+            label={grokBot ? "Grok Bot POST to URL" : "Webhook URL"}
+            placeholder={grokBot ? "https://api2.cursor.sh/automations/webhook/…" : "https://…"}
+            required={grokBot}
             type="url"
             value={webhook}
             onChange={(e) => setWebhook(e.target.value)}
           />
+          {grokBot && (
+            <>
+              <Field label="Grok Bot key" type="password" autoComplete="new-password" required
+                minLength={16} maxLength={512} value={grokKey} onChange={(e) => setGrokKey(e.target.value)} />
+              <p className="text-sm text-[var(--velo-muted)] sm:col-span-3">
+                Save a Webhook trigger in Grok Bot and keep the routine active. Paste the key only, without “Bearer”.
+                Capve sends campaign metrics or the number of newly blocked zones when this rule fires.
+              </p>
+            </>
+          )}
           <div className="sm:col-span-3">
             <button className="btn btn-primary" disabled={busy} type="submit">
               Add rule

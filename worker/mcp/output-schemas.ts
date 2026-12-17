@@ -185,6 +185,7 @@ const automationRule = describe(object({
   spend_above_cents: describe(nullableNumber, "Alert cost threshold in cents; null disables this condition."),
   window_hours: describe(integer, "Lookback duration in hours and cooldown between repeated alert notifications."),
   notify_email: describe(nullableText, "Notification recipient email, or null when email is not configured."),
+  grok_bot: describe(boolean, "Whether this rule sends directly to a Grok Bot routine."),
   webhook_url: describe(nullableText, "Notification endpoint receiving JSON POSTs, or null when unused."),
   enabled: describe(boolean, "Whether scheduled evaluation is enabled."),
   last_run_at: describe(nullableNumber, "Last evaluation time in Unix milliseconds, or null if never run."),
