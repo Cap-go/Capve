@@ -22,6 +22,63 @@ const number = (value: number) => value.toLocaleString("en-US");
 const money = (value: number) => `$${value.toLocaleString("en-US")}`;
 const roi = (revenue: number, cost: number) => ((revenue - cost) / cost) * 100;
 
+const total = ROWS.reduce(
+  (sum, row) => ({
+    clicks: sum.clicks + row.clicks,
+    conv: sum.conv + row.conv,
+    revenue: sum.revenue + row.revenue,
+    cost: sum.cost + row.cost,
+  }),
+  { clicks: 0, conv: 0, revenue: 0, cost: 0 },
+);
+
+export function ProfitPreview() {
+  const last = PROFIT_BY_DAY.length - 1;
+  const step = 540 / last;
+  const peak = Math.max(...PROFIT_BY_DAY);
+  const heights = PROFIT_BY_DAY.map((value) => 240 - (value / peak) * 216);
+  const curve = heights.map((y, i) => {
+    const x = i * step;
+    const mid = x - step / 2;
+    return i === 0 ? `M0 ${y}` : `C${mid} ${heights[i - 1]} ${mid} ${y} ${x} ${y}`;
+  }).join(" ");
+
+  return (
+    <figure className="mk-preview mx-auto w-full max-w-xl">
+      <figcaption className="mk-muted text-sm font-medium">Net profit · Last 7 days · Sample data</figcaption>
+      <div className="mt-1 flex items-center gap-4">
+        <strong className="text-5xl font-semibold tracking-tight sm:text-6xl">{money(total.revenue - total.cost)}</strong>
+        <span className="rounded-full bg-[#e6fac2] px-3 py-1 text-sm font-semibold text-[#365611]">
+          +{roi(total.revenue, total.cost).toFixed(1)}% ROI
+        </span>
+      </div>
+      <svg viewBox="0 0 540 310" className="w-full overflow-visible" role="img"
+        aria-label={`Daily profit in dollars, oldest to newest: ${PROFIT_BY_DAY.join(", ")}`}>
+        <defs>
+          <linearGradient id="profit-wash" x1="0" x2="0" y1="0" y2="1">
+            <stop stopColor="#b4f042" stopOpacity=".78" />
+            <stop offset="1" stopColor="#b4f042" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <path d={`${curve} V310 H0 Z`} fill="url(#profit-wash)" className="[mask-image:linear-gradient(to_right,transparent,black_14%,black_88%,transparent)]" />
+        <path d={curve} fill="none" stroke="#73b20c" strokeWidth="4" strokeLinecap="round" />
+        <circle cx="540" cy={heights[last]} r="17" fill="#b4f042" opacity=".4" />
+        {heights.map((y, i) => (
+          <circle key={i} cx={i * step} cy={y} r={i === last ? 8 : 5} fill="#fff" stroke="#639e06" strokeWidth="3" />
+        ))}
+      </svg>
+      <div className="relative mr-[3%] ml-auto -mt-[21%] max-w-[21rem] rounded-2xl bg-white p-5 shadow-[0_14px_38px_-12px_#26390833] ring-1 ring-black/5">
+        <div className="flex items-center gap-2 font-semibold">
+          <img src="/logo.svg" alt="" width="24" height="24" /> Ask Capve
+        </div>
+        <p className="mt-2 text-sm leading-relaxed">
+          Four PropellerAds zones spent <strong>$614</strong> without a first deposit. Want to exclude them?
+        </p>
+      </div>
+    </figure>
+  );
+}
+
 const TABS: Array<{ id: MockTab; label: string; path: string }> = [
   { id: "reports", label: "Profit & FTDs", path: "capve.app/app/reports" },
   { id: "assistant", label: "Ask Capve AI", path: "capve.app/app · Ask Capve" },
@@ -44,15 +101,6 @@ export function ProductMock() {
     tabRefs.current[nextIndex]?.focus();
   }
 
-  const total = ROWS.reduce(
-    (sum, row) => ({
-      clicks: sum.clicks + row.clicks,
-      conv: sum.conv + row.conv,
-      revenue: sum.revenue + row.revenue,
-      cost: sum.cost + row.cost,
-    }),
-    { clicks: 0, conv: 0, revenue: 0, cost: 0 },
-  );
   const max = Math.max(...PROFIT_BY_DAY);
   const points = PROFIT_BY_DAY.map((value, index) => {
     const x = (index / (PROFIT_BY_DAY.length - 1)) * 300;
@@ -65,13 +113,13 @@ export function ProductMock() {
   return (
     <figure aria-label="Interactive Capve product preview with illustrative data" className="mk-mock">
       <div className="mk-mock-bar flex-wrap gap-y-2">
-        <span className="inline-flex items-center gap-1.5">
+        <span className="hidden min-w-0 items-center gap-1.5 @min-[540px]:inline-flex">
           <i />
           <i />
           <i />
-          <span className="ml-1.5 text-[11px]">{activePath}</span>
+          <span className="ml-1.5 truncate text-[11px]">{activePath}</span>
         </span>
-        <div className="ml-auto flex items-center gap-1" role="tablist" aria-label="Product preview views">
+        <div className="mx-auto flex max-w-full shrink-0 flex-wrap justify-center gap-1 @min-[540px]:mr-0" role="tablist" aria-label="Product preview views">
           {TABS.map((item, index) => {
             const selected = tab === item.id;
             return (
@@ -88,7 +136,7 @@ export function ProductMock() {
                 tabIndex={selected ? 0 : -1}
                 onClick={() => setTab(item.id)}
                 onKeyDown={(event) => onTabKeyDown(event, index)}
-                className={`cursor-pointer rounded-md px-2 py-0.5 text-[11px] font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
+                className={`cursor-pointer rounded-md px-2 py-1.5 text-[11px] @max-[340px]:px-0.5 @max-[340px]:text-[10px] font-medium transition-[color,background-color,opacity,scale] duration-150 ease-[var(--ease-out)] active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 ${
                   selected
                     ? "bg-[#b4f042] text-[#111111] active:opacity-90"
                     : "border border-[#26262a] text-[#b4b4b0] hover:text-white active:bg-white/10 active:text-white"
@@ -103,9 +151,9 @@ export function ProductMock() {
 
       {tab === "reports" && (
         <div id="mk-mock-panel-reports" role="tabpanel" aria-labelledby="mk-mock-tab-reports" tabIndex={0}>
-          <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 p-3 @min-[440px]:grid-cols-4">
             <div className="mk-mock-stat">
-              <span>Real Clicks</span>
+              <span>Clicks</span>
               <b>{number(total.clicks)}</b>
             </div>
             <div className="mk-mock-stat">
@@ -113,7 +161,7 @@ export function ProductMock() {
               <b>{number(total.conv)}</b>
             </div>
             <div className="mk-mock-stat">
-              <span>Net Profit</span>
+              <span>Net profit</span>
               <b className="mk-pos">{money(total.revenue - total.cost)}</b>
             </div>
             <div className="mk-mock-stat">
@@ -121,14 +169,18 @@ export function ProductMock() {
               <b className="mk-pos">+{roi(total.revenue, total.cost).toFixed(1)}%</b>
             </div>
           </div>
-          <div className="px-3 pb-2">
-            <svg aria-hidden="true" className="h-20 w-full" preserveAspectRatio="none" viewBox="0 0 300 75">
+          <div className="px-5 pb-3 @max-[340px]:px-2">
+            <p className="mb-1 text-xs text-[#b4b4b0]">Daily profit · Last 7 days</p>
+            <svg aria-hidden="true" className="h-24 w-full overflow-visible" preserveAspectRatio="none" viewBox="0 0 300 75">
               <defs>
                 <linearGradient id="mk-mock-fill" x1="0" x2="0" y1="0" y2="1">
                   <stop offset="0%" stopColor="#b4f042" stopOpacity="0.35" />
                   <stop offset="100%" stopColor="#b4f042" stopOpacity="0" />
                 </linearGradient>
               </defs>
+              {[10, 30, 50, 70].map((y) => (
+                <line key={y} x2="300" y1={y} y2={y} stroke="#ffffff22" strokeDasharray="2 3" />
+              ))}
               <polygon fill="url(#mk-mock-fill)" points={`0,75 ${points.join(" ")} 300,75`} />
               <polyline
                 fill="none"
@@ -139,6 +191,9 @@ export function ProductMock() {
                 vectorEffect="non-scaling-stroke"
               />
             </svg>
+            <div className="flex justify-between text-[11px] tabular-nums text-[#b4b4b0]">
+              {PROFIT_BY_DAY.map((value, index) => <span key={index}>{money(value)}</span>)}
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table>
@@ -147,8 +202,8 @@ export function ProductMock() {
                   <th>Campaign</th>
                   <th>Clicks</th>
                   <th>FTDs</th>
-                  <th className="max-sm:hidden">Revenue</th>
-                  <th className="max-sm:hidden">Cost</th>
+                  <th className="@max-[500px]:hidden">Revenue</th>
+                  <th className="@max-[500px]:hidden">Cost</th>
                   <th>ROI</th>
                 </tr>
               </thead>
@@ -160,8 +215,8 @@ export function ProductMock() {
                       <td>{row.name}</td>
                       <td>{number(row.clicks)}</td>
                       <td>{number(row.conv)}</td>
-                      <td className="max-sm:hidden">{money(row.revenue)}</td>
-                      <td className="max-sm:hidden">{money(row.cost)}</td>
+                      <td className="@max-[500px]:hidden">{money(row.revenue)}</td>
+                      <td className="@max-[500px]:hidden">{money(row.cost)}</td>
                       <td className={value >= 0 ? "mk-pos" : "mk-neg"}>
                         {value >= 0 ? "+" : "−"}
                         {Math.abs(value).toFixed(1)}%
@@ -238,7 +293,7 @@ export function ProductMock() {
                 <tr>
                   <th>Creative</th>
                   <th>Clicks</th>
-                  <th className="max-sm:hidden">Regs</th>
+                  <th className="@max-[500px]:hidden">Regs</th>
                   <th>FTDs</th>
                   <th>FTD CR</th>
                   <th>Verdict</th>
@@ -249,7 +304,7 @@ export function ProductMock() {
                   <tr key={row.label}>
                     <td>{row.label}</td>
                     <td>{number(row.clicks)}</td>
-                    <td className="max-sm:hidden">{number(row.regs)}</td>
+                    <td className="@max-[500px]:hidden">{number(row.regs)}</td>
                     <td>{number(row.ftds)}</td>
                     <td>{row.ftdCr}</td>
                     <td className={row.status.startsWith("Winner") ? "mk-pos font-semibold" : "text-[#8d8d8a]"}>

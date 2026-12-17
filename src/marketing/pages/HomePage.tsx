@@ -1,6 +1,5 @@
 import { Link } from "react-router-dom";
 import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
-import { Icon } from "../../components/Icon";
 import { Pricing } from "../../components/Pricing";
 import { claudeCodeCommand } from "../../lib/mcp";
 import { PRODUCTION_APP_URL } from "../../lib/constants";
@@ -14,14 +13,13 @@ import {
   SectionHeading,
   SOURCE_TEMPLATE_NAMES,
   TrialButtons,
-  TrialNote,
 } from "../blocks";
 import { COMPETITORS } from "../content/competitors";
 import { FEATURES, MCP_TOOL_COUNT } from "../content/features";
 import { HOME_FAQS } from "../content/pages";
 import { SOLUTIONS } from "../content/solutions";
 import { MarketingLayout } from "../Layout";
-import { ProductMock } from "../ProductMock";
+import { ProductMock, ProfitPreview } from "../ProductMock";
 
 const CASINO_PROMPTS = [
   "Compare the reported commissions and traffic costs for the casino affiliate programs I promote.",
@@ -30,54 +28,45 @@ const CASINO_PROMPTS = [
 ];
 
 const FLOW = [
-  { title: "Add your affiliate programs", body: "Organize the casino offers you promote by the affiliate program or network you work with." },
-  { title: "Use your tracking links", body: "Send visitors through Capve to your landing pages and casino offers." },
-  { title: "Connect conversion reports", body: "Configure each program’s postbacks to send registrations, first-time deposits and your reported commissions." },
-  { title: "Compare results together", body: "See tracked conversions and reported commissions beside traffic costs, by program, offer and source." },
-  { title: "Improve your campaigns", body: "Test offers and landing pages, adjust traffic splits, and choose which placements to keep or change." },
+  { title: "Connect your offers", body: "Group offers by affiliate program and set up postbacks for registrations, first deposits and commissions." },
+  { title: "Send traffic", body: "Use a Capve link in your ads. Split clicks between landing pages or send visitors straight to an offer." },
+  { title: "Compare profit", body: "See commissions, cost and ROI by offer or traffic source. Shift spend to the placements that pay off." },
 ];
 
 const PROOF = [
-  { value: "$29/mo", label: "all features, unlimited team seats" },
-  { value: "0", label: "overage fees, bot taxes or VPS ops" },
-  { value: "4", label: "ad networks controlled directly" },
-  { value: String(MCP_TOOL_COUNT), label: "MCP tools + ChatGPT copilot" },
+  { value: "$29/mo", label: "for all features" },
+  { value: "0", label: "overage fees" },
+  { value: "4", label: "ad networks you can manage" },
+  { value: String(MCP_TOOL_COUNT), label: "MCP tools for your AI assistant" },
 ];
 
 export function HomePage() {
   return (
     <MarketingLayout>
-      <section className="relative overflow-hidden">
-        <div aria-hidden="true" className="mk-grid-bg pointer-events-none absolute inset-0" />
-        <div aria-hidden="true" className="mk-glow pointer-events-none absolute inset-0" />
-        <Container className="relative grid items-center gap-12 pb-16 pt-10 sm:pt-16 lg:grid-cols-[1.05fr_1fr] lg:pb-24">
-          <div className="min-w-0">
-            <Link className="mk-eyebrow" to="/features/ai-mcp">
-              <b>Built-in AI &amp; ad control</b> Ask Capve + {MCP_TOOL_COUNT} MCP tools
-              <Icon name="arrow" size={14} />
-            </Link>
-            <h1 className="mk-h1 mt-6">Affiliate tracking with built-in AI &amp; ad control.</h1>
-            <p className="mk-lead mt-6 max-w-xl">
-              Track clicks, registrations, FTDs and true multi-currency profit across every casino and
-              performance program you promote. Spot bleeding zones with Ask Capve, push bid or pause
-              changes straight to PropellerAds, Adcash, RichAds and TrafficStars — with unlimited
-              seats and zero VPS maintenance.
+      <section className="overflow-hidden bg-white">
+        <Container className="grid items-center gap-12 py-12 sm:py-16 lg:grid-cols-2 lg:py-20">
+          <div className="relative z-10 min-w-0 sm:max-lg:text-center">
+            <h1 className="mk-h1 sm:max-lg:mx-auto sm:max-lg:max-w-[22ch]">
+              <span className="mk-highlight">AI-powered</span> affiliate tracking.{" "}
+              <span className="block">More profitable campaigns.</span>
+            </h1>
+            <p className="mk-lead mt-5 max-w-[46ch] sm:max-lg:mx-auto sm:max-lg:max-w-[56ch]">
+              Track affiliate clicks, first deposits and commissions alongside ad spend. Ask Capve
+              where you’re losing money and pause ads from the same dashboard.
             </p>
-            <div className="mt-8">
+            <div className="mt-7 sm:max-lg:*:justify-center max-[385px]:*:*:w-full">
               <TrialButtons secondary={{ label: "View pricing", href: "/pricing" }} />
             </div>
-            <TrialNote className="mt-4" />
+            <p className="mk-muted mt-3 text-sm">No card required · Unlimited team seats</p>
           </div>
-          <div className="min-w-0">
-            <ProductMock />
-          </div>
+          <ProfitPreview />
         </Container>
       </section>
 
       <section className="border-y border-[var(--velo-border)] bg-white">
-        <Container className="grid grid-cols-2 gap-6 py-10 md:grid-cols-4">
+        <Container className="grid grid-cols-2 gap-y-7 py-8 md:grid-cols-4">
           {PROOF.map((item) => (
-            <div key={item.label}>
+            <div key={item.label} className="pr-3 even:border-l even:pl-5 md:pl-6 md:not-first:border-l md:first:pl-0 border-[var(--velo-border)]">
               <p className="text-3xl font-semibold tracking-tight sm:text-4xl">{item.value}</p>
               <p className="mk-muted mt-1 text-sm">{item.label}</p>
             </div>
@@ -90,15 +79,17 @@ export function HomePage() {
           <SectionHeading
             center
             kicker="How it works"
-            title="Several affiliate programs. One view of your performance."
-            lead="Work with different casino affiliate programs and platforms? Bring the results they send through postbacks into Capve, so you can compare the offers you promote alongside the traffic you buy."
+            title="From tracking link to profit report."
           />
-          <ol className="mk-flow mt-12">
+          <div className="mx-auto mt-10 max-w-4xl @container">
+            <ProductMock />
+          </div>
+          <ol className="mt-10 grid gap-8 md:grid-cols-3">
             {FLOW.map((step, index) => (
-              <li className="mk-card p-5" key={step.title}>
-                <span className="text-xs font-semibold text-[var(--color-brand-deep)]">0{index + 1}</span>
-                <h3 className="mt-2 font-semibold">{step.title}</h3>
-                <p className="mk-muted mt-1 text-sm leading-relaxed">{step.body}</p>
+              <li className="border-t border-[var(--velo-border)] pt-5" key={step.title}>
+                <span className="font-mono text-sm text-[var(--color-brand-deep)]">0{index + 1}</span>
+                <h3 className="mt-3 text-xl font-semibold">{step.title}</h3>
+                <p className="mk-muted mt-2 leading-relaxed">{step.body}</p>
               </li>
             ))}
           </ol>
