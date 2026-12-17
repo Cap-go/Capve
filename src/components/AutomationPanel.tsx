@@ -156,8 +156,15 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
                   {canWrite && !rule.grok_bot && rule.webhook_url && (
                     <button className="block underline active:opacity-70" type="button" disabled={busy}
                       onClick={() => run(async () => {
-                        const { key } = await automationApi.webhookKey(rule.id);
-                        await navigator.clipboard.writeText(key);
+                        // WebKit needs the write to start during the click gesture.
+                        if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+                          const text = automationApi.webhookKey(rule.id)
+                            .then(({ key }) => new Blob([key], { type: "text/plain" }));
+                          await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+                        } else {
+                          const { key } = await automationApi.webhookKey(rule.id);
+                          await navigator.clipboard.writeText(key);
+                        }
                         setNotice("Signing key copied. Store it privately on your webhook receiver.");
                       })}>
                       Copy signing key

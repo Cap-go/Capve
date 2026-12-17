@@ -29,6 +29,7 @@ function agentPrompt(event) {
 export function relay(key, deliver) {
   if (!/^[a-f0-9]{64}$/.test(key ?? "")) throw new Error("Provide the rule's CAPVE_SIGNING_KEY");
   const seen = new Map();
+  const pending = new Map();
   return createServer(async (req, res) => {
     const end = (status) => res.writeHead(status).end();
     if (req.method !== "POST" || req.url !== "/capve") return end(404);
@@ -53,14 +54,18 @@ export function relay(key, deliver) {
       if (!prompt || typeof event.event_id !== "string" || !event.event_id) return end(400);
       for (const [id, expiry] of seen) if (expiry < now) seen.delete(id);
       if (seen.has(event.event_id)) return end(204);
-      seen.set(event.event_id, Number(timestamp) + 300);
-      try {
-        await deliver(prompt, event.event_id);
-        return end(202);
-      } catch {
-        seen.delete(event.event_id);
-        return end(502);
-      }
+      const { event_id } = event;
+      const existing = pending.get(event_id);
+      if (existing) return end((await existing) ? 204 : 502);
+      const delivery = Promise.resolve()
+        .then(() => deliver(prompt, event_id))
+        .then(() => {
+          seen.set(event_id, Number(timestamp) + 300);
+          return true;
+        }, () => false)
+        .finally(() => pending.delete(event_id));
+      pending.set(event_id, delivery);
+      return end((await delivery) ? 202 : 502);
     } catch {
       return end(400);
     }
