@@ -2202,6 +2202,25 @@ a.campaign-item {
 .offer-drawer .table th {
   position: static;
 }
+.click-id-url-hint {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.click-id-url-hint.is-warn {
+  color: #7a4300;
+  background: #fffaeb;
+  border: 1px solid #f3dc9b;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.click-id-url-hint.is-ok {
+  color: var(--velo-muted);
+}
+.offer-brand-click-id {
+  display: grid;
+  gap: 8px;
+}
 .offer-rename {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

@@ -219,6 +219,8 @@ export type Brand = {
   user_id: string;
   name: string;
   created_at: number;
+  /** Query key Capve appends on redirect when the destination has no click-id macro. */
+  click_id_param: string | null;
   deals: Deal[];
 };
 
@@ -902,15 +904,21 @@ export const api = {
     request<{ ok: boolean }>(`/api/entities/landers/${landerId}`, { method: "DELETE" }),
   offers: () => request<{ offers: Offer[] }>("/api/entities/offers"),
   brands: () => request<{ timezone: string; brands: Brand[] }>("/api/entities/brands"),
-  createBrand: (name: string) =>
-    request<{ brand: { id: string; name: string } }>("/api/entities/brands", {
+  createBrand: (name: string, clickIdParam?: string | null) =>
+    request<{ brand: Brand }>("/api/entities/brands", {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({
+        name,
+        ...(clickIdParam !== undefined ? { click_id_param: clickIdParam } : {}),
+      }),
     }),
-  updateBrand: (brandId: string, name: string) =>
-    request<{ brand: { id: string; name: string } }>(`/api/entities/brands/${brandId}`, {
+  updateBrand: (
+    brandId: string,
+    data: string | { name?: string; click_id_param?: string | null },
+  ) =>
+    request<{ brand: Brand }>(`/api/entities/brands/${brandId}`, {
       method: "PATCH",
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(typeof data === "string" ? { name: data } : data),
     }),
   deleteBrand: (brandId: string) =>
     request<{ ok: boolean }>(`/api/entities/brands/${brandId}`, { method: "DELETE" }),

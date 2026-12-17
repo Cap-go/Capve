@@ -5,9 +5,27 @@ import {
   setVisitorAssignment,
 } from "../db/routing";
 import type { Defer } from "./background";
+import { resolveExtraClickIdParam } from "../../shared/click-id-param";
 import { passthroughClickMacros } from "./source-templates";
-import { parseHttpUrl, withQueryParam } from "./urls";
+import { parseHttpUrl, withQueryParam, withQueryParamIfAbsent } from "./urls";
 import { weightedItem } from "./rules";
+
+/**
+ * Always appends `velo_ref` and `click_id`. When the raw destination has no click-id
+ * placeholder, also appends the brand's `click_id_param` or an auto-detected affiliate
+ * param (e.g. MyAffiliates `payload`) without overwriting an existing key.
+ */
+export function appendAttributionParams(
+  url: URL,
+  ctx: Pick<RoutingContext, "velo_ref" | "click_id" | "brand_click_id_param">,
+  rawDestination: string,
+): URL {
+  let next = withQueryParam(url, "velo_ref", ctx.velo_ref);
+  next = withQueryParam(next, "click_id", ctx.click_id);
+  const extra = resolveExtraClickIdParam(rawDestination, ctx.brand_click_id_param);
+  if (extra) next = withQueryParamIfAbsent(next, extra, ctx.click_id);
+  return next;
+}
 
 /**
  * One source click macro. `encoded` matches that macro's percent-encoded form
@@ -252,8 +270,7 @@ export function finalizePathDestination(
     return { error: "Invalid path destination URL" };
   }
 
-  let url = withQueryParam(parsed, "velo_ref", ctx.velo_ref);
-  url = withQueryParam(url, "click_id", ctx.click_id);
+  const url = appendAttributionParams(parsed, ctx, picked.raw);
 
   return {
     url,
@@ -286,7 +303,6 @@ export function fallbackDestination(
   if (!parsed) {
     return { error: "Program destination not configured" };
   }
-  let url = withQueryParam(parsed, "velo_ref", ctx.velo_ref);
-  url = withQueryParam(url, "click_id", ctx.click_id);
+  const url = appendAttributionParams(parsed, ctx, programDestination);
   return { url, path_id: null, lander_id: null, offer_id: null };
 }

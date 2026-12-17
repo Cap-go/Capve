@@ -28,6 +28,7 @@ import {
   summarizeNames,
   type DealKind,
 } from "../lib/offer-deals";
+import { BrandClickIdParamHelp } from "./ClickIdUrlHint";
 import { Icon } from "./Icon";
 import { LinkCampaignsPicker } from "./LinkCampaignsPicker";
 import { ErrorBox, Field, SelectField, confirmDelete } from "./ui";
@@ -48,6 +49,7 @@ type DealCurrency = "USD" | "EUR";
 
 type DealValues = {
   brandName: string;
+  clickIdParam: string;
   kind: DealKind;
   amount: string;
   revsharePercent: string;
@@ -182,7 +184,7 @@ export function OffersPanel({ canWrite = true }: { canWrite?: boolean }) {
       let brandId = existing?.id ?? "";
       let created = false;
       if (!brandId) {
-        const { brand } = await api.createBrand(name);
+        const { brand } = await api.createBrand(name, values.clickIdParam.trim() || null);
         brandId = brand.id;
         created = true;
       }
@@ -469,6 +471,7 @@ function DealForm({
   onSubmit: (values: DealValues) => void;
 }) {
   const [brandName, setBrandName] = useState("");
+  const [clickIdParam, setClickIdParam] = useState("");
   const [kind, setKind] = useState<DealKind>("ftd");
   const [amount, setAmount] = useState("");
   const [revsharePercent, setRevsharePercent] = useState("");
@@ -480,7 +483,7 @@ function DealForm({
 
   function onFormSubmit(event: FormEvent) {
     event.preventDefault();
-    onSubmit({ brandName, kind, amount, revsharePercent, currency, effectiveFrom, note });
+    onSubmit({ brandName, clickIdParam, kind, amount, revsharePercent, currency, effectiveFrom, note });
   }
 
   return (
@@ -504,6 +507,17 @@ function DealForm({
               <option key={brand.id} value={brand.name} />
             ))}
           </datalist>
+          <Field
+            label="Click-ID parameter (optional)"
+            className="input mono"
+            placeholder="e.g. payload"
+            value={clickIdParam}
+            onChange={(event) => setClickIdParam(event.target.value)}
+            maxLength={64}
+            autoCapitalize="none"
+            spellCheck={false}
+          />
+          <BrandClickIdParamHelp value={clickIdParam} />
         </>
       )}
       <div className="grid gap-3 sm:grid-cols-2">
@@ -579,6 +593,7 @@ function BrandDialog({
   onClose: () => void;
 }) {
   const [name, setName] = useState(brand.name);
+  const [clickIdParam, setClickIdParam] = useState(brand.click_id_param ?? "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [offerMode, setOfferMode] = useState<"new" | string | null>(promptAddOffer ? "new" : null);
@@ -594,12 +609,13 @@ function BrandDialog({
 
   useEffect(() => {
     setName(brand.name);
+    setClickIdParam(brand.click_id_param ?? "");
     setError("");
     setOfferMode(promptRef.current ? "new" : null);
     setDealKey((key) => key + 1);
     setShowChange(!hasOpenDeal(brand.deals));
     setLinkingCampaigns(false);
-  }, [brand.id]);
+  }, [brand.id, brand.name, brand.click_id_param]);
 
   async function run(action: () => Promise<void>, fallback: string) {
     setBusy(true);
@@ -617,9 +633,18 @@ function BrandDialog({
     const next = name.trim();
     if (!next || next === brand.name) return;
     return run(async () => {
-      await api.updateBrand(brand.id, next);
+      await api.updateBrand(brand.id, { name: next });
       await onChanged();
     }, "Could not rename the brand");
+  }
+
+  function saveClickIdParam() {
+    const next = clickIdParam.trim() || null;
+    if (next === (brand.click_id_param ?? null)) return;
+    return run(async () => {
+      await api.updateBrand(brand.id, { click_id_param: next });
+      await onChanged();
+    }, "Could not save the click-ID parameter");
   }
 
   function saveDeal(values: DealValues) {
@@ -735,15 +760,47 @@ function BrandDialog({
           </div>
         ) : null}
         {canWrite && (
-          <div className="offer-rename">
-            <Field label="Brand name" value={name} onChange={(event) => setName(event.target.value)} maxLength={120} required />
-            {name.trim() !== brand.name && (
-              <button className="btn btn-secondary" type="button" disabled={busy || !name.trim()} onClick={() => void rename()}>
-                Rename
-              </button>
-            )}
-          </div>
+          <>
+            <div className="offer-rename">
+              <Field label="Brand name" value={name} onChange={(event) => setName(event.target.value)} maxLength={120} required />
+              {name.trim() !== brand.name && (
+                <button className="btn btn-secondary" type="button" disabled={busy || !name.trim()} onClick={() => void rename()}>
+                  Rename
+                </button>
+              )}
+            </div>
+            <div className="offer-brand-click-id">
+              <div className="offer-rename">
+                <Field
+                  label="Click-ID parameter"
+                  className="input mono"
+                  placeholder="e.g. payload"
+                  value={clickIdParam}
+                  onChange={(event) => setClickIdParam(event.target.value)}
+                  maxLength={64}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                />
+                {(clickIdParam.trim() || null) !== (brand.click_id_param ?? null) && (
+                  <button
+                    className="btn btn-secondary"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void saveClickIdParam()}
+                  >
+                    Save
+                  </button>
+                )}
+              </div>
+              <BrandClickIdParamHelp value={clickIdParam} />
+            </div>
+          </>
         )}
+        {!canWrite && brand.click_id_param ? (
+          <p className="text-sm text-[var(--velo-muted)]">
+            Click-ID parameter: <span className="mono">{brand.click_id_param}</span>
+          </p>
+        ) : null}
         <section className="offer-section">
           <h3>Current deal</h3>
           <p className="hint">

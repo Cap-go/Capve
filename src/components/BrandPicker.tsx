@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, type Brand } from "../lib/api";
 import { findBrandByName } from "../lib/offer-deals";
+import { BrandClickIdParamHelp } from "./ClickIdUrlHint";
 
 export type BrandPickerValue = {
   /** Empty string means Auto (no manual brand). */
@@ -39,6 +40,7 @@ export function BrandPicker({
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
+  const [newClickIdParam, setNewClickIdParam] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -83,6 +85,7 @@ export function BrandPicker({
     setCreating(false);
     setQuery("");
     setNewName("");
+    setNewClickIdParam("");
     setError("");
   }
 
@@ -100,13 +103,10 @@ export function BrandPicker({
     setBusy(true);
     setError("");
     try {
-      const { brand } = await api.createBrand(name);
+      const { brand } = await api.createBrand(name, newClickIdParam.trim() || null);
       const created: Brand = {
-        id: brand.id,
-        name: brand.name,
-        user_id: brands[0]?.user_id ?? "",
-        created_at: Date.now(),
-        deals: [],
+        ...brand,
+        deals: brand.deals ?? [],
       };
       const nextBrands = [...brands, created].sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
@@ -216,6 +216,20 @@ export function BrandPicker({
                     }
                   }}
                 />
+                <label className="block space-y-1">
+                  <span className="text-sm font-medium text-[var(--velo-muted)]">Click-ID parameter (optional)</span>
+                  <input
+                    className="input mono"
+                    aria-label="Click-ID parameter"
+                    placeholder="e.g. payload"
+                    value={newClickIdParam}
+                    maxLength={64}
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    onChange={(event) => setNewClickIdParam(event.target.value)}
+                  />
+                </label>
+                <BrandClickIdParamHelp value={newClickIdParam} />
                 {error ? (
                   <p className="brand-picker-error" role="alert">
                     {error}

@@ -28,6 +28,12 @@ export function withQueryParam(url: URL, key: string, value: string): URL {
   return next;
 }
 
+/** Like withQueryParam, but leaves an existing key untouched. */
+export function withQueryParamIfAbsent(url: URL, key: string, value: string): URL {
+  if (url.searchParams.has(key)) return url;
+  return withQueryParam(url, key, value);
+}
+
 export type RedirectResolution =
   | { ok: true; url: URL }
   | { ok: false; error: string; status: number };

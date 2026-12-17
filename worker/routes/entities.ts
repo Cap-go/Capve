@@ -408,10 +408,15 @@ entities.get("/brands", async (c) => {
 entities.post("/brands", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
-  const body = await c.req.json<{ name?: string }>().catch(() => null);
+  const body = await c.req.json<{ name?: string; click_id_param?: string | null }>().catch(() => null);
   if (!body?.name?.trim()) return c.json({ error: "Brand name required" }, 400);
   try {
-    const brand = await createBrand(c.env.DB, session.account_id, body.name);
+    const brand = await createBrand(
+      c.env.DB,
+      session.account_id,
+      body.name,
+      body.click_id_param,
+    );
     return c.json({ brand }, 201);
   } catch (error) {
     if (error instanceof BrandError) return c.json({ error: error.message }, error.status);
@@ -422,10 +427,17 @@ entities.post("/brands", async (c) => {
 entities.patch("/brands/:id", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
-  const body = await c.req.json<{ name?: string }>().catch(() => null);
-  if (!body?.name?.trim()) return c.json({ error: "Brand name required" }, 400);
+  const body = await c.req
+    .json<{ name?: string; click_id_param?: string | null }>()
+    .catch(() => null);
+  if (!body || (body.name === undefined && body.click_id_param === undefined)) {
+    return c.json({ error: "Brand name or click_id_param required" }, 400);
+  }
   try {
-    const brand = await updateBrand(c.env.DB, session.account_id, c.req.param("id"), body.name);
+    const brand = await updateBrand(c.env.DB, session.account_id, c.req.param("id"), {
+      name: body.name,
+      click_id_param: body.click_id_param,
+    });
     if (!brand) return c.json({ error: "Not found" }, 404);
     return c.json({ brand });
   } catch (error) {

@@ -633,7 +633,8 @@ CREATE TABLE IF NOT EXISTS brands (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id),
   name TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  click_id_param TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_brands_user_name ON brands(user_id, name COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_brands_user ON brands(user_id);

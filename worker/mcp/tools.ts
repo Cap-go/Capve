@@ -877,27 +877,40 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "create_brand",
     title: "Create brand",
-    description: "Create a brand. Link offers to it, then set the deal on the brand. Names are unique per account.",
-    inputSchema: schema({ name: str("Brand name shown on the offer, for example YesPlay.") }, ["name"]),
+    description:
+      "Create a brand. Link offers to it, then set the deal on the brand. Names are unique per account. Optional click_id_param is the query key Capve appends on redirect when a destination has no click-id macro (e.g. payload).",
+    inputSchema: schema(
+      {
+        name: str("Brand name shown on the offer, for example YesPlay."),
+        click_id_param: nullableStr(
+          "Query parameter name for Capve's click id on brand destinations (e.g. payload, afp, aff_click_id). Null or omit to leave unset.",
+        ),
+      },
+      ["name"],
+    ),
     annotations: write,
-    call: (a) => ({ method: "POST", path: "/api/entities/brands", body: pick(a, ["name"]) }),
+    call: (a) => ({ method: "POST", path: "/api/entities/brands", body: pick(a, ["name", "click_id_param"]) }),
   },
   {
     name: "update_brand",
     title: "Update brand",
-    description: "Rename a brand. The deal history stays on the brand.",
+    description:
+      "Rename a brand and/or set its click_id_param. The deal history stays on the brand. click_id_param is the query key Capve appends on redirect when a destination has no click-id macro.",
     inputSchema: schema(
       {
-        brand_id: str("Brand to rename; take its id from list_brands."),
+        brand_id: str("Brand to update; take its id from list_brands."),
         name: str("Replacement brand name. Must be unique in this account."),
+        click_id_param: nullableStr(
+          "Query parameter name for Capve's click id (e.g. payload). Null clears it. Omit to leave unchanged.",
+        ),
       },
-      ["brand_id", "name"],
+      ["brand_id"],
     ),
     annotations: write,
     call: (a) => ({
       method: "PATCH",
       path: `/api/entities/brands/${id(a, "brand_id")}`,
-      body: pick(a, ["name"]),
+      body: pick(a, ["name", "click_id_param"]),
     }),
   },
   {
