@@ -374,7 +374,25 @@ describe("drilldown, timezone, automation, tracking domains", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("https://hooks.example.com/capve");
-    expect(JSON.parse(String(init?.body))).toMatchObject({ zones: ["2002"], dimension: "sub1" });
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      event_type: "zones.blacklisted", zones: ["2002"], dimension: "sub1", campaign_id: program.id,
+    });
+    const path = `http://localhost/api/automation/rules/${rule!.id}/webhook-key`;
+    const credentials = await SELF.fetch(path, { method: "POST", headers });
+    expect(credentials.headers.get("cache-control")).toContain("no-store");
+    const { key } = await json<{ key: string }>(credentials);
+    expect(key).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(created.body)).not.toContain(key);
+    const signed = new Headers(init?.headers);
+    const timestamp = signed.get("X-Capve-Timestamp");
+    const encoder = new TextEncoder();
+    const hmac = await crypto.subtle.importKey("raw", encoder.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    const signature = signed.get("X-Capve-Signature")!;
+    expect(signature).toMatch(/^v1=[a-f0-9]{64}$/);
+    const bytes = Uint8Array.from(signature.slice(3).match(/../g)!, (pair) => parseInt(pair, 16));
+    expect(await crypto.subtle.verify("HMAC", hmac, bytes, encoder.encode(`${timestamp}.${init?.body}`))).toBe(true);
+    const other = await registerTestUser();
+    expect((await SELF.fetch(path, { method: "POST", headers: other.authHeaders })).status).toBe(404);
 
     // Second run: nothing new, no notification.
     const again = await evaluateAutomationRule(testEnv, (await getAutomationRule(env.DB, rule!.id, accountId))!);
@@ -401,6 +419,52 @@ describe("drilldown, timezone, automation, tracking domains", () => {
 
     const entry = list.body.blacklist.find((e) => e.value === "5005")!;
     expect((await api(`/api/automation/blacklist/${entry.id}`, { method: "DELETE" })).status).toBe(200);
+  });
+
+  it("delivers a filtered Grok Bot event and keeps the routine key private", async () => {
+    const { program, affiliateId } = await createCampaign("Agent alert", 50);
+    await insertClick(program.id, affiliateId, { sub1: "untrusted-zone", created_at: Date.now() - 60000 });
+    const key = crypto.randomUUID();
+    const url = "https://api2.cursor.sh/automations/webhook/sample-routine";
+    const create = (webhook_url: string, grok_bot_key?: string) =>
+      api<{ rule: { id: string; grok_bot: boolean } }>("/api/automation/rules", {
+        method: "POST",
+        body: JSON.stringify({
+          campaign_id: program.id, name: "untrusted-name", kind: "zone_blacklist",
+          min_clicks: 1, dimension: "sub1", webhook_url, grok_bot_key,
+        }),
+      });
+    expect((await create("https://example.com/automations/webhook/other", key)).status).toBe(400);
+    expect((await create(url)).status).toBe(400);
+    const created = await create(url, key);
+    expect(created.status).toBe(201);
+    expect(created.body.rule.grok_bot).toBe(true);
+    const ruleId = created.body.rule.id;
+    const path = `/api/automation/rules/${ruleId}`;
+    const rule = (await getAutomationRule(env.DB, ruleId, accountId))!;
+    expect(rule.grok_bot_key_encrypted).toMatch(/^v1\./);
+    expect(rule.grok_bot_key_encrypted).not.toContain(key);
+    const list = await api("/api/automation/rules");
+    const updated = await api(path, { method: "PATCH", body: JSON.stringify({ enabled: true }) });
+    for (const result of [created, list, updated]) {
+      expect(JSON.stringify(result.body)).not.toContain(key);
+      expect(JSON.stringify(result.body)).not.toContain("grok_bot_key_encrypted");
+    }
+    expect((await api(path + "/webhook-key", { method: "POST" })).status).toBe(404);
+
+    const post = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ success: true, runUuid: "example" }));
+    const result = await evaluateAutomationRule(env as unknown as Env, rule);
+    expect(result.notified.webhook).toBe(true);
+    expect(post).toHaveBeenCalledTimes(1);
+    const [target, init] = post.mock.calls[0];
+    expect(target).toBe(url);
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${key}`);
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      event_type: "zones.blacklisted", newly_blacklisted: 1, campaign_id: program.id,
+    });
+    expect(String(init?.body)).not.toContain("untrusted");
+    expect(String(init?.body)).not.toContain(key);
   });
 
   it("fires ROI/spend alerts once per window", async () => {
@@ -445,7 +509,12 @@ describe("drilldown, timezone, automation, tracking domains", () => {
     expect(mine.notified.webhook).toBe(true);
     const alertCalls = fetchMock.mock.calls.filter(([u]) => u === "https://hooks.example.com/alert");
     expect(alertCalls).toHaveLength(1);
-    expect(JSON.parse(String(alertCalls[0][1]?.body)).metrics.cost_cents).toBe(200);
+    const alert = JSON.parse(String(alertCalls[0][1]?.body));
+    expect(alert).toMatchObject({
+      event_type: "campaign.alert", event_id: expect.any(String), campaign_id: program.id,
+      metrics: { cost_cents: 200 }, thresholds: { roi_below: -50, spend_above_cents: 100 },
+    });
+    expect(alert.window_end_ms - alert.window_start_ms).toBe(6 * 3600000);
 
     const rule = await getAutomationRule(env.DB, created.body.rule.id, accountId);
     const second = await evaluateAutomationRule(env as unknown as Env, rule!);

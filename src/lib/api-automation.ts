@@ -34,6 +34,7 @@ export type AutomationRule = {
   window_hours: number;
   notify_email: string | null;
   webhook_url: string | null;
+  grok_bot: boolean;
   enabled: boolean;
   last_run_at: number | null;
   last_fired_at: number | null;
@@ -52,6 +53,7 @@ export type NewAutomationRule = {
   window_hours?: number;
   notify_email?: string;
   webhook_url?: string;
+  grok_bot_key?: string;
 };
 
 export type RuleEvaluation = {
@@ -59,6 +61,7 @@ export type RuleEvaluation = {
   fired: boolean;
   message: string | null;
   blacklisted: string[];
+  notified: { webhook: boolean; email: boolean };
 };
 
 export type ZoneBlacklistEntry = {
@@ -123,6 +126,8 @@ export const automationApi = {
     request<{ rules: AutomationRule[] }>(`/api/automation/rules?${qs({ campaign_id: campaignId })}`),
   createRule: (rule: NewAutomationRule) =>
     request<{ rule: AutomationRule }>("/api/automation/rules", { method: "POST", body: json(rule) }),
+  webhookKey: (ruleId: string) =>
+    request<{ key: string }>(`/api/automation/rules/${ruleId}/webhook-key`, { method: "POST" }),
   setRuleEnabled: (ruleId: string, enabled: boolean) =>
     request<{ rule: AutomationRule }>(`/api/automation/rules/${ruleId}`, {
       method: "PATCH",

@@ -1677,7 +1677,7 @@ function OverviewPanel({
         <NotesPanel canWrite={canWrite} entityId={selectedId} entityType="program" />
       )}
 
-      {section === "optimization" && <><BiddingPanel key={selectedId} campaignId={selectedId} canWrite={canWrite} /><AutomationPanel campaignId={selectedId} canWrite={canWrite} /></>}
+      {section === "optimization" && <><BiddingPanel key={selectedId} campaignId={selectedId} canWrite={canWrite} /><AutomationPanel key={`automation-${selectedId}`} campaignId={selectedId} canWrite={canWrite} /></>}
       {section === "paths" && (
         <PathEditor programId={selectedId} trackingOrigin={origin} canWrite={canWrite} />
       )}

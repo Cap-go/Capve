@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 
 type MockTab = "reports" | "assistant" | "creatives";
 
@@ -32,7 +32,51 @@ const total = ROWS.reduce(
   { clicks: 0, conv: 0, revenue: 0, cost: 0 },
 );
 
+const MOMENTS = [
+  "I found four PropellerAds zones that spent $614 without a first deposit.",
+  "With approval, I excluded those zones so spend could go to placements that convert.",
+  "Daily profit rose from $1,090 to $1,952 after the change. I’ll keep watching ROI.",
+];
+
 export function ProfitPreview() {
+  const preview = useRef<HTMLElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [moment, setMoment] = useState(3);
+  const [reducedMotion, setReducedMotion] = useState(false);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(preview.current!);
+    function syncMotion() {
+      setReducedMotion(reduced.matches);
+      if (reduced.matches) {
+        setPlaying(false);
+        setMoment(3);
+      }
+    }
+    syncMotion();
+    reduced.addEventListener("change", syncMotion);
+    if (!reduced.matches) {
+      setMoment(0);
+      setPlaying(true);
+    }
+    return () => {
+      observer.disconnect();
+      reduced.removeEventListener("change", syncMotion);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !playing || moment >= 2) return;
+    const timer = window.setTimeout(() => {
+      setMoment(moment + 1);
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [visible, playing, moment]);
+
+  const days = PROFIT_BY_DAY.slice(0, moment >= 2 ? 7 : 5);
   const last = PROFIT_BY_DAY.length - 1;
   const step = 540 / last;
   const peak = Math.max(...PROFIT_BY_DAY);
@@ -44,36 +88,56 @@ export function ProfitPreview() {
   }).join(" ");
 
   return (
-    <figure className="mk-preview mx-auto w-full max-w-xl">
-      <figcaption className="mk-muted text-sm font-medium">Net profit · Last 7 days · Sample data</figcaption>
+    <figure ref={preview} className="mk-preview mx-auto w-full max-w-xl" data-moment={moment} data-running={playing && visible}>
+      <figcaption className="mk-muted text-sm font-medium">Net profit · 7-day simulation</figcaption>
       <div className="mt-1 flex items-center gap-4">
-        <strong className="text-5xl font-semibold tracking-tight sm:text-6xl">{money(total.revenue - total.cost)}</strong>
+        <strong className="text-5xl font-semibold tracking-tight sm:text-6xl">{money(days.reduce((sum, day) => sum + day, 0))}</strong>
         <span className="rounded-full bg-[#e6fac2] px-3 py-1 text-sm font-semibold text-[#365611]">
-          +{roi(total.revenue, total.cost).toFixed(1)}% ROI
+          {moment >= 2 ? `+${roi(total.revenue, total.cost).toFixed(1)}% ROI` : "Day 5 of 7"}
         </span>
       </div>
       <svg viewBox="0 0 540 310" className="w-full overflow-visible" role="img"
-        aria-label={`Daily profit in dollars, oldest to newest: ${PROFIT_BY_DAY.join(", ")}`}>
+        aria-label={`Daily profit in dollars, oldest to newest: ${days.join(", ")}`}>
         <defs>
           <linearGradient id="profit-wash" x1="0" x2="0" y1="0" y2="1">
             <stop stopColor="#b4f042" stopOpacity=".78" />
             <stop offset="1" stopColor="#b4f042" stopOpacity="0" />
           </linearGradient>
         </defs>
-        <path d={`${curve} V310 H0 Z`} fill="url(#profit-wash)" className="[mask-image:linear-gradient(to_right,transparent,black_14%,black_88%,transparent)]" />
-        <path d={curve} fill="none" stroke="#73b20c" strokeWidth="4" strokeLinecap="round" />
-        <circle cx="540" cy={heights[last]} r="17" fill="#b4f042" opacity=".4" />
-        {heights.map((y, i) => (
-          <circle key={i} cx={i * step} cy={y} r={i === last ? 8 : 5} fill="#fff" stroke="#639e06" strokeWidth="3" />
-        ))}
+        <g className="mk-profit-plot" onAnimationEnd={() => { setMoment(3); setPlaying(false); }}>
+          <path d={`${curve} V310 H0 Z`} fill="url(#profit-wash)" className="[mask-image:linear-gradient(to_right,transparent,black_14%,black_88%,transparent)]" />
+          <path d={curve} fill="none" stroke="#73b20c" strokeWidth="4" strokeLinecap="round" />
+          <circle cx="540" cy={heights[last]} r="17" fill="#b4f042" opacity=".4" />
+          {heights.map((y, i) => (
+            <circle key={i} cx={i * step} cy={y} r={i === last ? 8 : 5} fill="#fff" stroke="#639e06" strokeWidth="3" />
+          ))}
+        </g>
+        <g transform={`translate(${4 * step} ${heights[4]})`}>
+          <circle r="19" fill="#b4f042" opacity=".55" />
+          <circle r="10" stroke="white" strokeWidth="3" fill="#151515" />
+          <path d="M0 -12 V-42" stroke="#151515" strokeDasharray="3 3" />
+          <rect x="-58" y="-68" width="116" height="28" rx="14" fill="#151515" />
+          <text y="-49" textAnchor="middle" fill="#b4f042" fontSize="15" fontWeight="600">
+            {moment === 0 ? "Spend alert" : "AI adjusted"}
+          </text>
+        </g>
       </svg>
       <div className="relative mr-[3%] ml-auto -mt-[21%] max-w-[21rem] rounded-2xl bg-white p-5 shadow-[0_14px_38px_-12px_#26390833] ring-1 ring-black/5">
         <div className="flex items-center gap-2 font-semibold">
           <img src="/logo.svg" alt="" width="24" height="24" /> Ask Capve
+          <button type="button" className="mk-muted ml-auto min-h-8 px-1 text-sm font-medium underline-offset-4 hover:underline active:opacity-70"
+            onClick={() => {
+              if (reducedMotion) {
+                setMoment(moment === 3 ? 0 : moment === 0 ? 1 : 3);
+                return;
+              }
+              if (!playing && moment === 3) setMoment(0);
+              setPlaying(!playing);
+            }}>
+            {reducedMotion ? (moment >= 2 ? "View steps" : "Next") : playing ? "Pause" : moment === 3 ? "Replay" : "Resume"}
+          </button>
         </div>
-        <p className="mt-2 text-sm leading-relaxed">
-          Four PropellerAds zones spent <strong>$614</strong> without a first deposit. Want to exclude them?
-        </p>
+        <p className="mt-2 min-h-[4.875em] text-sm leading-relaxed">{MOMENTS[Math.min(moment, 2)]}</p>
       </div>
     </figure>
   );

@@ -24,6 +24,9 @@ jobs:
       - name: Run tests (including bidding beta and OAuth security regressions)
         run: bun run test
 
+      - name: Test agent webhook relay
+        run: node --test scripts/agent-relay.test.mjs
+
       - name: Check MCP SDK interoperability and OAuth flows
         run: bun run test:mcp:clients
 
