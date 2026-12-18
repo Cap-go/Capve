@@ -111,6 +111,8 @@ export type RoutingContext = {
   external_id?: string | null;
   /** Public LP → offer click URL (`/lp/{click_id}`). */
   lp_click_url?: string | null;
+  /** Brand's optional click-id query key (joined on the redirect hot path). */
+  brand_click_id_param?: string | null;
   subs?: Partial<Record<string, string | null>>;
 };
 

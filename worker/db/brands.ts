@@ -1,3 +1,4 @@
+import { parseClickIdParam } from "../../shared/click-id-param";
 import { id } from "../lib/utils";
 import { urlToken } from "../lib/url-token";
 import {
@@ -12,9 +13,16 @@ export type Brand = {
   user_id: string;
   name: string;
   created_at: number;
+  /** Query key Capve appends on redirect when the destination has no click-id macro. */
+  click_id_param: string | null;
 };
 
 export type BrandWithDeals = Brand & { deals: Deal[] };
+
+export type BrandPatch = {
+  name?: string;
+  click_id_param?: string | null;
+};
 
 export class BrandError extends Error {
   constructor(
@@ -32,6 +40,12 @@ function cleanName(name: string): string {
   return trimmed;
 }
 
+function cleanClickIdParam(raw: unknown): string | null {
+  const parsed = parseClickIdParam(raw);
+  if (!parsed.ok) throw new BrandError(parsed.error);
+  return parsed.value ?? null;
+}
+
 export async function listBrands(
   db: D1Database,
   accountId: string,
@@ -41,7 +55,9 @@ export async function listBrands(
   const [timezone, listed, deals] = await Promise.all([
     getAccountTimezone(db, accountId),
     db
-      .prepare("SELECT id, user_id, name, created_at FROM brands WHERE user_id = ? ORDER BY name")
+      .prepare(
+        "SELECT id, user_id, name, created_at, click_id_param FROM brands WHERE user_id = ? ORDER BY name",
+      )
       .bind(accountId)
       .all<Brand>(),
     listDealsForAccount(db, accountId),
@@ -52,28 +68,44 @@ export async function listBrands(
     if (rows) rows.push(deal);
     else byBrand.set(deal.brand_id, [deal]);
   }
-  const brands = (listed.results ?? []).map((brand) => ({ ...brand, deals: byBrand.get(brand.id) ?? [] }));
+  const brands = (listed.results ?? []).map((brand) => ({
+    ...brand,
+    click_id_param: brand.click_id_param ?? null,
+    deals: byBrand.get(brand.id) ?? [],
+  }));
   return { timezone, brands };
 }
 
 export async function getBrand(db: D1Database, accountId: string, brandId: string): Promise<Brand | null> {
-  return db
-    .prepare("SELECT id, user_id, name, created_at FROM brands WHERE id = ? AND user_id = ?")
+  const row = await db
+    .prepare(
+      "SELECT id, user_id, name, created_at, click_id_param FROM brands WHERE id = ? AND user_id = ?",
+    )
     .bind(brandId, accountId)
     .first<Brand>();
+  if (!row) return null;
+  return { ...row, click_id_param: row.click_id_param ?? null };
 }
 
-export async function createBrand(db: D1Database, accountId: string, name: string): Promise<Brand> {
+export async function createBrand(
+  db: D1Database,
+  accountId: string,
+  name: string,
+  clickIdParam?: string | null,
+): Promise<Brand> {
   const brand: Brand = {
     id: id("brd"),
     user_id: accountId,
     name: cleanName(name),
     created_at: Date.now(),
+    click_id_param: cleanClickIdParam(clickIdParam ?? null),
   };
   try {
     await db
-      .prepare("INSERT INTO brands (id, user_id, name, created_at) VALUES (?, ?, ?, ?)")
-      .bind(brand.id, brand.user_id, brand.name, brand.created_at)
+      .prepare(
+        "INSERT INTO brands (id, user_id, name, created_at, click_id_param) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(brand.id, brand.user_id, brand.name, brand.created_at, brand.click_id_param)
       .run();
   } catch (error) {
     if (isNameConflict(error)) throw new BrandError(`A brand named "${brand.name}" already exists`, 409);
@@ -87,22 +119,31 @@ export async function updateBrand(
   db: D1Database,
   accountId: string,
   brandId: string,
-  name: string,
+  patch: BrandPatch,
 ): Promise<Brand | null> {
-  const next = cleanName(name);
   const existing = await getBrand(db, accountId, brandId);
   if (!existing) return null;
+  if (patch.name === undefined && patch.click_id_param === undefined) {
+    throw new BrandError("Nothing to update");
+  }
+
+  const nextName = patch.name !== undefined ? cleanName(patch.name) : existing.name;
+  const nextParam =
+    patch.click_id_param !== undefined
+      ? cleanClickIdParam(patch.click_id_param)
+      : existing.click_id_param;
+
   try {
     await db
-      .prepare("UPDATE brands SET name = ? WHERE id = ? AND user_id = ?")
-      .bind(next, brandId, accountId)
+      .prepare("UPDATE brands SET name = ?, click_id_param = ? WHERE id = ? AND user_id = ?")
+      .bind(nextName, nextParam, brandId, accountId)
       .run();
   } catch (error) {
-    if (isNameConflict(error)) throw new BrandError(`A brand named "${next}" already exists`, 409);
+    if (isNameConflict(error)) throw new BrandError(`A brand named "${nextName}" already exists`, 409);
     throw error;
   }
-  if (next !== existing.name) await relinkUnlockedCampaignBrands(db, accountId);
-  return { ...existing, name: next };
+  if (nextName !== existing.name) await relinkUnlockedCampaignBrands(db, accountId);
+  return { ...existing, name: nextName, click_id_param: nextParam };
 }
 
 /** Deletes a brand and its deal history when no offer still uses it. */

@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { api, type CampaignCreative } from "../lib/api";
+import { ClickIdUrlHint } from "./ClickIdUrlHint";
 import { CopyButton, ErrorBox, Field } from "./ui";
 
 const STATUS_LABEL = { active: "On", off: "Off", archived: "Archived" } as const;
@@ -11,7 +12,16 @@ function historyAction(action: string): string {
   return "On/off";
 }
 
-export function CampaignCreativeList({ programId, canWrite }: { programId: string; canWrite: boolean }) {
+export function CampaignCreativeList({
+  programId,
+  canWrite,
+  brandClickIdParam,
+}: {
+  programId: string;
+  canWrite: boolean;
+  /** Campaign brand's click-id query key, when set. */
+  brandClickIdParam?: string | null;
+}) {
   const [rows, setRows] = useState<CampaignCreative[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -64,15 +74,18 @@ export function CampaignCreativeList({ programId, canWrite }: { programId: strin
             maxLength={120}
             required
           />
-          <Field
-            label="Destination URL"
-            value={destination}
-            onChange={(e) => setDestination(e.target.value)}
-            placeholder="https://brand.example/landing?cid={clickid}"
-            autoCapitalize="none"
-            spellCheck={false}
-            required
-          />
+          <div className="sm:col-span-2 min-w-0">
+            <Field
+              label="Destination URL"
+              value={destination}
+              onChange={(e) => setDestination(e.target.value)}
+              placeholder="https://brand.example/landing?cid={clickid}"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+            />
+            <ClickIdUrlHint url={destination} brandClickIdParam={brandClickIdParam} />
+          </div>
           <div className="sm:col-span-2">
             <button className="btn btn-primary" disabled={busy} type="submit">
               {busy ? "Adding…" : "Add creative"}
@@ -91,6 +104,7 @@ export function CampaignCreativeList({ programId, canWrite }: { programId: strin
             programId={programId}
             creative={row}
             canWrite={canWrite}
+            brandClickIdParam={brandClickIdParam}
             onChange={reload}
             onError={setError}
           />
@@ -104,12 +118,14 @@ function CreativeRow({
   programId,
   creative,
   canWrite,
+  brandClickIdParam,
   onChange,
   onError,
 }: {
   programId: string;
   creative: CampaignCreative;
   canWrite: boolean;
+  brandClickIdParam?: string | null;
   onChange: () => Promise<void>;
   onError: (message: string) => void;
 }) {
@@ -169,14 +185,17 @@ function CreativeRow({
       {canWrite ? (
         <form className="mt-3 grid gap-3" onSubmit={onSave}>
           <Field label="Name" value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required />
-          <Field
-            label="Destination URL"
-            value={destination}
-            onChange={(e) => setDestination(e.target.value)}
-            autoCapitalize="none"
-            spellCheck={false}
-            required
-          />
+          <div>
+            <Field
+              label="Destination URL"
+              value={destination}
+              onChange={(e) => setDestination(e.target.value)}
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+            />
+            <ClickIdUrlHint url={destination} brandClickIdParam={brandClickIdParam} />
+          </div>
           <div className="flex flex-wrap gap-2">
             <button className="btn btn-primary" disabled={busy || !dirty} type="submit">
               Save

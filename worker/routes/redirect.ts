@@ -13,6 +13,7 @@ import { getOrCreateCampaignAffiliate, getRotationConfig } from "../db/routing";
 import type { Env } from "../types";
 import { affiliateCookie, isSecureRequest } from "../lib/auth";
 import {
+  appendAttributionParams,
   fallbackDestination,
   finalizePathDestination,
   newVisitorKey,
@@ -27,7 +28,7 @@ import { backgroundTasks } from "../lib/background";
 import { fireTriggerWebhooks } from "../lib/triggers";
 import { id } from "../lib/utils";
 import { activeCreativeDestination, readCreativeParam } from "../lib/creatives";
-import { parseHttpUrl, resolveRedirectTarget, withQueryParam } from "../lib/urls";
+import { parseHttpUrl, resolveRedirectTarget } from "../lib/urls";
 import { buildClickContext, SUB_KEYS } from "../lib/click-context";
 import { applySourceTokens } from "../lib/source-templates";
 import { parseTokenJson } from "../db/sources";
@@ -114,6 +115,8 @@ async function handleClickRedirect(
     source_template?: string | null;
     /** Custom tracking domain of the campaign; LP click URLs use it. */
     tracking_hostname?: string | null;
+    /** Brand click-id query key from the hot-path join (null when unset). */
+    brand_click_id_param?: string | null;
   },
   affiliate: { id: string; code: string },
   creativeParam?: string | null,
@@ -265,6 +268,7 @@ async function handleClickRedirect(
     country: clickContext.country,
     external_id: clickContext.external_id,
     lp_click_url: lpClickUrl(c.env.APP_URL, program.tracking_hostname, c.req.url, clickId, lpToken),
+    brand_click_id_param: program.brand_click_id_param ?? null,
     subs,
   };
 
@@ -475,13 +479,14 @@ lp.get("/:clickId", async (c) => {
       return c.text("Offer not found", 404);
     }
     const row = await c.env.DB.prepare(
-      `SELECT p.status AS program_status, o.url AS offer_url
+      `SELECT p.status AS program_status, o.url AS offer_url, b.click_id_param AS brand_click_id_param
        FROM programs p
        LEFT JOIN offers o ON o.id = ? AND o.user_id = p.user_id
+       LEFT JOIN brands b ON b.id = p.brand_id
        WHERE p.id = ?`,
     )
       .bind(payload.offer_id, payload.program_id)
-      .first<{ program_status: string; offer_url: string | null }>();
+      .first<{ program_status: string; offer_url: string | null; brand_click_id_param: string | null }>();
     if (!row || row.program_status !== "active") {
       return c.text("Campaign not found", 404);
     }
@@ -498,6 +503,7 @@ lp.get("/:clickId", async (c) => {
       lander_id: payload.lander_id,
       country: payload.country,
       external_id: payload.external_id,
+      brand_click_id_param: row.brand_click_id_param,
       subs: payload.subs,
     };
     const parsed = parseHttpUrl(substituteMacros(liveOfferUrl, ctx));
@@ -546,8 +552,7 @@ lp.get("/:clickId", async (c) => {
       writeLpClickDataPoint(ae, lpEvent);
     }
     const queued = await queueVisit(payload.program_id, payload.created_at, now, alreadyLpClicked, lpEvent);
-    let url = withQueryParam(parsed, "velo_ref", payload.affiliate_code);
-    url = withQueryParam(url, "click_id", payload.id);
+    const url = appendAttributionParams(parsed, ctx, liveOfferUrl);
     const headers = new Headers({ Location: url.toString() });
     if (!alreadyLpClicked || retryRepair) {
       headers.append(
@@ -608,6 +613,7 @@ lp.get("/:clickId", async (c) => {
           lander_id: enriched?.lander_id ?? null,
           country,
           external_id: enriched?.external_id ?? null,
+          brand_click_id_param: target.brand_click_id_param,
           subs,
         };
         const parsed = parseHttpUrl(substituteMacros(target.offer_url, ctx));
@@ -655,8 +661,15 @@ lp.get("/:clickId", async (c) => {
         }
         const queued = await queueVisit(signed.program_id, lpEvent.created_at, now, alreadyLpClicked, lpEvent);
 
-        let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
-        url = withQueryParam(url, "click_id", clickId);
+        const url = appendAttributionParams(
+          parsed,
+          {
+            velo_ref: target.affiliate_code,
+            click_id: clickId,
+            brand_click_id_param: target.brand_click_id_param,
+          },
+          target.offer_url,
+        );
         const headers = new Headers({ Location: url.toString() });
         if (!alreadyLpClicked || retryRepair) {
           headers.append(
@@ -697,6 +710,7 @@ lp.get("/:clickId", async (c) => {
           lander_id: archived.lander_id ?? null,
           country: archived.country ?? null,
           external_id: archived.external_id ?? null,
+          brand_click_id_param: target.brand_click_id_param,
           subs,
         };
         const parsed = parseHttpUrl(substituteMacros(target.offer_url, ctx));
@@ -707,8 +721,7 @@ lp.get("/:clickId", async (c) => {
         const alreadyLpClicked =
           archived.lp_clicked_at != null || hasLpClickedCookie(cookieHeader, clickId);
         const queued = await queueVisit(archived.program_id, archived.created_at, now, alreadyLpClicked);
-        let url = withQueryParam(parsed, "velo_ref", target.affiliate_code);
-        url = withQueryParam(url, "click_id", archived.id);
+        const url = appendAttributionParams(parsed, ctx, target.offer_url);
         const headers = new Headers({ Location: url.toString() });
         if (!alreadyLpClicked || retryRepair) {
           headers.append(
@@ -741,6 +754,7 @@ lp.get("/:clickId", async (c) => {
     lander_id: click.lander_id,
     country: click.country,
     external_id: click.external_id,
+    brand_click_id_param: click.brand_click_id_param,
     subs: Object.fromEntries(SUB_KEYS.map((key) => [key, click[key]])),
   };
   const parsed = parseHttpUrl(substituteMacros(click.offer_url, ctx));
@@ -795,8 +809,7 @@ lp.get("/:clickId", async (c) => {
     if (ae && isSignedClickId(click.id) && !hasCookie) writeLpClickDataPoint(ae, lpEvent);
   }
 
-  let url = withQueryParam(parsed, "velo_ref", affiliate.code);
-  url = withQueryParam(url, "click_id", click.id);
+  const url = appendAttributionParams(parsed, ctx, click.offer_url);
   if ((isSignedClickId(click.id) && !hasCookie) || retryRepair || !queued) {
     c.header("Set-Cookie", lpClickedCookieHeader(cookieHeader, click.id, isSecureRequest(new URL(c.req.url)), !queued), { append: true });
   }

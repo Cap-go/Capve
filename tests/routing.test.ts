@@ -181,4 +181,70 @@ describe("campaign routing", () => {
     const url = new URL(location);
     expect(url.origin + url.pathname).toBe(MERCHANT_DESTINATION);
   });
+
+  it("appends brand click_id_param on redirect without duplicating macros", async () => {
+    const brandRes = await SELF.fetch("http://localhost/api/entities/brands", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: `Brand Param ${Date.now()}`, click_id_param: "payload" }),
+    });
+    expect(brandRes.status).toBe(201);
+    const { brand } = await json<{ brand: { id: string; click_id_param: string } }>(brandRes);
+    expect(brand.click_id_param).toBe("payload");
+
+    const programRes = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: `Brand click param ${Date.now()}`,
+        destination_url: "https://merchant.example.com/land",
+        brand_id: brand.id,
+        brand_locked: true,
+      }),
+    });
+    expect(programRes.status).toBe(201);
+    const { program } = await json<{ program: { campaign_key: string } }>(programRes);
+
+    const clickRes = await SELF.fetch(`http://localhost/c/${program.campaign_key}`, {
+      redirect: "manual",
+    });
+    expect(clickRes.status).toBe(302);
+    const url = new URL(clickRes.headers.get("Location")!);
+    const clickId = url.searchParams.get("click_id");
+    expect(clickId).toMatch(/^clk_/);
+    expect(url.searchParams.get("payload")).toBe(clickId);
+    expect(url.searchParams.get("velo_ref")).toMatch(/^c_/);
+  });
+
+  it("auto-appends payload for MyAffiliates record.* creative destinations", async () => {
+    const destination =
+      "https://record.inkabet.pe/_4GH1L7a-oLyNh3zv6JTtXGNd7ZgqdRLk/1/";
+    const programRes = await SELF.fetch("http://localhost/api/programs", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: `MA auto ${Date.now()}`,
+        destination_url: destination,
+      }),
+    });
+    expect(programRes.status).toBe(201);
+    const { program } = await json<{ program: { campaign_key: string } }>(programRes);
+
+    const clickRes = await SELF.fetch(`http://localhost/c/${program.campaign_key}`, {
+      redirect: "manual",
+    });
+    expect(clickRes.status).toBe(302);
+    const url = new URL(clickRes.headers.get("Location")!);
+    const clickId = url.searchParams.get("click_id");
+    expect(url.searchParams.get("payload")).toBe(clickId);
+  });
+
+  it("rejects invalid brand click_id_param", async () => {
+    const res = await SELF.fetch("http://localhost/api/entities/brands", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: `Bad Param ${Date.now()}`, click_id_param: "bad param" }),
+    });
+    expect(res.status).toBe(400);
+  });
 });

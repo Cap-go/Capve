@@ -21,6 +21,8 @@ export type AffiliateLinkTarget = {
   source_template: string | null;
   /** Campaign's custom tracking domain hostname (null = APP_URL). */
   tracking_hostname: string | null;
+  /** Brand click-id query key (null when unbranded or unset). */
+  brand_click_id_param: string | null;
 };
 
 /** Affiliate link code → affiliate + campaign in one round trip. */
@@ -32,12 +34,14 @@ export async function getAffiliateLinkTarget(db: D1Database, code: string) {
         p.traffic_source_id,
         ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
         tss.tokens AS source_tokens, tss.template AS source_template,
-        td.hostname AS tracking_hostname
+        td.hostname AS tracking_hostname,
+        b.click_id_param AS brand_click_id_param
        FROM affiliates a
        JOIN programs p ON p.id = a.program_id
        LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
+       LEFT JOIN brands b ON b.id = p.brand_id
        WHERE a.code = ?`,
     )
     .bind(code)
@@ -53,11 +57,13 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
         ts.cost_type AS source_cost_type, ts.default_cost_cents AS source_default_cost_cents,
         tss.tokens AS source_tokens, tss.template AS source_template,
         td.hostname AS tracking_hostname,
+        b.click_id_param AS brand_click_id_param,
         a.id AS affiliate_id, a.code AS affiliate_code
        FROM programs p
        LEFT JOIN traffic_sources ts ON ts.id = p.traffic_source_id
        LEFT JOIN traffic_source_settings tss ON tss.traffic_source_id = p.traffic_source_id
        LEFT JOIN tracking_domains td ON td.id = p.tracking_domain_id AND td.user_id = p.user_id
+       LEFT JOIN brands b ON b.id = p.brand_id
        LEFT JOIN affiliates a ON a.program_id = p.id AND a.code = 'c_' || ?
        WHERE p.campaign_key = ?`,
     )
@@ -74,6 +80,7 @@ export async function getCampaignLinkTarget(db: D1Database, campaignKey: string)
       source_tokens: string | null;
       source_template: string | null;
       tracking_hostname: string | null;
+      brand_click_id_param: string | null;
       affiliate_id: string | null;
       affiliate_code: string | null;
     }>();
@@ -102,6 +109,7 @@ export type LpClickTarget = TrackedClick & {
   campaign_key: string | null;
   affiliate_code: string | null;
   offer_url: string | null;
+  brand_click_id_param: string | null;
 };
 
 /**
@@ -118,11 +126,13 @@ export async function getLpClickTarget(db: D1Database, clickId: string) {
         c.is_unique, c.is_bot, c.lp_clicked_at, c.created_at,
         p.user_id AS program_user_id, p.status AS program_status, p.campaign_key, c.traffic_source_id,
         a.code AS affiliate_code,
-        o.url AS offer_url
+        o.url AS offer_url,
+        b.click_id_param AS brand_click_id_param
        FROM converted_clicks c
        JOIN programs p ON p.id = c.program_id
        LEFT JOIN affiliates a ON a.id = c.affiliate_id
        LEFT JOIN offers o ON o.id = c.offer_id AND o.user_id = p.user_id
+       LEFT JOIN brands b ON b.id = p.brand_id
        WHERE c.id = ?`,
     )
     .bind(clickId)
@@ -136,6 +146,7 @@ export type SignedLpTarget = {
   traffic_source_id: string | null;
   affiliate_code: string | null;
   offer_url: string | null;
+  brand_click_id_param: string | null;
 };
 
 /**
@@ -152,10 +163,12 @@ export async function getSignedLpTarget(
     .prepare(
       `SELECT p.id AS program_id, p.status AS program_status, p.campaign_key, p.traffic_source_id,
         a.code AS affiliate_code,
-        o.url AS offer_url
+        o.url AS offer_url,
+        b.click_id_param AS brand_click_id_param
        FROM programs p
        JOIN affiliates a ON a.id = ? AND a.program_id = p.id
        JOIN offers o ON o.id = ? AND o.user_id = p.user_id
+       LEFT JOIN brands b ON b.id = p.brand_id
        WHERE p.id = ?`,
     )
     .bind(affiliateId, offerId, programId)

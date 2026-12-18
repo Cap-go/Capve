@@ -86,6 +86,7 @@ import { initialCampaignRange, type PeriodRange } from "../components/PeriodSele
 import { CampaignPerformance } from "../components/CampaignPerformance";
 import { CampaignCreatives } from "../components/CampaignCreatives";
 import { CampaignCreativeList } from "../components/CampaignCreativeList";
+import { ClickIdUrlHint } from "../components/ClickIdUrlHint";
 import {
   CAMPAIGN_SECTIONS,
   CAMPAIGNS_LIST_PATH,
@@ -828,6 +829,14 @@ function DashboardContent({ page }: { page: DashboardView }) {
                   value={destinationUrl}
                   onChange={(e) => setDestinationUrl(e.target.value)}
                 />
+                <ClickIdUrlHint
+                  url={destinationUrl}
+                  brandClickIdParam={
+                    newBrand.locked && newBrand.brandId
+                      ? brands.find((brand) => brand.id === newBrand.brandId)?.click_id_param
+                      : null
+                  }
+                />
                 <p className="text-sm text-[var(--velo-muted)]">
                   Leave empty to route through paths. Copy <span className="mono">{"{click_id}"}</span> or{" "}
                   <span className="mono">{"{clickid}"}</span> into the network sub ID, as in the example.{" "}
@@ -1555,6 +1564,16 @@ function OverviewPanel({
               value={draft.destination}
               onChange={(e) => setDraft({ ...draft, destination: e.target.value })}
             />
+            <ClickIdUrlHint
+              url={draft.destination}
+              brandClickIdParam={
+                draft.brandChoice !== "auto" && draft.brandChoice !== "none"
+                  ? brands.find((brand) => brand.id === draft.brandChoice)?.click_id_param
+                  : selectedProgram.brand_id
+                    ? brands.find((brand) => brand.id === selectedProgram.brand_id)?.click_id_param
+                    : null
+              }
+            />
             <p className="text-sm text-[var(--velo-muted)]">
               Leave empty to route through paths. Copy <span className="mono">{"{click_id}"}</span> or{" "}
               <span className="mono">{"{clickid}"}</span> into the network sub ID, as in the example.{" "}
@@ -1690,7 +1709,16 @@ function OverviewPanel({
       {section === "budget" && <CampaignSourcePanel programId={selectedId} canWrite={canWrite} />}
       {section === "creatives" && (
         <>
-          <CampaignCreativeList key={selectedId} programId={selectedId} canWrite={canWrite} />
+          <CampaignCreativeList
+            key={selectedId}
+            programId={selectedId}
+            canWrite={canWrite}
+            brandClickIdParam={
+              selectedProgram.brand_id
+                ? brands.find((brand) => brand.id === selectedProgram.brand_id)?.click_id_param
+                : null
+            }
+          />
           {!reportsLocked && <CampaignCreatives key={`${selectedId}-report`} programId={selectedId} />}
         </>
       )}
