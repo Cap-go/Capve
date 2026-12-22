@@ -9,9 +9,9 @@ export const FEATURES: Feature[] = [
     icon: "cursor",
     name: "Click tracking",
     summary: "Fast global redirects with geo, device, ISP, 10 sub IDs and cost",
-    title: "Fast global click tracking for casino & performance affiliates",
+    title: "Fast global click tracking for affiliates",
     description:
-      "Track casino affiliate traffic with geo, device, source tokens, external click IDs and per-click cost. Connect each click to its lander, offer and conversion events.",
+      "Track affiliate traffic with geo, device, source tokens, external click IDs and per-click cost. Tie every click to its lander, offer and conversions.",
     eyebrow: "Click tracking",
     h1: "Know which traffic reached each casino offer.",
     lead: "Keep the source, zone, creative and cost attached to each click. Capve redirects visitors through your landers and offers, then connects the affiliate program's registration and FTD postbacks to that traffic.",
@@ -96,7 +96,7 @@ export const FEATURES: Feature[] = [
     summary: "Binom-style postbacks, events, status updates, outgoing postbacks",
     title: "S2S postback tracking with registration and FTD events",
     description:
-      "Server-to-server conversion tracking: Binom-style postback URLs, registration and FTD events, status updates, a postback key, outgoing postbacks to traffic sources and a JSON convert API.",
+      "Binom-style S2S postbacks for registrations, FTDs and status updates, plus postback keys, outgoing postbacks and a JSON convert API.",
     eyebrow: "Postback tracking",
     h1: "Registrations, FTDs and deposits. Separate events.",
     lead: "Your casino affiliate program calls Capve with a click ID and event. Record registrations, first-time deposits and repeat deposits separately, with the payout and status the program reports. Forward selected events to your traffic source.",
@@ -188,7 +188,7 @@ export const FEATURES: Feature[] = [
     summary: "Rules, paths, weighted landers and offers, LP clicks",
     title: "Casino offer routing, lander tests and traffic rotation",
     description:
-      "Route each click by geo, device, OS, browser, ISP, language, time or sub ID. Weighted, sticky, pinned or top-to-bottom rotation across landers and offers, with LP click tracking.",
+      "Route clicks by geo, device, OS, browser, ISP, time or sub ID. Weighted, sticky, pinned or sequential rotation with LP click tracking.",
     eyebrow: "Routing",
     h1: "Test casino offers with rules and weights.",
     lead: "Match traffic to the casino offers and landers you choose for each geo and device. Split traffic by weight, then compare registrations, FTDs and reported revenue for each variant.",
@@ -259,7 +259,7 @@ export const FEATURES: Feature[] = [
     summary: "Blocklists, datacenter ASNs and safe pages",
     title: "Bot filtering and click fraud protection for paid traffic",
     description:
-      "Flag bot clicks with account blocklists for IPs, CIDR ranges, ASNs and user agents, an optional datacenter-ASN filter and a per-campaign safe page. Bots stay out of your conversion rates.",
+      "Flag bot clicks with IP, CIDR, ASN and UA blocklists, optional datacenter-ASN filtering and per-campaign safe pages.",
     eyebrow: "Anti-fraud",
     h1: "Keep bots out of your numbers.",
     lead: "Capve flags suspicious clicks before they reach an offer. Route them like everyone else, or send them to a safe page, and judge your sources on human traffic.",
@@ -316,9 +316,9 @@ export const FEATURES: Feature[] = [
     icon: "reports",
     name: "Reports and drilldown",
     summary: "ROI by any dimension, 4-level drilldown, CSV",
-    title: "Casino affiliate reports: cost per FTD, offer ROI and drilldown",
+    title: "Affiliate reports: FTDs, ROI & drilldown",
     description:
-      "Campaign reports with clicks, uniques, bots, LP clicks, conversions per event, revenue, cost, profit, ROI, EPC and CR, grouped by country, device, sub ID, offer or lander, with a 4-level drilldown and CSV export.",
+      "Campaign reports with clicks, uniques, bots, FTDs, revenue, cost, profit, ROI and EPC, grouped by any dimension with 4-level drilldown and CSV export.",
     eyebrow: "Reports",
     h1: "Compare traffic cost with FTDs and reported revenue.",
     lead: "Drill from a casino campaign into its zones, geos, landers and offers. See registration and FTD counts beside spend, cost per event and ROI, using the payouts your affiliate programs report.",
@@ -380,7 +380,7 @@ export const FEATURES: Feature[] = [
     name: "AI and MCP server",
     summary: `${MCP_TOOL_COUNT} MCP tools for Claude, Cursor and VS Code`,
     title: "Casino affiliate workflows through MCP and AI assistants",
-    description: `Connect Claude, Cursor, VS Code or any MCP client to Capve. ${MCP_TOOL_COUNT} tools for casino campaign setup, offer rotation, registration and FTD reports, postbacks and traffic costs.`,
+    description: `Connect Claude, Cursor, VS Code or any MCP client. ${MCP_TOOL_COUNT} tools for campaigns, offer rotation, FTD reports, postbacks and traffic costs.`,
     eyebrow: "AI and MCP",
     h1: "Give your assistant the affiliate workflow.",
     lead: `Use ${MCP_TOOL_COUNT} MCP tools to compare cost per FTD, set up casino offers, change lander weights and inspect postbacks. Connect an MCP client through OAuth or a personal API token, then review the changes it proposes.`,
@@ -454,7 +454,7 @@ export const FEATURES: Feature[] = [
     icon: "bolt",
     name: "Automation and costs",
     summary: "Zone blacklists, ROI alerts, cost sync",
-    title: "Casino traffic monitoring, zone blacklists and cost updates",
+    title: "Zone blacklists, alerts & cost sync",
     description:
       "Review casino traffic with no FTDs, record zones for a source blocklist, set ROI and spend alerts, and keep recorded traffic costs current.",
     eyebrow: "Automation",
@@ -515,7 +515,7 @@ export const FEATURES: Feature[] = [
     summary: "Public source on GitHub, full export, no license server",
     title: "Open-source affiliate tracker with zero vendor lock-in",
     description:
-      "Capve's source is public on GitHub under AGPL-3.0. Use the managed service at capve.app from $29/month, or self-host your own copy. No VPS ops, no license server, no lock-in.",
+      "Public AGPL-3.0 source on GitHub. Use hosted Capve from $29/mo or self-host your own copy with zero VPS ops, license servers or lock-in.",
     eyebrow: "Open source",
     h1: "A tracker you can read, verify and leave anytime.",
     lead: "Capve's source is public on GitHub. Use capve.app for managed global tracking from $29/month, or run your own instance anytime. Your data model, postback URLs and API stay the same either way.",

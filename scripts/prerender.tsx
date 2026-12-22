@@ -22,10 +22,12 @@ import { AuthProvider } from "../src/lib/auth";
 import { COMPETITORS } from "../src/marketing/content/competitors";
 import { MCP_TOOL_COUNT } from "../src/marketing/content/features";
 import { absoluteUrl, LISTED_PAGES, PAGES, type PageMeta } from "../src/marketing/registry";
+import { NotFoundPage } from "../src/pages/NotFound";
 
 const OUT_DIR = fileURLToPath(new URL("../dist/client/", import.meta.url));
 const META_BLOCK = /<!-- page-meta:start[\s\S]*?<!-- page-meta:end -->/;
 const ROOT = '<div id="root"></div>';
+const INDEXABLE_ROBOTS = "index,follow,max-image-preview:large,max-snippet:-1,max-video-preview:-1";
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -38,8 +40,9 @@ function headTags(meta: PageMeta): string {
   const tags = [
     `<title>${title}</title>`,
     `<meta name="description" content="${description}" />`,
-    ...(meta.robots ? [`<meta name="robots" content="${escapeHtml(meta.robots)}" />`] : []),
+    `<meta name="robots" content="${escapeHtml(meta.robots ?? INDEXABLE_ROBOTS)}" />`,
     `<link rel="canonical" href="${url}" />`,
+    `<meta property="og:type" content="${meta.ogType ?? "website"}" />`,
     `<meta property="og:url" content="${url}" />`,
     `<meta property="og:title" content="${title}" />`,
     `<meta property="og:description" content="${description}" />`,
@@ -112,7 +115,31 @@ for (const page of PAGES) {
   writeFileSync(file, html);
 }
 
+const notFoundBody = renderToString(
+  <StrictMode>
+    <AuthProvider>
+      <StaticRouter location="/404">
+        <NotFoundPage />
+      </StaticRouter>
+    </AuthProvider>
+  </StrictMode>,
+);
+const notFoundMeta = [
+  "<title>Page not found | Capve</title>",
+  '<meta name="description" content="The requested page could not be found on Capve." />',
+  '<meta name="robots" content="noindex,nofollow" />',
+  '<meta property="og:type" content="website" />',
+  '<meta property="og:title" content="Page not found | Capve" />',
+  '<meta property="og:description" content="The requested page could not be found on Capve." />',
+  '<meta name="twitter:title" content="Page not found | Capve" />',
+  '<meta name="twitter:description" content="The requested page could not be found on Capve." />',
+].join("\n    ");
+writeFileSync(
+  join(OUT_DIR, "404.html"),
+  template.replace(META_BLOCK, notFoundMeta).replace(ROOT, `<div id="root">${notFoundBody}</div>`),
+);
+
 const today = new Date().toISOString().slice(0, 10);
 writeFileSync(join(OUT_DIR, "sitemap.xml"), sitemap(LISTED_PAGES, today));
 writeFileSync(join(OUT_DIR, "llms.txt"), llmsTxt(LISTED_PAGES));
-console.log(`Prerendered ${PAGES.length} pages, sitemap.xml and llms.txt into dist/client`);
+console.log(`Prerendered ${PAGES.length} pages + 404.html, sitemap.xml and llms.txt into dist/client`);

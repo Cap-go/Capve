@@ -73,7 +73,7 @@ export const COMPETITORS: Competitor[] = [
     menuSummary: "Same postbacks, no server, from $29",
     title: "Capve vs Binom: modern Binom alternative with no VPS",
     description:
-      "Compare Capve and Binom: price, hosting, click limits, postbacks, events and AI access. Capve uses Binom's postback parameters, needs no VPS, and starts at $29/month.",
+      "Compare Capve and Binom on price, hosting, click limits, postbacks, events and AI access. Same Binom parameters, no VPS, from $29/mo.",
     h1: "The Binom alternative without the server or $149 price tag.",
     lead: "Capve speaks Binom's language: the same `cnv_id`, `payout` and `cnv_status` postback, the same `{clickid}` macro, campaigns built from paths and rules — managed globally from $29/month (Starter $79/month for 3M clicks, Pro $149.50/month for 15M), with built-in AI and direct ad-network controls.",
     facts: {
@@ -174,7 +174,7 @@ export const COMPETITORS: Competitor[] = [
     ],
     checked: CHECKED,
     migrate: {
-      title: "Migrate from Binom to Capve: postbacks, tokens and campaigns",
+      title: "Migrate from Binom to Capve",
       description:
         "Move from Binom to Capve step by step: the same cnv_id postback, token and macro mapping, rebuilding paths and rules, and a parallel run before you switch.",
       h1: "Migrate from Binom to Capve.",
@@ -253,9 +253,9 @@ export const COMPETITORS: Competitor[] = [
     slug: "voluum",
     name: "Voluum",
     menuSummary: "Clicks instead of events, no overage bills",
-    title: "Capve vs Voluum: a Voluum alternative without event overages",
+    title: "Capve vs Voluum: no event overages",
     description:
-      "Compare Capve and Voluum on price, what counts toward your plan, overage fees, data retention, hosting and AI access. Capve counts clicks only and never charges overage.",
+      "Compare Capve and Voluum on price, metering, overage fees, retention, hosting and AI access. Capve counts clicks only with zero overages.",
     h1: "A Voluum alternative that counts clicks, not events.",
     lead: "Voluum meters events: visits, clicks, conversions and impressions, and bills overage past your plan. Capve counts the clicks you send it, keeps LP clicks and conversions free, and never sends an overage bill.",
     facts: {
@@ -470,9 +470,9 @@ export const COMPETITORS: Competitor[] = [
     ],
     checked: CHECKED,
     migrate: {
-      title: "Migrate from RedTrack to Capve: postbacks, funnels and events",
+      title: "Migrate from RedTrack to Capve",
       description:
-        "Move affiliate campaigns from RedTrack to Capve: map clickid and sum to cnv_id and payout, conversion types to events, funnels to paths, and run both in parallel.",
+        "Move campaigns from RedTrack to Capve: map clickid and sum to cnv_id and payout, conversion types to events, and funnels to paths.",
       h1: "Migrate from RedTrack to Capve.",
       lead: "RedTrack's traffic channels, offer sources and funnels map to Capve's traffic sources, affiliate networks and paths. The postback changes two parameter names.",
       terms: [
@@ -614,7 +614,7 @@ export const COMPETITORS: Competitor[] = [
     ],
     checked: CHECKED,
     migrate: {
-      title: "Migrate from Keitaro to Capve: subid, flows and conversion types",
+      title: "Migrate from Keitaro to Capve",
       description:
         "Move from self-hosted Keitaro to Capve: map subid to cnv_id, flows and filters to paths and rules, conversion types to events, and retire your VPS.",
       h1: "Migrate from Keitaro to Capve.",
@@ -742,7 +742,7 @@ export const COMPETITORS: Competitor[] = [
     ],
     checked: CHECKED,
     migrate: {
-      title: "Migrate from BeMob to Capve: postbacks, flows and custom conversions",
+      title: "Migrate from BeMob to Capve",
       description:
         "Move from BeMob to Capve: map cid and cet to cnv_id and event, flows to paths and rules, {clickId} to {clickid}, then run both in parallel.",
       h1: "Migrate from BeMob to Capve.",
@@ -800,7 +800,7 @@ export const COMPETITORS: Competitor[] = [
     menuSummary: "Lower entry price, clicks not events",
     title: "Capve vs ClickFlare: a ClickFlare alternative",
     description:
-      "Compare Capve and ClickFlare on price, event metering, overage, hosting, ad-platform integrations and AI access, with a migration guide for postbacks and tokens.",
+      "Compare Capve and ClickFlare on price, event metering, overages, hosting, ad integrations and AI access, plus a migration guide.",
     h1: "A ClickFlare alternative at a third of the price.",
     lead: "ClickFlare starts at $89/month for 1M events, counting visits, clicks, conversions and postbacks. Capve starts at $29/month for 250K clicks, and bots, LP clicks and conversions are free.",
     facts: {
@@ -866,7 +866,7 @@ export const COMPETITORS: Competitor[] = [
     ],
     checked: CHECKED,
     migrate: {
-      title: "Migrate from ClickFlare to Capve: postbacks, tracking fields and flows",
+      title: "Migrate from ClickFlare to Capve",
       description:
         "Move from ClickFlare to Capve: map click_id and ct to cnv_id and event, tracking fields to sub IDs, flows and paths to Capve paths and rules.",
       h1: "Migrate from ClickFlare to Capve.",

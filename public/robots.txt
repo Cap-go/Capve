@@ -3,6 +3,7 @@ Allow: /
 Disallow: /app
 Disallow: /api/
 Disallow: /mcp
+Disallow: /oauth/
 Disallow: /r/
 Disallow: /c/
 Disallow: /lp/

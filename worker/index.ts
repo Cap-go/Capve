@@ -64,6 +64,19 @@ app.onError((err, c) => {
   return c.text("Internal Server Error", 500);
 });
 
+function isClientAppRoute(pathname: string): boolean {
+  return (
+    pathname === "/app" ||
+    pathname.startsWith("/app/") ||
+    pathname === "/login" ||
+    pathname === "/register" ||
+    pathname === "/forgot-password" ||
+    pathname === "/reset-password" ||
+    pathname === "/verify-email" ||
+    pathname === "/oauth/consent"
+  );
+}
+
 app.use("*", async (c, next) => {
   const url = new URL(c.req.url);
   const path = url.pathname;
@@ -78,13 +91,22 @@ app.use("*", async (c, next) => {
     path.startsWith("/lp/") ||
     path === "/click" ||
     path.startsWith("/click/");
-  if (
-    url.hostname.toLowerCase() === "www.capve.app" &&
-    (c.req.method === "GET" || c.req.method === "HEAD") &&
-    !isMachineEndpoint
-  ) {
-    url.hostname = "capve.app";
-    return c.redirect(url.toString(), 301);
+  if ((c.req.method === "GET" || c.req.method === "HEAD") && !isMachineEndpoint) {
+    let changed = false;
+    if (url.hostname.toLowerCase() === "www.capve.app") {
+      url.hostname = "capve.app";
+      changed = true;
+    }
+    if (path === "/index.html") {
+      url.pathname = "/";
+      changed = true;
+    } else if (path.length > 1 && path.endsWith("/")) {
+      url.pathname = path.replace(/\/+$/, "") || "/";
+      changed = true;
+    }
+    if (changed) {
+      return c.redirect(url.toString(), 301);
+    }
   }
   await next();
   c.header("X-Content-Type-Options", "nosniff");
@@ -337,7 +359,20 @@ app.all("*", async (c) => {
   if (!assets) {
     return c.text("Capve API running. Build the frontend with `bun run build`.", 404);
   }
-  return assets.fetch(c.req.raw);
+  const path = new URL(c.req.url).pathname;
+  if (isClientAppRoute(path)) {
+    const res = await assets.fetch(new Request(new URL("/", c.req.url), c.req.raw));
+    const headers = new Headers(res.headers);
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
+  const res = await assets.fetch(c.req.raw);
+  if (res.status === 404 || path === "/404") {
+    const headers = new Headers(res.headers);
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+    return new Response(res.body, { status: 404, statusText: "Not Found", headers });
+  }
+  return res;
 });
 
 export default {

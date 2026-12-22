@@ -1,9 +1,10 @@
 import { PLANS } from "../../shared/billing";
-import { DOC_PAGES, docHref } from "../lib/docs-nav";
-import { PRODUCTION_APP_URL } from "../lib/constants";
-import { COMPETITORS } from "./content/competitors";
+import { DOC_PAGES, docHref, type DocPage } from "../lib/docs-nav";
+import { PRODUCTION_APP_URL, SUPPORT_EMAIL } from "../lib/constants";
+import { COMPETITORS, type Competitor } from "./content/competitors";
 import { FEATURES } from "./content/features";
-import { HOME_FAQS, PRICING_FAQS } from "./content/pages";
+import { ALL_INTEGRATIONS } from "./content/integrations";
+import { HOME_FAQS, PLAN_FEATURES, PRICING_FAQS } from "./content/pages";
 import { SOLUTIONS } from "./content/solutions";
 import type { Faq } from "./content/types";
 import { plainText } from "./inline";
@@ -14,6 +15,7 @@ export type PageMeta = {
   title: string;
   description: string;
   section: "Home" | "Product" | "Solutions" | "Compare" | "Migrate" | "Company" | "Legal" | "Docs";
+  ogType?: "website" | "article";
   jsonLd?: object[];
   /** Value for <meta name="robots">, e.g. "noindex,follow". Omitted means indexable. */
   robots?: string;
@@ -23,13 +25,17 @@ export type PageMeta = {
 
 export const DEFAULT_TITLE = "Capve — Affiliate tracking with built-in AI & ad-network control";
 export const DEFAULT_DESCRIPTION =
-  "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, unlimited seats, from $29/month.";
+  "Track clicks, FTDs and multi-currency profit in one dashboard with Ask Capve AI, direct ad-network controls and unlimited seats from $29/mo.";
 
 const BRAND_SUFFIX = " | Capve";
 
 export function absoluteUrl(path: string): string {
   return path === "/" ? `${PRODUCTION_APP_URL}/` : `${PRODUCTION_APP_URL}${path}`;
 }
+
+const ORG_ID = absoluteUrl("/#organization");
+const WEBSITE_ID = absoluteUrl("/#website");
+const SOFTWARE_ID = absoluteUrl("/#software");
 
 function faqLd(faqs: Faq[]): object {
   return {
@@ -56,32 +62,172 @@ function breadcrumbLd(items: Array<[name: string, path: string]>): object {
   };
 }
 
+function webPageLd(path: string, name: string, description: string, aboutSoftware = true): object {
+  const url = absoluteUrl(path);
+  return {
+    "@context": "https://schema.org",
+    "@type": "WebPage",
+    "@id": `${url}#webpage`,
+    url,
+    name,
+    description,
+    inLanguage: "en",
+    isPartOf: { "@id": WEBSITE_ID },
+    publisher: { "@id": ORG_ID },
+    ...(aboutSoftware ? { about: { "@id": SOFTWARE_ID } } : {}),
+  };
+}
+
+function collectionPageLd(
+  path: string,
+  name: string,
+  description: string,
+  items: Array<{ name: string; description: string; url: string }>,
+): object {
+  const url = absoluteUrl(path);
+  return {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    "@id": `${url}#webpage`,
+    url,
+    name,
+    description,
+    inLanguage: "en",
+    isPartOf: { "@id": WEBSITE_ID },
+    publisher: { "@id": ORG_ID },
+    about: { "@id": SOFTWARE_ID },
+    mainEntity: {
+      "@type": "ItemList",
+      numberOfItems: items.length,
+      itemListElement: items.map((item, index) => ({
+        "@type": "ListItem",
+        position: index + 1,
+        name: item.name,
+        description: item.description,
+        url: item.url,
+      })),
+    },
+  };
+}
+
+function howToLd(competitor: Competitor): object {
+  const url = absoluteUrl(`/migrate/${competitor.slug}`);
+  return {
+    "@context": "https://schema.org",
+    "@type": "HowTo",
+    "@id": `${url}#howto`,
+    name: plainText(competitor.migrate.h1),
+    description: competitor.migrate.description,
+    inLanguage: "en",
+    url,
+    isPartOf: { "@id": WEBSITE_ID },
+    publisher: { "@id": ORG_ID },
+    step: competitor.migrate.steps.map((step, index) => ({
+      "@type": "HowToStep",
+      position: index + 1,
+      name: plainText(step.title),
+      text: plainText(step.body),
+      url: `${url}#step-${index + 1}`,
+    })),
+  };
+}
+
+function techArticleLd(doc: DocPage, title: string, description: string): object {
+  const url = absoluteUrl(docHref(doc.slug));
+  return {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "@id": `${url}#article`,
+    headline: title,
+    description,
+    url,
+    inLanguage: "en",
+    author: { "@id": ORG_ID },
+    publisher: { "@id": ORG_ID },
+    isPartOf: { "@id": WEBSITE_ID },
+    mainEntityOfPage: { "@type": "WebPage", "@id": url },
+  };
+}
+
+const ORGANIZATION_LD = {
+  "@context": "https://schema.org",
+  "@type": "Organization",
+  "@id": ORG_ID,
+  name: "Capve",
+  legalName: "CodepushGo, LLC",
+  url: absoluteUrl("/"),
+  logo: {
+    "@type": "ImageObject",
+    url: absoluteUrl("/apple-touch-icon.png"),
+    width: 180,
+    height: 180,
+  },
+  email: SUPPORT_EMAIL,
+  contactPoint: [
+    {
+      "@type": "ContactPoint",
+      contactType: "customer support",
+      email: SUPPORT_EMAIL,
+      url: absoluteUrl("/docs"),
+    },
+  ],
+  sameAs: ["https://github.com/Cap-go/Capve"],
+};
+
+const WEBSITE_LD = {
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  "@id": WEBSITE_ID,
+  name: "Capve",
+  alternateName: "Capve Affiliate Tracker",
+  url: absoluteUrl("/"),
+  inLanguage: "en",
+  publisher: { "@id": ORG_ID },
+};
+
 const SOFTWARE_LD = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
+  "@id": SOFTWARE_ID,
   name: "Capve",
   url: absoluteUrl("/"),
+  inLanguage: "en",
   applicationCategory: "BusinessApplication",
   applicationSubCategory: "Casino affiliate campaign tracking",
   operatingSystem: "Web",
   license: "https://www.gnu.org/licenses/agpl-3.0.html",
   description: DEFAULT_DESCRIPTION,
-  offers: PLANS.map((plan) => ({
-    "@type": "Offer",
-    name: plan.name,
-    price: (plan.monthlyCents / 100).toFixed(2),
-    priceCurrency: "USD",
-    url: absoluteUrl("/pricing"),
-  })),
-};
-
-const ORGANIZATION_LD = {
-  "@context": "https://schema.org",
-  "@type": "Organization",
-  name: "Capve",
-  url: absoluteUrl("/"),
-  logo: absoluteUrl("/apple-touch-icon.png"),
-  sameAs: ["https://github.com/Cap-go/Capve"],
+  image: absoluteUrl("/og-image.png"),
+  screenshot: absoluteUrl("/og-image.png"),
+  softwareHelp: {
+    "@type": "WebPage",
+    url: absoluteUrl("/docs"),
+  },
+  publisher: { "@id": ORG_ID },
+  featureList: PLAN_FEATURES,
+  offers: PLANS.map((plan) => {
+    const price = (plan.monthlyCents / 100).toFixed(2);
+    return {
+      "@type": "Offer",
+      name: plan.name,
+      description: `${plan.clicks.toLocaleString("en-US")} real clicks per calendar month, all features and unlimited team seats.`,
+      price,
+      priceCurrency: "USD",
+      availability: "https://schema.org/InStock",
+      url: absoluteUrl("/pricing"),
+      priceSpecification: {
+        "@type": "UnitPriceSpecification",
+        price,
+        priceCurrency: "USD",
+        unitText: "MONTH",
+        referenceQuantity: {
+          "@type": "QuantitativeValue",
+          value: 1,
+          unitCode: "MON",
+        },
+      },
+    };
+  }),
 };
 
 function page(meta: PageMeta): PageMeta {
@@ -92,34 +238,72 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/",
     section: "Home",
-    title: "Capve — Affiliate tracking with built-in AI & ad-network control",
-    description:
-      "Track clicks, registrations, FTDs and true multi-currency profit in one dashboard. Built-in ChatGPT copilot, direct ad-network controls, unlimited team seats, from $29/month.",
-    jsonLd: [ORGANIZATION_LD, SOFTWARE_LD, faqLd(HOME_FAQS)],
+    title: DEFAULT_TITLE,
+    description: DEFAULT_DESCRIPTION,
+    jsonLd: [
+      ORGANIZATION_LD,
+      WEBSITE_LD,
+      SOFTWARE_LD,
+      webPageLd("/", DEFAULT_TITLE, DEFAULT_DESCRIPTION),
+      faqLd(HOME_FAQS),
+    ],
   }),
   page({
     path: "/pricing",
     section: "Home",
     title: "Pricing: from $29/month for 250K clicks",
     description:
-      "Test $29/month for 250K clicks, Starter $79/month for 3M clicks, Pro $149.50/month for 15M clicks. Every feature on every plan, no overage fees, 14-day trial without a card.",
-    jsonLd: [SOFTWARE_LD, faqLd(PRICING_FAQS), breadcrumbLd([["Home", "/"], ["Pricing", "/pricing"]])],
+      "Test $29/mo (250K clicks), Starter $79/mo (3M), Pro $149.50/mo (15M). Every feature, unlimited seats, zero overage fees and a 14-day free trial.",
+    jsonLd: [
+      SOFTWARE_LD,
+      webPageLd(
+        "/pricing",
+        "Pricing: from $29/month for 250K clicks | Capve",
+        "Test $29/mo (250K clicks), Starter $79/mo (3M), Pro $149.50/mo (15M). Every feature, unlimited seats, zero overage fees and a 14-day free trial.",
+      ),
+      faqLd(PRICING_FAQS),
+      breadcrumbLd([["Home", "/"], ["Pricing", "/pricing"]]),
+    ],
   }),
   page({
     path: "/features",
     section: "Product",
-    title: "Casino affiliate tracking features: FTDs, postbacks, reports and MCP",
+    title: "Affiliate tracking features & MCP",
     description:
       "Track casino offers with registration and FTD postbacks, lander rotation, bot filtering, cost and revenue reports, zone blacklist rules and an MCP server.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Product", "/features"]])],
+    jsonLd: [
+      collectionPageLd(
+        "/features",
+        "Affiliate tracking features & MCP | Capve",
+        "Track casino offers with registration and FTD postbacks, lander rotation, bot filtering, cost and revenue reports, zone blacklist rules and an MCP server.",
+        FEATURES.map((feature) => ({
+          name: feature.name,
+          description: feature.summary,
+          url: absoluteUrl(`/features/${feature.slug}`),
+        })),
+      ),
+      breadcrumbLd([["Home", "/"], ["Product", "/features"]]),
+    ],
   }),
   page({
     path: "/integrations",
     section: "Product",
-    title: "Integrations: Ad networks, affiliate platforms & AI assistants",
+    title: "Integrations: Ad networks, platforms & AI",
     description:
-      "Direct campaign control and spend sync for PropellerAds, Adcash, RichAds and TrafficStars. Postback presets for Cellxpert, Affilka, MyAffiliates, Affise, Everflow, TUNE and CAKE. 11 AI clients via MCP.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Integrations", "/integrations"]])],
+      "Direct API control for PropellerAds, Adcash, RichAds and TrafficStars, presets for 7 affiliate platforms, and 11 AI assistants via MCP.",
+    jsonLd: [
+      collectionPageLd(
+        "/integrations",
+        "Integrations: Ad networks, platforms & AI | Capve",
+        "Direct API control for PropellerAds, Adcash, RichAds and TrafficStars, presets for 7 affiliate platforms, and 11 AI assistants via MCP.",
+        ALL_INTEGRATIONS.map((item) => ({
+          name: item.subtitle ? `${item.name} (${item.subtitle})` : item.name,
+          description: item.description,
+          url: absoluteUrl(`/integrations#${item.category}`),
+        })),
+      ),
+      breadcrumbLd([["Home", "/"], ["Integrations", "/integrations"]]),
+    ],
   }),
   ...FEATURES.map((feature) =>
     page({
@@ -128,6 +312,7 @@ export const PAGES: PageMeta[] = [
       title: feature.title,
       description: feature.description,
       jsonLd: [
+        webPageLd(`/features/${feature.slug}`, `${feature.title}${BRAND_SUFFIX}`, feature.description),
         faqLd(feature.faqs),
         breadcrumbLd([["Home", "/"], ["Product", "/features"], [feature.name, `/features/${feature.slug}`]]),
       ],
@@ -136,10 +321,22 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/solutions",
     section: "Solutions",
-    title: "Casino affiliate workflows: media buying, offers, teams and automation",
+    title: "Affiliate tracking workflows & solutions",
     description:
       "How casino affiliates use Capve for paid traffic, registration and FTD attribution, offer testing, shared reporting and API automation.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Solutions", "/solutions"]])],
+    jsonLd: [
+      collectionPageLd(
+        "/solutions",
+        "Affiliate tracking workflows & solutions | Capve",
+        "How casino affiliates use Capve for paid traffic, registration and FTD attribution, offer testing, shared reporting and API automation.",
+        SOLUTIONS.map((solution) => ({
+          name: solution.name,
+          description: solution.summary,
+          url: absoluteUrl(`/solutions/${solution.slug}`),
+        })),
+      ),
+      breadcrumbLd([["Home", "/"], ["Solutions", "/solutions"]]),
+    ],
   }),
   ...SOLUTIONS.map((solution) =>
     page({
@@ -148,6 +345,7 @@ export const PAGES: PageMeta[] = [
       title: solution.title,
       description: solution.description,
       jsonLd: [
+        webPageLd(`/solutions/${solution.slug}`, `${solution.title}${BRAND_SUFFIX}`, solution.description),
         faqLd(solution.faqs),
         breadcrumbLd([["Home", "/"], ["Solutions", "/solutions"], [solution.name, `/solutions/${solution.slug}`]]),
       ],
@@ -156,10 +354,22 @@ export const PAGES: PageMeta[] = [
   page({
     path: "/compare",
     section: "Compare",
-    title: "Capve vs Binom, Voluum, RedTrack, Keitaro and other trackers",
+    title: "Compare Capve vs Binom, Voluum & more",
     description:
       "Compare trackers for your casino affiliate workflow on price, hosting, source code, AI access and trial terms, using published vendor information.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Compare", "/compare"]])],
+    jsonLd: [
+      collectionPageLd(
+        "/compare",
+        "Compare Capve vs Binom, Voluum & more | Capve",
+        "Compare trackers for your casino affiliate workflow on price, hosting, source code, AI access and trial terms, using published vendor information.",
+        COMPETITORS.map((competitor) => ({
+          name: `Capve vs ${competitor.name}`,
+          description: competitor.description,
+          url: absoluteUrl(`/compare/${competitor.slug}`),
+        })),
+      ),
+      breadcrumbLd([["Home", "/"], ["Compare", "/compare"]]),
+    ],
   }),
   ...COMPETITORS.map((competitor) =>
     page({
@@ -168,6 +378,7 @@ export const PAGES: PageMeta[] = [
       title: competitor.title,
       description: competitor.description,
       jsonLd: [
+        webPageLd(`/compare/${competitor.slug}`, `${competitor.title}${BRAND_SUFFIX}`, competitor.description),
         faqLd(competitor.faqs),
         breadcrumbLd([["Home", "/"], ["Compare", "/compare"], [`Capve vs ${competitor.name}`, `/compare/${competitor.slug}`]]),
       ],
@@ -179,15 +390,29 @@ export const PAGES: PageMeta[] = [
     title: "Move your casino affiliate tracking to Capve",
     description:
       "Move casino campaigns from Binom, Voluum, RedTrack, Keitaro and other trackers to Capve. Map source tokens and event postbacks, then compare a parallel run.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Migration guides", "/migrate"]])],
+    jsonLd: [
+      collectionPageLd(
+        "/migrate",
+        "Move your casino affiliate tracking to Capve | Capve",
+        "Move casino campaigns from Binom, Voluum, RedTrack, Keitaro and other trackers to Capve. Map source tokens and event postbacks, then compare a parallel run.",
+        COMPETITORS.map((competitor) => ({
+          name: `Migrate from ${competitor.name}`,
+          description: competitor.migrate.description,
+          url: absoluteUrl(`/migrate/${competitor.slug}`),
+        })),
+      ),
+      breadcrumbLd([["Home", "/"], ["Migration guides", "/migrate"]]),
+    ],
   }),
   ...COMPETITORS.map((competitor) =>
     page({
       path: `/migrate/${competitor.slug}`,
       section: "Migrate",
+      ogType: "article",
       title: competitor.migrate.title,
       description: competitor.migrate.description,
       jsonLd: [
+        howToLd(competitor),
         faqLd(competitor.migrate.faqs),
         breadcrumbLd([["Home", "/"], ["Migration guides", "/migrate"], [competitor.name, `/migrate/${competitor.slug}`]]),
       ],
@@ -198,29 +423,61 @@ export const PAGES: PageMeta[] = [
     section: "Company",
     title: "Security",
     description:
-      "How Capve protects accounts and tracking data: hashed passwords and tokens, role checks on every request, signed sessions, no open redirects, postback keys and audit logs.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Security", "/security"]])],
+      "How Capve protects tracking data: hashed passwords and tokens, per-request role checks, signed sessions, no open redirects, postback keys and audit logs.",
+    jsonLd: [
+      webPageLd(
+        "/security",
+        "Security | Capve",
+        "How Capve protects tracking data: hashed passwords and tokens, per-request role checks, signed sessions, no open redirects, postback keys and audit logs.",
+        false,
+      ),
+      breadcrumbLd([["Home", "/"], ["Security", "/security"]]),
+    ],
   }),
   page({
     path: "/terms",
     section: "Legal",
     title: "Terms of Service",
     description: "Terms of Service for the hosted Capve campaign and affiliate tracking service at capve.app.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Terms of Service", "/terms"]])],
+    jsonLd: [
+      webPageLd(
+        "/terms",
+        "Terms of Service | Capve",
+        "Terms of Service for the hosted Capve campaign and affiliate tracking service at capve.app.",
+        false,
+      ),
+      breadcrumbLd([["Home", "/"], ["Terms of Service", "/terms"]]),
+    ],
   }),
   page({
     path: "/privacy",
     section: "Legal",
     title: "Privacy Policy",
     description: "How Capve handles account data and the tracking data it processes for customers.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Privacy Policy", "/privacy"]])],
+    jsonLd: [
+      webPageLd(
+        "/privacy",
+        "Privacy Policy | Capve",
+        "How Capve handles account data and the tracking data it processes for customers.",
+        false,
+      ),
+      breadcrumbLd([["Home", "/"], ["Privacy Policy", "/privacy"]]),
+    ],
   }),
   page({
     path: "/imprint",
     section: "Legal",
     title: "Imprint",
     description: "Operator and contact details for the hosted Capve service at capve.app.",
-    jsonLd: [breadcrumbLd([["Home", "/"], ["Imprint", "/imprint"]])],
+    jsonLd: [
+      webPageLd(
+        "/imprint",
+        "Imprint | Capve",
+        "Operator and contact details for the hosted Capve service at capve.app.",
+        false,
+      ),
+      breadcrumbLd([["Home", "/"], ["Imprint", "/imprint"]]),
+    ],
   }),
   page({
     path: "/featured",
@@ -230,17 +487,23 @@ export const PAGES: PageMeta[] = [
     robots: "noindex,follow",
     unlisted: true,
   }),
-  ...DOC_PAGES.map((doc) => ({
-    path: docHref(doc.slug),
-    section: "Docs" as const,
-    title: `${doc.title} · Capve Docs`,
-    description: `${doc.description}. Capve documentation for casino affiliate campaign tracking.`,
-    jsonLd: [
-      breadcrumbLd(
-        doc.slug ? [["Home", "/"], ["Docs", "/docs"], [doc.title, docHref(doc.slug)]] : [["Home", "/"], ["Docs", "/docs"]],
-      ),
-    ],
-  })),
+  ...DOC_PAGES.map((doc) => {
+    const title = `${doc.title} · Capve Docs`;
+    const description = `${doc.description}. Capve documentation for casino affiliate campaign tracking.`;
+    return {
+      path: docHref(doc.slug),
+      section: "Docs" as const,
+      ogType: "article" as const,
+      title,
+      description,
+      jsonLd: [
+        techArticleLd(doc, title, description),
+        breadcrumbLd(
+          doc.slug ? [["Home", "/"], ["Docs", "/docs"], [doc.title, docHref(doc.slug)]] : [["Home", "/"], ["Docs", "/docs"]],
+        ),
+      ],
+    };
+  }),
 ];
 
 /** Pages that belong in sitemap.xml and llms.txt. */

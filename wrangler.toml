@@ -5,7 +5,7 @@ compatibility_flags = ["nodejs_compat"]
 
 [assets]
 directory = "./dist"
-not_found_handling = "single-page-application"
+not_found_handling = "404-page"
 binding = "ASSETS"
 # Every request except static files goes to the Worker first, so tracking, API and /mcp routes reach
 # their handlers, the host gate keeps custom tracking domains to /r, /c, /lp and /click (pages 404 there),

@@ -7,9 +7,9 @@ export const SOLUTIONS: Solution[] = [
     icon: "campaigns",
     name: "Casino media buyers",
     summary: "Compare traffic zones by cost per FTD and reported ROI",
-    title: "Casino affiliate tracker for paid traffic and zone-level ROI",
+    title: "Tracker for paid traffic & zone ROI",
     description:
-      "Track casino affiliate traffic from Adcash, PropellerAds, RichAds, Zeropark and TrafficStars. Compare registrations, FTDs, costs and reported revenue by zone and offer.",
+      "Track traffic from Adcash, PropellerAds, RichAds, Zeropark and TrafficStars. Compare regs, FTDs, cost and revenue by zone and offer.",
     eyebrow: "For casino media buyers",
     h1: "See which traffic reaches the first deposit.",
     lead: "A cheap click or a registration is only part of the picture. Connect your traffic costs to the FTD events and payouts your affiliate program reports, then compare zones, creatives and offers.",
@@ -41,7 +41,7 @@ export const SOLUTIONS: Solution[] = [
     icon: "users",
     name: "Casino affiliate teams",
     summary: "Shared campaign reporting with owner, admin and viewer roles",
-    title: "Campaign tracking for casino affiliate and media-buying teams",
+    title: "Tracking for affiliate & buying teams",
     description:
       "Give casino media buyers and analysts shared access to campaigns, offer tests and FTD reports with account roles, an account switcher and activity history.",
     eyebrow: "For casino affiliate teams",
@@ -72,9 +72,9 @@ export const SOLUTIONS: Solution[] = [
     icon: "coin",
     name: "Registration and FTD tracking",
     summary: "Separate event counts and the payouts your programs report",
-    title: "Casino affiliate tracking for registrations, FTDs and deposits",
+    title: "Track registrations, FTDs & deposits",
     description:
-      "Connect casino affiliate postbacks to registration, first-time deposit and deposit events. Compare cost per FTD and reported revenue with editable affiliate platform presets.",
+      "Connect postbacks to registration, FTD and deposit events. Compare cost per FTD and revenue with editable affiliate platform presets.",
     eyebrow: "For casino affiliates",
     h1: "Keep registrations, FTDs and revenue distinct.",
     lead: "A registration, a first-time deposit and an affiliate payout answer different questions. Capve records the events and amounts your program sends, so you can compare acquisition costs with reported earnings.",
