@@ -717,7 +717,7 @@ export const COMPETITORS: Competitor[] = [
       { icon: "page", title: "Keep your history", body: "Compare this month to last quarter. Capve doesn't delete data after 30 days." },
       { icon: "landers", title: "No entity caps", body: "Test as many landers, offers and events as you like on any plan." },
       { icon: "cursor", title: "Clicks, not events", body: "LP clicks and conversions don't count toward your plan." },
-      { icon: "mcp", title: "AI access", body: "Connect Claude or Cursor and let it read reports and edit campaigns." },
+      { icon: "mcp", title: "AI access", body: "Connect ChatGPT, Grok, Cursor, Claude or any MCP client to read reports and edit campaigns." },
     ],
     stayReasons: [
       "You run very small tests and want a forever-free tier (BeMob Free includes 100K events/month with 0 custom domains). Capve offers a 14-day no-card trial.",
@@ -848,7 +848,7 @@ export const COMPETITORS: Competitor[] = [
     faqs: [
       {
         q: "Is Capve's MCP the same as ClickFlare's AI Copilot?",
-        a: `No. Copilot is an assistant inside ClickFlare. Capve's MCP server lets the assistant you already use, such as Claude or Cursor, call ${MCP_TOOL_COUNT} Capve tools with your permissions.`,
+        a: `No. Copilot is an assistant inside ClickFlare. Capve's MCP server lets the assistant you already use (ChatGPT, Grok, Cursor, Claude or others) call ${MCP_TOOL_COUNT} Capve tools with your permissions.`,
       },
       {
         q: "How do I map ClickFlare's `ct` conversion types?",

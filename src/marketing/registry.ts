@@ -499,7 +499,11 @@ export const PAGES: PageMeta[] = [
       jsonLd: [
         techArticleLd(doc, title, description),
         breadcrumbLd(
-          doc.slug ? [["Home", "/"], ["Docs", "/docs"], [doc.title, docHref(doc.slug)]] : [["Home", "/"], ["Docs", "/docs"]],
+          doc.slug.startsWith("mcp/")
+            ? [["Home", "/"], ["Docs", "/docs"], ["AI & MCP", "/docs/mcp"], [doc.title, docHref(doc.slug)]]
+            : doc.slug
+              ? [["Home", "/"], ["Docs", "/docs"], [doc.title, docHref(doc.slug)]]
+              : [["Home", "/"], ["Docs", "/docs"]],
         ),
       ],
     };

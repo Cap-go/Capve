@@ -117,7 +117,7 @@ export function AutomationPanel({ campaignId, canWrite }: { campaignId: string; 
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
         Checked every 15 minutes. Zone rules blacklist zones that burn clicks without converting;
         alerts notify you by email or webhook when ROI or spend crosses a limit.{" "}
-        <a className="underline" href="/docs/mcp#agent-alerts" target="_blank" rel="noreferrer">
+        <a className="underline" href="/docs/agent-alerts" target="_blank" rel="noreferrer">
           Connect Grok Bot, T3 or another agent
         </a>
       </p>

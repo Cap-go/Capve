@@ -264,7 +264,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["Built-in Ask Capve", "MCP OAuth"],
     description:
       "Connect your own ChatGPT plan to the built-in Ask Capve copilot with explicit confirmation cards, or connect via MCP OAuth.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/chatgpt",
   },
   {
     id: "claude",
@@ -277,7 +277,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["1-click OAuth", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Add Capve as a custom connector in claude.ai, Claude Desktop, or mobile to inspect reports and update campaigns.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/claude",
   },
   {
     id: "claude-code",
@@ -289,7 +289,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["1-command CLI", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Connect in a single terminal command over Streamable HTTP and authenticate with OAuth in your browser.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/claude-code",
   },
   {
     id: "cursor",
@@ -302,7 +302,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["1-click install", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Install Capve in Cursor with one click to automate offer setup, cost audits, and postback debugging.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/cursor",
   },
   {
     id: "vscode",
@@ -315,7 +315,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["1-click install", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Add Capve to VS Code or Insiders for GitHub Copilot agent mode with full OAuth authentication.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/vscode",
   },
   {
     id: "grok",
@@ -328,7 +328,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["Grok Bot webhooks", "MCP connector"],
     description:
       "Receive automated ROI, spend, and zone-blacklist alerts directly in Grok Bot routines, or attach Capve as an MCP connector.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/grok",
   },
   {
     id: "codex",
@@ -340,7 +340,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["CLI & IDE MCP", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Connect OpenAI Codex CLI or IDE extensions over OAuth to run structured queries and campaign operations.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/codex",
   },
   {
     id: "gemini-cli",
@@ -352,7 +352,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["Terminal MCP", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Add Capve in one command from Gemini CLI and authenticate directly through OAuth.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/gemini-cli",
   },
   {
     id: "windsurf",
@@ -364,7 +364,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["Cascade MCP", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Drop the Capve remote server entry into Cascade mcp_config.json and sign in with OAuth.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/windsurf",
   },
   {
     id: "zed",
@@ -376,7 +376,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["Context server", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Register Capve as a remote context server in Zed settings to query campaign stats from the agent panel.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/zed",
   },
   {
     id: "lm-studio",
@@ -388,7 +388,7 @@ export const AI_CLIENT_INTEGRATIONS: IntegrationItem[] = [
     capabilities: ["1-click local MCP", `${MCP_TOOL_COUNT} MCP tools`],
     description:
       "Install Capve into LM Studio with one click so local models can inspect reports and propose campaign changes.",
-    docHref: "/docs/mcp",
+    docHref: "/docs/mcp/lm-studio",
   },
 ];
 

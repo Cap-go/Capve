@@ -367,7 +367,7 @@ export function MigratePage() {
             <p className="mk-kicker">Shortcut</p>
             <h2 className="mk-h2 mt-2">Let your AI assistant do the data entry.</h2>
             <p className="mk-lead mt-4">
-              Connect Capve's MCP server to Claude, Cursor or VS Code, give it your {competitor.name} export, and
+              Connect Capve's MCP server to ChatGPT, Grok, Cursor, Codex, Claude or any MCP client, give it your {competitor.name} export, and
               ask it to recreate networks, offers, landers and campaigns. It uses the same API as the dashboard, and
               you review every change.
             </p>

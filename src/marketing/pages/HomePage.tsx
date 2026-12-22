@@ -4,7 +4,7 @@ import { ENTRY_PRICE_SUMMARY } from "../../../shared/billing";
 import { Icon } from "../../components/Icon";
 import { Pricing } from "../../components/Pricing";
 import { PRODUCTION_APP_URL } from "../../lib/constants";
-import { claudeCodeCommand } from "../../lib/mcp";
+import { mcpUrl } from "../../lib/mcp";
 import {
   CardGrid,
   CodeSnippet,
@@ -23,12 +23,12 @@ import { AiClientLogoGrid, HeroLogoStrip, IntegrationsShowcase } from "../Integr
 import { MarketingLayout } from "../Layout";
 import { ProductMock, ProfitPreview } from "../ProductMock";
 
-type AiTab = "cli" | "copilot" | "webhook";
+type AiTab = "copilot" | "mcp" | "webhook";
 
 const AI_TABS: Array<{ id: AiTab; label: string }> = [
-  { id: "cli", label: "MCP CLI" },
   { id: "copilot", label: "Ask Capve" },
-  { id: "webhook", label: "Agent Webhook" },
+  { id: "mcp", label: "MCP Server" },
+  { id: "webhook", label: "Grok Bot & Webhooks" },
 ];
 
 const AGENT_WEBHOOK_PAYLOAD = `{
@@ -85,7 +85,7 @@ const SPOTLIGHTS = [
 ];
 
 function AiWorkflowPanel() {
-  const [tab, setTab] = useState<AiTab>("cli");
+  const [tab, setTab] = useState<AiTab>("copilot");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
@@ -127,9 +127,9 @@ function AiWorkflowPanel() {
         })}
       </div>
 
-      {tab === "cli" && (
-        <div className="space-y-4" id="mk-ai-panel-cli" role="tabpanel" aria-labelledby="mk-ai-tab-cli" tabIndex={0}>
-          <CodeSnippet label="Connect Claude Code" text={claudeCodeCommand(PRODUCTION_APP_URL)} />
+      {tab === "mcp" && (
+        <div className="space-y-4" id="mk-ai-panel-mcp" role="tabpanel" aria-labelledby="mk-ai-tab-mcp" tabIndex={0}>
+          <CodeSnippet label="Universal remote MCP URL (OAuth or Bearer token)" text={mcpUrl(PRODUCTION_APP_URL)} />
           <div className="mk-card p-5 text-sm">
             <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-[#8d8d8a]">MCP tool session</p>
             <p className="font-semibold text-white">You</p>
@@ -140,6 +140,14 @@ function AiWorkflowPanel() {
               for 3 casino campaigns. In this example, 14 zones spent $612 with no FTDs. Review their
               conversion delay before adding them to a blacklist for export.
             </p>
+            <div className="mt-4 flex flex-wrap gap-2 border-t border-[#26262a] pt-3 text-xs">
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/chatgpt">ChatGPT →</Link>
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/grok">Grok →</Link>
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/cursor">Cursor →</Link>
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/codex">Codex →</Link>
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/gemini-cli">Gemini CLI →</Link>
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/claude">Claude →</Link>
+            </div>
           </div>
         </div>
       )}
@@ -183,7 +191,10 @@ function AiWorkflowPanel() {
             </div>
             <p className="mt-2 text-[#d6d6d3]">
               Active campaigns are checked every 15 minutes. Alerts send numeric signals without free-form names
-              to Grok Bot routines, or signed JSON to your own HTTPS relay.
+              to Grok Bot routines, or signed JSON to your own HTTPS relay.{" "}
+              <Link className="text-[#b4f042] hover:underline" to="/docs/mcp/grok#grok-bot">Grok Bot guide →</Link>
+              {" · "}
+              <Link className="text-[#b4f042] hover:underline" to="/docs/agent-alerts">Webhook docs →</Link>
             </p>
           </div>
         </div>

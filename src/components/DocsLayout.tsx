@@ -8,6 +8,7 @@ import { Icon, type IconName } from "./Icon";
 const GROUP_ICONS: Record<string, IconName> = {
   "Get started": "tip",
   "Tracking & attribution": "campaigns",
+  "AI & MCP guides": "mcp",
   Reference: "docs",
 };
 

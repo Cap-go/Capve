@@ -101,6 +101,19 @@ describe("marketing site", () => {
     const docsMcp = getPageMeta("/docs/mcp");
     expect(docsMcp?.ogType).toBe("article");
     expect((docsMcp?.jsonLd ?? []).some((item) => (item as { "@type": string })["@type"] === "TechArticle")).toBe(true);
+
+    const { AI_CLIENT_INTEGRATIONS } = await import("../src/marketing/content/integrations");
+    const listedPaths = new Set(LISTED_PAGES.map((page) => page.path));
+    for (const client of AI_CLIENT_INTEGRATIONS) {
+      const expectedPath = `/docs/mcp/${client.id}`;
+      expect(client.docHref, `${client.id} docHref`).toBe(expectedPath);
+      expect(listedPaths.has(expectedPath), `${expectedPath} listed`).toBe(true);
+      const docMeta = getPageMeta(expectedPath);
+      expect(docMeta?.ogType, `${expectedPath} ogType`).toBe("article");
+      expect((docMeta?.jsonLd ?? []).some((item) => (item as { "@type": string })["@type"] === "TechArticle"), `${expectedPath} TechArticle`).toBe(true);
+    }
+    expect(listedPaths.has("/docs/agent-alerts")).toBe(true);
+    expect(getPageMeta("/docs/agent-alerts")?.ogType).toBe("article");
   });
 
   it("keeps marketing, docs and dashboard pages off custom tracking domains", async () => {

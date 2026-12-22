@@ -1,6 +1,6 @@
 export type DocPage = {
   slug: keyof typeof import("./docs-content").DOC_CONTENT;
-  group: "Get started" | "Tracking & attribution" | "Reference";
+  group: "Get started" | "Tracking & attribution" | "AI & MCP guides" | "Reference";
   title: string;
   description: string;
 };
@@ -86,16 +86,88 @@ export const DOC_PAGES: DocPage[] = [
     description: "Post conversions from your backend or payment webhooks",
   },
   {
+    group: "AI & MCP guides",
+    slug: "mcp",
+    title: "AI & MCP overview",
+    description: "Connect ChatGPT, Grok, Cursor, Codex, Claude or any MCP client",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/chatgpt",
+    title: "ChatGPT setup",
+    description: "Use Ask Capve, ChatGPT custom apps OAuth, or the OpenAI Responses API",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/grok",
+    title: "Grok & Grok Bot setup",
+    description: "Connect Grok MCP connectors or Grok Bot automated webhook routines",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/cursor",
+    title: "Cursor setup",
+    description: "One-click OAuth install or mcp.json setup for Capve in Cursor",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/vscode",
+    title: "VS Code & Copilot setup",
+    description: "One-click install and mcp.json setup for GitHub Copilot agent mode",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/codex",
+    title: "Codex setup",
+    description: "Connect OpenAI Codex CLI or IDE extensions over OAuth or API token",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/gemini-cli",
+    title: "Gemini CLI setup",
+    description: "Connect Google Gemini CLI to Capve over Streamable HTTP MCP",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/windsurf",
+    title: "Windsurf setup",
+    description: "Add Capve as a remote MCP server in Windsurf Cascade",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/zed",
+    title: "Zed setup",
+    description: "Register Capve as a remote context server in Zed settings",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/lm-studio",
+    title: "LM Studio setup",
+    description: "Connect local models in LM Studio 0.4.10+ to Capve via MCP",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/claude",
+    title: "Claude setup",
+    description: "Add Capve in claude.ai, Desktop or mobile via OAuth or mcp-remote",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "mcp/claude-code",
+    title: "Claude Code setup",
+    description: "Connect Anthropic Claude Code over Streamable HTTP with OAuth or token",
+  },
+  {
+    group: "AI & MCP guides",
+    slug: "agent-alerts",
+    title: "Agent alerts & webhooks",
+    description: "Push ROI, spend and zone alerts to Grok Bot, T3 or HTTPS webhooks",
+  },
+  {
     group: "Reference",
     slug: "accounts",
     title: "Accounts & impersonation",
     description: "Switch teams and use platform admin support access",
-  },
-  {
-    group: "Reference",
-    slug: "mcp",
-    title: "MCP server",
-    description: "Run Capve from Claude, Cursor or any AI assistant",
   },
   {
     group: "Reference",
@@ -118,6 +190,7 @@ export function docHref(slug: string): string {
 export const DOC_GROUPS = [
   "Get started",
   "Tracking & attribution",
+  "AI & MCP guides",
   "Reference",
 ] as const;
 

@@ -38,7 +38,7 @@ const AUTOMATION_SURFACES: Array<{
     title: "Grok Bot routines",
     badge: "Encrypted key",
     body: "Push ROI, spend, and new zone-blacklist alerts directly to a Grok Bot webhook trigger with bearer auth and encrypted credentials.",
-    href: "/docs/mcp",
+    href: "/docs/mcp/grok#grok-bot",
     linkLabel: "Setup guide",
     logo: "/logos/ai-clients/grok.svg",
   },
@@ -47,7 +47,7 @@ const AUTOMATION_SURFACES: Array<{
     title: "Signed agent webhooks",
     badge: "HMAC-SHA256",
     body: "Deliver campaign.alert and zones.blacklisted payloads signed with X-Capve-Signature to T3, Slack bridges, or custom HTTPS receivers.",
-    href: "/docs/mcp",
+    href: "/docs/agent-alerts",
     linkLabel: "Webhook docs",
   },
   {
@@ -209,7 +209,7 @@ export function IntegrationsPage() {
             <SectionHeading
               kicker="AI & MCP"
               title={`11 AI clients powered by ${MCP_TOOL_COUNT} MCP tools`}
-              lead="Use the built-in Ask Capve copilot with your own ChatGPT plan or connect Claude, Cursor, VS Code, Grok, Codex, and local models over OAuth."
+              lead="Use the built-in Ask Capve copilot with your own ChatGPT plan or connect Grok, Cursor, VS Code, Codex, Gemini CLI, Claude, and local models via dedicated setup guides."
             />
             <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               {AI_CLIENT_INTEGRATIONS.map((item) => (

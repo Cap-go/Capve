@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import claudeLogo from "../assets/ai-clients/claude.svg";
 import claudeCodeLogo from "../assets/ai-clients/claude-code.svg";
 import chatgptLogo from "../assets/ai-clients/chatgpt.svg";
@@ -69,6 +70,11 @@ function ClientCard({ client }: { client: McpClient }) {
         {client.snippets.map((snippet) => (
           <CodeBlock key={snippet.label} label={snippet.label}>{snippet.value}</CodeBlock>
         ))}
+      </div>
+      <div className="mt-auto pt-3">
+        <Link className="text-xs font-medium underline underline-offset-4" to={`/docs/mcp/${client.id}`}>
+          Full setup guide →
+        </Link>
       </div>
     </section>
   );

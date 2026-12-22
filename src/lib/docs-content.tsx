@@ -1,4 +1,5 @@
 import { DocsAccounts } from "../pages/docs/DocsAccounts";
+import { DocsAgentAlerts } from "../pages/docs/DocsAgentAlerts";
 import { DocsOverview } from "../pages/docs/DocsOverview";
 import { DocsClickIds } from "../pages/docs/DocsClickIds";
 import { DocsCampaigns } from "../pages/docs/DocsCampaigns";
@@ -6,6 +7,19 @@ import { DocsCreatives } from "../pages/docs/DocsCreatives";
 import { DocsStartCampaign } from "../pages/docs/DocsStartCampaign";
 import { DocsNetworks } from "../pages/docs/DocsNetworks";
 import { DocsMcp } from "../pages/docs/DocsMcp";
+import {
+  DocsMcpChatgpt,
+  DocsMcpClaude,
+  DocsMcpClaudeCode,
+  DocsMcpCodex,
+  DocsMcpCursor,
+  DocsMcpGeminiCli,
+  DocsMcpGrok,
+  DocsMcpLmStudio,
+  DocsMcpVscode,
+  DocsMcpWindsurf,
+  DocsMcpZed,
+} from "../pages/docs/DocsMcpPlatform";
 import { DocsPostback } from "../pages/docs/DocsPostback";
 import { DocsTrafficSources } from "../pages/docs/DocsTrafficSources";
 import { DocsTrackingLinks } from "../pages/docs/DocsTrackingLinks";
@@ -23,6 +37,18 @@ export const DOC_CONTENT = {
   campaigns: DocsCampaigns,
   accounts: DocsAccounts,
   mcp: DocsMcp,
+  "mcp/chatgpt": DocsMcpChatgpt,
+  "mcp/grok": DocsMcpGrok,
+  "mcp/cursor": DocsMcpCursor,
+  "mcp/vscode": DocsMcpVscode,
+  "mcp/codex": DocsMcpCodex,
+  "mcp/gemini-cli": DocsMcpGeminiCli,
+  "mcp/windsurf": DocsMcpWindsurf,
+  "mcp/zed": DocsMcpZed,
+  "mcp/lm-studio": DocsMcpLmStudio,
+  "mcp/claude": DocsMcpClaude,
+  "mcp/claude-code": DocsMcpClaudeCode,
+  "agent-alerts": DocsAgentAlerts,
   postback: DocsPostback,
   "traffic-sources": DocsTrafficSources,
   "ab-test-creatives": DocsCreatives,

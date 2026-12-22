@@ -378,12 +378,12 @@ export const FEATURES: Feature[] = [
     slug: "ai-mcp",
     icon: "mcp",
     name: "AI and MCP server",
-    summary: `${MCP_TOOL_COUNT} MCP tools for Claude, Cursor and VS Code`,
+    summary: `${MCP_TOOL_COUNT} MCP tools for ChatGPT, Grok, Cursor & more`,
     title: "Casino affiliate workflows through MCP and AI assistants",
-    description: `Connect Claude, Cursor, VS Code or any MCP client. ${MCP_TOOL_COUNT} tools for campaigns, offer rotation, FTD reports, postbacks and traffic costs.`,
+    description: `Connect ChatGPT, Grok, Cursor, Codex, Gemini CLI, Claude or any MCP client. ${MCP_TOOL_COUNT} tools for campaigns, FTD reports and traffic costs.`,
     eyebrow: "AI and MCP",
     h1: "Give your assistant the affiliate workflow.",
-    lead: `Use ${MCP_TOOL_COUNT} MCP tools to compare cost per FTD, set up casino offers, change lander weights and inspect postbacks. Connect an MCP client through OAuth or a personal API token, then review the changes it proposes.`,
+    lead: `Use ${MCP_TOOL_COUNT} MCP tools to compare cost per FTD, set up casino offers, change lander weights and inspect postbacks. Connect any AI platform through OAuth or a personal API token, then review the changes it proposes.`,
     highlights: [
       {
         icon: "mcp",
@@ -397,8 +397,8 @@ export const FEATURES: Feature[] = [
       },
       {
         icon: "terminal",
-        title: "One line to connect",
-        body: "Streamable HTTP at `/mcp`, with OAuth discovery and personal API tokens. Connect from Claude Code, Claude Desktop, Cursor, VS Code or Windsurf.",
+        title: "One endpoint, every client",
+        body: "Streamable HTTP at `/mcp`, with OAuth discovery and personal API tokens. Dedicated guides for ChatGPT, Grok & Grok Bot, Cursor, VS Code, Codex, Gemini CLI, Windsurf, Zed, LM Studio and Claude.",
       },
       {
         icon: "users",
@@ -408,13 +408,11 @@ export const FEATURES: Feature[] = [
     ],
     sections: [
       {
-        title: "Connect in one command",
-        body: "Create a token under **API & MCP** in the dashboard, then add the server to your client.",
+        title: "Connect any AI assistant",
+        body: "Add our remote MCP server URL in your client and sign in with OAuth — or use the built-in **Ask Capve** copilot with your ChatGPT plan. Dedicated step-by-step guides cover [ChatGPT](/docs/mcp/chatgpt), [Grok & Grok Bot](/docs/mcp/grok), [Cursor](/docs/mcp/cursor), [VS Code](/docs/mcp/vscode), [Codex](/docs/mcp/codex), [Gemini CLI](/docs/mcp/gemini-cli), [Windsurf](/docs/mcp/windsurf), [Zed](/docs/mcp/zed), [LM Studio](/docs/mcp/lm-studio), [Claude](/docs/mcp/claude), and [Claude Code](/docs/mcp/claude-code).",
         code: {
-          label: "Claude Code",
-          text: `claude mcp add --transport http capve \\
-  https://capve.app/mcp \\
-  --header "Authorization: Bearer capve_YOUR_TOKEN"`,
+          label: "Universal remote MCP server URL",
+          text: "https://capve.app/mcp",
         },
       },
       {
@@ -433,11 +431,16 @@ export const FEATURES: Feature[] = [
         body: "Tools have typed inputs and read-only or destructive hints, so clients can ask before a change. Tokens can't mint new tokens, and token management needs a browser session.",
       },
     ],
-    docs: [{ label: "MCP server", href: "/docs/mcp" }],
+    docs: [
+      { label: "AI & MCP overview", href: "/docs/mcp" },
+      { label: "ChatGPT setup", href: "/docs/mcp/chatgpt" },
+      { label: "Grok & Grok Bot setup", href: "/docs/mcp/grok" },
+      { label: "Agent alerts & webhooks", href: "/docs/agent-alerts" },
+    ],
     faqs: [
       {
         q: "Which AI assistants work with Capve?",
-        a: "Any client that speaks MCP over HTTP: Claude Code, Claude Desktop (through `mcp-remote`), Cursor, VS Code, Windsurf and others.",
+        a: "Any client that speaks MCP over HTTP: ChatGPT (plus built-in Ask Capve), Grok & Grok Bot, Cursor, VS Code, Codex, Gemini CLI, Windsurf, Zed, LM Studio, Claude, Claude Code and custom API agents.",
       },
       {
         q: "Can the assistant break something?",
