@@ -113,6 +113,14 @@ export const PAGES: PageMeta[] = [
       "Track casino offers with registration and FTD postbacks, lander rotation, bot filtering, cost and revenue reports, zone blacklist rules and an MCP server.",
     jsonLd: [breadcrumbLd([["Home", "/"], ["Product", "/features"]])],
   }),
+  page({
+    path: "/integrations",
+    section: "Product",
+    title: "Integrations: Ad networks, affiliate platforms & AI assistants",
+    description:
+      "Direct campaign control and spend sync for PropellerAds, Adcash, RichAds and TrafficStars. Postback presets for Cellxpert, Affilka, MyAffiliates, Affise, Everflow, TUNE and CAKE. 11 AI clients via MCP.",
+    jsonLd: [breadcrumbLd([["Home", "/"], ["Integrations", "/integrations"]])],
+  }),
   ...FEATURES.map((feature) =>
     page({
       path: `/features/${feature.slug}`,

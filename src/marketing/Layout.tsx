@@ -97,6 +97,9 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
                 </div>
               </div>
             ))}
+            <NavLink className="mk-navlink" to="/integrations">
+              Integrations
+            </NavLink>
             <NavLink className="mk-navlink" to="/pricing">
               Pricing
             </NavLink>
@@ -158,6 +161,9 @@ export function MarketingLayout({ children }: { children: ReactNode }) {
               </div>
             ))}
             <div className="flex flex-col gap-1 py-3 text-[15px] font-semibold">
+              <Link className="py-1" to="/integrations">
+                Integrations
+              </Link>
               <Link className="py-1" to="/pricing">
                 Pricing
               </Link>

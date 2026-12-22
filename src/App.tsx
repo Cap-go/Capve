@@ -31,6 +31,7 @@ import {
 } from "./marketing/pages/FeaturePages";
 import { FeaturedPage } from "./marketing/pages/FeaturedPage";
 import { HomePage } from "./marketing/pages/HomePage";
+import { IntegrationsPage } from "./marketing/pages/IntegrationsPage";
 import { PricingPage } from "./marketing/pages/PricingPage";
 import { SecurityPage } from "./marketing/pages/SecurityPage";
 import { RouteMeta } from "./marketing/RouteMeta";
@@ -73,6 +74,7 @@ export function AppRoutes() {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/pricing" element={<PricingPage />} />
+        <Route path="/integrations" element={<IntegrationsPage />} />
         <Route path="/features" element={<FeaturesIndexPage />} />
         <Route path="/features/:slug" element={<FeaturePage />} />
         <Route path="/solutions" element={<SolutionsIndexPage />} />

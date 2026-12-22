@@ -12,9 +12,16 @@ import {
   SectionHeading,
 } from "../blocks";
 import { FEATURES, findFeature } from "../content/features";
+import {
+  AD_NETWORK_INTEGRATIONS,
+  AFFILIATE_PLATFORM_INTEGRATIONS,
+  AI_CLIENT_INTEGRATIONS,
+  DIRECT_AD_NETWORKS,
+} from "../content/integrations";
 import { SOLUTIONS, findSolution } from "../content/solutions";
 import type { Section } from "../content/types";
 import { Inline } from "../inline";
+import { AiClientLogoGrid, InlineLogoRow } from "../IntegrationLogos";
 import { MarketingLayout } from "../Layout";
 
 function SectionRows({ sections }: { sections: Section[] }) {
@@ -44,6 +51,67 @@ function SectionRows({ sections }: { sections: Section[] }) {
   );
 }
 
+function FeatureIntegrations({ slug }: { slug: string }) {
+  if (slug === "ai-mcp") {
+    return (
+      <section className="pb-12">
+        <Container>
+          <div className="rounded-2xl border border-[var(--velo-border)] bg-white p-6">
+            <h2 className="text-lg font-semibold tracking-tight">Works with 11 AI assistants &amp; MCP clients</h2>
+            <p className="mk-muted mt-1 text-sm">
+              Connect via OAuth or a personal API token from any compatible client below.
+            </p>
+            <div className="mt-5">
+              <AiClientLogoGrid variant="light" />
+            </div>
+          </div>
+        </Container>
+      </section>
+    );
+  }
+  if (slug === "automation") {
+    const grok = AI_CLIENT_INTEGRATIONS.find((item) => item.id === "grok");
+    return (
+      <section className="pb-8">
+        <Container>
+          <InlineLogoRow
+            href="/integrations#ad-networks"
+            items={[...DIRECT_AD_NETWORKS, ...(grok ? [grok] : [])]}
+            label="Direct ad-network API controls, spend sync & Grok Bot alerts"
+          />
+        </Container>
+      </section>
+    );
+  }
+  if (slug === "postback-tracking") {
+    return (
+      <section className="pb-8">
+        <Container>
+          <InlineLogoRow
+            href="/integrations#affiliate-platforms"
+            items={AFFILIATE_PLATFORM_INTEGRATIONS}
+            label="Editable S2S postback presets for affiliate platforms"
+          />
+        </Container>
+      </section>
+    );
+  }
+  if (slug === "click-tracking") {
+    return (
+      <section className="pb-8">
+        <Container>
+          <InlineLogoRow
+            href="/integrations#ad-networks"
+            items={AD_NETWORK_INTEGRATIONS}
+            label="Pre-mapped tracking templates & token presets"
+          />
+        </Container>
+      </section>
+    );
+  }
+  return null;
+}
+
 export function FeaturePage() {
   const { slug = "" } = useParams();
   const feature = findFeature(slug);
@@ -64,6 +132,7 @@ export function FeaturePage() {
           <CardGrid cards={feature.highlights} />
         </Container>
       </section>
+      <FeatureIntegrations slug={feature.slug} />
       <section className="pb-8">
         <Container>
           <SectionRows sections={feature.sections} />

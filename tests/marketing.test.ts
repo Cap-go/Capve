@@ -23,9 +23,19 @@ describe("marketing site", () => {
   it("keeps Cloudflare mentions and fair-price slogans out of marketing copy", async () => {
     const { FEATURES } = await import("../src/marketing/content/features");
     const { COMPETITORS } = await import("../src/marketing/content/competitors");
+    const { ALL_INTEGRATIONS, INTEGRATION_TRADEMARK_NOTE } = await import("../src/marketing/content/integrations");
     const { HOME_FAQS, PRICING_FAQS, PLAN_FEATURES } = await import("../src/marketing/content/pages");
     const { PAGES } = await import("../src/marketing/registry");
-    const blob = JSON.stringify({ FEATURES, COMPETITORS, HOME_FAQS, PRICING_FAQS, PLAN_FEATURES, PAGES }).toLowerCase();
+    const blob = JSON.stringify({
+      FEATURES,
+      COMPETITORS,
+      ALL_INTEGRATIONS,
+      INTEGRATION_TRADEMARK_NOTE,
+      HOME_FAQS,
+      PRICING_FAQS,
+      PLAN_FEATURES,
+      PAGES,
+    }).toLowerCase();
     expect(blob).not.toContain("cloudflare");
     expect(blob).not.toMatch(/fair[- ]pric/);
   });
@@ -37,10 +47,11 @@ describe("marketing site", () => {
     expect(featured?.unlisted).toBe(true);
     expect(LISTED_PAGES.map((page) => page.path)).not.toContain("/featured");
     expect(LISTED_PAGES.map((page) => page.path)).toContain("/pricing");
+    expect(LISTED_PAGES.map((page) => page.path)).toContain("/integrations");
   });
 
   it("keeps marketing, docs and dashboard pages off custom tracking domains", async () => {
-    for (const path of ["/", "/pricing", "/compare/binom", "/docs", "/app/campaigns"]) {
+    for (const path of ["/", "/pricing", "/integrations", "/compare/binom", "/docs", "/app/campaigns"]) {
       const res = await SELF.fetch(`https://track.unknown-domain.test${path}`);
       expect(res.status, path).toBe(404);
     }

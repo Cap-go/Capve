@@ -10,6 +10,7 @@ export function SiteFooter() {
       title: "Product",
       links: [
         ...FEATURES.map((f) => ({ label: f.name, href: `/features/${f.slug}` })),
+        { label: "Integrations", href: "/integrations" },
         { label: "Pricing", href: "/pricing" },
       ],
     },
