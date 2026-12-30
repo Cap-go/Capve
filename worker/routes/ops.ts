@@ -355,12 +355,12 @@ ops.post("/programs/:id/clone", async (c) => {
     .json<{
       name?: string;
       destination_url?: string | null;
-      creative_names?: Array<string | null | undefined>;
+      creative_names?: Array<{ id?: string; name?: string } | null>;
     }>()
     .catch(() => ({}))) as {
     name?: string;
     destination_url?: string | null;
-    creative_names?: Array<string | null | undefined>;
+    creative_names?: Array<{ id?: string; name?: string } | null>;
   };
 
   let destinationUrl: string | null | undefined = undefined;
@@ -375,10 +375,18 @@ ops.post("/programs/:id/clone", async (c) => {
     }
   }
 
+  const creativeNames = (body.creative_names ?? [])
+    .map((row) => {
+      const id = typeof row?.id === "string" ? row.id.trim() : "";
+      const name = typeof row?.name === "string" ? row.name.trim() : "";
+      return id && name ? { id, name } : null;
+    })
+    .filter((row): row is { id: string; name: string } => row !== null);
+
   const program = await cloneProgram(c.env.DB, session.account_id, c.req.param("id"), {
     name: body.name,
     destination_url: destinationUrl,
-    creative_names: body.creative_names?.map((name) => name ?? undefined),
+    creative_names: creativeNames.length > 0 ? creativeNames : undefined,
   });
   if (!program) return c.json({ error: "Not found" }, 404);
   return c.json({ program }, 201);

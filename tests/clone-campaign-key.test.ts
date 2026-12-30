@@ -59,7 +59,7 @@ describe("clone campaign key", () => {
     expect(cloned.campaign_key).not.toContain("inkabet");
   });
 
-  it("copies destination and creative names with optional overrides", async () => {
+  it("copies destination and creative names keyed by source creative id", async () => {
     const source = await createProgram("Inkabet PE_AND Homepage", MERCHANT);
     const first = await json<{ creative: { id: string } }>(
       await SELF.fetch(`http://localhost/api/campaigns/${source.id}/creatives`, {
@@ -71,7 +71,6 @@ describe("clone campaign key", () => {
         }),
       }),
     );
-    expect(first.creative.id).toBeTruthy();
     const archived = await json<{ creative: { id: string } }>(
       await SELF.fetch(`http://localhost/api/campaigns/${source.id}/creatives`, {
         method: "POST",
@@ -86,14 +85,16 @@ describe("clone campaign key", () => {
       method: "DELETE",
       headers: authHeaders,
     });
-    await SELF.fetch(`http://localhost/api/campaigns/${source.id}/creatives`, {
-      method: "POST",
-      headers: authHeaders,
-      body: JSON.stringify({
-        name: "Inkabet PE_AND_Push",
-        destination_url: "https://record.inkabet.pe/push",
+    const push = await json<{ creative: { id: string } }>(
+      await SELF.fetch(`http://localhost/api/campaigns/${source.id}/creatives`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          name: "Inkabet PE_AND_Push",
+          destination_url: "https://record.inkabet.pe/push",
+        }),
       }),
-    });
+    );
 
     const cloneRes = await SELF.fetch(`http://localhost/api/ops/programs/${source.id}/clone`, {
       method: "POST",
@@ -101,8 +102,12 @@ describe("clone campaign key", () => {
       body: JSON.stringify({
         name: "Betsson CO_iOS",
         destination_url: OTHER,
-        // Overrides must align with created_at order, including archived rows.
-        creative_names: ["Betsson CO_iOS_Homepage", "Betsson CO_iOS_Archived", "Betsson CO_iOS_Push"],
+        // Deliberately reverse order vs created_at — id mapping must still win.
+        creative_names: [
+          { id: push.creative.id, name: "Betsson CO_iOS_Push" },
+          { id: archived.creative.id, name: "Betsson CO_iOS_Archived" },
+          { id: first.creative.id, name: "Betsson CO_iOS_Homepage" },
+        ],
       }),
     });
     expect(cloneRes.status).toBe(201);
@@ -116,10 +121,60 @@ describe("clone campaign key", () => {
     }>(await SELF.fetch(`http://localhost/api/campaigns/${cloned.id}/creatives`, { headers: authHeaders }));
     expect(list.creatives).toHaveLength(3);
     const byName = Object.fromEntries(list.creatives.map((row) => [row.name, row]));
-    // Clone inserts share one timestamp, so assert by name rather than list order.
     expect(byName["Betsson CO_iOS_Homepage"]?.destination_url).toBe("https://record.inkabet.pe/lp");
     expect(byName["Betsson CO_iOS_Archived"]?.status).toBe("archived");
     expect(byName["Betsson CO_iOS_Push"]?.destination_url).toBe("https://record.inkabet.pe/push");
+  });
+
+  it("renames by creative id when source created_at values are tied", async () => {
+    const source = await createProgram("Tied Creatives Source", MERCHANT);
+    const tiedAt = Date.now() - 60_000;
+    // Insert with identical created_at so only id ASC can break ties (production clones).
+    await env.DB.prepare(
+      `INSERT INTO campaign_creatives (
+        id, program_id, name, destination_url, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?), (?, ?, ?, ?, 'active', ?, ?)`,
+    )
+      .bind(
+        "cr_zz_homepage",
+        source.id,
+        "Homepage",
+        "https://record.inkabet.pe/homepage",
+        tiedAt,
+        tiedAt,
+        "cr_aa_casino",
+        source.id,
+        "Casino",
+        "https://record.inkabet.pe/casino",
+        tiedAt,
+        tiedAt,
+      )
+      .run();
+
+    const listed = await json<{ creatives: Array<{ id: string; name: string }> }>(
+      await SELF.fetch(`http://localhost/api/campaigns/${source.id}/creatives`, { headers: authHeaders }),
+    );
+    expect(listed.creatives.map((row) => row.id)).toEqual(["cr_aa_casino", "cr_zz_homepage"]);
+
+    const cloneRes = await SELF.fetch(`http://localhost/api/ops/programs/${source.id}/clone`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: "Betsson CO Tied",
+        creative_names: [
+          { id: "cr_zz_homepage", name: "Betsson Homepage" },
+          { id: "cr_aa_casino", name: "Betsson Casino" },
+        ],
+      }),
+    });
+    expect(cloneRes.status).toBe(201);
+    const { program: cloned } = await json<{ program: { id: string } }>(cloneRes);
+    const copied = await json<{
+      creatives: Array<{ name: string; destination_url: string }>;
+    }>(await SELF.fetch(`http://localhost/api/campaigns/${cloned.id}/creatives`, { headers: authHeaders }));
+    const byName = Object.fromEntries(copied.creatives.map((row) => [row.name, row]));
+    expect(byName["Betsson Homepage"]?.destination_url).toBe("https://record.inkabet.pe/homepage");
+    expect(byName["Betsson Casino"]?.destination_url).toBe("https://record.inkabet.pe/casino");
   });
 
   it("regenerates campaign_key on rename when there are zero clicks", async () => {

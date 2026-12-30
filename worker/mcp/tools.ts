@@ -313,7 +313,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "clone_campaign",
     title: "Clone campaign",
     description:
-      "Copy a campaign with its rotation, paths and creatives. Pass name so campaign_key is built from the new name (not the source plus copy). Optional destination_url overrides the copied default destination; creative_names renames copied creatives in created_at order. Copied creatives get new ids and new tracking links.",
+      "Copy a campaign with its rotation, paths and creatives. Pass name so campaign_key is built from the new name (not the source plus copy). Optional destination_url overrides the copied default destination; creative_names renames copied creatives by source creative id. Copied creatives get new ids and new tracking links.",
     inputSchema: schema(
       {
         campaign_id: campaignId,
@@ -321,9 +321,17 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         destination_url: nullableStr("Default destination for the copy (http/https); null clears it. Omission keeps the source destination."),
         creative_names: {
           type: "array",
-          items: { type: "string" },
+          items: {
+            type: "object",
+            properties: {
+              id: str("Source creative id (cr_…) from list_campaign_creatives."),
+              name: str("Replacement display name for that creative on the copy."),
+            },
+            required: ["id", "name"],
+            additionalProperties: false,
+          },
           description:
-            "Optional new names for copied creatives, in the source creatives' created_at order. Shorter lists keep remaining original names.",
+            "Optional renames keyed by source creative id. Order does not matter; creatives without an entry keep their original name.",
         },
       },
       ["campaign_id"],

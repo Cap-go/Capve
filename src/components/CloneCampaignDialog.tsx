@@ -10,7 +10,7 @@ type Props = {
   onConfirm: (data: {
     name: string;
     destination_url: string | null;
-    creative_names: string[];
+    creative_names: Array<{ id: string; name: string }>;
   }) => void;
 };
 
@@ -19,8 +19,13 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
   const [name, setName] = useState(source.name);
   const [destination, setDestination] = useState(source.destination_url ?? "");
   const [creatives, setCreatives] = useState<CampaignCreative[] | null>(null);
-  const [creativeNames, setCreativeNames] = useState<string[]>([]);
+  const [creativeNames, setCreativeNames] = useState<Record<string, string>>({});
   const [loadError, setLoadError] = useState("");
+
+  const trimmedName = name.trim();
+  const sameAsSource =
+    Boolean(trimmedName) && trimmedName.toLowerCase() === source.name.trim().toLowerCase();
+  const canClone = Boolean(trimmedName) && !sameAsSource && !busy;
 
   useEffect(() => {
     const element = dialogRef.current;
@@ -34,16 +39,15 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
     setName(source.name.replace(/\s*\(copy\)\s*$/i, "").trim() || source.name);
     setDestination(source.destination_url ?? "");
     setCreatives(null);
-    setCreativeNames([]);
+    setCreativeNames({});
     setLoadError("");
     let cancelled = false;
     api
       .campaignCreatives(source.id)
       .then(({ creatives: rows }) => {
         if (cancelled) return;
-        // Keep created_at order including archived so rename overrides match copyCampaignCreatives.
         setCreatives(rows);
-        setCreativeNames(rows.map((row) => row.name));
+        setCreativeNames(Object.fromEntries(rows.map((row) => [row.id, row.name])));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -57,14 +61,14 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed) return;
+    if (!canClone) return;
     onConfirm({
-      name: trimmed,
+      name: trimmedName,
       destination_url: destination.trim() || null,
-      creative_names: (creatives ?? []).map(
-        (creative, index) => creativeNames[index]?.trim() || creative.name,
-      ),
+      creative_names: (creatives ?? []).map((creative) => ({
+        id: creative.id,
+        name: creativeNames[creative.id]?.trim() || creative.name,
+      })),
     });
   }
 
@@ -99,6 +103,9 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
             onChange={(e) => setName(e.target.value)}
             autoFocus
           />
+          {sameAsSource ? (
+            <p className="hint">Choose a different name so the tracking key is not identical.</p>
+          ) : null}
           <Field
             label="Default destination URL"
             type="url"
@@ -126,15 +133,15 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
                           ? `Creative ${index + 1} (archived)`
                           : `Creative ${index + 1}`
                       }
-                      value={creativeNames[index] ?? creative.name}
+                      value={creativeNames[creative.id] ?? creative.name}
                       onChange={(e) =>
-                        setCreativeNames((prev) => {
-                          const next = [...prev];
-                          next[index] = e.target.value;
-                          return next;
-                        })
+                        setCreativeNames((prev) => ({
+                          ...prev,
+                          [creative.id]: e.target.value,
+                        }))
                       }
                     />
+                    <p className="mono clone-creative-url">{creative.destination_url}</p>
                   </li>
                 ))}
               </ul>
@@ -148,7 +155,7 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
           <button className="btn btn-secondary" type="button" disabled={busy} onClick={onClose}>
             Cancel
           </button>
-          <button className="btn btn-primary" type="submit" disabled={busy || !name.trim()}>
+          <button className="btn btn-primary" type="submit" disabled={!canClone}>
             {busy ? "Cloning…" : "Clone"}
           </button>
         </div>

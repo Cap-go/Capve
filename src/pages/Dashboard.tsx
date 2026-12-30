@@ -648,7 +648,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   async function cloneSelectedProgram(data: {
     name: string;
     destination_url: string | null;
-    creative_names: string[];
+    creative_names: Array<{ id: string; name: string }>;
   }) {
     if (!selectedId) return;
     setBusy(true);

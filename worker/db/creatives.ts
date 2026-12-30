@@ -50,7 +50,7 @@ export async function getCreativeById(db: D1Database, creativeId: string) {
 export async function listCreativeCatalog(db: D1Database, programId: string) {
   const { results } = await db
     .prepare(
-      `SELECT id, name, status FROM campaign_creatives WHERE program_id = ? ORDER BY created_at ASC`,
+      `SELECT id, name, status FROM campaign_creatives WHERE program_id = ? ORDER BY created_at ASC, id ASC`,
     )
     .bind(programId)
     .all<{ id: string; name: string; status: CreativeRow["status"] }>();
@@ -85,7 +85,7 @@ export async function listCampaignCreatives(db: D1Database, programId: string, e
     .prepare(
       `SELECT id, program_id, name, destination_url, status, created_at, updated_at
        FROM campaign_creatives WHERE program_id = ?
-       ORDER BY created_at ASC`,
+       ORDER BY created_at ASC, id ASC`,
     )
     .bind(programId)
     .all<CreativeRow>();
@@ -222,21 +222,20 @@ export async function copyCampaignCreatives(
   fromProgramId: string,
   toProgramId: string,
   now: number,
-  nameOverrides?: Array<string | undefined>,
+  nameOverridesById?: Record<string, string>,
 ) {
   const { results } = await db
     .prepare(
-      `SELECT name, destination_url, status FROM campaign_creatives
-       WHERE program_id = ? ORDER BY created_at ASC`,
+      `SELECT id, name, destination_url, status FROM campaign_creatives
+       WHERE program_id = ? ORDER BY created_at ASC, id ASC`,
     )
     .bind(fromProgramId)
-    .all<{ name: string; destination_url: string; status: CreativeStatus }>();
+    .all<{ id: string; name: string; destination_url: string; status: CreativeStatus }>();
   let index = 0;
   for (const row of results ?? []) {
-    const offset = index;
-    const override = nameOverrides?.[index++]?.trim();
+    const override = nameOverridesById?.[row.id]?.trim();
     const name = override || row.name;
-    const createdAt = now + offset;
+    const createdAt = now + index++;
     const creativeId = id("cr");
     await db.batch([
       db

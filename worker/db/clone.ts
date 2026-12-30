@@ -29,10 +29,13 @@ export async function bulkUpdatePrograms(
   return changed;
 }
 
+export type CloneCreativeName = { id: string; name: string };
+
 export type CloneProgramOptions = {
   name?: string;
   destination_url?: string | null;
-  creative_names?: Array<string | undefined>;
+  /** Renames keyed by source creative id so order never mismatches. */
+  creative_names?: CloneCreativeName[];
 };
 
 export async function cloneProgram(
@@ -80,7 +83,14 @@ export async function cloneProgram(
   });
 
   await copyCampaignPostbacks(db, source.id, program.id);
-  await copyCampaignCreatives(db, source.id, program.id, Date.now(), options.creative_names);
+  const nameOverridesById =
+    options.creative_names?.reduce<Record<string, string>>((acc, row) => {
+      const trimmed = row.name?.trim();
+      const sourceId = row.id?.trim();
+      if (sourceId && trimmed) acc[sourceId] = trimmed;
+      return acc;
+    }, {}) ?? undefined;
+  await copyCampaignCreatives(db, source.id, program.id, Date.now(), nameOverridesById);
   const filter = await getTrafficFilter(db, source.id);
   await saveTrafficFilter(db, { ...filter, program_id: program.id });
 

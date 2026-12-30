@@ -60,6 +60,18 @@ const creatives = [
     tracking_url: `http://127.0.0.1:5184/c/${campaignKey}?cr=cr_homepage`,
     history: [],
   },
+  {
+    id: "cr_casino",
+    program_id: programId,
+    name: "Inkabet PE_AND_Casino",
+    destination_url: "https://record.inkabet.pe/casino",
+    status: "active",
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    has_clicks: false,
+    tracking_url: `http://127.0.0.1:5184/c/${campaignKey}?cr=cr_casino`,
+    history: [],
+  },
 ];
 
 async function mockCloneApi(page: Page) {
@@ -173,6 +185,8 @@ test("clone campaign screenshots", async ({ page }) => {
       await expect(page.getByRole("heading", { name: "Clone campaign" })).toBeVisible({
         timeout: 5_000,
       });
+      await expect(page.getByText("https://record.inkabet.pe/lp")).toBeVisible();
+      await expect(page.getByText("https://record.inkabet.pe/casino")).toBeVisible();
       await page.waitForTimeout(200);
       await page.screenshot({
         path: path.join(dir!, `${prefix}-dialog-${viewport.name}.png`),

@@ -1204,7 +1204,7 @@ export const api = {
     data?: {
       name?: string;
       destination_url?: string | null;
-      creative_names?: string[];
+      creative_names?: Array<{ id: string; name: string }>;
     },
   ) =>
     request<{ program: Program }>(`/api/ops/programs/${programId}/clone`, {
