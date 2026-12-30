@@ -233,8 +233,10 @@ export async function copyCampaignCreatives(
     .all<{ name: string; destination_url: string; status: CreativeStatus }>();
   let index = 0;
   for (const row of results ?? []) {
+    const offset = index;
     const override = nameOverrides?.[index++]?.trim();
     const name = override || row.name;
+    const createdAt = now + offset;
     const creativeId = id("cr");
     await db.batch([
       db
@@ -243,14 +245,14 @@ export async function copyCampaignCreatives(
             id, program_id, name, destination_url, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(creativeId, toProgramId, name, row.destination_url, row.status, now, now),
+        .bind(creativeId, toProgramId, name, row.destination_url, row.status, createdAt, createdAt),
       db
         .prepare(
           `INSERT INTO campaign_creative_history (
             id, creative_id, program_id, action, name, destination_url, status, created_at
           ) VALUES (?, ?, ?, 'created', ?, ?, ?, ?)`,
         )
-        .bind(id("crh"), creativeId, toProgramId, name, row.destination_url, row.status, now),
+        .bind(id("crh"), creativeId, toProgramId, name, row.destination_url, row.status, createdAt),
     ]);
   }
 }

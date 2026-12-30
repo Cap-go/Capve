@@ -294,6 +294,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [secretOnce, setSecretOnce] = useState<CampaignSecret | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [reportPeriod, setReportPeriod] = useState<PeriodRange>(initialCampaignRange);
   const initialReport = readCached<{ campaigns: CampaignReportRow[] }>(
@@ -643,8 +644,6 @@ function DashboardContent({ page }: { page: DashboardView }) {
       setBusy(false);
     }
   }
-
-  const [cloneOpen, setCloneOpen] = useState(false);
 
   async function cloneSelectedProgram(data: {
     name: string;

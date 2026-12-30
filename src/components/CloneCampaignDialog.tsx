@@ -41,9 +41,9 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
       .campaignCreatives(source.id)
       .then(({ creatives: rows }) => {
         if (cancelled) return;
-        const active = rows.filter((row) => row.status !== "archived");
-        setCreatives(active);
-        setCreativeNames(active.map((row) => row.name));
+        // Keep created_at order including archived so rename overrides match copyCampaignCreatives.
+        setCreatives(rows);
+        setCreativeNames(rows.map((row) => row.name));
       })
       .catch((err) => {
         if (cancelled) return;
@@ -53,7 +53,7 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
     return () => {
       cancelled = true;
     };
-  }, [open, source]);
+  }, [open, source.id, source.name, source.destination_url]);
 
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -121,7 +121,11 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
                 {creatives.map((creative, index) => (
                   <li key={creative.id}>
                     <Field
-                      label={`Creative ${index + 1}`}
+                      label={
+                        creative.status === "archived"
+                          ? `Creative ${index + 1} (archived)`
+                          : `Creative ${index + 1}`
+                      }
                       value={creativeNames[index] ?? creative.name}
                       onChange={(e) =>
                         setCreativeNames((prev) => {
