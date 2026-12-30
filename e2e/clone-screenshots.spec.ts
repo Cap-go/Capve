@@ -165,11 +165,11 @@ test("clone campaign screenshots", async ({ page }) => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto(`/app/campaigns/${programId}/general`);
     await expect(page.getByRole("heading", { name: /Edit: Inkabet PE_AND \(copy\)/ })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Clone" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clone", exact: true })).toBeVisible();
 
     if (openDialog) {
       page.once("dialog", (dialog) => dialog.dismiss());
-      await page.getByRole("button", { name: "Clone" }).click();
+      await page.getByRole("button", { name: "Clone", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Clone campaign" })).toBeVisible({
         timeout: 5_000,
       });

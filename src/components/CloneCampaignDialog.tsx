@@ -31,7 +31,7 @@ export function CloneCampaignDialog({ open, source, busy, onClose, onConfirm }: 
 
   useEffect(() => {
     if (!open) return;
-    setName(source.name);
+    setName(source.name.replace(/\s*\(copy\)\s*$/i, "").trim() || source.name);
     setDestination(source.destination_url ?? "");
     setCreatives(null);
     setCreativeNames([]);
