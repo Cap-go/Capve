@@ -2025,6 +2025,48 @@ a.campaign-item {
   gap: 8px;
   margin-left: auto;
 }
+.campaign-key-hint {
+  margin-top: 4px;
+  max-width: 42rem;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--velo-muted);
+}
+.clone-campaign-dialog .clone-campaign-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.clone-campaign-dialog .clone-creatives {
+  display: grid;
+  gap: 10px;
+}
+.clone-campaign-dialog .clone-creatives h3 {
+  font-size: 14px;
+  font-weight: 650;
+}
+.clone-campaign-dialog .clone-creatives ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.clone-campaign-dialog .hint {
+  margin: 0;
+  color: var(--velo-muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.clone-campaign-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--velo-border);
+}
 .status-select {
   appearance: none;
   border: 0;

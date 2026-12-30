@@ -15,7 +15,7 @@ import {
 import { getOrCreateCampaignAffiliate } from "../db/routing";
 import { createConversion } from "../lib/conversion";
 import type { Env } from "../types";
-import { entityBelongsTo, withUniqueCampaignKey } from "../db/entities";
+import { entityBelongsTo, programHasTrackingClicks, withUniqueCampaignKey } from "../db/entities";
 import { apiKey, convertSecret, id, slugify } from "../lib/utils";
 import {
   buildCampaignUrl,
@@ -256,8 +256,27 @@ programs.patch("/:id", async (c) => {
     updates.brand_id = locked ? brandId : null;
   }
 
-  const program = await updateProgram(c.env.DB, c.req.param("id"), session.account_id, updates);
+  const existing = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
+  if (!existing) return c.json({ error: "Not found" }, 404);
+
+  const program = await updateProgram(c.env.DB, existing.id, session.account_id, updates);
   if (!program) return c.json({ error: "Not found" }, 404);
+
+  // Until the first real click, keep the public /c/{key} slug aligned with the display name.
+  // After clicks exist the key is live in advertising platforms and must not change.
+  if (updates.name && updates.name !== existing.name) {
+    const hasClicks = await programHasTrackingClicks(c.env.DB, program.id, c.env);
+    if (!hasClicks) {
+      const refreshed = await withUniqueCampaignKey(updates.name, async (campaign_key) => {
+        await c.env.DB.prepare("UPDATE programs SET campaign_key = ? WHERE id = ? AND user_id = ?")
+          .bind(campaign_key, program.id, session.account_id)
+          .run();
+        return getProgram(c.env.DB, program.id, session.account_id);
+      });
+      if (refreshed) return c.json({ program: refreshed });
+    }
+  }
+
   return c.json({ program });
 });
 

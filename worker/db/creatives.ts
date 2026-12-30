@@ -217,7 +217,13 @@ export async function creativeHasClicks(db: D1Database, programId: string, creat
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */
-export async function copyCampaignCreatives(db: D1Database, fromProgramId: string, toProgramId: string, now: number) {
+export async function copyCampaignCreatives(
+  db: D1Database,
+  fromProgramId: string,
+  toProgramId: string,
+  now: number,
+  nameOverrides?: Array<string | undefined>,
+) {
   const { results } = await db
     .prepare(
       `SELECT name, destination_url, status FROM campaign_creatives
@@ -225,7 +231,10 @@ export async function copyCampaignCreatives(db: D1Database, fromProgramId: strin
     )
     .bind(fromProgramId)
     .all<{ name: string; destination_url: string; status: CreativeStatus }>();
+  let index = 0;
   for (const row of results ?? []) {
+    const override = nameOverrides?.[index++]?.trim();
+    const name = override || row.name;
     const creativeId = id("cr");
     await db.batch([
       db
@@ -234,14 +243,14 @@ export async function copyCampaignCreatives(db: D1Database, fromProgramId: strin
             id, program_id, name, destination_url, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(creativeId, toProgramId, row.name, row.destination_url, row.status, now, now),
+        .bind(creativeId, toProgramId, name, row.destination_url, row.status, now, now),
       db
         .prepare(
           `INSERT INTO campaign_creative_history (
             id, creative_id, program_id, action, name, destination_url, status, created_at
           ) VALUES (?, ?, ?, 'created', ?, ?, ?, ?)`,
         )
-        .bind(id("crh"), creativeId, toProgramId, row.name, row.destination_url, row.status, now),
+        .bind(id("crh"), creativeId, toProgramId, name, row.destination_url, row.status, now),
     ]);
   }
 }

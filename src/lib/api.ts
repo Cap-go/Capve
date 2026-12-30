@@ -1199,10 +1199,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ program_ids: programIds, ...updates }),
     }),
-  cloneProgram: (programId: string, name?: string) =>
+  cloneProgram: (
+    programId: string,
+    data?: {
+      name?: string;
+      destination_url?: string | null;
+      creative_names?: string[];
+    },
+  ) =>
     request<{ program: Program }>(`/api/ops/programs/${programId}/clone`, {
       method: "POST",
-      body: JSON.stringify(name ? { name } : {}),
+      body: JSON.stringify(data ?? {}),
     }),
   adminStripeSetup: () => request<StripeSetupStatus>("/api/admin/stripe"),
   adminOverview: () => request<{ overview: PlatformOverview }>("/api/admin/overview"),
