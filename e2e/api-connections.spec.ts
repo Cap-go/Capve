@@ -9,6 +9,10 @@ const user = {
   email_verified: true,
 };
 
+const APP_URL = "https://capve.app";
+const registrationUrl = `${APP_URL}/click?cnv_id={clickid}&payout={payout}&key=secret-demo&event=registration`;
+const ftdUrl = `${APP_URL}/click?cnv_id={clickid}&payout={payout}&key=secret-demo&event=ftd`;
+
 function baseConnections() {
   return {
     missing_required: true,
@@ -19,7 +23,7 @@ function baseConnections() {
         message: "Adcash: Client API token missing, so campaign status won't sync",
       },
     ],
-    postback_url: "http://127.0.0.1:5184/click?cnv_id={click_id}",
+    postback_url: `${APP_URL}/click?cnv_id={click_id}&key=secret-demo`,
     sources: [
       {
         id: "src_adcash",
@@ -50,7 +54,26 @@ function baseConnections() {
         traffic_source_href: "/app/traffic-sources?source=src_adcash",
       },
     ],
-    brands: [],
+    brands: [
+      {
+        id: "brd_betsson",
+        name: "Betsson",
+        click_id_param: "cid",
+        network_name: "MyAffiliates (casino)",
+        network_api: {
+          supported: false as const,
+          message: "Not supported yet for MyAffiliates (casino)",
+        },
+        postback_url: `${APP_URL}/click?cnv_id={click_id}&key=secret-demo`,
+        postback_urls: [
+          { event: "registration", label: "Registration", url: registrationUrl },
+          { event: "ftd", label: "FTD", url: ftdUrl },
+        ],
+        last_postback_at: null,
+        received_recently: false,
+        deals_in_effect: [],
+      },
+    ],
   };
 }
 
@@ -92,12 +115,33 @@ async function mockDashboard(
       return route.fulfill({ json: connections });
     }
     if (path === "/api/sources/src_adcash/settings" && route.request().method() === "PUT") {
-      const body = route.request().postDataJSON() as { api_key?: string | null; status_api_key?: string | null };
+      const body = route.request().postDataJSON() as {
+        api_key?: string | null;
+        status_api_key?: string | null;
+      };
+      if (typeof body.api_key === "string" && body.api_key.trim()) {
+        connections.sources[0].credentials[0].status = "saved";
+      }
       if (body.api_key === null) connections.sources[0].credentials[0].status = "missing";
+      if (typeof body.status_api_key === "string" && body.status_api_key.trim()) {
+        connections.sources[0].credentials[1].status = "saved";
+      }
       if (body.status_api_key === null) connections.sources[0].credentials[1].status = "missing";
       connections.missing_required = connections.sources[0].credentials.some(
         (credential) => credential.required && credential.status === "missing",
       );
+      connections.warnings = connections.missing_required
+        ? [
+            {
+              source_id: "src_adcash",
+              source_name: "Adcash",
+              message:
+                connections.sources[0].credentials[1].status === "missing"
+                  ? "Adcash: Client API token missing, so campaign status won't sync"
+                  : "Adcash: Reporting API token missing, so spend won't import",
+            },
+          ]
+        : [];
       return route.fulfill({
         json: {
           settings: {
@@ -173,4 +217,59 @@ test("confirming remove Client API token clears it and refreshes the badge summa
   await expect(page.getByText("Client API token removed.")).toBeVisible();
   await expect(page.getByRole("button", { name: "Remove Client API token", exact: true })).toHaveCount(0);
   expect(hits.apiConnections).toBeGreaterThan(before);
+});
+
+test("each saved credential has its own Remove control on the credential row", async ({ page }) => {
+  const hits = { apiConnections: 0 };
+  const connections = baseConnections();
+  await mockDashboard(page, hits, connections);
+  await page.goto("/app/api-connections");
+
+  const apiRow = page.locator("li").filter({ hasText: "Reporting API token" });
+  const statusRow = page.locator("li").filter({ hasText: "Client API token" }).filter({ hasText: "Saved" });
+  await expect(apiRow.getByRole("button", { name: "Remove API token" })).toBeVisible();
+  await expect(statusRow.getByRole("button", { name: "Remove Client API token" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save tokens" })).toBeVisible();
+});
+
+test("copying a brand postback URL writes the full URL including the secret key", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const hits = { apiConnections: 0 };
+  const connections = baseConnections();
+  await mockDashboard(page, hits, connections);
+  await page.goto("/app/api-connections");
+
+  await expect(page.getByText("secret-demo")).toHaveCount(0);
+  await expect(page.getByText(/key=••••••/)).toHaveCount(2);
+  await expect(page.getByText("Not supported yet for MyAffiliates")).toBeVisible();
+
+  await page.getByRole("button", { name: "Copy Registration postback" }).click();
+  await expect(page.getByRole("button", { name: "Copied Registration postback" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(registrationUrl);
+
+  await page.getByRole("button", { name: "Copy FTD postback" }).click();
+  await expect(page.getByRole("button", { name: "Copied FTD postback" })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(ftdUrl);
+});
+
+test("saving a token marks the credential Saved and clears the missing badge on reload", async ({
+  page,
+}) => {
+  const hits = { apiConnections: 0 };
+  const connections = baseConnections();
+  connections.sources[0].credentials[0].status = "missing";
+  connections.sources[0].credentials[1].status = "missing";
+  connections.missing_required = true;
+  await mockDashboard(page, hits, connections);
+
+  await page.goto("/app/api-connections");
+  await page.getByLabel("Reporting API token", { exact: true }).fill("reporting-token");
+  await page.getByLabel("Client API token (daily status)", { exact: true }).fill("status-token");
+  await page.getByRole("button", { name: "Save tokens" }).click();
+  await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove API token" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove Client API token" })).toBeVisible();
 });

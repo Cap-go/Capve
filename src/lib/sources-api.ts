@@ -86,11 +86,20 @@ export type ApiSourceConnection = {
   traffic_source_href: string;
 };
 
+export type ApiBrandPostbackUrl = {
+  event: string;
+  label: string;
+  url: string;
+};
+
 export type ApiBrandConnection = {
   id: string;
   name: string;
   click_id_param: string | null;
+  network_name: string | null;
+  network_api: { supported: false; message: string };
   postback_url: string;
+  postback_urls: ApiBrandPostbackUrl[];
   last_postback_at: number | null;
   received_recently: boolean;
   deals_in_effect: Array<{

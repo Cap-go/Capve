@@ -681,7 +681,20 @@ const contracts: Record<string, Schema> = {
         id: describe(text, "Brand id."),
         name: describe(text, "Brand display name."),
         click_id_param: describe(nullableText, "Optional click-id query key for redirects."),
+        network_name: describe(nullableText, "Inferred affiliate network name, or null."),
+        network_api: object({
+          supported: describe(boolean, "Always false until Capve adds affiliate-network API credentials."),
+          message: describe(text, "Not-supported copy naming the network when known."),
+        }),
         postback_url: describe(text, "Account incoming postback URL for network setup."),
+        postback_urls: array(
+          object({
+            event: describe(text, "Conversion event, e.g. registration or ftd."),
+            label: describe(text, "Human-readable event label."),
+            url: describe(text, "Ready-to-paste incoming postback URL with that event= param."),
+          }),
+          "Per-event postback URLs (at least registration and FTD).",
+        ),
         last_postback_at: describe(nullableNumber, "Latest conversion timestamp for this brand, or null."),
         received_recently: describe(boolean, "True when a conversion arrived within the last 7 days."),
         deals_in_effect: array(

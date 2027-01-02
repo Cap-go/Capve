@@ -22,7 +22,7 @@ import {
   type SourceSettingsRow,
 } from "../db/sources";
 import { listBrands } from "../db/brands";
-import { getPostbackKey } from "../db/postback-key";
+import { ensurePostbackKey } from "../db/postback-key";
 import { COST_PROVIDERS, publicCostProviders } from "../cron/cost-providers";
 import { syncSourceCost } from "../cron/cost-sync";
 import { requireUser, requireWrite } from "../lib/access";
@@ -292,7 +292,7 @@ sources.get("/api-connections", async (c) => {
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   const accountId = session.account_id;
 
-  const [sourcesListed, settingsListed, mappingListed, brandsListed, postbackKey, lastPostbacks] =
+  const [sourcesListed, settingsListed, mappingListed, brandsListed, postbackKey, lastPostbacks, offerHints] =
     await Promise.all([
       c.env.DB.prepare(
         "SELECT id, name FROM traffic_sources WHERE user_id = ? ORDER BY name COLLATE NOCASE",
@@ -315,16 +315,33 @@ sources.get("/api-connections", async (c) => {
         .bind(accountId)
         .all<{ id: string; n: number }>(),
       listBrands(c.env.DB, accountId),
-      getPostbackKey(c.env.DB, accountId),
+      // Mint the postback key here so brand cards are ready to paste (same as campaign tracking).
+      ensurePostbackKey(c.env.DB, accountId),
       c.env.DB.prepare(BRAND_LAST_POSTBACK_SQL)
         .bind(accountId, brandPostbackSince())
         .all<{ brand_id: string; last_at: number }>(),
+      c.env.DB.prepare(
+        `SELECT o.brand_id, o.url, n.name AS network_name
+         FROM offers o
+         LEFT JOIN affiliate_networks n ON n.id = o.network_id
+         WHERE o.user_id = ? AND o.brand_id IS NOT NULL`,
+      )
+        .bind(accountId)
+        .all<{ brand_id: string; url: string | null; network_name: string | null }>(),
     ]);
 
   const settingsById = new Map((settingsListed.results ?? []).map((row) => [row.traffic_source_id, row]));
   const linkedById = new Map((mappingListed.results ?? []).map((row) => [row.id, row.n]));
   const lastByBrand = new Map((lastPostbacks.results ?? []).map((row) => [row.brand_id, row.last_at]));
-  const postbackUrl = accountPostbackUrl(c.env.APP_URL, postbackKey?.postback_key);
+  // Production and every env must use APP_URL — never the request Host / localhost.
+  const postbackUrl = accountPostbackUrl(c.env.APP_URL, postbackKey.key);
+  const offersByBrand = new Map<string, { urls: string[]; names: string[] }>();
+  for (const row of offerHints.results ?? []) {
+    const bucket = offersByBrand.get(row.brand_id) ?? { urls: [], names: [] };
+    if (row.url) bucket.urls.push(row.url);
+    if (row.network_name) bucket.names.push(row.network_name);
+    offersByBrand.set(row.brand_id, bucket);
+  }
 
   const sourcesOut = (sourcesListed.results ?? []).map((source) =>
     buildSourceConnection({
@@ -336,16 +353,20 @@ sources.get("/api-connections", async (c) => {
   );
 
   const warnings = sourcesOut.flatMap((source) => warningsForSource(source, source.credentials));
-  const brands = brandsListed.brands.map((brand) =>
-    buildBrandConnection({
+  const brands = brandsListed.brands.map((brand) => {
+    const hints = offersByBrand.get(brand.id);
+    return buildBrandConnection({
       id: brand.id,
       name: brand.name,
       click_id_param: brand.click_id_param,
-      postback_url: postbackUrl,
+      appUrl: c.env.APP_URL,
+      postbackKey: postbackKey.key,
       last_postback_at: lastByBrand.get(brand.id) ?? null,
       deals: brand.deals,
-    }),
-  );
+      network_names: hints?.names,
+      offer_urls: hints?.urls,
+    });
+  });
 
   const body: ApiConnectionsSummary = {
     missing_required: warnings.length > 0,

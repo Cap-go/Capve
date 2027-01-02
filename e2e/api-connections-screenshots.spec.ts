@@ -82,6 +82,9 @@ const brands = [
   },
 ];
 
+const APP_URL = process.env.APP_URL ?? "https://capve.app";
+const postbackBase = `${APP_URL.replace(/\/$/, "")}/click?cnv_id={clickid}&payout={payout}&key=demo`;
+
 const connections = {
   missing_required: true,
   warnings: [
@@ -91,7 +94,7 @@ const connections = {
       message: "Adcash: Client API token missing, so campaign status won't sync",
     },
   ],
-  postback_url: "http://127.0.0.1:5184/click?cnv_id={click_id}&key=demo",
+  postback_url: `${APP_URL.replace(/\/$/, "")}/click?cnv_id={click_id}&key=demo`,
   sources: [
     {
       id: "src_adcash",
@@ -161,7 +164,24 @@ const connections = {
       id: "brd_betsson",
       name: "Betsson",
       click_id_param: "cid",
-      postback_url: "http://127.0.0.1:5184/click?cnv_id={click_id}&key=demo",
+      network_name: "MyAffiliates (casino)",
+      network_api: {
+        supported: false as const,
+        message: "Not supported yet for MyAffiliates (casino)",
+      },
+      postback_url: `${APP_URL.replace(/\/$/, "")}/click?cnv_id={click_id}&key=demo`,
+      postback_urls: [
+        {
+          event: "registration",
+          label: "Registration",
+          url: `${postbackBase}&event=registration`,
+        },
+        {
+          event: "ftd",
+          label: "FTD",
+          url: `${postbackBase}&event=ftd`,
+        },
+      ],
       last_postback_at: Date.now() - 3_600_000,
       received_recently: true,
       deals_in_effect: [
@@ -306,6 +326,11 @@ test(`api connections ${mode} screenshots`, async ({ page }) => {
       await expect(page.getByRole("heading", { name: "API connections" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Advertising platforms" })).toBeVisible();
       await expect(page.getByText("Client API token missing")).toBeVisible();
+      await expect(page.getByText(/https:\/\/capve\.app\/click/)).toHaveCount(2);
+      await expect(page.getByText(/127\.0\.0\.1|localhost/)).toHaveCount(0);
+      await expect(page.getByText("Not supported yet for MyAffiliates")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Copy Registration postback" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Remove" }).first()).toBeVisible();
     } else {
       await expect(page.getByRole("heading", { name: "API connections" })).toHaveCount(0);
       await expect(page.locator("main").getByText(/traffic source/i).first()).toBeVisible();

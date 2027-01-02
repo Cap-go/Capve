@@ -2,14 +2,14 @@ import { FormEvent, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { formatMoney } from "../lib/api";
 import { eventLabel, formatRevshareBps } from "../lib/offer-deals";
-import { credentialRemovePrompt } from "../lib/api-connections-ui";
+import { credentialRemovePrompt, maskPostbackKey } from "../lib/api-connections-ui";
 import {
   sourcesApi,
   type ApiBrandConnection,
   type ApiConnectionsSummary,
   type ApiSourceConnection,
 } from "../lib/sources-api";
-import { ErrorBox, Field, confirmDelete } from "./ui";
+import { CopyButton, ErrorBox, Field, confirmDelete } from "./ui";
 
 function syncLine(label: string, lastAt: number | null, lastError: string | null): string {
   if (!lastAt) return `${label}: never synced`;
@@ -46,6 +46,7 @@ function SourceCard({
   const hasApiKey = source.credentials.some((c) => c.id === "api_key" && c.status === "saved");
   const hasStatusKey = source.credentials.some((c) => c.id === "status_api_key" && c.status === "saved");
   const showStatusField = source.api_provider === "adcash";
+  const apiKeyLabel = source.credentials.find((c) => c.id === "api_key")?.label ?? "API token";
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -113,29 +114,51 @@ function SourceCard({
 
       {!source.has_api_integration ? (
         <p className="text-sm text-[var(--velo-muted)]">
-          This traffic source has no spend or status API. Choose an advertising platform under Spending API
-          to import costs.
+          This traffic source has no spend or status API. Choose an advertising platform under Spending
+          API to import costs.
         </p>
       ) : (
         <>
-          <ul className="space-y-2">
+          <ul className="space-y-3">
             {source.credentials.map((credential) => (
-              <li key={credential.id} className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
-                <div>
+              <li
+                key={credential.id}
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--velo-line)] pb-3 text-sm last:border-0 last:pb-0"
+              >
+                <div className="min-w-0">
                   <span className="font-medium">{credential.label}</span>
                   <span className="text-[var(--velo-muted)]"> — {credential.powers}</span>
                 </div>
-                <span
-                  className={
-                    credential.status === "saved"
-                      ? "font-medium text-emerald-700"
-                      : credential.required
-                        ? "font-medium text-red-700"
-                        : "text-[var(--velo-muted)]"
-                  }
-                >
-                  {credential.status === "saved" ? "Saved" : "Missing"}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={
+                      credential.status === "saved"
+                        ? "font-medium text-emerald-700"
+                        : credential.required
+                          ? "font-medium text-red-700"
+                          : "text-[var(--velo-muted)]"
+                    }
+                  >
+                    {credential.status === "saved" ? "Saved" : "Missing"}
+                  </span>
+                  {canWrite && credential.status === "saved" && (
+                    <button
+                      className="btn btn-secondary px-2 py-1 text-xs"
+                      type="button"
+                      disabled={busy}
+                      aria-label={
+                        credential.id === "status_api_key"
+                          ? "Remove Client API token"
+                          : "Remove API token"
+                      }
+                      onClick={() =>
+                        clearCredential(credential.id === "status_api_key" ? "status_api_key" : "api_key")
+                      }
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
               </li>
             ))}
           </ul>
@@ -147,15 +170,15 @@ function SourceCard({
             <p className={source.status_sync.last_error ? "text-red-700" : undefined}>
               {syncLine("Status sync", source.status_sync.last_at, source.status_sync.last_error)}
             </p>
-            <p>
-              Linked campaign IDs: {source.linked_campaign_ids}
-            </p>
+            <p>Linked campaign IDs: {source.linked_campaign_ids}</p>
           </div>
 
           {canWrite && (
             <form className="space-y-3" noValidate onSubmit={save}>
               <Field
-                label={hasApiKey ? `${source.credentials.find((c) => c.id === "api_key")?.label ?? "API token"} (leave empty to keep)` : (source.credentials.find((c) => c.id === "api_key")?.label ?? "API token")}
+                label={
+                  hasApiKey ? `${apiKeyLabel} (leave empty to keep)` : apiKeyLabel
+                }
                 type="password"
                 autoComplete="off"
                 value={apiKey}
@@ -164,7 +187,11 @@ function SourceCard({
               />
               {showStatusField && (
                 <Field
-                  label={hasStatusKey ? "Client API token (leave empty to keep)" : "Client API token (daily status)"}
+                  label={
+                    hasStatusKey
+                      ? "Client API token (leave empty to keep)"
+                      : "Client API token (daily status)"
+                  }
                   type="password"
                   autoComplete="off"
                   value={statusKey}
@@ -173,32 +200,14 @@ function SourceCard({
                 />
               )}
               <ErrorBox message={error} />
-              {notice && <p className="text-sm" role="status">{notice}</p>}
-              <div className="flex flex-wrap gap-3">
-                <button className="btn btn-secondary" disabled={busy} type="submit">
-                  Save tokens
-                </button>
-                {hasApiKey && (
-                  <button
-                    className="btn btn-secondary"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => clearCredential("api_key")}
-                  >
-                    Remove API token
-                  </button>
-                )}
-                {showStatusField && hasStatusKey && (
-                  <button
-                    className="btn btn-secondary"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => clearCredential("status_api_key")}
-                  >
-                    Remove Client API token
-                  </button>
-                )}
-              </div>
+              {notice && (
+                <p className="text-sm" role="status">
+                  {notice}
+                </p>
+              )}
+              <button className="btn btn-secondary" disabled={busy} type="submit">
+                Save tokens
+              </button>
             </form>
           )}
         </>
@@ -208,23 +217,58 @@ function SourceCard({
 }
 
 function BrandCard({ brand }: { brand: ApiBrandConnection }) {
+  const postbacks =
+    brand.postback_urls?.length > 0
+      ? brand.postback_urls
+      : [
+          { event: "registration", label: "Registration", url: `${brand.postback_url}&event=registration` },
+          { event: "ftd", label: "FTD", url: `${brand.postback_url}&event=ftd` },
+        ];
+
   return (
-    <div className="card p-5 space-y-3">
+    <div className="card p-5 space-y-4">
       <div>
         <h2 className="font-semibold">{brand.name}</h2>
         <p className="mt-1 text-sm text-[var(--velo-muted)]">
-          Conversion postback setup for this brand&apos;s offers
+          Paste these URLs in the affiliate network so Capve receives conversions for this brand.
         </p>
       </div>
-      <dl className="space-y-2 text-sm">
-        <div>
-          <dt className="font-medium text-[var(--velo-muted)]">Postback URL</dt>
-          <dd className="mt-1 break-all mono text-xs">{brand.postback_url}</dd>
+
+      <div className="space-y-3">
+        <p className="text-sm font-medium text-[var(--velo-muted)]">Postback URLs</p>
+        {postbacks.map((row) => (
+          <div
+            key={row.event}
+            className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-[var(--velo-line)] bg-white px-3 py-2"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-sm font-medium">{row.label}</p>
+              <p className="break-all mono text-xs text-[var(--velo-muted)]">{maskPostbackKey(row.url)}</p>
+            </div>
+            <CopyButton text={row.url} label={`${row.label} postback`} />
+          </div>
+        ))}
+        {postbacks.some((row) => /[?&]key=/.test(row.url)) ? (
+          <p className="text-xs text-[var(--velo-muted)]">
+            The key is hidden here. Copy pastes the full URL the network should call.
+          </p>
+        ) : (
+          <p className="text-xs text-[var(--velo-muted)]">
+            Copy pastes the full URL. Open this page again after your account has a postback key if
+            the network requires <span className="mono">key=</span>.
+          </p>
+        )}
+      </div>
+
+      <dl className="space-y-3 text-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <dt className="font-medium text-[var(--velo-muted)]">Affiliate network API</dt>
+          <dd>{brand.network_api?.message ?? "Not supported yet for this affiliate network"}</dd>
         </div>
         {brand.click_id_param && (
           <div>
-            <dt className="font-medium text-[var(--velo-muted)]">Click ID parameter</dt>
-            <dd className="mt-1">{brand.click_id_param}</dd>
+            <dt className="font-medium text-[var(--velo-muted)]">Click ID parameter on offers</dt>
+            <dd className="mt-1 mono text-xs">{brand.click_id_param}</dd>
           </div>
         )}
         <div>
@@ -234,7 +278,7 @@ function BrandCard({ brand }: { brand: ApiBrandConnection }) {
               ? brand.received_recently
                 ? `Received recently (${new Date(brand.last_postback_at).toLocaleString()})`
                 : `Last received ${new Date(brand.last_postback_at).toLocaleString()}`
-              : "None received recently"}
+              : "None received yet"}
           </dd>
         </div>
         <div>
@@ -295,7 +339,7 @@ export function ApiConnectionsPanel({
       <ErrorBox message={error} />
       {data?.warnings.length ? (
         <div className="rounded-md border border-red-300 bg-white px-4 py-3 text-sm text-red-700" role="status">
-          <p className="font-medium">Missing required credentials</p>
+          <p className="font-medium">Missing required advertising platform credentials</p>
           <ul className="mt-2 list-disc space-y-1 pl-5">
             {data.warnings.map((warning) => (
               <li key={`${warning.source_id}:${warning.message}`}>{warning.message}</li>
@@ -316,8 +360,8 @@ export function ApiConnectionsPanel({
             No traffic sources yet. Create one under{" "}
             <Link className="underline" to="/app/traffic-sources">
               Traffic sources
-            </Link>
-            .
+            </Link>{" "}
+            and pick an advertising platform to import spend.
           </p>
         ) : (
           data?.sources.map((source) => (
@@ -330,12 +374,12 @@ export function ApiConnectionsPanel({
         <div>
           <h2 className="text-lg font-semibold">Brands &amp; postbacks</h2>
           <p className="mt-1 text-sm text-[var(--velo-muted)]">
-            Incoming conversion postback URL and the deal currently in effect per brand.
+            One Registration and FTD postback per brand, ready to paste into the affiliate network.
           </p>
         </div>
         {data && data.brands.length === 0 ? (
           <p className="text-sm text-[var(--velo-muted)]">
-            No brands yet. Add deals under{" "}
+            No brands yet. Add a brand and deal under{" "}
             <Link className="underline" to="/app/offers">
               Offers
             </Link>

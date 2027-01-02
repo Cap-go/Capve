@@ -1,12 +1,17 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
 import { credentialRemovePrompt } from "../src/lib/api-connections-ui";
+import { maskPostbackKey } from "../src/lib/api-connections-ui";
 import {
+  accountPostbackUrl,
   brandPostbackSince,
+  brandPostbackUrls,
   BRAND_LAST_POSTBACK_SQL,
   BRAND_POSTBACK_LOOKBACK_MS,
+  buildBrandConnection,
   buildSourceConnection,
   credentialsForSource,
+  resolveBrandClickMacro,
   warningsForSource,
 } from "../worker/lib/api-connections";
 import { registerTestUser } from "./helpers";
@@ -108,6 +113,10 @@ describe("api connections summary", () => {
     expect(summary.missing_required).toBe(true);
     expect(summary.warnings.some((w) => w.message.includes("Client API token missing"))).toBe(true);
     expect(summary.postback_url).toContain("/click?");
+    // Built only from the APP_URL binding (local wrangler default here), never the request Host.
+    const appOrigin = new URL(summary.postback_url).origin;
+    expect(summary.postback_url.startsWith(`${appOrigin}/click?`)).toBe(true);
+    expect(appOrigin).toMatch(/^https?:\/\//);
   });
 
   it("marks PropellerAds spend+status as one saved token", async () => {
@@ -182,10 +191,10 @@ describe("api connections summary", () => {
       .bind(`cv_old_${brand.id}`, program.id, affiliate.id, `ord_old_${brand.id}`, oldAt)
       .run();
 
-    let summary = await api<{
+    const empty = await api<{
       brands: Array<{ id: string; last_postback_at: number | null; received_recently: boolean }>;
     }>("GET", "/api/sources/api-connections");
-    expect(summary.brands.find((row) => row.id === brand.id)?.last_postback_at ?? null).toBeNull();
+    expect(empty.brands.find((row) => row.id === brand.id)?.last_postback_at ?? null).toBeNull();
 
     await env.DB.prepare(
       `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, status, currency, event, created_at)
@@ -194,10 +203,28 @@ describe("api connections summary", () => {
       .bind(`cv_recent_${brand.id}`, program.id, affiliate.id, `ord_recent_${brand.id}`, recentAt)
       .run();
 
-    summary = await api("GET", "/api/sources/api-connections");
+    const summary = await api<{
+      brands: Array<{
+        id: string;
+        last_postback_at: number | null;
+        received_recently: boolean;
+        postback_urls: Array<{ event: string; url: string }>;
+        network_api: { supported: boolean; message: string };
+      }>;
+      postback_url: string;
+    }>("GET", "/api/sources/api-connections");
     const card = summary.brands.find((row) => row.id === brand.id)!;
     expect(card.last_postback_at).toBe(recentAt);
     expect(card.received_recently).toBe(true);
+    expect(card.postback_urls.map((row) => row.event)).toEqual(["registration", "ftd"]);
+    const appOrigin = new URL(summary.postback_url).origin;
+    for (const row of card.postback_urls) {
+      expect(row.url.startsWith(`${appOrigin}/click?`)).toBe(true);
+      expect(row.url).toContain(`event=${row.event}`);
+      expect(row.url).not.toMatch(/127\.0\.0\.1/);
+    }
+    expect(card.network_api.supported).toBe(false);
+    expect(card.network_api.message).toMatch(/Not supported yet/);
   });
 
   it("plans the bounded brand postback query on program_id + created_at", async () => {
@@ -273,5 +300,64 @@ describe("api connection helpers", () => {
     expect(credentialRemovePrompt("api_key", "PropellerAds", "propellerads").detail).toContain(
       "Spend import and campaign status sync will stop",
     );
+  });
+
+  it("builds brand postbacks from APP_URL with network click macros and masks the key in UI", () => {
+    expect(accountPostbackUrl("https://capve.app", "sekrit")).toBe(
+      "https://capve.app/click?cnv_id={click_id}&key=sekrit",
+    );
+    expect(resolveBrandClickMacro({ click_id_param: "payload" }).click_macro).toBe("{payload}");
+    expect(resolveBrandClickMacro({ click_id_param: "clickid" })).toEqual({
+      click_macro: "{clickid}",
+      network_name: null,
+      template_id: null,
+    });
+    expect(
+      resolveBrandClickMacro({
+        click_id_param: "cid",
+        network_names: ["MyAffiliates"],
+      }),
+    ).toEqual({
+      click_macro: "{payload}",
+      network_name: "MyAffiliates (casino)",
+      template_id: "myaffiliates",
+    });
+    const urls = brandPostbackUrls("https://capve.app", {
+      postbackKey: "sekrit",
+      clickMacro: "{payload}",
+    });
+    expect(urls.map((row) => row.event)).toEqual(["registration", "ftd"]);
+    expect(urls[0]!.url).toContain("event=registration");
+    expect(urls[1]!.url).toContain("event=ftd");
+    expect(maskPostbackKey(urls[0]!.url)).toContain("key=••••••");
+    expect(maskPostbackKey(urls[0]!.url)).not.toContain("sekrit");
+
+    const card = buildBrandConnection({
+      id: "brd",
+      name: "Brand",
+      click_id_param: "payload",
+      appUrl: "https://capve.app",
+      postbackKey: "sekrit",
+      last_postback_at: null,
+      deals: [],
+      network_names: ["MyAffiliates"],
+    });
+    expect(card.network_api).toEqual({
+      supported: false,
+      message: "Not supported yet for MyAffiliates (casino)",
+    });
+    expect(card.postback_urls[0]!.url).toContain("cnv_id={payload}");
+
+    const unknown = buildBrandConnection({
+      id: "brd2",
+      name: "Brand 2",
+      click_id_param: "clickid",
+      appUrl: "https://capve.app",
+      postbackKey: "sekrit",
+      last_postback_at: null,
+      deals: [],
+    });
+    expect(unknown.network_api.message).toBe("Not supported yet for this affiliate network");
+    expect(unknown.postback_urls[0]!.url).toContain("cnv_id={clickid}");
   });
 });

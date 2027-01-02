@@ -19,3 +19,8 @@ export function credentialRemovePrompt(
         : "Spend import will stop for this source until a new API token is saved.",
   };
 }
+
+/** Hide the postback key= value in UI while Copy still uses the full URL. */
+export function maskPostbackKey(url: string): string {
+  return url.replace(/([?&]key=)[^&]*/gi, "$1••••••");
+}

@@ -2,6 +2,8 @@ import { COST_PROVIDERS } from "../cron/cost-providers";
 import type { SourceSettingsRow } from "../db/sources";
 import { publicSettings } from "../db/sources";
 import type { Deal } from "../db/deals";
+import { inferNetworkId } from "./network-infer";
+import { findNetworkTemplate } from "./source-templates";
 import { buildPostbackUrl } from "./urls";
 
 export type ConnectionCredential = {
@@ -34,11 +36,29 @@ export type SourceConnection = {
   traffic_source_href: string;
 };
 
+export type BrandPostbackUrl = {
+  event: string;
+  label: string;
+  url: string;
+};
+
+export type BrandNetworkApi = {
+  /** Capve has no affiliate-network reporting API yet — always false. */
+  supported: false;
+  message: string;
+};
+
 export type BrandConnection = {
   id: string;
   name: string;
   click_id_param: string | null;
+  /** Affiliate network display name when known, else null. */
+  network_name: string | null;
+  /** Always unsupported until Capve adds network API credentials. */
+  network_api: BrandNetworkApi;
   postback_url: string;
+  /** Ready-to-paste incoming postbacks (at least registration and FTD). */
+  postback_urls: BrandPostbackUrl[];
   last_postback_at: number | null;
   received_recently: boolean;
   deals_in_effect: Array<{
@@ -180,22 +200,126 @@ export function buildSourceConnection(input: {
   };
 }
 
+export function brandEventLabel(event: string): string {
+  if (event === "ftd") return "FTD";
+  if (event === "registration") return "Registration";
+  return event;
+}
+
+/** Pick the network click macro (and display name) for a brand's incoming postbacks. */
+export function resolveBrandClickMacro(input: {
+  click_id_param: string | null;
+  network_names?: Array<string | null | undefined>;
+  offer_urls?: Array<string | null | undefined>;
+}): { click_macro: string; network_name: string | null; template_id: string | null } {
+  const networkId = inferNetworkId({
+    urls: input.offer_urls,
+    names: input.network_names,
+  });
+  if (networkId) {
+    const template = findNetworkTemplate(networkId);
+    if (template) {
+      return {
+        click_macro: template.click_macro,
+        network_name: template.name,
+        template_id: template.id,
+      };
+    }
+  }
+  const names = [...new Set((input.network_names ?? []).map((name) => name?.trim()).filter(Boolean))] as string[];
+  // Brand click_id_param is the offer query key; use it as `{param}` when no network template matched.
+  const clickMacro =
+    input.click_id_param && /^[A-Za-z0-9_.-]{1,64}$/.test(input.click_id_param)
+      ? `{${input.click_id_param}}`
+      : "{click_id}";
+  return {
+    click_macro: clickMacro,
+    network_name: names.length === 1 ? names[0]! : names[0] ?? null,
+    template_id: null,
+  };
+}
+
+/** Events with a dedicated pasteable URL: registration + FTD, then other open deal events. */
+export function brandPostbackEvents(deals: Array<{ event_type: string }>): string[] {
+  const events = ["registration", "ftd"];
+  for (const deal of deals) {
+    if (deal.event_type === "revshare") continue;
+    if (!events.includes(deal.event_type)) events.push(deal.event_type);
+  }
+  return events;
+}
+
+export function brandPostbackUrls(
+  appUrl: string,
+  opts: {
+    postbackKey?: string | null;
+    clickMacro: string;
+    events?: string[];
+    includePayout?: boolean;
+    payoutMacro?: string;
+    statusMacro?: string;
+  },
+): BrandPostbackUrl[] {
+  const events = opts.events ?? ["registration", "ftd"];
+  return events.map((event) => ({
+    event,
+    label: brandEventLabel(event),
+    url: buildPostbackUrl(appUrl, {
+      postbackKey: opts.postbackKey ?? undefined,
+      clickMacro: opts.clickMacro,
+      includePayout: opts.includePayout !== false,
+      includeStatus: Boolean(opts.statusMacro),
+      payoutMacro: opts.payoutMacro,
+      statusMacro: opts.statusMacro,
+      event,
+    }),
+  }));
+}
+
 export function buildBrandConnection(input: {
   id: string;
   name: string;
   click_id_param: string | null;
-  postback_url: string;
+  appUrl: string;
+  postbackKey?: string | null;
   last_postback_at: number | null;
   deals: Deal[];
+  network_names?: Array<string | null | undefined>;
+  offer_urls?: Array<string | null | undefined>;
   now?: number;
 }): BrandConnection {
   const now = input.now ?? Date.now();
   const open = input.deals.filter((deal) => deal.effective_to == null);
+  const resolved = resolveBrandClickMacro({
+    click_id_param: input.click_id_param,
+    network_names: input.network_names,
+    offer_urls: input.offer_urls,
+  });
+  const template = resolved.template_id ? findNetworkTemplate(resolved.template_id) : undefined;
+  const postback_url = accountPostbackUrl(input.appUrl, input.postbackKey);
+  const postback_urls = brandPostbackUrls(input.appUrl, {
+    postbackKey: input.postbackKey,
+    clickMacro: resolved.click_macro,
+    events: brandPostbackEvents(open),
+    includePayout: template ? template.include_payout !== false : true,
+    payoutMacro: template?.payout_macro,
+    statusMacro: template?.status_macro,
+  });
+  const networkLabel =
+    resolved.template_id === "generic" || !resolved.network_name ? null : resolved.network_name;
   return {
     id: input.id,
     name: input.name,
     click_id_param: input.click_id_param,
-    postback_url: input.postback_url,
+    network_name: networkLabel,
+    network_api: {
+      supported: false,
+      message: networkLabel
+        ? `Not supported yet for ${networkLabel}`
+        : "Not supported yet for this affiliate network",
+    },
+    postback_url,
+    postback_urls,
     last_postback_at: input.last_postback_at,
     received_recently: input.last_postback_at != null && now - input.last_postback_at <= RECENT_MS,
     deals_in_effect: open.map((deal) => ({
@@ -207,6 +331,7 @@ export function buildBrandConnection(input: {
   };
 }
 
+/** Always builds from APP_URL — never from the request Host. */
 export function accountPostbackUrl(appUrl: string, postbackKey: string | null | undefined): string {
   return buildPostbackUrl(appUrl, postbackKey ? { postbackKey } : undefined);
 }
