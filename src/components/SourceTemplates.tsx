@@ -1,5 +1,6 @@
 import { PlatformIntegration } from "./PlatformIntegration";
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { CodeBlock } from "./CodeBlock";
 import { ErrorBox, Field } from "./ui";
 import { CURRENCY_CODES, providerSpendCurrency } from "../../shared/currency";
@@ -674,7 +675,11 @@ export function SourceSettingsPanel({
           Available on every traffic source. Adcash spend is stored as EUR (Spend €) and PropellerAds
           spend as USD (Spend $). The other column is that day&apos;s ECB rate. Click cost stays in the
           account currency and is not added to a different currency. Link each external campaign id
-          below to show that spend in Spend € or Spend $. With no link, spend is only spread onto clicks.
+          below to show that spend in Spend € or Spend $. With no link, spend is only spread onto clicks.{" "}
+          <Link className="underline" to="/app/api-connections">
+            Manage all advertising platform tokens on API connections
+          </Link>
+          .
         </p>
         {!settings && (
           <p className="mt-4 text-sm text-[var(--velo-muted)]">Choose a traffic source above.</p>

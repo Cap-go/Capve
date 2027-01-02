@@ -107,6 +107,15 @@ export type Program = {
   status: string;
   lenient_postbacks: number;
   created_at: number;
+  /**
+   * Present on GET /api/programs only. External advertising-platform campaign ids
+   * linked for this Capve campaign (traffic_source_campaign_mapping). Empty when none.
+   */
+  linked_external_campaign_ids?: string[];
+  /** Present on GET /api/programs only. Cost/status API provider id when configured. */
+  source_api_provider?: string | null;
+  /** Present on GET /api/programs only. Human-readable provider name, or null. */
+  source_api_provider_name?: string | null;
 };
 
 export type Click = {

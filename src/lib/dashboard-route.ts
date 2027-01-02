@@ -5,6 +5,7 @@ export const DASHBOARD_PATHS = {
   campaigns: "/app/campaigns",
   reports: "/app/reports",
   sources: "/app/traffic-sources",
+  apiConnections: "/app/api-connections",
   networks: "/app/affiliate-networks",
   offers: "/app/offers",
   landers: "/app/landers",

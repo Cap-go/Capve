@@ -120,6 +120,49 @@ export async function listPrograms(db: D1Database, userId: string): Promise<Prog
   return results ?? [];
 }
 
+type ProgramSourceLinkRow = {
+  program_id: string;
+  api_provider: string | null;
+  external_campaign_id: string | null;
+};
+
+/**
+ * One query for the campaigns list: each program's advertising-platform provider
+ * (when configured) and every linked external campaign id. No N+1.
+ */
+export async function listProgramSourceLinks(
+  db: D1Database,
+  userId: string,
+): Promise<Map<string, { api_provider: string | null; external_ids: string[] }>> {
+  const { results } = await db
+    .prepare(
+      `SELECT p.id AS program_id, s.api_provider, m.external_campaign_id
+       FROM programs p
+       LEFT JOIN traffic_source_settings s
+         ON s.traffic_source_id = p.traffic_source_id AND s.user_id = p.user_id
+       LEFT JOIN traffic_source_campaign_mapping m
+         ON m.program_id = p.id AND m.user_id = p.user_id
+       WHERE p.user_id = ? AND IFNULL(p.status, '') != 'archived'`,
+    )
+    .bind(userId)
+    .all<ProgramSourceLinkRow>();
+
+  const byProgram = new Map<string, { api_provider: string | null; external_ids: string[] }>();
+  for (const row of results ?? []) {
+    let entry = byProgram.get(row.program_id);
+    if (!entry) {
+      entry = {
+        api_provider: row.api_provider?.trim() || null,
+        external_ids: [],
+      };
+      byProgram.set(row.program_id, entry);
+    }
+    const external = row.external_campaign_id?.trim();
+    if (external && !entry.external_ids.includes(external)) entry.external_ids.push(external);
+  }
+  return byProgram;
+}
+
 export async function getProgram(db: D1Database, programId: string, userId: string) {
   return db
     .prepare(`SELECT ${PROGRAM_COLUMNS} FROM ${PROGRAM_FROM} WHERE p.id = ? AND p.user_id = ?`)

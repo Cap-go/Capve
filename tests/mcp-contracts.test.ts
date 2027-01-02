@@ -200,6 +200,7 @@ describe("MCP tool contracts against authenticated Worker responses", () => {
     await call("list_source_templates");
     await call("create_traffic_source_from_template", { template_id: "adcash" });
     await call("create_network_from_template", { template_id: "generic" });
+    await call("list_api_connections");
     await call("get_traffic_source_settings", { traffic_source_id: source.id });
     await call("update_traffic_source_settings", { traffic_source_id: source.id, tokens: [], api_provider: "adcash", api_key: "test-only-cost-key" });
     const syncedRanges: string[] = [];

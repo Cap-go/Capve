@@ -1,4 +1,5 @@
 import { FormEvent, Fragment, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { ErrorBox, Field, SavedNote, SelectField, confirmDelete, useSaveState } from "../components/ui";
 import { PostbackList } from "./PostbackList";
 import { NetworkTemplatePicker, SourceSettingsPanel, SourceTemplatePicker } from "./SourceTemplates";
@@ -58,6 +59,8 @@ const toCents = (value: string) => Math.max(0, Math.round(Number(value) * 100) |
 const fromCents = (cents: number) => (cents / 100).toFixed(2);
 
 export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWrite?: boolean }) {
+  const [searchParams] = useSearchParams();
+  const sourceFromQuery = searchParams.get("source")?.trim() ?? "";
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
@@ -68,7 +71,7 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
   const [postbackCounts, setPostbackCounts] = useState<Record<string, number>>({});
   const [openId, setOpenId] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: string; draft: Draft } | null>(null);
-  const [selectedSourceId, setSelectedSourceId] = useState("");
+  const [selectedSourceId, setSelectedSourceId] = useState(sourceFromQuery);
   const save = useSaveState();
 
   async function reloadPostbackCounts() {
@@ -101,6 +104,11 @@ export function EntityPanel({ kind, canWrite = true }: { kind: EntityKind; canWr
     setDraft(EMPTY_DRAFT);
     reload().catch((err) => setError(err instanceof Error ? err.message : "Failed to load"));
   }, [kind]);
+
+  useEffect(() => {
+    if (kind !== "sources" || !sourceFromQuery) return;
+    setSelectedSourceId(sourceFromQuery);
+  }, [kind, sourceFromQuery]);
 
   async function run(action: () => Promise<void>, fallback: string) {
     setBusy(true);

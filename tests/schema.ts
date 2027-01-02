@@ -423,6 +423,8 @@ CREATE TABLE IF NOT EXISTS traffic_source_settings (
   status_api_key_sealed TEXT,
   last_sync_at INTEGER,
   last_sync_error TEXT,
+  last_status_sync_at INTEGER,
+  last_status_sync_error TEXT,
   updated_at INTEGER NOT NULL
 );
 

@@ -40,6 +40,12 @@ const programFields = {
   status: describe(text, "Campaign lifecycle state: active, paused or archived."),
 };
 const program = describe(object(programFields), "Campaign configuration; API field names use program for a campaign.");
+const programListItem = describe(object({
+  ...programFields,
+  linked_external_campaign_ids: array(text, "External advertising-platform campaign ids linked for this Capve campaign. Empty when none."),
+  source_api_provider: describe(nullableText, "Cost/status API provider id when the traffic source has one configured."),
+  source_api_provider_name: describe(nullableText, "Human-readable advertising platform name for source_api_provider."),
+}), "Campaign row from list_campaigns, including advertising-platform link status.");
 const source = describe(object({
   ...entityFields,
   cost_type: describe(text, "Charging model: CPC per click, CPM per thousand clicks, or CPA once per converted click."),
@@ -227,6 +233,8 @@ const sourceSettings = describe(object({
   has_status_api_key: describe(boolean, "Whether a long-lived Adcash Client API token is stored for daily status sync. The token is not returned. PropellerAds status sync uses the cost API key instead."),
   last_sync_at: describe(nullableNumber, "Last recorded cost-sync attempt in Unix milliseconds, or null if none."),
   last_sync_error: describe(nullableText, "Latest recorded sync error; null when no error is stored."),
+  last_status_sync_at: describe(nullableNumber, "Last recorded campaign status-sync attempt in Unix milliseconds, or null if none."),
+  last_status_sync_error: describe(nullableText, "Latest recorded status-sync error; null when no error is stored."),
 }), "Traffic-source token mappings and cost integration status, without credentials.");
 const costUpdate = describe(object({
   id: describe(text, "Cost-update audit record id."), user_id: entityFields.user_id,
@@ -354,7 +362,7 @@ const contracts: Record<string, Schema> = {
     checkoutReady: describe(boolean, "Whether Stripe key and Test, Starter and Pro monthly price ids are configured; does not verify them with Stripe."),
     hasCustomer: describe(boolean, "Whether the account has a stored Stripe customer id."),
   }),
-  list_campaigns: object({ programs: array(program, "Campaigns visible to this account; archived campaigns are excluded.") }),
+  list_campaigns: object({ programs: array(programListItem, "Campaigns visible to this account; archived campaigns are excluded. Includes linked external campaign ids when set.") }),
   get_campaign: object({ program }),
   create_campaign: object({ program, convert_secret: { type: "string", description: "Server-only conversion secret shown once. Store securely; never embed in client code." } }),
   update_campaign: object({ program }),
@@ -626,6 +634,69 @@ const contracts: Record<string, Schema> = {
     network: describe(entity, "Created affiliate-network record."), template: describe(text, "Preset id used to create the network."),
     incoming_postback_urls: describe(postbackUrls, "Network-specific incoming conversion URL templates."),
     offer_url_suffix: describe(text, "Query parameter suffix to append to offer URLs for click attribution."),
+  }),
+  list_api_connections: object({
+    missing_required: describe(boolean, "True when any required advertising-platform credential is missing."),
+    warnings: array(
+      object({
+        source_id: describe(text, "Traffic source missing a required credential."),
+        source_name: describe(text, "Display name of that traffic source."),
+        message: describe(text, "Plain-language warning for the dashboard banner."),
+      }),
+      "Missing-credential warnings. Empty when every required token is saved.",
+    ),
+    sources: array(
+      object({
+        id: describe(text, "Traffic source id."),
+        name: describe(text, "Traffic source display name."),
+        template: describe(nullableText, "Preset id, or null for a custom source."),
+        api_provider: describe(nullableText, "Configured cost API provider id, or null."),
+        provider_name: describe(nullableText, "Human-readable advertising platform name, or null."),
+        has_api_integration: describe(boolean, "True when a registered cost API provider is selected."),
+        linked_campaign_ids: describe(integer, "Number of external campaign ids linked for this source."),
+        credentials: array(
+          object({
+            id: describe(text, "Credential slot: api_key or status_api_key."),
+            label: describe(text, "Field label shown in the dashboard."),
+            powers: describe(text, "What this credential enables, in plain words."),
+            status: describe(text, "saved or missing. Token values are never returned."),
+            required: describe(boolean, "True when missing this credential blocks spend or status sync."),
+          }),
+          "Credentials for this advertising platform. Presence only; never the secret.",
+        ),
+        spend_sync: object({
+          last_at: describe(nullableNumber, "Last spend-sync attempt in Unix milliseconds, or null."),
+          last_error: describe(nullableText, "Latest spend-sync error, or null."),
+        }),
+        status_sync: object({
+          last_at: describe(nullableNumber, "Last status-sync attempt in Unix milliseconds, or null."),
+          last_error: describe(nullableText, "Latest status-sync error, or null."),
+        }),
+        traffic_source_href: describe(text, "Dashboard path to Spending API / Campaign IDs for this source."),
+      }),
+      "One card per traffic source.",
+    ),
+    brands: array(
+      object({
+        id: describe(text, "Brand id."),
+        name: describe(text, "Brand display name."),
+        click_id_param: describe(nullableText, "Optional click-id query key for redirects."),
+        postback_url: describe(text, "Account incoming postback URL for network setup."),
+        last_postback_at: describe(nullableNumber, "Latest conversion timestamp for this brand, or null."),
+        received_recently: describe(boolean, "True when a conversion arrived within the last 7 days."),
+        deals_in_effect: array(
+          object({
+            event_type: describe(text, "Open deal kind: ftd, registration, or revshare."),
+            amount_cents: describe(integer, "Fixed payout in cents."),
+            currency: describe(text, "USD or EUR."),
+            revshare_bps: describe(nullableInteger, "Revenue share in basis points, or null."),
+          }),
+          "Open brand deals (effective_to is null).",
+        ),
+      }),
+      "Brand postback and deal summary from existing brand APIs.",
+    ),
+    postback_url: describe(text, "Account-level incoming postback URL."),
   }),
   get_traffic_source_settings: object({ settings: sourceSettings }),
   update_traffic_source_settings: object({ settings: sourceSettings }),

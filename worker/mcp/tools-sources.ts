@@ -102,6 +102,15 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     }),
   },
   {
+    name: "list_api_connections",
+    title: "List API connections",
+    description:
+      "Account overview of advertising-platform credentials per traffic source (Saved/Missing only — tokens are never returned), spend and status sync health, linked campaign id counts, missing-credential warnings, and brand postback/deal status from existing brand data.",
+    inputSchema: schema({}),
+    annotations: read,
+    call: () => ({ method: "GET", path: "/api/sources/api-connections" }),
+  },
+  {
     name: "get_traffic_source_settings",
     title: "Get traffic source settings",
     description: "Tokens, cost API provider and last cost sync of a traffic source. The API key is never returned.",

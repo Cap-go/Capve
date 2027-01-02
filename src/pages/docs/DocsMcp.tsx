@@ -103,6 +103,7 @@ const TOOL_GROUPS: Array<[string, string[]]> = [
       "list_source_templates",
       "create_traffic_source_from_template",
       "create_network_from_template",
+      "list_api_connections",
       "get_traffic_source_settings",
       "update_traffic_source_settings",
       "sync_traffic_source_cost",

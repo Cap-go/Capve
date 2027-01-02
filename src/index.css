@@ -1198,6 +1198,26 @@ select:disabled:not(.status-select) {
   color: #8a8a87;
   flex-shrink: 0;
 }
+.app-nav-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.app-nav-badge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--velo-negative);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
 .app-nav-link:hover {
   background: #f0f0ee;
   color: var(--velo-ink);
@@ -2562,6 +2582,50 @@ a.campaign-item {
   padding-left: 12px;
   padding-right: 8px;
   white-space: nowrap;
+}
+.source-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  min-width: 0;
+}
+.source-cell-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.source-link-dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.source-link-dot.is-linked {
+  background: var(--velo-positive);
+}
+.source-link-dot.is-unlinked {
+  box-sizing: border-box;
+  border: 1.5px solid #8a8a87;
+  background: transparent;
+}
+@media (hover: hover) and (pointer: fine) {
+  .source-link-dot:hover {
+    transform: scale(1.15);
+  }
+}
+.source-link-dot:active {
+  transform: scale(0.97);
+  transition: transform 120ms var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .source-link-dot:hover,
+  .source-link-dot:active {
+    transform: none;
+  }
 }
 .list-status {
   display: inline-block;

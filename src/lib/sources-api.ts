@@ -54,6 +54,59 @@ export type SourceSettings = {
   has_status_api_key: boolean;
   last_sync_at: number | null;
   last_sync_error: string | null;
+  last_status_sync_at: number | null;
+  last_status_sync_error: string | null;
+};
+
+export type ApiConnectionCredential = {
+  id: "api_key" | "status_api_key";
+  label: string;
+  powers: string;
+  status: "saved" | "missing";
+  required: boolean;
+};
+
+export type ApiConnectionWarning = {
+  source_id: string;
+  source_name: string;
+  message: string;
+};
+
+export type ApiSourceConnection = {
+  id: string;
+  name: string;
+  template: string | null;
+  api_provider: string | null;
+  provider_name: string | null;
+  has_api_integration: boolean;
+  linked_campaign_ids: number;
+  credentials: ApiConnectionCredential[];
+  spend_sync: { last_at: number | null; last_error: string | null };
+  status_sync: { last_at: number | null; last_error: string | null };
+  traffic_source_href: string;
+};
+
+export type ApiBrandConnection = {
+  id: string;
+  name: string;
+  click_id_param: string | null;
+  postback_url: string;
+  last_postback_at: number | null;
+  received_recently: boolean;
+  deals_in_effect: Array<{
+    event_type: string;
+    amount_cents: number;
+    currency: string;
+    revshare_bps: number | null;
+  }>;
+};
+
+export type ApiConnectionsSummary = {
+  missing_required: boolean;
+  warnings: ApiConnectionWarning[];
+  sources: ApiSourceConnection[];
+  brands: ApiBrandConnection[];
+  postback_url: string;
 };
 
 export type SourceLink = {
@@ -139,6 +192,7 @@ export const sourcesApi = {
       json("POST", range ?? {}),
     ),
   campaignCounts: () => request<{ counts: Record<string, number> }>("/api/sources/campaign-counts"),
+  apiConnections: () => request<ApiConnectionsSummary>("/api/sources/api-connections"),
   sourceCampaigns: (sourceId: string) =>
     request<{ campaigns: Array<{ id: string; name: string }> }>(`/api/sources/${sourceId}/campaigns`),
   campaignMappings: (sourceId: string) =>

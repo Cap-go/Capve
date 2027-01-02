@@ -187,6 +187,45 @@ function sourceLabel(
   return report?.traffic_source_name ?? (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : "") ?? "";
 }
 
+/** Compact linked/unlinked indicator for advertising-platform campaign IDs. */
+function SourceCell({ program, sourceName }: { program: Program; sourceName: string | null }) {
+  const label = sourceName || "—";
+  const provider = program.source_api_provider ?? null;
+  const providerName = program.source_api_provider_name ?? provider;
+  const linkedIds = program.linked_external_campaign_ids ?? [];
+  const href = program.traffic_source_id
+    ? `/app/traffic-sources?source=${encodeURIComponent(program.traffic_source_id)}`
+    : "/app/api-connections";
+
+  if (!program.traffic_source_id || !provider) {
+    return (
+      <span className="source-cell" title={!program.traffic_source_id ? undefined : "No advertising platform API"}>
+        {label}
+      </span>
+    );
+  }
+
+  const linked = linkedIds.length > 0;
+  const tip = linked
+    ? `Linked to ${providerName} campaign ${linkedIds.join(", ")}`
+    : "Not linked to an advertising platform campaign: spend and status won't sync";
+  const aria = linked
+    ? `${tip}. Open Campaign IDs.`
+    : `${tip}. Open Campaign IDs or API connections.`;
+
+  return (
+    <span className="source-cell">
+      <span className="source-cell-name">{label}</span>
+      <Link
+        to={href}
+        className={linked ? "source-link-dot is-linked" : "source-link-dot is-unlinked"}
+        title={tip}
+        aria-label={aria}
+      />
+    </span>
+  );
+}
+
 function toSortRow(program: Program, report: CampaignReportRow | undefined, source: string): CampaignSortRow {
   const money = sortableCostAndProfit(report);
   return {
@@ -685,7 +724,7 @@ export function CampaignList({
               const costCurrency = report?.cost_currency ?? currency;
               const source =
                 report?.traffic_source_name ??
-                (program.traffic_source_id ? sourceName.get(program.traffic_source_id) : null);
+                (program.traffic_source_id ? sourceName.get(program.traffic_source_id) ?? null : null);
               const events = report?.events ?? {};
               const registrations = events.registration ?? 0;
               const ftd = events.ftd ?? 0;
@@ -705,7 +744,11 @@ export function CampaignList({
                   )}
                   {visibleColumns.has("brand") && <td>{program.brand_name || "—"}</td>}
                   {visibleColumns.has("id") && <td className="mono">{program.id}</td>}
-                  {visibleColumns.has("source") && <td>{source || "—"}</td>}
+                  {visibleColumns.has("source") && (
+                    <td>
+                      <SourceCell program={program} sourceName={source} />
+                    </td>
+                  )}
                   {visibleColumns.has("created") && <td className="mono whitespace-nowrap">{formatCreated(program.created_at)}</td>}
                   {visibleColumns.has("clicks") && (
                     <td className="num">{metrics && !reportsLoading ? formatCount(metrics.clicks) : "…"}</td>
