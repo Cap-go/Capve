@@ -16,7 +16,8 @@
     "test:mcp:clients": "node scripts/test-mcp-clients.mjs",
     "test:mcp:external": "node scripts/test-mcp-clients.mjs --external",
     "test:mcp:openai": "node scripts/test-mcp-openai.mjs",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "test:api-connections:real": "REAL_API_CONNECTIONS=1 playwright test e2e/api-connections-real.spec.ts --config=playwright.real.config.ts"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.6",
