@@ -58,6 +58,11 @@ export async function mockOffersApi(page: Page, brands: Brand[] = []) {
     if (path === "/api/billing") return route.fulfill({ json: { enabled: false, reportsAllowed: true } });
     if (path === "/api/programs") return route.fulfill({ json: { programs: [] } });
     if (path === "/api/notifications") return route.fulfill({ json: { unread: 0, items: [] } });
+    if (path === "/api/sources/api-connections") {
+      return route.fulfill({
+        json: { missing_required: false, warnings: [], sources: [], brands: [], postback_url: "" },
+      });
+    }
     if (path === "/api/onboarding") return route.fulfill({ json: { complete: true, dismissed: true } });
     if (path === "/api/entities/offers") return route.fulfill({ json: { offers: [] } });
     if (path === "/api/entities/networks") return route.fulfill({ json: { networks: [] } });

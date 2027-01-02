@@ -21,6 +21,13 @@ const fixtures: Record<string, unknown> = {
   "/api/programs": { programs: [] },
   "/api/tokens": { tokens: [] },
   "/oauth/connections": { connections: [] },
+  "/api/sources/api-connections": {
+    missing_required: false,
+    warnings: [],
+    sources: [],
+    brands: [],
+    postback_url: "",
+  },
 };
 
 test("AI / MCP lists every main AI client with install links and copy buttons", async ({ page, context }) => {

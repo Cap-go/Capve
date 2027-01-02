@@ -203,6 +203,11 @@ async function mockApi(page: Page) {
     if (apiPath === "/api/notifications") {
       return route.fulfill({ json: { unread: 0, items: [] } });
     }
+    if (apiPath === "/api/sources/api-connections") {
+      return route.fulfill({
+        json: { missing_required: false, warnings: [], sources: [], brands: [], postback_url: "" },
+      });
+    }
     return route.fulfill({ status: 404, json: { error: `unmocked ${method} ${apiPath}` } });
   });
 }
