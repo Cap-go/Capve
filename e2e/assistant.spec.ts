@@ -40,6 +40,8 @@ for (const scrollReturn of ["native", "promise", "void"] as const) {
             emailTips: false,
           },
           "/api/programs": { programs: [] },
+          "/api/programs/paused-hits": { paused_hits: [] },
+          "/api/programs/unlinked-spend": { suggestions: [] },
           "/api/entities/traffic-sources": { traffic_sources: [] },
           "/api/entities/groups": { groups: [] },
           "/api/entities/brands": { timezone: "UTC", brands: [] },

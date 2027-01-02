@@ -102,6 +102,12 @@ async function mockCommonApi(page: Page, rows: ReturnType<typeof makeCampaigns>)
     if (apiPath === "/api/programs") {
       return route.fulfill({ json: { programs: rows.map((r) => r.program) } });
     }
+    if (apiPath === "/api/programs/paused-hits") {
+      return route.fulfill({ json: { paused_hits: [] } });
+    }
+    if (apiPath === "/api/programs/unlinked-spend") {
+      return route.fulfill({ json: { suggestions: [] } });
+    }
     if (apiPath.startsWith("/api/reports/campaigns/") && apiPath.endsWith("/trends")) {
       return route.fulfill({ json: { trends: [], cost_currency: "EUR", revenue_currency: "EUR" } });
     }
