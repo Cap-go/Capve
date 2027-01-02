@@ -958,7 +958,7 @@ function CampaignMappings({
       {error && <ErrorBox message={error} />}
       {attentionSuggestions.length > 0 && (
         <div
-          className={`campaign-alert-banner mt-3${
+          className={`campaign-alert-banner suggestion-links-banner mt-3${
             attentionSuggestions.every((row) => row.match_kind === "landing_url" || row.match_kind === "name_guess")
               ? ""
               : " is-warning"
@@ -968,11 +968,8 @@ function CampaignMappings({
           <p className="font-medium">Suggested links</p>
           <ul className="mt-2 space-y-2 text-sm">
             {attentionSuggestions.map((suggestion) => (
-              <li
-                key={suggestion.id}
-                className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2"
-              >
-                <div className="min-w-0">
+              <li key={suggestion.id} className="suggestion-row">
+                <div className="suggestion-copy">
                   <span className="mono">{suggestion.external_campaign_id}</span>
                   {displayExternalName(suggestion) ? (
                     <span> ({displayExternalName(suggestion)})</span>
@@ -980,7 +977,7 @@ function CampaignMappings({
                   <span> — {suggestionCopy(suggestion)}</span>
                 </div>
                 {canWrite ? (
-                  <div className="suggestion-actions flex shrink-0 items-center justify-self-end gap-2">
+                  <div className="suggestion-actions">
                     {suggestion.suggested_program_id ? (
                       <button
                         className="btn btn-secondary btn-sm"
@@ -1014,11 +1011,8 @@ function CampaignMappings({
           </summary>
           <ul className="mt-2 space-y-2">
             {visibleOther.map((suggestion) => (
-              <li
-                key={suggestion.id}
-                className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2"
-              >
-                <div className="min-w-0">
+              <li key={suggestion.id} className="suggestion-row">
+                <div className="suggestion-copy">
                   <span className="mono text-[var(--velo-fg)]">{suggestion.external_campaign_id}</span>
                   {displayExternalName(suggestion) ? (
                     <span> ({displayExternalName(suggestion)})</span>
@@ -1026,7 +1020,7 @@ function CampaignMappings({
                   {suggestion.match_detail ? <span> — {suggestion.match_detail}</span> : null}
                 </div>
                 {canWrite ? (
-                  <div className="suggestion-actions flex shrink-0 items-center justify-self-end gap-2">
+                  <div className="suggestion-actions">
                     <button
                       className="underline whitespace-nowrap"
                       type="button"

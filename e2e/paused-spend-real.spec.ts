@@ -198,29 +198,93 @@ test("real paused traffic, daily alert, mapping suggestions and Ignore", async (
   const unreadRow = card.locator("li").filter({ hasText: "459729099" });
   await expect(matchedRow.locator(".suggestion-actions")).toBeVisible();
   await expect(unreadRow.locator(".suggestion-actions")).toBeVisible();
-  for (const width of [1280, 390] as const) {
-    await page.setViewportSize({
-      width,
-      height: width === 390 ? 1800 : 1400,
-    });
+
+  function boxesOverlap(
+    a: { x: number; y: number; width: number; height: number },
+    b: { x: number; y: number; width: number; height: number },
+  ) {
+    return !(
+      a.x + a.width <= b.x ||
+      b.x + b.width <= a.x ||
+      a.y + a.height <= b.y ||
+      b.y + b.height <= a.y
+    );
+  }
+
+  // Desktop: Link + Ignore stay grouped on the right.
+  {
+    await page.setViewportSize({ width: 1280, height: 1400 });
     const actions = matchedRow.locator(".suggestion-actions");
     const link = actions.getByRole("button", { name: /Link to/ });
     const ignore = actions.getByRole("button", { name: "Ignore" });
-    await expect(link).toBeVisible();
-    await expect(ignore).toBeVisible();
+    const copy = matchedRow.locator(".suggestion-copy");
     const linkBox = await link.boundingBox();
     const ignoreBox = await ignore.boundingBox();
     const actionsBox = await actions.boundingBox();
     const rowBox = await matchedRow.boundingBox();
+    const copyBox = await copy.boundingBox();
     expect(linkBox).toBeTruthy();
     expect(ignoreBox).toBeTruthy();
     expect(actionsBox).toBeTruthy();
     expect(rowBox).toBeTruthy();
+    expect(copyBox).toBeTruthy();
     expect(Math.abs(linkBox!.y - ignoreBox!.y)).toBeLessThan(8);
     expect(ignoreBox!.x).toBeGreaterThan(linkBox!.x);
-    // Link + Ignore stay grouped: Ignore sits next to Link, not across the row.
     expect(ignoreBox!.x - (linkBox!.x + linkBox!.width)).toBeLessThan(48);
     expect(actionsBox!.x + actionsBox!.width).toBeGreaterThan(rowBox!.x + rowBox!.width - 24);
+    expect(boxesOverlap(actionsBox!, copyBox!)).toBe(false);
+  }
+
+  // Phone: stack text full-width, then Link+Ignore under it (left). No overlap / overflow.
+  {
+    await page.setViewportSize({ width: 390, height: 1800 });
+    const actions = matchedRow.locator(".suggestion-actions");
+    const link = actions.getByRole("button", { name: /Link to/ });
+    const ignore = actions.getByRole("button", { name: "Ignore" });
+    const copy = matchedRow.locator(".suggestion-copy");
+    const id = matchedRow.locator(".mono", { hasText: "459729072" });
+    const linkBox = await link.boundingBox();
+    const ignoreBox = await ignore.boundingBox();
+    const actionsBox = await actions.boundingBox();
+    const rowBox = await matchedRow.boundingBox();
+    const copyBox = await copy.boundingBox();
+    const idBox = await id.boundingBox();
+    const cardBox = await card.boundingBox();
+    expect(linkBox).toBeTruthy();
+    expect(ignoreBox).toBeTruthy();
+    expect(actionsBox).toBeTruthy();
+    expect(rowBox).toBeTruthy();
+    expect(copyBox).toBeTruthy();
+    expect(idBox).toBeTruthy();
+    expect(cardBox).toBeTruthy();
+    expect(copyBox!.width).toBeGreaterThanOrEqual(250);
+    // Full-width stack inside the banner — not a one-word column beside "Suggested links".
+    expect(copyBox!.width).toBeGreaterThanOrEqual(cardBox!.width * 0.7);
+    expect(actionsBox!.y).toBeGreaterThan(copyBox!.y + copyBox!.height - 2);
+    expect(Math.abs(actionsBox!.x - copyBox!.x)).toBeLessThan(12);
+    expect(Math.abs(linkBox!.y - ignoreBox!.y)).toBeLessThan(8);
+    expect(ignoreBox!.x).toBeGreaterThan(linkBox!.x);
+    expect(ignoreBox!.x - (linkBox!.x + linkBox!.width)).toBeLessThan(48);
+    expect(boxesOverlap(actionsBox!, idBox!)).toBe(false);
+    expect(boxesOverlap(actionsBox!, copyBox!)).toBe(false);
+    expect(rowBox!.x + rowBox!.width).toBeLessThanOrEqual(cardBox!.x + cardBox!.width + 1);
+    expect(copyBox!.x + copyBox!.width).toBeLessThanOrEqual(cardBox!.x + cardBox!.width + 1);
+    expect(actionsBox!.x + actionsBox!.width).toBeLessThanOrEqual(cardBox!.x + cardBox!.width + 1);
+    const overflow = await matchedRow.evaluate((row) => {
+      const copy = row.querySelector(".suggestion-copy") as HTMLElement | null;
+      const banner = row.closest(".campaign-alert-banner") as HTMLElement | null;
+      return {
+        copyScroll: copy?.scrollWidth ?? 0,
+        copyClient: copy?.clientWidth ?? 0,
+        bannerScroll: banner?.scrollWidth ?? 0,
+        bannerClient: banner?.clientWidth ?? 0,
+        rowScroll: (row as HTMLElement).scrollWidth,
+        rowClient: (row as HTMLElement).clientWidth,
+      };
+    });
+    expect(overflow.copyScroll).toBeLessThanOrEqual(overflow.copyClient + 1);
+    expect(overflow.rowScroll).toBeLessThanOrEqual(overflow.rowClient + 1);
+    expect(overflow.bannerScroll).toBeLessThanOrEqual(overflow.bannerClient + 1);
   }
   await page.setViewportSize({ width: 1280, height: 1400 });
   const other = card.locator("details").filter({
