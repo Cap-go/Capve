@@ -29,16 +29,32 @@ export async function bulkUpdatePrograms(
   return changed;
 }
 
+export type CloneCreativeName = { id: string; name: string };
+
+export type CloneProgramOptions = {
+  name?: string;
+  destination_url?: string | null;
+  /** Renames keyed by source creative id so order never mismatches. */
+  creative_names?: CloneCreativeName[];
+};
+
 export async function cloneProgram(
   db: D1Database,
   accountUserId: string,
   programId: string,
-  name?: string,
+  nameOrOptions?: string | CloneProgramOptions,
 ): Promise<Program | null> {
   const source = await getProgram(db, programId, accountUserId);
   if (!source) return null;
 
-  const cloneName = name?.trim() || `${source.name} (copy)`;
+  const options: CloneProgramOptions =
+    typeof nameOrOptions === "string" || nameOrOptions === undefined
+      ? { name: nameOrOptions }
+      : nameOrOptions;
+
+  const cloneName = options.name?.trim() || `${source.name} (copy)`;
+  const destinationUrl =
+    options.destination_url === undefined ? source.destination_url : options.destination_url;
   const secret = convertSecret();
   const base: Omit<Program, "campaign_key"> & { convert_secret: string } = {
     id: id("prg"),
@@ -46,7 +62,7 @@ export async function cloneProgram(
     name: cloneName,
     slug: slugify(cloneName),
     api_key: apiKey(),
-    destination_url: source.destination_url,
+    destination_url: destinationUrl,
     offer_id: source.offer_id,
     offer_locked: source.offer_locked,
     brand_id: source.brand_id,
@@ -67,7 +83,14 @@ export async function cloneProgram(
   });
 
   await copyCampaignPostbacks(db, source.id, program.id);
-  await copyCampaignCreatives(db, source.id, program.id, Date.now());
+  const nameOverridesById =
+    options.creative_names?.reduce<Record<string, string>>((acc, row) => {
+      const trimmed = row.name?.trim();
+      const sourceId = row.id?.trim();
+      if (sourceId && trimmed) acc[sourceId] = trimmed;
+      return acc;
+    }, {}) ?? undefined;
+  await copyCampaignCreatives(db, source.id, program.id, Date.now(), nameOverridesById);
   const filter = await getTrafficFilter(db, source.id);
   await saveTrafficFilter(db, { ...filter, program_id: program.id });
 

@@ -19,6 +19,7 @@ import { RoutingRules } from "../components/RoutingRules";
 import { TrafficFilterPanel } from "../components/TrafficFilterPanel";
 import { McpPanel } from "../components/McpPanel";
 import { OpsPanel, NotesPanel } from "../components/OpsPanel";
+import { CloneCampaignDialog } from "../components/CloneCampaignDialog";
 import { CodeBlock } from "../components/CodeBlock";
 import { PostbackLinkBuilder } from "../components/PostbackLinkBuilder";
 import {
@@ -300,6 +301,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [secretOnce, setSecretOnce] = useState<CampaignSecret | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [cloneOpen, setCloneOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [reportPeriod, setReportPeriod] = useState<PeriodRange>(initialCampaignRange);
   const initialReport = readCached<{ campaigns: CampaignReportRow[] }>(
@@ -667,14 +669,17 @@ function DashboardContent({ page }: { page: DashboardView }) {
     }
   }
 
-  async function cloneSelectedProgram() {
+  async function cloneSelectedProgram(data: {
+    name: string;
+    destination_url: string | null;
+    creative_names: Array<{ id: string; name: string }>;
+  }) {
     if (!selectedId) return;
-    const name = programs.find((p) => p.id === selectedId)?.name ?? "this campaign";
-    if (!window.confirm(`Clone campaign "${name}"?`)) return;
     setBusy(true);
     setError("");
     try {
-      const { program } = await api.cloneProgram(selectedId);
+      const { program } = await api.cloneProgram(selectedId, data);
+      setCloneOpen(false);
       setPrograms((prev) => [program, ...prev]);
       navigate(campaignHref(program.id, "general"));
     } catch (err) {
@@ -810,7 +815,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
           onCreateAffiliate={createAffiliate}
           onProgramSaved={replaceProgram}
           onError={setError}
-          onClone={cloneSelectedProgram}
+          onClone={() => setCloneOpen(true)}
           onDelete={() => deleteSelectedProgram(selectedProgram)}
           onTrackingChanged={() =>
             api
@@ -908,6 +913,15 @@ function DashboardContent({ page }: { page: DashboardView }) {
               </form>
             ) : null
           }
+        />
+      )}
+      {selectedProgram && (
+        <CloneCampaignDialog
+          open={cloneOpen}
+          source={selectedProgram}
+          busy={busy}
+          onClose={() => setCloneOpen(false)}
+          onConfirm={cloneSelectedProgram}
         />
       )}
     </AppShell>
@@ -1146,6 +1160,10 @@ function OverviewPanel({
             Edit: {selectedProgram.name} <span>(ID: {selectedProgram.id})</span>
           </h1>
           <p className="mono">{selectedProgram.campaign_key ?? selectedProgram.slug}</p>
+          <p className="campaign-key-hint">
+            Tracking key follows the campaign name until the first click; after that it stays fixed
+            so live advertising-platform links do not break.
+          </p>
         </div>
         {canWrite ? (
           <select

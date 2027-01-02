@@ -1,5 +1,9 @@
 import type { Env } from "../types";
-import { liveEntityHasClicks } from "../lib/wae-clicks";
+import {
+  isWaeReadReady,
+  liveEntityHasClicks,
+  queryWaeProgramsWithRealClicks,
+} from "../lib/wae-clicks";
 import type {
   AffiliateNetwork,
   CostType,
@@ -235,6 +239,47 @@ export async function withUniqueCampaignKey<T>(
     } catch (err) {
       if (attempt >= 4 || !isCampaignKeyConflict(err)) throw err;
     }
+  }
+}
+
+/**
+ * True when this campaign's tracking key has already received traffic.
+ * Sample funnel clicks do not count. When WAE is configured but unreachable,
+ * returns true so a live key is never rewritten on a failed check.
+ */
+export async function programHasTrackingClicks(
+  db: D1Database,
+  programId: string,
+  env?: Env,
+): Promise<boolean> {
+  const local = await db
+    .prepare(
+      "SELECT 1 AS hit FROM converted_clicks WHERE program_id = ? AND is_sample = 0 LIMIT 1",
+    )
+    .bind(programId)
+    .first<{ hit: number }>();
+  if (local) return true;
+
+  try {
+    const archived = await db
+      .prepare(
+        `SELECT 1 AS hit FROM click_archive_days
+         WHERE program_id = ? AND (clicks_count > 0 OR real_clicks_count > 0)
+         LIMIT 1`,
+      )
+      .bind(programId)
+      .first<{ hit: number }>();
+    if (archived) return true;
+  } catch {
+    // Minimal test schemas may omit click_archive_days.
+  }
+
+  if (!env || !isWaeReadReady(env)) return false;
+  try {
+    const hits = await queryWaeProgramsWithRealClicks(env, [programId]);
+    return hits.has(programId);
+  } catch {
+    return true;
   }
 }
 

@@ -70,12 +70,13 @@ describe("phase 5 ops", () => {
       body: JSON.stringify({ name: "Cloned" }),
     });
     expect(cloneRes.status).toBe(201);
-    const { program: cloned } = await json<{ program: { id: string; name: string; status: string } }>(
-      cloneRes,
-    );
+    const { program: cloned } = await json<{
+      program: { id: string; name: string; status: string; campaign_key: string };
+    }>(cloneRes);
     expect(cloned.name).toBe("Cloned");
     expect(cloned.status).toBe("paused");
     expect(cloned.id).not.toBe(program.id);
+    expect(cloned.campaign_key).toMatch(/^cloned_[a-z0-9]{8}$/);
 
     const rotation = await json<{ paths: Array<{ name: string }> }>(
       await SELF.fetch(`http://localhost/api/programs/${cloned.id}/rotation`, { headers: authHeaders }),

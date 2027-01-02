@@ -254,11 +254,11 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
     name: "update_campaign",
     title: "Update campaign",
     description:
-      "Rename a campaign, change its default destination, traffic source, group or brand, or pause/resume it. Postbacks: see create_postback.",
+      "Rename a campaign, change its default destination, traffic source, group or brand, or pause/resume it. Renaming also regenerates campaign_key when the campaign has never received a click; after the first click the key stays fixed. Postbacks: see create_postback.",
     inputSchema: schema(
       {
         campaign_id: campaignId,
-        name: str("Replacement display name shown in the dashboard and reports."),
+        name: str("Replacement display name shown in the dashboard and reports. Also rebuilds campaign_key when the campaign has zero clicks."),
         destination_url: nullableStr("New default destination (http/https); null to clear."),
         traffic_source_id: nullableStr("Source supplying traffic; take its id from list_traffic_sources, or use null to remove the assignment."),
         group_id: nullableStr("Group used to organize campaigns; take its id from list_groups, or use null to remove the assignment."),
@@ -313,15 +313,35 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "clone_campaign",
     title: "Clone campaign",
-    description: "Copy a campaign with its rotation, paths and creatives. Copied creatives get new ids and new tracking links.",
-    inputSchema: schema({ campaign_id: campaignId, name: str("Display name for the copied campaign; omission uses the original name followed by (copy).") }, [
-      "campaign_id",
-    ]),
+    description:
+      "Copy a campaign with its rotation, paths and creatives. Pass name so campaign_key is built from the new name (not the source plus copy). Optional destination_url overrides the copied default destination; creative_names renames copied creatives by source creative id. Copied creatives get new ids and new tracking links.",
+    inputSchema: schema(
+      {
+        campaign_id: campaignId,
+        name: str("Display name for the copied campaign; also used for campaign_key. Omission uses the original name followed by (copy)."),
+        destination_url: nullableStr("Default destination for the copy (http/https); null clears it. Omission keeps the source destination."),
+        creative_names: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              id: str("Source creative id (cr_…) from list_campaign_creatives."),
+              name: str("Replacement display name for that creative on the copy."),
+            },
+            required: ["id", "name"],
+            additionalProperties: false,
+          },
+          description:
+            "Optional renames keyed by source creative id. Order does not matter; creatives without an entry keep their original name.",
+        },
+      },
+      ["campaign_id"],
+    ),
     annotations: write,
     call: (a) => ({
       method: "POST",
       path: `/api/ops/programs/${id(a, "campaign_id")}/clone`,
-      body: pick(a, ["name"]),
+      body: pick(a, ["name", "destination_url", "creative_names"]),
     }),
   },
   {

@@ -50,7 +50,7 @@ export async function getCreativeById(db: D1Database, creativeId: string) {
 export async function listCreativeCatalog(db: D1Database, programId: string) {
   const { results } = await db
     .prepare(
-      `SELECT id, name, status FROM campaign_creatives WHERE program_id = ? ORDER BY created_at ASC`,
+      `SELECT id, name, status FROM campaign_creatives WHERE program_id = ? ORDER BY created_at ASC, id ASC`,
     )
     .bind(programId)
     .all<{ id: string; name: string; status: CreativeRow["status"] }>();
@@ -85,7 +85,7 @@ export async function listCampaignCreatives(db: D1Database, programId: string, e
     .prepare(
       `SELECT id, program_id, name, destination_url, status, created_at, updated_at
        FROM campaign_creatives WHERE program_id = ?
-       ORDER BY created_at ASC`,
+       ORDER BY created_at ASC, id ASC`,
     )
     .bind(programId)
     .all<CreativeRow>();
@@ -217,15 +217,25 @@ export async function creativeHasClicks(db: D1Database, programId: string, creat
 }
 
 /** New ids. History starts at the copy, so the clone does not rewrite the original's log. */
-export async function copyCampaignCreatives(db: D1Database, fromProgramId: string, toProgramId: string, now: number) {
+export async function copyCampaignCreatives(
+  db: D1Database,
+  fromProgramId: string,
+  toProgramId: string,
+  now: number,
+  nameOverridesById?: Record<string, string>,
+) {
   const { results } = await db
     .prepare(
-      `SELECT name, destination_url, status FROM campaign_creatives
-       WHERE program_id = ? ORDER BY created_at ASC`,
+      `SELECT id, name, destination_url, status FROM campaign_creatives
+       WHERE program_id = ? ORDER BY created_at ASC, id ASC`,
     )
     .bind(fromProgramId)
-    .all<{ name: string; destination_url: string; status: CreativeStatus }>();
+    .all<{ id: string; name: string; destination_url: string; status: CreativeStatus }>();
+  let index = 0;
   for (const row of results ?? []) {
+    const override = nameOverridesById?.[row.id]?.trim();
+    const name = override || row.name;
+    const createdAt = now + index++;
     const creativeId = id("cr");
     await db.batch([
       db
@@ -234,14 +244,14 @@ export async function copyCampaignCreatives(db: D1Database, fromProgramId: strin
             id, program_id, name, destination_url, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(creativeId, toProgramId, row.name, row.destination_url, row.status, now, now),
+        .bind(creativeId, toProgramId, name, row.destination_url, row.status, createdAt, createdAt),
       db
         .prepare(
           `INSERT INTO campaign_creative_history (
             id, creative_id, program_id, action, name, destination_url, status, created_at
           ) VALUES (?, ?, ?, 'created', ?, ?, ?, ?)`,
         )
-        .bind(id("crh"), creativeId, toProgramId, row.name, row.destination_url, row.status, now),
+        .bind(id("crh"), creativeId, toProgramId, name, row.destination_url, row.status, createdAt),
     ]);
   }
 }
