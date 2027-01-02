@@ -83,7 +83,8 @@ const brands = [
 ];
 
 const APP_URL = process.env.APP_URL ?? "https://capve.app";
-const postbackBase = `${APP_URL.replace(/\/$/, "")}/click?cnv_id={clickid}&payout={payout}&key=demo`;
+// Match real MyAffiliates template macros from networkPostbackUrls / resolveBrandClickMacro.
+const postbackBase = `${APP_URL.replace(/\/$/, "")}/click?cnv_id={payload}&payout={amount}&key=demo`;
 
 const connections = {
   missing_required: true,

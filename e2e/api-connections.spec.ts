@@ -10,8 +10,8 @@ const user = {
 };
 
 const APP_URL = "https://capve.app";
-const registrationUrl = `${APP_URL}/click?cnv_id={clickid}&payout={payout}&key=secret-demo&event=registration`;
-const ftdUrl = `${APP_URL}/click?cnv_id={clickid}&payout={payout}&key=secret-demo&event=ftd`;
+const registrationUrl = `${APP_URL}/click?cnv_id={payload}&payout={amount}&key=secret-demo&event=registration`;
+const ftdUrl = `${APP_URL}/click?cnv_id={payload}&payout={amount}&key=secret-demo&event=ftd`;
 
 function baseConnections() {
   return {

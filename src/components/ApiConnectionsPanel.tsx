@@ -123,7 +123,7 @@ function SourceCard({
             {source.credentials.map((credential) => (
               <li
                 key={credential.id}
-                className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--velo-line)] pb-3 text-sm last:border-0 last:pb-0"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--velo-border)] pb-3 text-sm last:border-0 last:pb-0"
               >
                 <div className="min-w-0">
                   <span className="font-medium">{credential.label}</span>
@@ -239,7 +239,7 @@ function BrandCard({ brand }: { brand: ApiBrandConnection }) {
         {postbacks.map((row) => (
           <div
             key={row.event}
-            className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-[var(--velo-line)] bg-white px-3 py-2"
+            className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-[var(--velo-border)] bg-white px-3 py-2"
           >
             <div className="min-w-0 flex-1 space-y-1">
               <p className="text-sm font-medium">{row.label}</p>
@@ -278,7 +278,7 @@ function BrandCard({ brand }: { brand: ApiBrandConnection }) {
               ? brand.received_recently
                 ? `Received recently (${new Date(brand.last_postback_at).toLocaleString()})`
                 : `Last received ${new Date(brand.last_postback_at).toLocaleString()}`
-              : "None received yet"}
+              : "None received recently"}
           </dd>
         </div>
         <div>
