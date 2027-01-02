@@ -180,10 +180,19 @@ export const SOURCE_TOOLS: ToolDefinition[] = [
     call: (a) => ({ method: "GET", path: `/api/sources/${id(a, "traffic_source_id")}/campaign-mappings` }),
   },
   {
+    name: "list_campaign_mapping_suggestions",
+    title: "List suggested campaign id links",
+    description:
+      "List unlinked external campaign ids with spend. Capve-bound or unread landings suggest a link; external creatives (not tracked by Capve) are listed separately. Confirm with create_campaign_mapping; Capve does not auto-link.",
+    inputSchema: schema({ traffic_source_id: str("Source whose link suggestions to list; take its id from list_traffic_sources.") }, ["traffic_source_id"]),
+    annotations: read,
+    call: (a) => ({ method: "GET", path: `/api/sources/${id(a, "traffic_source_id")}/mapping-suggestions` }),
+  },
+  {
     name: "create_campaign_mapping",
     title: "Link an external campaign id",
     description:
-      "Link one external campaign id (for example an Adcash campaign id) to a Capve campaign that uses this traffic source. Later cost syncs store that id's spend and impressions on the campaign. Repeating the same external id moves the link.",
+      "Link one external campaign id from an advertising platform to a Capve campaign that uses this traffic source. Later cost syncs store that id's spend and impressions on the campaign. After linking, Capve immediately syncs that campaign's active/paused status when the source supports it. Repeating the same external id moves the link.",
     inputSchema: schema(
       {
         traffic_source_id: str("Source that will report this external campaign id; take its id from list_traffic_sources."),

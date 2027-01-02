@@ -9,6 +9,7 @@ import { purgeOAuth } from "../lib/oauth";
 import type { Env } from "../types";
 import { runRetention } from "../lib/retention";
 import { automationJob } from "./alerts";
+import { pausedTrafficAlertsJob } from "./paused-alerts";
 import { runCostWork, syncAllSourceCosts } from "./cost-sync";
 import { STATUS_SYNC_CRON, syncCampaignStatuses } from "./status-sync";
 import { retryHostnameCleanup } from "../lib/tracking-domain-cleanup";
@@ -62,8 +63,9 @@ export async function runBillingCron(env: Env, now = Date.now()): Promise<void> 
 
 export const CRON_JOBS: Record<string, ScheduledJob[]> = {
   "* * * * *": [{ name: "cost-work-recovery", run: runCostWork }],
-  // Every 15 minutes: automation rules (zone blacklist, ROI/spend alerts).
-  "*/15 * * * *": [automationJob],
+  // Every 15 minutes: automation rules (zone blacklist, ROI/spend alerts)
+  // and one-per-day alerts for paused campaigns that still receive traffic.
+  "*/15 * * * *": [automationJob, pausedTrafficAlertsJob],
   "7,22,37,52 * * * *": [{ name: "onboarding-emails", run: (env) => onboardingEmails(env) }],
   // Separate invocation so billing's D1 query budget is independent of automation.
   "2,17,32,47 * * * *": [{ name: "billing-cron", run: (env) => runBillingCron(env) }],

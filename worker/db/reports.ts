@@ -60,7 +60,7 @@ export type CampaignReportRow = Program & {
    * Set when the campaign has conversions and every currency's revenue is zero
    * because no brand or no deal can price them. Null when revenue is counted.
    */
-  revenue_hint: "no_brand" | "no_deal" | null;
+  revenue_hint: "no_brand" | "no_deal" | "rs_needs_amount" | null;
   /** Brand that would price this campaign, when one resolves. */
   revenue_brand_name: string | null;
   /** Traffic-source currency of click cost and imported spend. */
@@ -139,6 +139,8 @@ type ProgramRow = Program & {
   revenue_brand_id: string | null;
   revenue_brand_name: string | null;
   revenue_brand_has_deal: number | null;
+  revenue_brand_has_cpa: number | null;
+  revenue_brand_has_rs: number | null;
 };
 
 /**
@@ -1881,7 +1883,11 @@ export async function listCampaignReports(
     .prepare(
       `SELECT base.*, b.name AS revenue_brand_name,
         (SELECT 1 FROM deals d WHERE d.brand_id = base.revenue_brand_id
-           AND d.event_type IN ('ftd', 'registration') LIMIT 1) AS revenue_brand_has_deal
+           AND d.event_type IN ('ftd', 'registration', 'revshare') LIMIT 1) AS revenue_brand_has_deal,
+        (SELECT 1 FROM deals d WHERE d.brand_id = base.revenue_brand_id
+           AND d.event_type IN ('ftd', 'registration') LIMIT 1) AS revenue_brand_has_cpa,
+        (SELECT 1 FROM deals d WHERE d.brand_id = base.revenue_brand_id
+           AND d.event_type = 'revshare' LIMIT 1) AS revenue_brand_has_rs
        FROM (
          SELECT ${PROGRAM_COLUMNS},
            g.name AS group_name,
@@ -2161,11 +2167,13 @@ export async function listCampaignReports(
     const revenueTotal = Object.values(revenueBy).reduce((sum, cents) => sum + cents, 0);
     const revenue_hint: CampaignReportRow["revenue_hint"] =
       clickMetrics.leads > 0 && revenueTotal === 0
-        ? program.revenue_brand_id
-          ? program.revenue_brand_has_deal
-            ? null
-            : "no_deal"
-          : "no_brand"
+        ? !program.revenue_brand_id
+          ? "no_brand"
+          : !program.revenue_brand_has_deal
+            ? "no_deal"
+            : program.revenue_brand_has_rs && !program.revenue_brand_has_cpa
+              ? "rs_needs_amount"
+              : null
         : null;
 
     const result: CampaignReportRow = {

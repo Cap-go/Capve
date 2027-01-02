@@ -1774,10 +1774,13 @@ describe("traffic source templates, tokens and cost", () => {
     } finally {
       fetchMock.deactivate();
     }
-    const requested = urls.map((url) => new URL(url));
-    expect(requested.every((url) => url.searchParams.getAll("group_by[]").join(",") === "date_time,campaign_id")).toBe(true);
-    expect(requested.some((url) => url.searchParams.getAll("campaign_id[]").includes("12180108"))).toBe(true);
-    expect(requested.some((url) => url.searchParams.getAll("campaign_id[]").length === 0)).toBe(true);
+    const statsUrls = urls
+      .map((url) => new URL(url))
+      .filter((url) => url.hostname === "ssp-api.propellerads.com" && url.pathname.includes("/adv/statistics"));
+    expect(statsUrls.length).toBeGreaterThan(0);
+    expect(statsUrls.every((url) => url.searchParams.getAll("group_by[]").join(",") === "date_time,campaign_id")).toBe(true);
+    expect(statsUrls.some((url) => url.searchParams.getAll("campaign_id[]").includes("12180108"))).toBe(true);
+    expect(statsUrls.some((url) => url.searchParams.getAll("campaign_id[]").length === 0)).toBe(true);
     expect(JSON.stringify(results)).not.toContain(token);
     expect(JSON.stringify(results)).not.toContain(failToken);
 

@@ -410,3 +410,141 @@ export async function syncCampaignStatuses(
   await db.prepare("UPDATE status_sync_progress SET cursor = ? WHERE id = 1").bind(nextCursor).run();
   return result;
 }
+
+export type OneProgramStatusSyncResult = {
+  program_id: string;
+  updated: boolean;
+  status: string | null;
+  reason: string | null;
+};
+
+/**
+ * Immediately sync status for one Capve campaign from its linked external IDs.
+ * Used after the user confirms a Campaign ID link suggestion.
+ */
+export async function syncOneProgramStatus(
+  env: Pick<Env, "DB" | "AUTH_SECRET">,
+  programId: string,
+  options: { fetchFn?: FetchFn } = {},
+): Promise<OneProgramStatusSyncResult> {
+  const fetchFn = options.fetchFn ?? fetch;
+  const { results } = await env.DB.prepare(
+    `SELECT m.id AS mapping_id, m.user_id, m.traffic_source_id, m.program_id,
+            m.external_campaign_id, p.status AS program_status, s.api_provider,
+            s.api_key_sealed, s.status_api_key_sealed, m.id AS program_ord
+     FROM traffic_source_campaign_mapping m
+     JOIN programs p ON p.id = m.program_id AND p.user_id = m.user_id
+     JOIN traffic_source_settings s ON s.traffic_source_id = m.traffic_source_id AND s.user_id = m.user_id
+     WHERE m.program_id = ? AND ${ELIGIBLE}`,
+  )
+    .bind(programId)
+    .all<Row>();
+  const rows = results ?? [];
+  if (rows.length === 0) {
+    return { program_id: programId, updated: false, status: null, reason: "no_eligible_mapping" };
+  }
+
+  const decisions = new Map<string, Decision>();
+  const credentialBySource = new Map<string, string | null>();
+  const accessBySource = new Map<string, string | null>();
+  const exchanged = new Set<string>();
+
+  const credential = async (row: Row): Promise<string | null> => {
+    if (credentialBySource.has(row.traffic_source_id)) return credentialBySource.get(row.traffic_source_id) ?? null;
+    const sealed = row.api_provider === "adcash" ? row.status_api_key_sealed : row.api_key_sealed;
+    let opened: string | null = null;
+    if (sealed) {
+      try {
+        opened = await openSecret(sealed, env.AUTH_SECRET);
+      } catch {
+        opened = null;
+      }
+    }
+    credentialBySource.set(row.traffic_source_id, opened);
+    return opened;
+  };
+
+  for (const row of rows) {
+    const externalId = row.external_campaign_id.trim();
+    if (!/^\d{1,15}$/.test(externalId)) {
+      observe(decisions, row, { kind: "skipped" });
+      continue;
+    }
+    try {
+      const secret = await credential(row);
+      if (!secret) {
+        observe(decisions, row, { kind: "failed" });
+        continue;
+      }
+      if (row.api_provider === "adcash") {
+        if (!accessBySource.has(row.traffic_source_id)) {
+          exchanged.add(row.traffic_source_id);
+          const exchangedToken = await readJson(fetchFn, ADCASH_CLIENT_TOKEN_URL, {
+            method: "POST",
+            headers: { Accept: "application/json", "Content-Type": "application/json" },
+            body: JSON.stringify({ api_token: secret }),
+          });
+          const access = exchangedToken.ok
+            ? (campaignRecord(exchangedToken.body)?.access_token ?? null)
+            : null;
+          accessBySource.set(
+            row.traffic_source_id,
+            typeof access === "string" && access.trim() ? access : null,
+          );
+        }
+        const access = accessBySource.get(row.traffic_source_id);
+        if (!access) {
+          observe(decisions, row, { kind: "failed" });
+          continue;
+        }
+        const loaded = await readJson(fetchFn, `${ADCASH_CLIENT_API}/campaigns/${externalId}`, {
+          method: "GET",
+          headers: { Accept: "application/json", Authorization: `Bearer ${access}` },
+        });
+        if (!loaded.ok) {
+          observe(decisions, row, { kind: "failed" });
+          continue;
+        }
+        const status = mapAdcashCampaignStatus(campaignRecord(loaded.body)?.status);
+        observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
+        continue;
+      }
+      const loaded = await readJson(fetchFn, `${PROPELLER_ORIGIN}/v5/adv/campaigns/${externalId}`, {
+        method: "GET",
+        headers: { Accept: "application/json", Authorization: `Bearer ${secret}` },
+      });
+      if (!loaded.ok) {
+        observe(decisions, row, { kind: "failed" });
+        continue;
+      }
+      const record = campaignRecord(loaded.body);
+      const status = mapPropellerCampaignStatus(record?.status, record?.is_archived);
+      observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
+    } catch {
+      observe(decisions, row, { kind: "failed" });
+    }
+  }
+
+  const decision = decisions.get(programId);
+  if (!decision) {
+    return { program_id: programId, updated: false, status: null, reason: "unread" };
+  }
+  if (decision.failed) {
+    return { program_id: programId, updated: false, status: null, reason: "failed" };
+  }
+  if (decision.conflict || decision.unread || !decision.desired) {
+    return { program_id: programId, updated: false, status: decision.desired, reason: "skipped" };
+  }
+  if (decision.desired === decision.current) {
+    return { program_id: programId, updated: false, status: decision.desired, reason: "unchanged" };
+  }
+  if (decision.current !== "active" && decision.current !== "paused") {
+    return { program_id: programId, updated: false, status: decision.desired, reason: "skipped" };
+  }
+  await env.DB.prepare(
+    `UPDATE programs SET status = ? WHERE id = ? AND status IN ('active', 'paused')`,
+  )
+    .bind(decision.desired, programId)
+    .run();
+  return { program_id: programId, updated: true, status: decision.desired, reason: null };
+}

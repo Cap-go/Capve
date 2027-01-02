@@ -774,7 +774,36 @@ contracts.list_traffic_source_campaigns = object({
 contracts.list_campaign_mappings = object({
   mappings: array(campaignMapping, "Links from this traffic source's external campaign ids to Capve campaigns. Daily API spend is stored only for linked ids."),
 });
-contracts.create_campaign_mapping = object({ mapping: campaignMapping });
+contracts.list_campaign_mapping_suggestions = object({
+  suggestions: array(
+    object({
+      id: describe(text, "Suggestion row id."),
+      traffic_source_id: describe(text, "Traffic source id."),
+      external_campaign_id: describe(text, "Unlinked external campaign id with spend."),
+      suggested_program_id: describe(nullableText, "Suggested Capve campaign id, when one match exists."),
+      match_kind: describe(
+        text,
+        "landing_url, name_guess, unmatched, unread, or external (creatives do not point at Capve).",
+      ),
+      match_detail: describe(nullableText, "Why this suggestion was made."),
+      external_name: describe(nullableText, "Campaign name from the advertising platform, when known."),
+      spend_cents: describe(integer, "Imported spend cents seen for this external id in the last sync."),
+      ignored: describe(integer, "1 when the operator hid this id from warnings."),
+      updated_at: timestamp,
+    }),
+    "Suggested Capve links for unmapped external campaign ids. Confirm with create_campaign_mapping.",
+  ),
+});
+contracts.create_campaign_mapping = object({
+  mapping: campaignMapping,
+  status_sync: nullable(
+    object({
+      updated: describe(boolean, "True when Capve changed the campaign status after linking."),
+      status: describe(nullableText, "active or paused when known."),
+      reason: describe(nullableText, "Why status sync skipped or failed."),
+    }),
+  ),
+});
 
 const creativeHistory = object({
   id: describe(text, "History row id."),

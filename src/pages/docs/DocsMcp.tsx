@@ -109,6 +109,7 @@ const TOOL_GROUPS: Array<[string, string[]]> = [
       "sync_traffic_source_cost",
       "list_traffic_source_campaigns",
       "list_campaign_mappings",
+      "list_campaign_mapping_suggestions",
       "create_campaign_mapping",
       "delete_campaign_mapping",
       "get_campaign_source_link",
