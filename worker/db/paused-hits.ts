@@ -56,7 +56,13 @@ export async function getPausedHitSummary(
   };
 }
 
-/** Aggregates for many campaigns (campaigns list). */
+/**
+ * D1 caps bound parameters at 100. Each summary query binds today + from + to
+ * plus one id, so keep chunks well under that.
+ */
+export const PAUSED_HIT_SUMMARY_CHUNK = 80;
+
+/** Aggregates for many campaigns (campaigns list). Chunks IN lists for D1. */
 export async function listPausedHitSummaries(
   db: D1Database,
   programIds: string[],
@@ -66,24 +72,27 @@ export async function listPausedHitSummaries(
   if (programIds.length === 0) return out;
   const today = utcDay(now);
   const from = utcDay(now - 6 * 24 * 60 * 60 * 1000);
-  const placeholders = programIds.map(() => "?").join(", ");
-  const { results } = await db
-    .prepare(
-      `SELECT program_id,
-         COALESCE(SUM(hits), 0) AS hits_7d,
-         COALESCE(SUM(CASE WHEN day = ? THEN hits ELSE 0 END), 0) AS hits_today
-       FROM paused_hits
-       WHERE program_id IN (${placeholders}) AND day >= ? AND day <= ?
-       GROUP BY program_id`,
-    )
-    .bind(today, ...programIds, from, today)
-    .all<{ program_id: string; hits_7d: number; hits_today: number }>();
-  for (const row of results ?? []) {
-    out.set(row.program_id, {
-      program_id: row.program_id,
-      hits_7d: row.hits_7d,
-      hits_today: row.hits_today,
-    });
+  for (let offset = 0; offset < programIds.length; offset += PAUSED_HIT_SUMMARY_CHUNK) {
+    const chunk = programIds.slice(offset, offset + PAUSED_HIT_SUMMARY_CHUNK);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const { results } = await db
+      .prepare(
+        `SELECT program_id,
+           COALESCE(SUM(hits), 0) AS hits_7d,
+           COALESCE(SUM(CASE WHEN day = ? THEN hits ELSE 0 END), 0) AS hits_today
+         FROM paused_hits
+         WHERE program_id IN (${placeholders}) AND day >= ? AND day <= ?
+         GROUP BY program_id`,
+      )
+      .bind(today, ...chunk, from, today)
+      .all<{ program_id: string; hits_7d: number; hits_today: number }>();
+    for (const row of results ?? []) {
+      out.set(row.program_id, {
+        program_id: row.program_id,
+        hits_7d: row.hits_7d,
+        hits_today: row.hits_today,
+      });
+    }
   }
   return out;
 }

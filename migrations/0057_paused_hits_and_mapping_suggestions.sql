@@ -1,4 +1,6 @@
--- Paused-campaign visits that currently 404 before a click is recorded.
+-- Visits that arrive while a Capve campaign is Paused. Paused is an
+-- organisational label: redirects, clicks and conversions still work; these
+-- counters only feed the dashboard warning and once-a-day traffic alert.
 CREATE TABLE paused_hits (
   program_id TEXT NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
   day TEXT NOT NULL,

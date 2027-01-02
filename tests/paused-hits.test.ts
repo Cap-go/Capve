@@ -2,6 +2,11 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { BROWSER_HEADERS, registerTestUser, settle } from "./helpers";
 import { runPausedTrafficAlerts } from "../worker/cron/paused-alerts";
+import {
+  listPausedHitSummaries,
+  PAUSED_HIT_SUMMARY_CHUNK,
+  utcDay,
+} from "../worker/db/paused-hits";
 import { initSql } from "./schema";
 import type { Env } from "../worker/types";
 
@@ -72,5 +77,56 @@ describe("paused traffic hits", () => {
     const notice = notices.items.find((item) => item.type === "paused_traffic");
     expect(notice).toBeTruthy();
     expect(notice?.body).toMatch(/Traffic is still tracked/i);
+  });
+
+  it("chunks paused-hit summaries so D1 stay under the 100-parameter bind cap", async () => {
+    const { email } = await registerTestUser();
+    const user = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
+      .bind(email.toLowerCase())
+      .first<{ id: string }>();
+    expect(user?.id).toBeTruthy();
+
+    const now = Date.now();
+    const day = utcDay(now);
+    // One chunk of 80 + leftovers past the D1 bind cap (~100).
+    const count = PAUSED_HIT_SUMMARY_CHUNK + 40;
+    const ids: string[] = [];
+    const statements = [];
+    for (let i = 0; i < count; i++) {
+      const programId = `prg_paused_chunk_${i}`;
+      ids.push(programId);
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO programs (id, user_id, name, slug, api_key, destination_url, convert_secret, campaign_key, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?)`,
+        ).bind(
+          programId,
+          user!.id,
+          `Paused chunk ${i}`,
+          `paused-chunk-${i}`,
+          `key_${i}`,
+          "https://offer.example/landing",
+          `secret_${i}`,
+          `chunk_key_${i}`,
+          now,
+        ),
+      );
+      statements.push(
+        env.DB.prepare(`INSERT INTO paused_hits (program_id, day, hits) VALUES (?, ?, ?)`).bind(
+          programId,
+          day,
+          i + 1,
+        ),
+      );
+    }
+    for (let i = 0; i < statements.length; i += 40) {
+      await env.DB.batch(statements.slice(i, i + 40));
+    }
+
+    const summaries = await listPausedHitSummaries(env.DB, ids, now);
+    expect(summaries.size).toBe(count);
+    expect(summaries.get(ids[0])?.hits_today).toBe(1);
+    expect(summaries.get(ids[count - 1])?.hits_today).toBe(count);
+    expect(summaries.get(ids[0])?.hits_7d).toBe(1);
   });
 });

@@ -979,6 +979,7 @@ function CampaignMappings({
       )}
       {visibleOther.length > 0 && (
         <details className="mt-3 text-sm text-[var(--velo-muted)]">
+          {/* Intentionally collapsed by default — Capve-unrelated IDs should stay out of the way. */}
           <summary>
             Other campaigns on this account (not tracked by Capve) — {visibleOther.length}
           </summary>

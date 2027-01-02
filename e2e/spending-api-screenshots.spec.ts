@@ -234,12 +234,34 @@ test.describe("Spending API screenshots", () => {
         await expect(card.getByText(/Last sync .* — ok/)).toBeVisible();
         await expect(card.getByText("Suggested links")).toBeVisible();
         await expect(card.locator(".campaign-alert-banner .mono", { hasText: "459729072" })).toBeVisible();
-        await expect(card.getByText(/Other campaigns on this account \(not tracked by Capve\)/)).toBeVisible();
-        await card.getByText(/Other campaigns on this account \(not tracked by Capve\)/).click();
-        await expect(card.locator("details .mono", { hasText: "459725070" })).toBeVisible();
+        const other = card.locator("details").filter({
+          hasText: /Other campaigns on this account \(not tracked by Capve\)/,
+        });
+        await expect(other).toBeVisible();
+        // Collapsed by default — content stays in the DOM but is not visible.
+        await expect(other).not.toHaveAttribute("open");
+        await expect(other.locator(".mono", { hasText: "459725070" })).toBeHidden();
         await expect(card.getByText(/No Capve campaign is linked to external campaign ID\(s\): 459725070/)).toHaveCount(0);
       }
-      await shot(page, `${mode}-${viewport.name}`);
+      await shot(page, `spend-${mode}-${viewport.name}`);
     });
   }
+
+  test(`${mode} other-expanded-1280`, async ({ page }) => {
+    test.skip(mode !== "after", "Expanded Other campaigns shot is after-only");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await mockApi(page);
+    await page.goto("/app/traffic-sources");
+    await expect(page.getByRole("heading", { level: 1, name: "Traffic sources" })).toBeVisible();
+    await page.locator(`tr[data-source-id="${source.id}"]`).click();
+    const card = await spendCard(page);
+    const other = card.locator("details").filter({
+      hasText: /Other campaigns on this account \(not tracked by Capve\)/,
+    });
+    await expect(other).toBeVisible();
+    await other.locator("summary").click();
+    await expect(other).toHaveAttribute("open");
+    await expect(card.locator("details .mono", { hasText: "459725070" })).toBeVisible();
+    await shot(page, "spend-after-other-expanded-1280");
+  });
 });

@@ -143,6 +143,127 @@ function readsFor(rows: Row[], exchanged: Set<string>): number {
   return reads + sources.size;
 }
 
+type StatusCredentialCaches = {
+  credentialBySource: Map<string, string | null>;
+  accessBySource: Map<string, string | null>;
+  exchanged: Set<string>;
+};
+
+/** Open the sealed status credential for a mapping row (cached per traffic source). */
+async function resolveStatusCredential(
+  row: Row,
+  authSecret: string,
+  caches: StatusCredentialCaches,
+): Promise<string | null> {
+  if (caches.credentialBySource.has(row.traffic_source_id)) {
+    return caches.credentialBySource.get(row.traffic_source_id) ?? null;
+  }
+  const sealed = row.api_provider === "adcash" ? row.status_api_key_sealed : row.api_key_sealed;
+  let opened: string | null = null;
+  if (sealed) {
+    try {
+      opened = await openSecret(sealed, authSecret);
+    } catch {
+      opened = null;
+    }
+  }
+  caches.credentialBySource.set(row.traffic_source_id, opened);
+  return opened;
+}
+
+export type LinkedStatusRead = {
+  result: ReadResult;
+  /**
+   * Source-level outcome for API connections status tracking:
+   * null = success, string = failure message, undefined = no update (skipped).
+   */
+  sourceError?: string | null;
+  /** Extra subrequests used (Adcash token exchange counts when first needed). */
+  readsUsed: number;
+};
+
+/**
+ * Shared Adcash token exchange + Adcash/PropellerAds campaign status read.
+ * Used by the nightly cron and by the immediate post-link sync so both paths
+ * stay identical (including future status-error tracking from API connections).
+ */
+async function readLinkedExternalStatus(
+  fetchFn: FetchFn,
+  row: Row,
+  secret: string,
+  caches: StatusCredentialCaches,
+): Promise<LinkedStatusRead> {
+  const externalId = row.external_campaign_id.trim();
+  if (!/^\d{1,15}$/.test(externalId)) {
+    return { result: { kind: "skipped" }, sourceError: undefined, readsUsed: 0 };
+  }
+
+  if (row.api_provider === "adcash") {
+    let readsUsed = 0;
+    if (!caches.accessBySource.has(row.traffic_source_id)) {
+      readsUsed += 1;
+      caches.exchanged.add(row.traffic_source_id);
+      const exchangedToken = await readJson(fetchFn, ADCASH_CLIENT_TOKEN_URL, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ api_token: secret }),
+      });
+      const access = exchangedToken.ok
+        ? (campaignRecord(exchangedToken.body)?.access_token ?? null)
+        : null;
+      caches.accessBySource.set(
+        row.traffic_source_id,
+        typeof access === "string" && access.trim() ? access : null,
+      );
+    }
+    const access = caches.accessBySource.get(row.traffic_source_id);
+    if (!access) {
+      return {
+        result: { kind: "failed" },
+        sourceError: "Client API token exchange failed",
+        readsUsed,
+      };
+    }
+    readsUsed += 1;
+    const loaded = await readJson(fetchFn, `${ADCASH_CLIENT_API}/campaigns/${externalId}`, {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${access}` },
+    });
+    if (!loaded.ok) {
+      return {
+        result: { kind: "failed" },
+        sourceError: "Campaign status read failed",
+        readsUsed,
+      };
+    }
+    const status = mapAdcashCampaignStatus(campaignRecord(loaded.body)?.status);
+    return {
+      result: status ? { kind: "status", status } : { kind: "unknown" },
+      sourceError: null,
+      readsUsed,
+    };
+  }
+
+  const loaded = await readJson(fetchFn, `${PROPELLER_ORIGIN}/v5/adv/campaigns/${externalId}`, {
+    method: "GET",
+    headers: { Accept: "application/json", Authorization: `Bearer ${secret}` },
+  });
+  if (!loaded.ok) {
+    return {
+      result: { kind: "failed" },
+      sourceError: "Campaign status read failed",
+      readsUsed: 1,
+    };
+  }
+  const record = campaignRecord(loaded.body);
+  const status = mapPropellerCampaignStatus(record?.status, record?.is_archived);
+  return {
+    result: status ? { kind: "status", status } : { kind: "unknown" },
+    sourceError: null,
+    readsUsed: 1,
+  };
+}
+
 /**
  * Reads linked Adcash and PropellerAds campaign status and copies it onto the
  * Capve campaign (active or paused). The network is the source of truth for a
@@ -216,9 +337,11 @@ export async function syncCampaignStatuses(
   }
 
   const decisions = new Map<string, Decision>();
-  const exchanged = new Set<string>();
-  const accessBySource = new Map<string, string | null>();
-  const credentialBySource = new Map<string, string | null>();
+  const caches: StatusCredentialCaches = {
+    credentialBySource: new Map(),
+    accessBySource: new Map(),
+    exchanged: new Set(),
+  };
   /** Per-source outcome for the API connections page. First failure wins. */
   const sourceSync = new Map<string, string | null>();
   let readsUsed = 0;
@@ -232,23 +355,8 @@ export async function syncCampaignStatuses(
     if (error && sourceSync.get(sourceId) == null) sourceSync.set(sourceId, error);
   };
 
-  const credential = async (row: Row): Promise<string | null> => {
-    if (credentialBySource.has(row.traffic_source_id)) return credentialBySource.get(row.traffic_source_id) ?? null;
-    const sealed = row.api_provider === "adcash" ? row.status_api_key_sealed : row.api_key_sealed;
-    let opened: string | null = null;
-    if (sealed) {
-      try {
-        opened = await openSecret(sealed, env.AUTH_SECRET);
-      } catch {
-        opened = null;
-      }
-    }
-    credentialBySource.set(row.traffic_source_id, opened);
-    return opened;
-  };
-
   for (const group of groups) {
-    const needed = readsFor(group, exchanged);
+    const needed = readsFor(group, caches.exchanged);
     if (needed > STATUS_SYNC_SUBREQUEST_BUDGET) {
       for (const row of group) observe(decisions, row, { kind: "skipped" });
       handled.push(group);
@@ -262,67 +370,16 @@ export async function syncCampaignStatuses(
         continue;
       }
       try {
-        const secret = await credential(row);
+        const secret = await resolveStatusCredential(row, env.AUTH_SECRET, caches);
         if (!secret) {
           markSource(row.traffic_source_id, "Status API credential could not be opened");
           observe(decisions, row, { kind: "failed" });
           continue;
         }
-        if (row.api_provider === "adcash") {
-          if (!accessBySource.has(row.traffic_source_id)) {
-            readsUsed += 1;
-            exchanged.add(row.traffic_source_id);
-            const exchangedToken = await readJson(fetchFn, ADCASH_CLIENT_TOKEN_URL, {
-              method: "POST",
-              headers: { Accept: "application/json", "Content-Type": "application/json" },
-              body: JSON.stringify({ api_token: secret }),
-            });
-            const access = exchangedToken.ok
-              ? (campaignRecord(exchangedToken.body)?.access_token ?? null)
-              : null;
-            accessBySource.set(
-              row.traffic_source_id,
-              typeof access === "string" && access.trim() ? access : null,
-            );
-            if (!accessBySource.get(row.traffic_source_id)) {
-              markSource(row.traffic_source_id, "Client API token exchange failed");
-            }
-          }
-          const access = accessBySource.get(row.traffic_source_id);
-          if (!access) {
-            markSource(row.traffic_source_id, "Client API token exchange failed");
-            observe(decisions, row, { kind: "failed" });
-            continue;
-          }
-          readsUsed += 1;
-          const loaded = await readJson(fetchFn, `${ADCASH_CLIENT_API}/campaigns/${externalId}`, {
-            method: "GET",
-            headers: { Accept: "application/json", Authorization: `Bearer ${access}` },
-          });
-          if (!loaded.ok) {
-            markSource(row.traffic_source_id, "Campaign status read failed");
-            observe(decisions, row, { kind: "failed" });
-            continue;
-          }
-          const status = mapAdcashCampaignStatus(campaignRecord(loaded.body)?.status);
-          markSource(row.traffic_source_id, null);
-          observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
-          continue;
-        }
-        readsUsed += 1;
-        const loaded = await readJson(fetchFn, `${PROPELLER_ORIGIN}/v5/adv/campaigns/${externalId}`, {
-          method: "GET",
-          headers: { Accept: "application/json", Authorization: `Bearer ${secret}` },
-        });
-        if (!loaded.ok) {
-          markSource(row.traffic_source_id, "Campaign status read failed");
-          observe(decisions, row, { kind: "failed" });
-          continue;
-        }
-        const record = campaignRecord(loaded.body);
-        const status = mapPropellerCampaignStatus(record?.status, record?.is_archived);
-        markSource(row.traffic_source_id, null);
-        observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
+        const read = await readLinkedExternalStatus(fetchFn, row, secret, caches);
+        readsUsed += read.readsUsed;
+        if (read.sourceError !== undefined) markSource(row.traffic_source_id, read.sourceError);
+        observe(decisions, row, read.result);
       } catch (err) {
         console.error("[status-sync] campaign skipped", {
           trafficSourceId: row.traffic_source_id,
@@ -445,23 +502,10 @@ export async function syncOneProgramStatus(
   }
 
   const decisions = new Map<string, Decision>();
-  const credentialBySource = new Map<string, string | null>();
-  const accessBySource = new Map<string, string | null>();
-  const exchanged = new Set<string>();
-
-  const credential = async (row: Row): Promise<string | null> => {
-    if (credentialBySource.has(row.traffic_source_id)) return credentialBySource.get(row.traffic_source_id) ?? null;
-    const sealed = row.api_provider === "adcash" ? row.status_api_key_sealed : row.api_key_sealed;
-    let opened: string | null = null;
-    if (sealed) {
-      try {
-        opened = await openSecret(sealed, env.AUTH_SECRET);
-      } catch {
-        opened = null;
-      }
-    }
-    credentialBySource.set(row.traffic_source_id, opened);
-    return opened;
+  const caches: StatusCredentialCaches = {
+    credentialBySource: new Map(),
+    accessBySource: new Map(),
+    exchanged: new Set(),
   };
 
   for (const row of rows) {
@@ -471,55 +515,13 @@ export async function syncOneProgramStatus(
       continue;
     }
     try {
-      const secret = await credential(row);
+      const secret = await resolveStatusCredential(row, env.AUTH_SECRET, caches);
       if (!secret) {
         observe(decisions, row, { kind: "failed" });
         continue;
       }
-      if (row.api_provider === "adcash") {
-        if (!accessBySource.has(row.traffic_source_id)) {
-          exchanged.add(row.traffic_source_id);
-          const exchangedToken = await readJson(fetchFn, ADCASH_CLIENT_TOKEN_URL, {
-            method: "POST",
-            headers: { Accept: "application/json", "Content-Type": "application/json" },
-            body: JSON.stringify({ api_token: secret }),
-          });
-          const access = exchangedToken.ok
-            ? (campaignRecord(exchangedToken.body)?.access_token ?? null)
-            : null;
-          accessBySource.set(
-            row.traffic_source_id,
-            typeof access === "string" && access.trim() ? access : null,
-          );
-        }
-        const access = accessBySource.get(row.traffic_source_id);
-        if (!access) {
-          observe(decisions, row, { kind: "failed" });
-          continue;
-        }
-        const loaded = await readJson(fetchFn, `${ADCASH_CLIENT_API}/campaigns/${externalId}`, {
-          method: "GET",
-          headers: { Accept: "application/json", Authorization: `Bearer ${access}` },
-        });
-        if (!loaded.ok) {
-          observe(decisions, row, { kind: "failed" });
-          continue;
-        }
-        const status = mapAdcashCampaignStatus(campaignRecord(loaded.body)?.status);
-        observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
-        continue;
-      }
-      const loaded = await readJson(fetchFn, `${PROPELLER_ORIGIN}/v5/adv/campaigns/${externalId}`, {
-        method: "GET",
-        headers: { Accept: "application/json", Authorization: `Bearer ${secret}` },
-      });
-      if (!loaded.ok) {
-        observe(decisions, row, { kind: "failed" });
-        continue;
-      }
-      const record = campaignRecord(loaded.body);
-      const status = mapPropellerCampaignStatus(record?.status, record?.is_archived);
-      observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
+      const read = await readLinkedExternalStatus(fetchFn, row, secret, caches);
+      observe(decisions, row, read.result);
     } catch {
       observe(decisions, row, { kind: "failed" });
     }
