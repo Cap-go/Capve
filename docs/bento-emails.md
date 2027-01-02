@@ -54,7 +54,7 @@ Subject: Your Capve trial is ready (plus a 15-min migration offer)
 ```text
 Hey — Martin here, founder of Capve.
 
-Your 14-day free trial is live with every feature unlocked (unlimited seats, Ask Capve AI copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, and 123 MCP tools).
+Your 14-day free trial is live with every feature unlocked (unlimited seats, Ask Capve AI copilot, direct PropellerAds/Adcash/RichAds/TrafficStars controls, and 124 MCP tools).
 
 Fastest way to see Capve in action (takes 2 minutes):
 1. Create one campaign at https://capve.app/app

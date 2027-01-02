@@ -192,8 +192,10 @@ export function DocsStartCampaign() {
             cancel the call already sent.
           </p>
           <p>
-            Leave the campaign status on <strong>Active</strong>. Paused links return
-            404.
+            Leave the campaign status on <strong>Active</strong>. Paused is an
+            organisational label: tracking links keep redirecting and recording
+            clicks. Pause spend on the advertising platform if you want traffic
+            to stop.
           </p>
         </li>
       </ol>

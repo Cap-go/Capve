@@ -4,7 +4,7 @@ import { defineConfig } from "@playwright/test";
 export default defineConfig({
   testDir: "./e2e",
   // Local-only unmocked self-test; run via `bun run test:api-connections:real`.
-  testIgnore: ["**/api-connections-real.spec.ts"],
+  testIgnore: ["**/api-connections-real.spec.ts", "**/paused-spend-real.spec.ts"],
   fullyParallel: false,
   workers: 1,
   timeout: 20_000,

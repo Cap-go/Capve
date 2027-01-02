@@ -4,7 +4,7 @@ import { defineConfig } from "@playwright/test";
 /** Local-only config: no webServer, points at a running `bun run dev` on :5173. */
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: "**/api-connections-real.spec.ts",
+  testMatch: ["**/api-connections-real.spec.ts", "**/paused-spend-real.spec.ts"],
   fullyParallel: false,
   workers: 1,
   timeout: 120_000,

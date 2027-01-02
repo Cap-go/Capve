@@ -138,7 +138,7 @@ test.describe("paused campaign screenshots", () => {
       await page.goto(`/app/campaigns/${program.id}`);
       await expect(page.getByRole("heading", { level: 1 })).toContainText(program.name);
       if (mode === "before") {
-        await expect(page.getByText(/Links return 404 until resumed/)).toBeVisible();
+        await expect(page.getByText(/Paused is an organisational label only/)).toBeVisible();
       } else {
         await expect(page.getByText(/Paused in Capve but still receiving traffic/)).toBeVisible();
         await expect(page.getByText(/Traffic is still tracked/)).toBeVisible();
