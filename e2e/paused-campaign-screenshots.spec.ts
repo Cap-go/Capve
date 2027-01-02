@@ -67,10 +67,10 @@ async function mockApi(page: Page) {
     if (apiPath === "/api/programs") return json({ programs: [program] });
     if (apiPath === `/api/programs/${program.id}`) return json({ program });
     if (apiPath === `/api/programs/${program.id}/paused-hits`) {
-      return json({ paused_hits: { program_id: program.id, hits_7d: 42, hits_today: 7 } });
+      return json({ paused_hits: { program_id: program.id, hits_7d: 1, hits_today: 1 } });
     }
     if (apiPath === "/api/programs/paused-hits") {
-      return json({ paused_hits: [{ program_id: program.id, hits_7d: 42, hits_today: 7 }] });
+      return json({ paused_hits: [{ program_id: program.id, hits_7d: 1, hits_today: 1 }] });
     }
     if (apiPath === "/api/programs/unlinked-spend") return json({ suggestions: [] });
     if (apiPath === `/api/programs/${program.id}/stats`) {
@@ -140,7 +140,7 @@ test.describe("paused campaign screenshots", () => {
       if (mode === "before") {
         await expect(page.getByText(/Paused is an organisational label only/)).toBeVisible();
       } else {
-        await expect(page.getByText(/Paused in Capve but still receiving traffic/)).toBeVisible();
+        await expect(page.getByText(/Paused in Capve but still receiving traffic \(1 visit in the last 7 days\)/)).toBeVisible();
         await expect(page.getByText(/Traffic is still tracked/)).toBeVisible();
         await expect(page.getByText(/Links return 404 until resumed/)).toHaveCount(0);
       }

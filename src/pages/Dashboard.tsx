@@ -1196,8 +1196,9 @@ function OverviewPanel({
       {paused && pausedHits7d > 0 ? (
         <div className="campaign-alert-banner is-warning" role="alert">
           <p>
-            Paused in Capve but still receiving traffic ({pausedHits7d} visits in the last 7 days).
-            Traffic is still tracked. Resume it, or pause it on the advertising platform.
+            Paused in Capve but still receiving traffic ({pausedHits7d}{" "}
+            {pausedHits7d === 1 ? "visit" : "visits"} in the last 7 days). Traffic is still tracked.
+            Resume it, or pause it on the advertising platform.
           </p>
           {canWrite && (
             <button

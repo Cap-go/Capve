@@ -178,9 +178,22 @@ async function mockApi(page: Page) {
               external_campaign_id: "459729072",
               suggested_program_id: program.id,
               match_kind: "landing_url",
-              match_detail: "Landing URL contains /c/pe_and",
+              match_detail: "https://capve.app/c/pe_and",
               external_name: "PE_AND",
               spend_cents: 4200,
+              ignored: 0,
+              updated_at: Date.now(),
+            },
+            {
+              id: "mapsug_unread",
+              traffic_source_id: source.id,
+              external_campaign_id: "459729099",
+              suggested_program_id: null,
+              match_kind: "unread",
+              match_detail:
+                "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours.",
+              external_name: null,
+              spend_cents: 920,
               ignored: 0,
               updated_at: Date.now(),
             },
@@ -234,6 +247,12 @@ test.describe("Spending API screenshots", () => {
         await expect(card.getByText(/Last sync .* — ok/)).toBeVisible();
         await expect(card.getByText("Suggested links")).toBeVisible();
         await expect(card.locator(".campaign-alert-banner .mono", { hasText: "459729072" })).toBeVisible();
+        await expect(
+          card.getByText(/Couldn't read this campaign's landing URL from the advertising platform/i),
+        ).toBeVisible();
+        await expect(card.getByText(/Unread Adcash campaign|landing URLs unread/i)).toHaveCount(0);
+        const matchedRow = card.locator("li").filter({ hasText: "459729072" });
+        await expect(matchedRow.locator(".suggestion-actions")).toBeVisible();
         const other = card.locator("details").filter({
           hasText: /Other campaigns on this account \(not tracked by Capve\)/,
         });

@@ -125,12 +125,13 @@ test("real paused traffic, daily alert, mapping suggestions and Ignore", async (
   expect(clicks.clicks.length).toBeGreaterThanOrEqual(1);
 
   await page.goto(`/app/campaigns/${program!.id}/general`);
-  await expect(page.getByText(/Paused in Capve but still receiving traffic/)).toBeVisible();
+  await expect(page.getByText(/Paused in Capve but still receiving traffic \(1 visit in the last 7 days\)/)).toBeVisible();
   await expect(page.getByText(/Traffic is still tracked/)).toBeVisible();
+  await expect(page.getByText(/\d+ visits in the last 7 days/)).toHaveCount(0);
   await assertNoVisibleLocalhost(page);
 
   await page.goto("/app/campaigns");
-  await expect(page.getByText(/Paused in Capve but still receiving traffic/)).toBeVisible();
+  await expect(page.getByText(/Paused in Capve but still receiving traffic \(1 visit in the last 7 days\)/)).toBeVisible();
 
   await triggerPausedAlerts();
   await expect
@@ -189,7 +190,39 @@ test("real paused traffic, daily alert, mapping suggestions and Ignore", async (
   await expect(card.getByText("459729072", { exact: true })).toBeVisible();
   await expect(card.getByText(/matched via landing URL/)).toBeVisible();
   await expect(card.getByText("459729099", { exact: true })).toBeVisible();
-  await expect(card.getByText(/landing URLs unread/)).toBeVisible();
+  await expect(
+    card.getByText(/Couldn't read this campaign's landing URL from the advertising platform/i),
+  ).toBeVisible();
+  await expect(card.getByText(/Unread Adcash campaign|landing URLs unread/i)).toHaveCount(0);
+  const matchedRow = card.locator("li").filter({ hasText: "459729072" });
+  const unreadRow = card.locator("li").filter({ hasText: "459729099" });
+  await expect(matchedRow.locator(".suggestion-actions")).toBeVisible();
+  await expect(unreadRow.locator(".suggestion-actions")).toBeVisible();
+  for (const width of [1280, 390] as const) {
+    await page.setViewportSize({
+      width,
+      height: width === 390 ? 1800 : 1400,
+    });
+    const actions = matchedRow.locator(".suggestion-actions");
+    const link = actions.getByRole("button", { name: /Link to/ });
+    const ignore = actions.getByRole("button", { name: "Ignore" });
+    await expect(link).toBeVisible();
+    await expect(ignore).toBeVisible();
+    const linkBox = await link.boundingBox();
+    const ignoreBox = await ignore.boundingBox();
+    const actionsBox = await actions.boundingBox();
+    const rowBox = await matchedRow.boundingBox();
+    expect(linkBox).toBeTruthy();
+    expect(ignoreBox).toBeTruthy();
+    expect(actionsBox).toBeTruthy();
+    expect(rowBox).toBeTruthy();
+    expect(Math.abs(linkBox!.y - ignoreBox!.y)).toBeLessThan(8);
+    expect(ignoreBox!.x).toBeGreaterThan(linkBox!.x);
+    // Link + Ignore stay grouped: Ignore sits next to Link, not across the row.
+    expect(ignoreBox!.x - (linkBox!.x + linkBox!.width)).toBeLessThan(48);
+    expect(actionsBox!.x + actionsBox!.width).toBeGreaterThan(rowBox!.x + rowBox!.width - 24);
+  }
+  await page.setViewportSize({ width: 1280, height: 1400 });
   const other = card.locator("details").filter({
     hasText: /Other campaigns on this account \(not tracked by Capve\)/,
   });

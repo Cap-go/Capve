@@ -40,7 +40,8 @@ export function suggestProgramForExternalCampaign(
     return {
       suggestedProgramId: null,
       matchKind: "unread",
-      matchDetail: "Could not read landing URLs from the advertising platform",
+      matchDetail:
+        "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours.",
       externalName: null,
     };
   }
@@ -81,7 +82,9 @@ export function suggestProgramForExternalCampaign(
     return {
       suggestedProgramId: null,
       matchKind: "unread",
-      matchDetail: "Advertising platform did not return landing URLs",
+      matchDetail:
+        "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours.",
+      // Keep a real network name when present; never invent a placeholder.
       externalName: meta.name,
     };
   }

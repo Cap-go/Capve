@@ -547,12 +547,15 @@ export function CampaignList({
       {pausedWithTraffic.length > 0 && (
         <div className="campaign-alert-banner is-warning" role="status">
           <ul>
-            {pausedWithTraffic.slice(0, 5).map((program) => (
-              <li key={program.id}>
-                <Link to={campaignHref(program.id)}>{program.name}</Link>
-                {`: Paused in Capve but still receiving traffic (${pausedHits.get(program.id)} visits in the last 7 days). Traffic is still tracked. Resume it, or pause it on the advertising platform.`}
-              </li>
-            ))}
+            {pausedWithTraffic.slice(0, 5).map((program) => {
+              const hits = pausedHits.get(program.id) ?? 0;
+              return (
+                <li key={program.id}>
+                  <Link to={campaignHref(program.id)}>{program.name}</Link>
+                  {`: Paused in Capve but still receiving traffic (${hits} ${hits === 1 ? "visit" : "visits"} in the last 7 days). Traffic is still tracked. Resume it, or pause it on the advertising platform.`}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

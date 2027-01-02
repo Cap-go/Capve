@@ -132,8 +132,9 @@ async function main() {
       external: "459729099",
       program: null,
       kind: "unread",
-      detail: "landing URLs unread",
-      name: "Unread Adcash campaign",
+      detail:
+        "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours.",
+      name: null,
       spend: 920,
     },
     {
@@ -154,7 +155,7 @@ async function main() {
        ) VALUES (
          ${sqlStr(row.id)}, ${sqlStr(userId)}, ${sqlStr(adcash.id)}, ${sqlStr(row.external)},
          ${row.program ? sqlStr(row.program) : "NULL"}, ${sqlStr(row.kind)}, ${sqlStr(row.detail)},
-         ${sqlStr(row.name)}, ${row.spend}, 0, ${now}
+         ${row.name == null ? "NULL" : sqlStr(row.name)}, ${row.spend}, 0, ${now}
        )
        ON CONFLICT(traffic_source_id, external_campaign_id) DO UPDATE SET
          suggested_program_id = excluded.suggested_program_id,

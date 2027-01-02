@@ -86,7 +86,8 @@ describe("mapping suggestions", () => {
     const unread = suggestProgramForExternalCampaign(null, CANDIDATES);
     expect(unread.matchKind).toBe("unread");
     expect(suggestionNeedsAttention(unread.matchKind)).toBe(true);
-    expect(unread.matchDetail).toMatch(/Could not read landing URLs/i);
+    expect(unread.matchDetail).toMatch(/Couldn't read this campaign's landing URL/i);
+    expect(unread.externalName).toBeNull();
 
     const empty = suggestProgramForExternalCampaign({ urls: [], name: null }, CANDIDATES);
     expect(empty.matchKind).toBe("unread");

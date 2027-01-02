@@ -914,12 +914,35 @@ function CampaignMappings({
   const visibleOther = otherSuggestions.filter((row) => row.ignored !== 1);
   const ignoredOther = otherSuggestions.filter((row) => row.ignored === 1);
 
-  function matchLabel(kind: MappingSuggestion["match_kind"]) {
-    if (kind === "landing_url") return "matched via landing URL";
-    if (kind === "name_guess") return "name guess";
-    if (kind === "unread") return "landing URLs unread";
-    if (kind === "external") return "not tracked by Capve";
-    return "unmatched";
+  function suggestionCopy(suggestion: MappingSuggestion) {
+    if (suggestion.match_kind === "unread") {
+      return (
+        suggestion.match_detail?.trim() ||
+        "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours."
+      );
+    }
+    if (suggestion.match_kind === "landing_url") {
+      return suggestion.match_detail?.trim()
+        ? `matched via landing URL — ${suggestion.match_detail}`
+        : "matched via landing URL";
+    }
+    if (suggestion.match_kind === "name_guess") {
+      return suggestion.match_detail?.trim()
+        ? `name guess — ${suggestion.match_detail}`
+        : "name guess from the advertising platform campaign name";
+    }
+    if (suggestion.match_kind === "external") {
+      return suggestion.match_detail?.trim() || "not tracked by Capve";
+    }
+    return suggestion.match_detail?.trim() || "unmatched";
+  }
+
+  /** Real network names only — skip empty / placeholder labels like "Unread Adcash campaign". */
+  function displayExternalName(suggestion: MappingSuggestion) {
+    const name = suggestion.external_name?.trim();
+    if (!name) return null;
+    if (suggestion.match_kind === "unread" && /^unread\b/i.test(name)) return null;
+    return name;
   }
 
   return (
@@ -945,32 +968,38 @@ function CampaignMappings({
           <p className="font-medium">Suggested links</p>
           <ul className="mt-2 space-y-2 text-sm">
             {attentionSuggestions.map((suggestion) => (
-              <li key={suggestion.id} className="flex flex-wrap items-center gap-2">
-                <span className="mono">{suggestion.external_campaign_id}</span>
-                {suggestion.external_name ? <span>({suggestion.external_name})</span> : null}
-                <span>
-                  {matchLabel(suggestion.match_kind)}
-                  {suggestion.match_detail ? ` — ${suggestion.match_detail}` : ""}
-                </span>
-                {suggestion.suggested_program_id && canWrite ? (
-                  <button
-                    className="btn btn-secondary btn-sm"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onLinkSuggestion(suggestion)}
-                  >
-                    Link to {nameById.get(suggestion.suggested_program_id) ?? "campaign"}
-                  </button>
-                ) : null}
+              <li
+                key={suggestion.id}
+                className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2"
+              >
+                <div className="min-w-0">
+                  <span className="mono">{suggestion.external_campaign_id}</span>
+                  {displayExternalName(suggestion) ? (
+                    <span> ({displayExternalName(suggestion)})</span>
+                  ) : null}
+                  <span> — {suggestionCopy(suggestion)}</span>
+                </div>
                 {canWrite ? (
-                  <button
-                    className="underline text-sm"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onIgnoreSuggestion(suggestion, true)}
-                  >
-                    Ignore
-                  </button>
+                  <div className="suggestion-actions flex shrink-0 items-center justify-self-end gap-2">
+                    {suggestion.suggested_program_id ? (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onLinkSuggestion(suggestion)}
+                      >
+                        Link to {nameById.get(suggestion.suggested_program_id) ?? "campaign"}
+                      </button>
+                    ) : null}
+                    <button
+                      className="underline text-sm whitespace-nowrap"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onIgnoreSuggestion(suggestion, true)}
+                    >
+                      Ignore
+                    </button>
+                  </div>
                 ) : null}
               </li>
             ))}
@@ -985,19 +1014,28 @@ function CampaignMappings({
           </summary>
           <ul className="mt-2 space-y-2">
             {visibleOther.map((suggestion) => (
-              <li key={suggestion.id} className="flex flex-wrap items-center gap-2">
-                <span className="mono text-[var(--velo-fg)]">{suggestion.external_campaign_id}</span>
-                {suggestion.external_name ? <span>({suggestion.external_name})</span> : null}
-                {suggestion.match_detail ? <span>— {suggestion.match_detail}</span> : null}
+              <li
+                key={suggestion.id}
+                className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2"
+              >
+                <div className="min-w-0">
+                  <span className="mono text-[var(--velo-fg)]">{suggestion.external_campaign_id}</span>
+                  {displayExternalName(suggestion) ? (
+                    <span> ({displayExternalName(suggestion)})</span>
+                  ) : null}
+                  {suggestion.match_detail ? <span> — {suggestion.match_detail}</span> : null}
+                </div>
                 {canWrite ? (
-                  <button
-                    className="underline"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onIgnoreSuggestion(suggestion, true)}
-                  >
-                    Ignore
-                  </button>
+                  <div className="suggestion-actions flex shrink-0 items-center justify-self-end gap-2">
+                    <button
+                      className="underline whitespace-nowrap"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onIgnoreSuggestion(suggestion, true)}
+                    >
+                      Ignore
+                    </button>
+                  </div>
                 ) : null}
               </li>
             ))}

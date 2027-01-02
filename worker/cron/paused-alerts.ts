@@ -27,7 +27,8 @@ async function notifyChannels(
 ): Promise<void> {
   const appUrl = (env.APP_URL ?? "").replace(/\/$/, "");
   const href = `/app/campaigns/${input.programId}`;
-  const message = `Paused in Capve but still receiving traffic (${input.hits} visits on ${input.day}). Traffic is still tracked. Resume it, or pause it on the advertising platform.`;
+  const visits = input.hits === 1 ? "visit" : "visits";
+  const message = `Paused in Capve but still receiving traffic (${input.hits} ${visits} on ${input.day}). Traffic is still tracked. Resume it, or pause it on the advertising platform.`;
 
   await createAccountNotification(env.DB, {
     userId: input.userId,
