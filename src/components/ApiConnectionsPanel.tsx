@@ -2,13 +2,14 @@ import { FormEvent, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { formatMoney } from "../lib/api";
 import { eventLabel, formatRevshareBps } from "../lib/offer-deals";
+import { credentialRemovePrompt } from "../lib/api-connections-ui";
 import {
   sourcesApi,
   type ApiBrandConnection,
   type ApiConnectionsSummary,
   type ApiSourceConnection,
 } from "../lib/sources-api";
-import { ErrorBox, Field } from "./ui";
+import { ErrorBox, Field, confirmDelete } from "./ui";
 
 function syncLine(label: string, lastAt: number | null, lastError: string | null): string {
   if (!lastAt) return `${label}: never synced`;
@@ -78,6 +79,8 @@ function SourceCard({
 
   async function clearCredential(field: "api_key" | "status_api_key") {
     if (!canWrite) return;
+    const { what, detail } = credentialRemovePrompt(field, source.name, source.api_provider);
+    if (!confirmDelete(what, detail)) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -231,7 +234,7 @@ function BrandCard({ brand }: { brand: ApiBrandConnection }) {
               ? brand.received_recently
                 ? `Received recently (${new Date(brand.last_postback_at).toLocaleString()})`
                 : `Last received ${new Date(brand.last_postback_at).toLocaleString()}`
-              : "None received yet"}
+              : "None received recently"}
           </dd>
         </div>
         <div>
@@ -251,7 +254,14 @@ function BrandCard({ brand }: { brand: ApiBrandConnection }) {
 }
 
 /** Account-wide advertising platform credentials and brand postback health. */
-export function ApiConnectionsPanel({ canWrite = true }: { canWrite?: boolean }) {
+export function ApiConnectionsPanel({
+  canWrite = true,
+  onMissingRequired,
+}: {
+  canWrite?: boolean;
+  /** Refresh the nav badge after this page loads or a credential changes. */
+  onMissingRequired?: (missing: boolean) => void;
+}) {
   const [data, setData] = useState<ApiConnectionsSummary | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -260,7 +270,9 @@ export function ApiConnectionsPanel({ canWrite = true }: { canWrite?: boolean })
     setLoading(true);
     setError("");
     try {
-      setData(await sourcesApi.apiConnections());
+      const summary = await sourcesApi.apiConnections();
+      setData(summary);
+      onMissingRequired?.(summary.missing_required);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -270,6 +282,8 @@ export function ApiConnectionsPanel({ canWrite = true }: { canWrite?: boolean })
 
   useEffect(() => {
     reload().catch(() => {});
+    // Intentionally once on mount; parent refreshes the badge via onMissingRequired after saves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only load
   }, []);
 
   if (loading && !data) {

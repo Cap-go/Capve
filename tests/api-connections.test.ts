@@ -1,6 +1,10 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
+import { credentialRemovePrompt } from "../src/lib/api-connections-ui";
 import {
+  brandPostbackSince,
+  BRAND_LAST_POSTBACK_SQL,
+  BRAND_POSTBACK_LOOKBACK_MS,
   buildSourceConnection,
   credentialsForSource,
   warningsForSource,
@@ -147,6 +151,65 @@ describe("api connections summary", () => {
     expect(card.has_api_integration).toBe(false);
     expect(card.credentials).toEqual([]);
   });
+
+  it("ignores brand conversions older than the postback lookback window", async () => {
+    const { brand } = await api<{ brand: { id: string } }>("POST", "/api/entities/brands", { name: "Lookback Brand" }, 201);
+    const { program } = await api<{ program: { id: string } }>(
+      "POST",
+      "/api/programs",
+      {
+        name: "Lookback campaign",
+        destination_url: "https://merchant.example.com/lookback",
+        brand_id: brand.id,
+        brand_locked: 1,
+      },
+      201,
+    );
+    const { affiliate } = await api<{ affiliate: { id: string } }>(
+      "POST",
+      `/api/programs/${program.id}/affiliates`,
+      { name: "Partner" },
+      201,
+    );
+
+    const now = Date.now();
+    const oldAt = now - BRAND_POSTBACK_LOOKBACK_MS - 24 * 60 * 60 * 1000;
+    const recentAt = now - 2 * 24 * 60 * 60 * 1000;
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, status, currency, event, created_at)
+       VALUES (?, ?, ?, ?, 0, 'approved', 'USD', 'ftd', ?)`,
+    )
+      .bind(`cv_old_${brand.id}`, program.id, affiliate.id, `ord_old_${brand.id}`, oldAt)
+      .run();
+
+    let summary = await api<{
+      brands: Array<{ id: string; last_postback_at: number | null; received_recently: boolean }>;
+    }>("GET", "/api/sources/api-connections");
+    expect(summary.brands.find((row) => row.id === brand.id)?.last_postback_at ?? null).toBeNull();
+
+    await env.DB.prepare(
+      `INSERT INTO conversions (id, program_id, affiliate_id, order_id, amount_cents, status, currency, event, created_at)
+       VALUES (?, ?, ?, ?, 0, 'approved', 'USD', 'ftd', ?)`,
+    )
+      .bind(`cv_recent_${brand.id}`, program.id, affiliate.id, `ord_recent_${brand.id}`, recentAt)
+      .run();
+
+    summary = await api("GET", "/api/sources/api-connections");
+    const card = summary.brands.find((row) => row.id === brand.id)!;
+    expect(card.last_postback_at).toBe(recentAt);
+    expect(card.received_recently).toBe(true);
+  });
+
+  it("plans the bounded brand postback query on program_id + created_at", async () => {
+    expect(BRAND_LAST_POSTBACK_SQL).toContain("cv.created_at >= ?");
+    expect(brandPostbackSince(1_800_000_000_000)).toBe(1_800_000_000_000 - BRAND_POSTBACK_LOOKBACK_MS);
+    const plan = JSON.stringify(
+      await env.DB.prepare(`EXPLAIN QUERY PLAN ${BRAND_LAST_POSTBACK_SQL}`)
+        .bind("usr_plan", brandPostbackSince())
+        .raw(),
+    );
+    expect(plan).toMatch(/idx_conversions_program_created|conversions/);
+  });
 });
 
 describe("api connection helpers", () => {
@@ -196,5 +259,19 @@ describe("api connection helpers", () => {
     });
     expect(card.credentials.map((c) => c.status)).toEqual(["saved", "missing"]);
     expect(JSON.stringify(card)).not.toContain("v1.sealed");
+  });
+
+  it("explains that removing a token stops spend or status sync", () => {
+    expect(credentialRemovePrompt("api_key", "Adcash", "adcash")).toEqual({
+      what: "API token for Adcash",
+      detail: "Spend import will stop for this source until a new API token is saved.",
+    });
+    expect(credentialRemovePrompt("status_api_key", "Adcash", "adcash")).toEqual({
+      what: "Client API token for Adcash",
+      detail: "Campaign status sync will stop for this source until a new Client API token is saved.",
+    });
+    expect(credentialRemovePrompt("api_key", "PropellerAds", "propellerads").detail).toContain(
+      "Spend import and campaign status sync will stop",
+    );
   });
 });

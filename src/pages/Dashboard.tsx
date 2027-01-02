@@ -344,6 +344,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
     };
   }, [user, accountId]);
 
+  // Nav badge only: one fetch per account/session. The API connections page refreshes it after saves.
   useEffect(() => {
     if (!user || !accountId) return;
     let cancelled = false;
@@ -358,7 +359,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
     return () => {
       cancelled = true;
     };
-  }, [user, accountId, page]);
+  }, [user, accountId]);
 
   // Source, group and brand pickers; backed by client SWR cache so navigating back to campaigns is instant.
   useEffect(() => {
@@ -772,7 +773,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
         ) : page === "offers" ? (
           <OffersPanel canWrite={canWrite} />
         ) : page === "apiConnections" ? (
-          <ApiConnectionsPanel canWrite={canWrite} />
+          <ApiConnectionsPanel canWrite={canWrite} onMissingRequired={setApiConnectionsMissing} />
         ) : (
           <EntityPanel kind={page} canWrite={canWrite} />
         )

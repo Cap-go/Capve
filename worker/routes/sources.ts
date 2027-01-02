@@ -32,6 +32,8 @@ import {
   buildSourceConnection,
   warningsForSource,
   type ApiConnectionsSummary,
+  brandPostbackSince,
+  BRAND_LAST_POSTBACK_SQL,
 } from "../lib/api-connections";
 import { sealSecret } from "../lib/secret-box";
 import {
@@ -314,17 +316,8 @@ sources.get("/api-connections", async (c) => {
         .all<{ id: string; n: number }>(),
       listBrands(c.env.DB, accountId),
       getPostbackKey(c.env.DB, accountId),
-      c.env.DB.prepare(
-        `SELECT brand_id, MAX(created_at) AS last_at FROM (
-           SELECT COALESCE(p.brand_id, o.brand_id) AS brand_id, cv.created_at
-           FROM conversions cv
-           JOIN programs p ON p.id = cv.program_id AND p.user_id = ?
-           LEFT JOIN offers o ON o.id = p.offer_id
-         ) AS branded
-         WHERE brand_id IS NOT NULL
-         GROUP BY brand_id`,
-      )
-        .bind(accountId)
+      c.env.DB.prepare(BRAND_LAST_POSTBACK_SQL)
+        .bind(accountId, brandPostbackSince())
         .all<{ brand_id: string; last_at: number }>(),
     ]);
 

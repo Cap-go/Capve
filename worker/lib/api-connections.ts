@@ -59,6 +59,27 @@ export type ApiConnectionsSummary = {
 
 const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Brand last-postback lookup only scans conversions in this window (index-friendly). */
+export const BRAND_POSTBACK_LOOKBACK_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Earliest `conversions.created_at` included in brand last-postback aggregation. */
+export function brandPostbackSince(now = Date.now()): number {
+  return now - BRAND_POSTBACK_LOOKBACK_MS;
+}
+
+/**
+ * Latest conversion per brand for an account, limited to recent rows so the
+ * `idx_conversions_program_created (program_id, created_at)` path stays selective.
+ */
+export const BRAND_LAST_POSTBACK_SQL = `SELECT COALESCE(p.brand_id, o.brand_id) AS brand_id, MAX(cv.created_at) AS last_at
+         FROM conversions cv
+         JOIN programs p ON p.id = cv.program_id
+         LEFT JOIN offers o ON o.id = p.offer_id
+         WHERE p.user_id = ?
+           AND cv.created_at >= ?
+           AND COALESCE(p.brand_id, o.brand_id) IS NOT NULL
+         GROUP BY COALESCE(p.brand_id, o.brand_id)`;
+
 function providerName(provider: string | null): string | null {
   if (!provider) return null;
   return COST_PROVIDERS[provider]?.name ?? provider;
