@@ -21,8 +21,102 @@ import type { Env } from "../types";
 import { ensureEurUsdRates } from "../lib/fx";
 import { providerSpendCurrency } from "../../shared/currency";
 import { COST_PROVIDERS, type FetchFn, type SpendRow } from "./cost-providers";
+import { upsertMappingSuggestion, type MappingMatchKind } from "../db/mapping-suggestions";
+import {
+  fetchExternalCampaignMeta,
+  suggestProgramForExternalCampaign,
+  suggestionNeedsAttention,
+} from "../lib/mapping-suggest";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Cap network lookups while building link suggestions in one sync. */
+const MAX_SUGGEST_LOOKUPS = 12;
+
+type UnmappedClass = { matchKind: MappingMatchKind; ignored: boolean };
+
+async function suggestLinksForUnmapped(
+  env: Pick<Env, "DB" | "AUTH_SECRET">,
+  settings: SourceSettingsRow,
+  unmappedSpend: Map<string, number>,
+  fetchFn: FetchFn,
+): Promise<Map<string, UnmappedClass>> {
+  const classes = new Map<string, UnmappedClass>();
+  const provider = settings.api_provider;
+  if (provider !== "adcash" && provider !== "propellerads") {
+    for (const [externalId, spendCents] of unmappedSpend) {
+      const row = await upsertMappingSuggestion(env.DB, {
+        userId: settings.user_id,
+        trafficSourceId: settings.traffic_source_id,
+        externalCampaignId: externalId,
+        suggestedProgramId: null,
+        matchKind: "unread",
+        matchDetail: "This advertising platform does not expose landing URLs for matching",
+        externalName: null,
+        spendCents,
+      });
+      classes.set(externalId, { matchKind: row.match_kind, ignored: row.ignored === 1 });
+    }
+    return classes;
+  }
+
+  const { results: candidates } = await env.DB.prepare(
+    `SELECT id, name, campaign_key FROM programs
+     WHERE user_id = ? AND traffic_source_id = ? AND status IN ('active', 'paused')`,
+  )
+    .bind(settings.user_id, settings.traffic_source_id)
+    .all<{ id: string; name: string; campaign_key: string | null }>();
+
+  const sealed =
+    provider === "adcash" ? settings.status_api_key_sealed : settings.api_key_sealed;
+  let secret: string | null = null;
+  if (sealed) {
+    try {
+      secret = await openSecret(sealed, env.AUTH_SECRET);
+    } catch {
+      secret = null;
+    }
+  }
+
+  const accessCache = new Map<string, string | null>();
+  let lookups = 0;
+  const ranked = [...unmappedSpend.entries()].sort((a, b) => b[1] - a[1]);
+
+  for (const [externalId, spendCents] of ranked) {
+    let meta: { urls: string[]; name: string | null } | null = null;
+    if (secret && lookups < MAX_SUGGEST_LOOKUPS) {
+      lookups += 1;
+      meta = await fetchExternalCampaignMeta(
+        provider,
+        externalId,
+        secret,
+        fetchFn,
+        accessCache,
+        settings.traffic_source_id,
+      );
+    }
+
+    const suggestion = suggestProgramForExternalCampaign(meta, candidates ?? []);
+    if (!meta) {
+      suggestion.matchDetail =
+        provider === "adcash" && !secret
+          ? "Add a Client API token to match landing URLs, or link manually"
+          : suggestion.matchDetail ?? "Could not read landing URLs from the advertising platform";
+    }
+
+    const row = await upsertMappingSuggestion(env.DB, {
+      userId: settings.user_id,
+      trafficSourceId: settings.traffic_source_id,
+      externalCampaignId: externalId,
+      suggestedProgramId: suggestion.suggestedProgramId,
+      matchKind: suggestion.matchKind,
+      matchDetail: suggestion.matchDetail,
+      externalName: suggestion.externalName,
+      spendCents,
+    });
+    classes.set(externalId, { matchKind: row.match_kind, ignored: row.ignored === 1 });
+  }
+  return classes;
+}
 
 function utcDate(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
@@ -127,6 +221,7 @@ export async function syncSourceCost(
   const dailyStatsMap = new Map<string, { programId: string; date: string; externalCampaignId?: string; externalZoneId?: string; cents: number; impressions: number }>();
   const mappedRows = new Set<number>();
   const unmappedIds = new Set<string>();
+  const unmappedSpend = new Map<string, number>();
   let missingCampaignId = 0;
 
   for (let index = 0; index < rows.length; index++) {
@@ -141,6 +236,7 @@ export async function syncSourceCost(
     const programId = programByExternalId.get(row.campaign_id);
     if (!programId) {
       unmappedIds.add(row.campaign_id);
+      unmappedSpend.set(row.campaign_id, (unmappedSpend.get(row.campaign_id) ?? 0) + row.spend_cents);
       continue;
     }
     mappedRows.add(index);
@@ -158,9 +254,37 @@ export async function syncSourceCost(
     dailyStatsMap.set(key, existing);
   }
 
-  const notes: string[] = [];
+  // Classify unmapped IDs before warning / click-cost jobs. External creatives
+  // (no Capve /c/ landing) are listed neutrally and must not delay spend.
+  let unmappedClasses = new Map<string, UnmappedClass>();
   if (unmappedIds.size > 0) {
-    const ids = [...unmappedIds].slice(0, 8).join(", ");
+    try {
+      unmappedClasses = await suggestLinksForUnmapped(
+        env,
+        settings,
+        unmappedSpend,
+        options.fetchFn ?? fetch,
+      );
+    } catch (err) {
+      console.error("[cost-sync] mapping suggestions failed", err instanceof Error ? err.name : "error");
+      for (const externalId of unmappedIds) {
+        if (!unmappedClasses.has(externalId)) {
+          unmappedClasses.set(externalId, { matchKind: "unread", ignored: false });
+        }
+      }
+    }
+  }
+
+  const warnIds = [...unmappedIds].filter((externalId) => {
+    const classified = unmappedClasses.get(externalId);
+    if (!classified) return true;
+    if (classified.ignored) return false;
+    return suggestionNeedsAttention(classified.matchKind);
+  });
+
+  const notes: string[] = [];
+  if (warnIds.length > 0) {
+    const ids = warnIds.slice(0, 8).join(", ");
     notes.push(
       `No Capve campaign is linked to external campaign ID(s): ${ids}. Link them on this traffic source so Spend can import.`,
     );
@@ -173,11 +297,16 @@ export async function syncSourceCost(
   }
   result.warning = notes.length > 0 ? notes.join(" ") : null;
 
-  // Second pass: spread only unmapped spend onto clicks. Mapped spend stays on daily stats.
+  // Second pass: spread Capve-relevant unmapped spend onto clicks. External
+  // (non-Capve) unmapped spend is ignored so it cannot mark the source delayed.
   const groups = new Map<string, { date: string; filters: CostFilter[]; cents: number }>();
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index] as SpendRow;
     if (!days.includes(row.date) || mappedRows.has(index)) continue;
+    if (row.campaign_id) {
+      const classified = unmappedClasses.get(row.campaign_id);
+      if (classified && !suggestionNeedsAttention(classified.matchKind)) continue;
+    }
     const filters: CostFilter[] = [];
     if (campaignSlot && row.campaign_id) filters.push({ dim: campaignSlot, value: row.campaign_id });
     if (zoneSlot && row.zone_id) filters.push({ dim: zoneSlot, value: row.zone_id });

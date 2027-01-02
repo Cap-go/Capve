@@ -18,8 +18,10 @@
  *
  * The brand is the click's offer when a path recorded one, otherwise the
  * campaign's selected offer. A destination-URL token matches only when the
- * campaign offer is unlocked (`offer_locked = 0`). A locked empty offer stays
- * unpriced. A token shared by two brands matches neither.
+ * campaign offer is unlocked (`offer_locked = 0`). A locked empty offer skips
+ * the token match. When none of those resolve, the campaign's explicit brand
+ * (`programs.brand_id`, including a locked brand) is the final fallback. A
+ * token shared by two brands matches neither.
  *
  * Days use the same fixed UTC offset as report date buckets
  * (worker/lib/timezone.ts): the offset at the start of the report range, or
@@ -68,9 +70,14 @@ function unlockedDestinationBrandSql(programAlias: string): string {
       AND o.url_token = ${programAlias}.destination_token)`;
 }
 
+/** Explicit campaign brand (`programs.brand_id`), used only after offer/token resolution. */
+function programBrandByIdSql(programIdExpr: string): string {
+  return `(SELECT pr.brand_id FROM programs pr WHERE pr.id = ${programIdExpr} AND pr.brand_id IS NOT NULL)`;
+}
+
 /**
  * Brand of a click's offer (primary key on converted_clicks.id), then the campaign offer,
- * then an unlocked destination-URL match.
+ * then an unlocked destination-URL match, then the campaign's explicit brand.
  */
 export function conversionBrandIdSql(alias = "cv"): string {
   return `COALESCE(
@@ -80,13 +87,14 @@ export function conversionBrandIdSql(alias = "cv"): string {
     (SELECT o.brand_id FROM programs pr
        JOIN offers o ON o.id = pr.offer_id
       WHERE pr.id = ${alias}.program_id AND o.brand_id IS NOT NULL),
-    ${unlockedDestinationBrandByIdSql(`${alias}.program_id`)}
+    ${unlockedDestinationBrandByIdSql(`${alias}.program_id`)},
+    ${programBrandByIdSql(`${alias}.program_id`)}
   )`;
 }
 
 /**
  * Brand for a conversion query that already joins its click, without scanning clicks again.
- * The click offer wins; otherwise the campaign offer, then an unlocked destination token.
+ * The click offer wins; otherwise the campaign offer, unlocked destination token, then brand_id.
  */
 export function joinedConversionBrandIdSql(clickAlias: string, conversionAlias: string): string {
   return `COALESCE(
@@ -94,30 +102,34 @@ export function joinedConversionBrandIdSql(clickAlias: string, conversionAlias: 
     (SELECT o.brand_id FROM programs pr
        JOIN offers o ON o.id = pr.offer_id
       WHERE pr.id = ${conversionAlias}.program_id AND o.brand_id IS NOT NULL),
-    ${unlockedDestinationBrandByIdSql(`${conversionAlias}.program_id`)}
+    ${unlockedDestinationBrandByIdSql(`${conversionAlias}.program_id`)},
+    ${programBrandByIdSql(`${conversionAlias}.program_id`)}
   )`;
 }
 
 /**
  * Same resolution when the conversion query already joins clicks and programs.
- * The click offer wins; a direct campaign then uses its selected offer or, when unlocked, its URL token.
+ * The click offer wins; a direct campaign then uses its selected offer or, when unlocked, its URL token,
+ * then the campaign's explicit brand.
  */
 export function joinedBrandIdSql(clickAlias = "c", programAlias = "p"): string {
   return `COALESCE(
     (SELECT o.brand_id FROM offers o WHERE o.id = ${clickAlias}.offer_id AND o.brand_id IS NOT NULL),
     (SELECT o.brand_id FROM offers o WHERE o.id = ${programAlias}.offer_id AND o.brand_id IS NOT NULL),
-    ${unlockedDestinationBrandSql(programAlias)}
+    ${unlockedDestinationBrandSql(programAlias)},
+    ${programAlias}.brand_id
   )`;
 }
 
 /**
  * Brand hint for one campaigns-list row. Path revenue is priced from the click offer
- * in the report query, so this does not read clicks or conversions.
+ * in the report query, so this does not read clicks or conversions. Explicit brand_id is last.
  */
 export function campaignListBrandIdSql(programAlias = "p"): string {
   return `COALESCE(
     (SELECT o.brand_id FROM offers o WHERE o.id = ${programAlias}.offer_id AND o.brand_id IS NOT NULL),
-    ${unlockedDestinationBrandSql(programAlias)}
+    ${unlockedDestinationBrandSql(programAlias)},
+    ${programAlias}.brand_id
   )`;
 }
 

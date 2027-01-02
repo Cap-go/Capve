@@ -133,6 +133,19 @@ export type CampaignMapping = {
   traffic_source_id: string;
 };
 
+export type MappingSuggestion = {
+  id: string;
+  traffic_source_id: string;
+  external_campaign_id: string;
+  suggested_program_id: string | null;
+  match_kind: "landing_url" | "name_guess" | "unmatched" | "external" | "unread";
+  match_detail: string | null;
+  external_name: string | null;
+  spend_cents: number;
+  ignored: number;
+  updated_at: number;
+};
+
 export type CostSyncResult = {
   queued_groups?: number;
   days?: string[];
@@ -206,8 +219,18 @@ export const sourcesApi = {
     request<{ campaigns: Array<{ id: string; name: string }> }>(`/api/sources/${sourceId}/campaigns`),
   campaignMappings: (sourceId: string) =>
     request<{ mappings: CampaignMapping[] }>(`/api/sources/${sourceId}/campaign-mappings`),
+  mappingSuggestions: (sourceId: string) =>
+    request<{ suggestions: MappingSuggestion[] }>(`/api/sources/${sourceId}/mapping-suggestions`),
+  setMappingSuggestionIgnored: (sourceId: string, suggestionId: string, ignored: boolean) =>
+    request<{ suggestion: MappingSuggestion }>(
+      `/api/sources/${sourceId}/mapping-suggestions/${suggestionId}`,
+      json("PATCH", { ignored }),
+    ),
   createCampaignMapping: (sourceId: string, programId: string, externalCampaignId: string) =>
-    request<{ mapping: CampaignMapping }>(
+    request<{
+      mapping: CampaignMapping;
+      status_sync?: { updated: boolean; status: string | null; reason: string | null } | null;
+    }>(
       `/api/sources/${sourceId}/campaign-mappings`,
       json("POST", { program_id: programId, external_campaign_id: externalCampaignId }),
     ),

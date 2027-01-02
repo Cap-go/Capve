@@ -262,7 +262,10 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         destination_url: nullableStr("New default destination (http/https); null to clear."),
         traffic_source_id: nullableStr("Source supplying traffic; take its id from list_traffic_sources, or use null to remove the assignment."),
         group_id: nullableStr("Group used to organize campaigns; take its id from list_groups, or use null to remove the assignment."),
-        status: enumOf(["active", "paused"], "active = links redirect; paused = links return 404."),
+        status: enumOf(
+          ["active", "paused"],
+          "Organisational label only. active and paused both redirect and record clicks; archived/missing campaigns 404.",
+        ),
         offer_id: nullableStr("Offer for a direct link. Null clears it when offer_locked is true. The offer's brand deal prices a missing or zero postback payout."),
         offer_locked: bool("True, or omitted when offer_id is sent, keeps that offer. False matches the destination URL instead."),
         brand_id: nullableStr("Brand for the campaigns list. Null clears it when brand_locked is true. Take the id from list_brands."),

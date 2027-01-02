@@ -149,11 +149,11 @@ describe("binom parity", () => {
     expect(result.conversion.amount_cents).toBe(1234);
   });
 
-  it("does not redirect paused campaigns on /r", async () => {
+  it("still redirects paused campaigns on /r (organisational label)", async () => {
     const { program, affiliate } = await setupCampaign();
     await env.DB.prepare("UPDATE programs SET status = 'paused' WHERE id = ?").bind(program.id).run();
     const res = await SELF.fetch(`http://localhost/r/${affiliate.code}`, { redirect: "manual" });
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(302);
   });
 
   it("captures click context and substitutes Binom macros", async () => {

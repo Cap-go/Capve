@@ -535,6 +535,36 @@ campaignMappings.get("/:id/campaign-mappings", async (c) => {
   return c.json({ mappings });
 });
 
+campaignMappings.get("/:id/mapping-suggestions", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const sourceId = c.req.param("id");
+  if (!(await entityBelongsTo(c.env.DB, "traffic_source", sourceId, session.account_id))) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  const { listMappingSuggestions } = await import("../db/mapping-suggestions");
+  const suggestions = await listMappingSuggestions(c.env.DB, sourceId);
+  return c.json({ suggestions });
+});
+
+campaignMappings.patch("/:id/mapping-suggestions/:suggestionId", async (c) => {
+  const session = await requireWrite(c);
+  if (session instanceof Response) return session;
+  const sourceId = c.req.param("id");
+  const suggestionId = c.req.param("suggestionId");
+  if (!(await entityBelongsTo(c.env.DB, "traffic_source", sourceId, session.account_id))) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  const body = await c.req.json<{ ignored?: boolean }>().catch(() => null);
+  if (!body || typeof body.ignored !== "boolean") {
+    return c.json({ error: "ignored boolean required" }, 400);
+  }
+  const { setMappingSuggestionIgnored } = await import("../db/mapping-suggestions");
+  const suggestion = await setMappingSuggestionIgnored(c.env.DB, sourceId, suggestionId, body.ignored);
+  if (!suggestion) return c.json({ error: "Not found" }, 404);
+  return c.json({ suggestion });
+});
+
 campaignMappings.post("/:id/campaign-mappings", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
@@ -563,7 +593,18 @@ campaignMappings.post("/:id/campaign-mappings", async (c) => {
     programId: body.program_id,
     externalCampaignId,
   });
-  return c.json({ mapping }, 201);
+  const { deleteMappingSuggestion } = await import("../db/mapping-suggestions");
+  await deleteMappingSuggestion(c.env.DB, sourceId, externalCampaignId).catch(() => undefined);
+  let status_sync: { updated: boolean; status: string | null; reason: string | null } | null = null;
+  try {
+    const { syncOneProgramStatus } = await import("../cron/status-sync");
+    const synced = await syncOneProgramStatus(c.env, body.program_id);
+    status_sync = { updated: synced.updated, status: synced.status, reason: synced.reason };
+  } catch (err) {
+    console.error("[campaign-mappings] status sync failed", err instanceof Error ? err.name : "error");
+    status_sync = { updated: false, status: null, reason: "failed" };
+  }
+  return c.json({ mapping, status_sync }, 201);
 });
 
 campaignMappings.delete("/:id/campaign-mappings/:mappingId", async (c) => {

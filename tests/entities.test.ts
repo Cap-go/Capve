@@ -218,7 +218,7 @@ describe("phase 2 entities", () => {
       (await call("PATCH", `/api/programs/${program.id}`, { traffic_source_id: "src_nope" })).status,
     ).toBe(400);
     const paused = await SELF.fetch(`http://localhost/c/${program.campaign_key}`, { redirect: "manual" });
-    expect(paused.status).toBe(404);
+    expect(paused.status).toBe(302);
 
     await call("PATCH", `/api/programs/${program.id}`, { status: "active" });
     const active = await SELF.fetch(`http://localhost/c/${program.campaign_key}`, { redirect: "manual" });
@@ -226,7 +226,7 @@ describe("phase 2 entities", () => {
 
     // Click log date window + paging.
     const all = await json<{ clicks: unknown[] }>(await call("GET", `/api/programs/${program.id}/clicks`));
-    expect(all.clicks).toHaveLength(1);
+    expect(all.clicks).toHaveLength(2);
     const future = await json<{ clicks: unknown[] }>(
       await call("GET", `/api/programs/${program.id}/clicks?from=${Date.now() + 60_000}`),
     );
@@ -234,7 +234,7 @@ describe("phase 2 entities", () => {
     const skipped = await json<{ clicks: unknown[] }>(
       await call("GET", `/api/programs/${program.id}/clicks?offset=1`),
     );
-    expect(skipped.clicks).toHaveLength(0);
+    expect(skipped.clicks).toHaveLength(1);
 
     // Deleting a group keeps its campaigns.
     await call("PATCH", `/api/programs/${program.id}`, { group_id: group.id });

@@ -221,7 +221,7 @@ describe("daily campaign status sync", () => {
       redirect: "manual",
       headers: BROWSER_HEADERS,
     });
-    expect(paused.status).toBe(404);
+    expect(paused.status).toBe(302);
     const open = await SELF.fetch(`http://localhost/c/${unlinked.program.campaign_key}`, {
       redirect: "manual",
       headers: BROWSER_HEADERS,

@@ -2015,6 +2015,72 @@ a.campaign-item {
   grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
+.campaign-alert-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--velo-accent, #0b6bcb) 35%, var(--velo-border));
+  background: color-mix(in srgb, var(--velo-accent, #0b6bcb) 8%, transparent);
+  border-radius: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.campaign-alert-banner.is-warning {
+  border-color: color-mix(in srgb, #b45309 40%, var(--velo-border));
+  background: color-mix(in srgb, #b45309 10%, transparent);
+}
+.campaign-alert-banner ul {
+  margin: 0;
+  padding-left: 1.1rem;
+}
+.campaign-alert-banner a {
+  text-decoration: underline;
+}
+/* Suggested links: stack on phone; Link+Ignore stay grouped. Never squeeze copy beside actions. */
+.campaign-alert-banner.suggestion-links-banner {
+  flex-direction: column;
+  align-items: stretch;
+}
+.campaign-alert-banner.suggestion-links-banner > * {
+  width: 100%;
+  min-width: 0;
+}
+.campaign-alert-banner.suggestion-links-banner ul {
+  padding-left: 0;
+  list-style: none;
+}
+.suggestion-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 12px;
+  min-width: 0;
+  align-items: start;
+}
+.suggestion-copy {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.suggestion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  justify-self: start;
+}
+@media (min-width: 640px) {
+  .suggestion-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .suggestion-actions {
+    justify-self: end;
+  }
+}
 .campaign-edit-head {
   display: flex;
   flex-wrap: wrap;

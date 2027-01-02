@@ -71,6 +71,30 @@ programs.get("/", async (c) => {
   return c.json({ programs: items });
 });
 
+programs.get("/paused-hits", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const items = (await listPrograms(c.env.DB, session.account_id)).filter(
+    (program) => program.status === "paused",
+  );
+  const { listPausedHitSummaries } = await import("../db/paused-hits");
+  const summaries = await listPausedHitSummaries(
+    c.env.DB,
+    items.map((program) => program.id),
+  );
+  return c.json({
+    paused_hits: [...summaries.values()].filter((row) => row.hits_7d > 0),
+  });
+});
+
+programs.get("/unlinked-spend", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const { listAccountUnlinkedSpendSuggestions } = await import("../db/mapping-suggestions");
+  const suggestions = await listAccountUnlinkedSpendSuggestions(c.env.DB, session.account_id);
+  return c.json({ suggestions });
+});
+
 programs.post("/", async (c) => {
   const session = await requireWrite(c);
   if (session instanceof Response) return session;
@@ -297,6 +321,16 @@ programs.get("/:id", async (c) => {
   const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
   if (!program) return c.json({ error: "Not found" }, 404);
   return c.json({ program });
+});
+
+programs.get("/:id/paused-hits", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const program = await getProgram(c.env.DB, c.req.param("id"), session.account_id);
+  if (!program) return c.json({ error: "Not found" }, 404);
+  const { getPausedHitSummary } = await import("../db/paused-hits");
+  const summary = await getPausedHitSummary(c.env.DB, program.id);
+  return c.json({ paused_hits: summary });
 });
 
 programs.get("/:id/stats", async (c) => {

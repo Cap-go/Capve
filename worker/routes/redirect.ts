@@ -62,10 +62,30 @@ import {
   lookupR2ArchivedClickById,
   utcDayString,
 } from "../lib/click-archive";
+import { recordPausedHit } from "../db/paused-hits";
 
 import type { Context } from "hono";
 
 type AppContext = { Bindings: Env };
+
+/** True when the campaign is archived (or otherwise not serveable). Paused stays live. */
+function isArchivedCampaignStatus(status: string | null | undefined): boolean {
+  return status === "archived";
+}
+
+/**
+ * Count a visit that arrived while the campaign was Paused in Capve.
+ * Clicks still redirect and record normally; this only feeds the dashboard warning.
+ * Never throws on the hot path.
+ */
+function notePausedTraffic(c: Context<AppContext>, programId: string | null | undefined) {
+  if (!programId) return;
+  try {
+    backgroundTasks(c)(recordPausedHit(c.env.DB, programId));
+  } catch {
+    // Hot path must still redirect even if scheduling fails.
+  }
+}
 
 /** Snapshot source CPC/CPM/CPA cost with the exact same semantics as D1 `recordClick`. */
 function snapshotClickCosts(
@@ -406,11 +426,11 @@ const redirect = new Hono<AppContext>();
 redirect.get("/:code", async (c) => {
   const code = c.req.param("code");
   const target = await getAffiliateLinkTarget(c.env.DB, code);
-  if (!target) {
+  if (!target || isArchivedCampaignStatus(target.status)) {
     return c.text("Affiliate link not found", 404);
   }
-  if (target.status !== "active") {
-    return c.text("Campaign not found", 404);
+  if (target.status === "paused") {
+    notePausedTraffic(c, target.id);
   }
 
   return handleClickRedirect(c, target, { id: target.affiliate_id, code: target.affiliate_code });
@@ -421,8 +441,11 @@ const campaign = new Hono<AppContext>();
 campaign.get("/:key", async (c) => {
   const key = c.req.param("key");
   const program = await getCampaignLinkTarget(c.env.DB, key);
-  if (!program || program.status !== "active") {
+  if (!program || isArchivedCampaignStatus(program.status)) {
     return c.text("Campaign not found", 404);
+  }
+  if (program.status === "paused") {
+    notePausedTraffic(c, program.id);
   }
 
   // Campaign affiliate comes with the lookup; created on the first click only.
@@ -487,7 +510,7 @@ lp.get("/:clickId", async (c) => {
     )
       .bind(payload.offer_id, payload.program_id)
       .first<{ program_status: string; offer_url: string | null; brand_click_id_param: string | null }>();
-    if (!row || row.program_status !== "active") {
+    if (!row || isArchivedCampaignStatus(row.program_status)) {
       return c.text("Campaign not found", 404);
     }
     const liveOfferUrl = row.offer_url;
@@ -579,7 +602,7 @@ lp.get("/:clickId", async (c) => {
         if (!target) {
           return c.text("Offer not found", 404);
         }
-        if (target.program_status !== "active") {
+        if (isArchivedCampaignStatus(target.program_status)) {
           return c.text("Campaign not found", 404);
         }
         if (!target.offer_url || !target.affiliate_code) {
@@ -694,7 +717,7 @@ lp.get("/:clickId", async (c) => {
         if (!target) {
           return c.text("Offer not found", 404);
         }
-        if (target.program_status !== "active") {
+        if (isArchivedCampaignStatus(target.program_status)) {
           return c.text("Campaign not found", 404);
         }
         if (!target.offer_url || !target.affiliate_code) {
@@ -737,7 +760,7 @@ lp.get("/:clickId", async (c) => {
   if (!click.offer_id) {
     return c.text("Offer not found", 404);
   }
-  if (click.program_status !== "active") {
+  if (isArchivedCampaignStatus(click.program_status)) {
     return c.text("Campaign not found", 404);
   }
   if (!click.offer_url || !click.affiliate_code) {

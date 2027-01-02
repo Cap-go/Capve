@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
+  api,
   formatMoney,
   formatMoneyTotals,
   formatPercent,
@@ -302,6 +303,10 @@ export function CampaignList({
 }) {
   const accountId = accountIdProp ?? getRequestAccount();
   const [query, setQuery] = useState("");
+  const [pausedHits, setPausedHits] = useState<Map<string, number>>(new Map());
+  const [unlinkedSpend, setUnlinkedSpend] = useState<
+    Array<{ traffic_source_id: string; traffic_source_name: string | null; external_campaign_id: string; spend_cents: number }>
+  >([]);
   const [status, setStatus] = useState(loadStatusFilter);
   const [brandFilter, setBrandFilter] = useState<CampaignBrandFilter>(() => loadBrandFilter(accountId));
   const [sourceFilter, setSourceFilter] = useState<CampaignSourceFilter>(() => loadSourceFilter(accountId));
@@ -323,6 +328,34 @@ export function CampaignList({
     onPeriodChange(rangeFor(preset, custom));
     rememberCampaignPeriod(preset, custom);
   }, [preset, customFrom, customTo, onPeriodChange]);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([api.pausedHits(), api.unlinkedSpend()])
+      .then(([paused, unlinked]) => {
+        if (cancelled) return;
+        setPausedHits(
+          new Map(paused.paused_hits.map((row) => [row.program_id, row.hits_7d])),
+        );
+        setUnlinkedSpend(
+          unlinked.suggestions.map((row) => ({
+            traffic_source_id: row.traffic_source_id,
+            traffic_source_name: row.traffic_source_name,
+            external_campaign_id: row.external_campaign_id,
+            spend_cents: row.spend_cents,
+          })),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPausedHits(new Map());
+          setUnlinkedSpend([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, programs]);
 
   function handlePeriodChange(newPreset: Preset, newFrom: string, newTo: string) {
     setPreset(newPreset);
@@ -495,8 +528,37 @@ export function CampaignList({
     return { cost, spendEur, spendUsd, revenue, profit, roi: combinedRoi(profit, revenue), regCost, ftdCost, counts };
   }, [rows, reportById]);
 
+  const pausedWithTraffic = programs.filter(
+    (program) => program.status === "paused" && (pausedHits.get(program.id) ?? 0) > 0,
+  );
+
   return (
     <section className="card campaign-index">
+      {unlinkedSpend.length > 0 && (
+        <div className="campaign-alert-banner" role="status">
+          <p>
+            {unlinkedSpend.length === 1
+              ? `External campaign ID ${unlinkedSpend[0].external_campaign_id} has spend on ${unlinkedSpend[0].traffic_source_name ?? "an advertising platform"} but is not linked to a Capve campaign.`
+              : `${unlinkedSpend.length} external campaign IDs have spend on advertising platforms but are not linked to Capve campaigns.`}{" "}
+            <Link to="/app/traffic-sources">Open Traffic sources → Spending API → Campaign IDs</Link>
+          </p>
+        </div>
+      )}
+      {pausedWithTraffic.length > 0 && (
+        <div className="campaign-alert-banner is-warning" role="status">
+          <ul>
+            {pausedWithTraffic.slice(0, 5).map((program) => {
+              const hits = pausedHits.get(program.id) ?? 0;
+              return (
+                <li key={program.id}>
+                  <Link to={campaignHref(program.id)}>{program.name}</Link>
+                  {`: Paused in Capve but still receiving traffic (${hits} ${hits === 1 ? "visit" : "visits"} in the last 7 days). Traffic is still tracked. Resume it, or pause it on the advertising platform.`}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
       <div className="campaign-index-toolbar">
         <div className="campaign-index-filters">
           <select
@@ -771,10 +833,16 @@ export function CampaignList({
                             title={
                               report.revenue_hint === "no_brand"
                                 ? "This campaign has conversions but no offer or brand, so revenue stays at zero. Open the campaign and choose the offer."
-                                : `Conversions are linked to ${report.revenue_brand_name ?? "a brand"} with no FTD or registration deal. Set the payout on the brand.`
+                                : report.revenue_hint === "rs_needs_amount"
+                                  ? `Conversions are linked to ${report.revenue_brand_name ?? "a brand"} with a revenue-share deal. Revenue share needs an amount in the postback.`
+                                  : `Conversions are linked to ${report.revenue_brand_name ?? "a brand"} with no FTD, registration, or revenue-share deal. Set the payout on the brand.`
                             }
                           >
-                            {report.revenue_hint === "no_brand" ? "No brand" : "No deal"}
+                            {report.revenue_hint === "no_brand"
+                              ? "No brand"
+                              : report.revenue_hint === "rs_needs_amount"
+                                ? "Revenue share needs an amount in the postback"
+                                : "No deal"}
                           </span>
                         ) : (
                           formatMoneyTotals(report?.revenue_by_currency, currency)

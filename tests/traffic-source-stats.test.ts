@@ -8,6 +8,8 @@ import {
   listCampaignMappings,
   deleteCampaignMapping,
 } from "../worker/db/traffic-source-stats";
+import { ADCASH_STATS_URL, ADCASH_TOKEN_URL } from "../worker/cron/cost-providers";
+import { ADCASH_CLIENT_API, ADCASH_CLIENT_TOKEN_URL } from "../worker/cron/status-sync";
 import { mockAdcashFetch } from "./adcash-fetch";
 import { registerTestUser, BROWSER_HEADERS } from "./helpers";
 import { initSql } from "./schema";
@@ -417,6 +419,77 @@ describe("traffic source daily stats and campaign mappings", () => {
     expect(row2.metrics.cost_cents).toBe(100);
     expect(row2.imported_spend_cents).toBeNull();
     expect(row2.impressions).toBeNull();
+  });
+
+  it("does not warn or delay spend for Adcash campaigns that do not hit Capve", async () => {
+    const { source } = await adcashCampaign();
+    await api("PUT", `/api/sources/${source.id}/settings`, {
+      api_provider: "adcash",
+      api_key: "reporting-token",
+      status_api_key: "client-token",
+    });
+    const day = today();
+    const externalLandings: Record<string, string> = {
+      "459725070": "https://rebet.onelink.me/abc/track",
+      "459725976": "https://rebet.onelink.me/xyz/campaign",
+      "421008420": "https://hollywoodbetsaffs.click/click?o=1",
+      "421009020": "https://hollywoodbetsaffs.click/go/offer",
+      "421007220": "https://hollywoodbetsaffs.click/cpa",
+      "459685536": "https://hollywoodbetsaffs.click/landing",
+      "442137420": "https://record.inkabet.pe/C.ashx?btag=a_1",
+      "442139220": "https://record.betsson.co/C.ashx?btag=a_2",
+    };
+    const spendRows = Object.keys(externalLandings).map((campaign_id) => ({
+      date: day,
+      campaign_id,
+      impressions: 10,
+      spend: 1.25,
+    }));
+    const settings = (await getSourceSettingsRow(env.DB, source.id))!;
+    const result = await syncSourceCost(env, settings, {
+      days: [day],
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url === ADCASH_TOKEN_URL || url.startsWith(ADCASH_STATS_URL)) {
+          return mockAdcashFetch(spendRows)(url, init);
+        }
+        if (url === ADCASH_CLIENT_TOKEN_URL) {
+          return Response.json({ data: { access_token: "client-access" } });
+        }
+        if (url.startsWith(`${ADCASH_CLIENT_API}/campaigns/`)) {
+          const id = url.slice(`${ADCASH_CLIENT_API}/campaigns/`.length);
+          const landing = externalLandings[id];
+          if (!landing) return new Response("missing", { status: 404 });
+          return Response.json({
+            data: { id: Number(id), name: `Ext ${id}`, creatives: [{ landing_url: landing }] },
+          });
+        }
+        return new Response("unexpected", { status: 404 });
+      },
+    });
+
+    expect(result.warning).toBeNull();
+    expect(result.queued_groups ?? 0).toBe(0);
+    expect(result.updates).toBe(0);
+
+    const { suggestions } = await api<{
+      suggestions: Array<{ id: string; external_campaign_id: string; match_kind: string; ignored: number }>;
+    }>("GET", `/api/sources/${source.id}/mapping-suggestions`);
+    expect(suggestions).toHaveLength(8);
+    expect(suggestions.every((row) => row.match_kind === "external")).toBe(true);
+
+    const jobs = await env.DB.prepare("SELECT COUNT(*) AS n FROM source_cost_jobs WHERE source_id = ?")
+      .bind(source.id)
+      .first<{ n: number }>();
+    expect(jobs?.n ?? 0).toBe(0);
+
+    const target = suggestions[0];
+    const { suggestion } = await api<{ suggestion: { ignored: number } }>(
+      "PATCH",
+      `/api/sources/${source.id}/mapping-suggestions/${target.id}`,
+      { ignored: true },
+    );
+    expect(suggestion.ignored).toBe(1);
   });
 
   it("links an external campaign on the first request and keeps a duplicate from failing", async () => {

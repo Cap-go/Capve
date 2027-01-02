@@ -454,8 +454,8 @@ export type CampaignReportRow = Program & {
   /** Imported impressions, or null when nothing was imported. */
   impressions: number | null;
   cost_source: "daily_stats" | "clicks";
-  /** Why revenue is zero: no brand linked, or the brand has no deal. Null when revenue is counted. */
-  revenue_hint?: "no_brand" | "no_deal" | null;
+  /** Why revenue is zero: no brand, no deal, or pure RS with a zero postback amount. */
+  revenue_hint?: "no_brand" | "no_deal" | "rs_needs_amount" | null;
   revenue_brand_name?: string | null;
 } & CurrencyFields;
 
@@ -798,6 +798,30 @@ export const api = {
   rotatePostbackKey: () =>
     request<{ postback_key: PostbackKey }>("/api/ops/postback-key/rotate", { method: "POST" }),
   programs: () => request<{ programs: Program[] }>("/api/programs"),
+  pausedHits: () =>
+    request<{ paused_hits: Array<{ program_id: string; hits_7d: number; hits_today: number }> }>(
+      "/api/programs/paused-hits",
+    ),
+  pausedHitsFor: (programId: string) =>
+    request<{ paused_hits: { program_id: string; hits_7d: number; hits_today: number } }>(
+      `/api/programs/${programId}/paused-hits`,
+    ),
+  unlinkedSpend: () =>
+    request<{
+      suggestions: Array<{
+        id: string;
+        traffic_source_id: string;
+        traffic_source_name: string | null;
+        external_campaign_id: string;
+        suggested_program_id: string | null;
+        suggested_program_name: string | null;
+        match_kind: "landing_url" | "name_guess" | "unmatched" | "external" | "unread";
+        match_detail: string | null;
+        external_name: string | null;
+        spend_cents: number;
+        ignored: number;
+      }>;
+    }>("/api/programs/unlinked-spend"),
   createProgram: (data: {
     name: string;
     destination_url?: string;

@@ -1,15 +1,16 @@
 import type { PendingInviteNotice } from "../db/ops";
+import type { AccountNotificationRow } from "../db/paused-hits";
 import { inviteLabel } from "./email";
 
 export type AppNotification = {
   id: string;
-  type: "team_invite";
+  type: "team_invite" | "paused_traffic" | string;
   title: string;
   body: string;
   href: string;
   created_at: number;
   locked: boolean;
-  role: "admin" | "viewer";
+  role?: "admin" | "viewer";
   /** Present only when the invite can be accepted. Omitted while the email is unverified. */
   invite_id?: string;
 };
@@ -44,5 +45,17 @@ export function teamInviteNotification(row: PendingInviteNotice, emailVerified: 
     locked: false,
     role,
     invite_id: row.id,
+  };
+}
+
+export function accountNotification(row: AccountNotificationRow): AppNotification {
+  return {
+    id: row.id,
+    type: row.type,
+    title: row.title,
+    body: row.body,
+    href: row.href,
+    created_at: row.created_at,
+    locked: false,
   };
 }

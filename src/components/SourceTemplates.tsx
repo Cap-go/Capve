@@ -19,6 +19,7 @@ import {
   TOKEN_SLOTS,
   type CampaignMapping,
   type CostUpdate,
+  type MappingSuggestion,
   type NetworkTemplate,
   type SourceLink,
   type SourceSettings,
@@ -806,6 +807,7 @@ function CampaignMappings({
   onCount?: (count: number) => void;
 }) {
   const [mappings, setMappings] = useState<CampaignMapping[]>([]);
+  const [suggestions, setSuggestions] = useState<MappingSuggestion[]>([]);
   const [programs, setPrograms] = useState<Array<{ id: string; name: string }>>([]);
   const [programId, setProgramId] = useState("");
   const [externalId, setExternalId] = useState("");
@@ -816,14 +818,16 @@ function CampaignMappings({
 
   async function reload(id: string) {
     const ticket = ++request.current;
-    const [listed, mine] = await Promise.all([
+    const [listed, mine, suggested] = await Promise.all([
       sourcesApi.campaignMappings(id),
       sourcesApi.sourceCampaigns(id),
+      sourcesApi.mappingSuggestions(id).catch(() => ({ suggestions: [] as MappingSuggestion[] })),
     ]);
     if (ticket !== request.current) return;
     setMappings(listed.mappings);
     onCount?.(listed.mappings.length);
     setPrograms(mine.campaigns);
+    setSuggestions(suggested.suggestions);
     setProgramId((current) => (mine.campaigns.some((program) => program.id === current) ? current : (mine.campaigns[0]?.id ?? "")));
   }
 
@@ -864,19 +868,194 @@ function CampaignMappings({
     }
   }
 
+  async function onLinkSuggestion(suggestion: MappingSuggestion) {
+    if (!suggestion.suggested_program_id || pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await sourcesApi.createCampaignMapping(
+        sourceId,
+        suggestion.suggested_program_id,
+        suggestion.external_campaign_id,
+      );
+      await reload(sourceId);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function onIgnoreSuggestion(suggestion: MappingSuggestion, ignored: boolean) {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await sourcesApi.setMappingSuggestionIgnored(sourceId, suggestion.id, ignored);
+      await reload(sourceId);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+
   const nameById = new Map(programs.map((program) => [program.id, program.name]));
+  const linkedExternal = new Set(mappings.map((mapping) => mapping.external_campaign_id));
+  const openSuggestions = suggestions.filter((row) => !linkedExternal.has(row.external_campaign_id));
+  const attentionSuggestions = openSuggestions.filter(
+    (row) => row.match_kind !== "external" && row.ignored !== 1,
+  );
+  const otherSuggestions = openSuggestions.filter((row) => row.match_kind === "external");
+  const visibleOther = otherSuggestions.filter((row) => row.ignored !== 1);
+  const ignoredOther = otherSuggestions.filter((row) => row.ignored === 1);
+
+  function suggestionCopy(suggestion: MappingSuggestion) {
+    if (suggestion.match_kind === "unread") {
+      return (
+        suggestion.match_detail?.trim() ||
+        "Couldn't read this campaign's landing URL from the advertising platform, so Capve can't tell which campaign it belongs to. Link it manually below if it's yours."
+      );
+    }
+    if (suggestion.match_kind === "landing_url") {
+      return suggestion.match_detail?.trim()
+        ? `matched via landing URL — ${suggestion.match_detail}`
+        : "matched via landing URL";
+    }
+    if (suggestion.match_kind === "name_guess") {
+      return suggestion.match_detail?.trim()
+        ? `name guess — ${suggestion.match_detail}`
+        : "name guess from the advertising platform campaign name";
+    }
+    if (suggestion.match_kind === "external") {
+      return suggestion.match_detail?.trim() || "not tracked by Capve";
+    }
+    return suggestion.match_detail?.trim() || "unmatched";
+  }
+
+  /** Real network names only — skip empty / placeholder labels like "Unread Adcash campaign". */
+  function displayExternalName(suggestion: MappingSuggestion) {
+    const name = suggestion.external_name?.trim();
+    if (!name) return null;
+    if (suggestion.match_kind === "unread" && /^unread\b/i.test(name)) return null;
+    return name;
+  }
 
   return (
     <div className="mt-6 border-t border-[var(--velo-border)] pt-4">
       <h3 className="font-semibold">Campaign IDs</h3>
       <p className="mt-1 text-sm text-[var(--velo-muted)]">
-        Link each external campaign id (the id the network reports, for example 459729072) to the
+        Link each external campaign id (the id the advertising platform reports, for example 459729072) to the
         Capve campaign that uses this source. Without a link, that spend is only spread onto clicks.
         The hourly sync only covers yesterday and today in UTC. Use From and To
         above to backfill a range. Profit and ROI use imported spend on days that have it, and
         click cost on the other days.
       </p>
       {error && <ErrorBox message={error} />}
+      {attentionSuggestions.length > 0 && (
+        <div
+          className={`campaign-alert-banner suggestion-links-banner mt-3${
+            attentionSuggestions.every((row) => row.match_kind === "landing_url" || row.match_kind === "name_guess")
+              ? ""
+              : " is-warning"
+          }`}
+          role="status"
+        >
+          <p className="font-medium">Suggested links</p>
+          <ul className="mt-2 space-y-2 text-sm">
+            {attentionSuggestions.map((suggestion) => (
+              <li key={suggestion.id} className="suggestion-row">
+                <div className="suggestion-copy">
+                  <span className="mono">{suggestion.external_campaign_id}</span>
+                  {displayExternalName(suggestion) ? (
+                    <span> ({displayExternalName(suggestion)})</span>
+                  ) : null}
+                  <span> — {suggestionCopy(suggestion)}</span>
+                </div>
+                {canWrite ? (
+                  <div className="suggestion-actions">
+                    {suggestion.suggested_program_id ? (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onLinkSuggestion(suggestion)}
+                      >
+                        Link to {nameById.get(suggestion.suggested_program_id) ?? "campaign"}
+                      </button>
+                    ) : null}
+                    <button
+                      className="underline text-sm whitespace-nowrap"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onIgnoreSuggestion(suggestion, true)}
+                    >
+                      Ignore
+                    </button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {visibleOther.length > 0 && (
+        <details className="mt-3 text-sm text-[var(--velo-muted)]">
+          {/* Intentionally collapsed by default — Capve-unrelated IDs should stay out of the way. */}
+          <summary>
+            Other campaigns on this account (not tracked by Capve) — {visibleOther.length}
+          </summary>
+          <ul className="mt-2 space-y-2">
+            {visibleOther.map((suggestion) => (
+              <li key={suggestion.id} className="suggestion-row">
+                <div className="suggestion-copy">
+                  <span className="mono text-[var(--velo-fg)]">{suggestion.external_campaign_id}</span>
+                  {displayExternalName(suggestion) ? (
+                    <span> ({displayExternalName(suggestion)})</span>
+                  ) : null}
+                  {suggestion.match_detail ? <span> — {suggestion.match_detail}</span> : null}
+                </div>
+                {canWrite ? (
+                  <div className="suggestion-actions">
+                    <button
+                      className="underline whitespace-nowrap"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onIgnoreSuggestion(suggestion, true)}
+                    >
+                      Ignore
+                    </button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {ignoredOther.length > 0 && canWrite && (
+        <details className="mt-2 text-sm text-[var(--velo-muted)]">
+          <summary>Ignored other campaigns — {ignoredOther.length}</summary>
+          <ul className="mt-2 space-y-2">
+            {ignoredOther.map((suggestion) => (
+              <li key={suggestion.id} className="flex flex-wrap items-center gap-2">
+                <span className="mono text-[var(--velo-fg)]">{suggestion.external_campaign_id}</span>
+                <button
+                  className="underline"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onIgnoreSuggestion(suggestion, false)}
+                >
+                  Show again
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {mappings.length === 0 && (
         <p className="mt-3 text-sm">No campaign ids linked: spend is only spread onto clicks.</p>
       )}

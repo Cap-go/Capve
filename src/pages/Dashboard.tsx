@@ -1022,6 +1022,26 @@ function OverviewPanel({
     });
   }, [selectedProgram]);
   const paused = selectedProgram.status === "paused";
+  const [pausedHits7d, setPausedHits7d] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!paused) {
+      setPausedHits7d(0);
+      return;
+    }
+    api
+      .pausedHitsFor(selectedId)
+      .then((res) => {
+        if (!cancelled) setPausedHits7d(res.paused_hits.hits_7d);
+      })
+      .catch(() => {
+        if (!cancelled) setPausedHits7d(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paused, selectedId]);
 
   async function saveSettings(e: FormEvent) {
     e.preventDefault();
@@ -1173,7 +1193,32 @@ function OverviewPanel({
           </div>
         )}
       </div>
-      {paused && <p className="text-sm text-[var(--velo-muted)]">Links return 404 until resumed.</p>}
+      {paused && pausedHits7d > 0 ? (
+        <div className="campaign-alert-banner is-warning" role="alert">
+          <p>
+            Paused in Capve but still receiving traffic ({pausedHits7d}{" "}
+            {pausedHits7d === 1 ? "visit" : "visits"} in the last 7 days). Traffic is still tracked.
+            Resume it, or pause it on the advertising platform.
+          </p>
+          {canWrite && (
+            <button
+              className="btn btn-primary btn-sm"
+              type="button"
+              disabled={statusSave.saving}
+              onClick={() => setStatus("active")}
+            >
+              Resume
+            </button>
+          )}
+        </div>
+      ) : (
+        paused && (
+          <p className="text-sm text-[var(--velo-muted)]">
+            Paused is an organisational label only — tracking links keep redirecting and recording
+            clicks. Pause spend on the advertising platform if you want traffic to stop.
+          </p>
+        )
+      )}
       {secretOnce && section !== "tracking" && (
         <SecretBox title="Campaign secret (shown once — server-side only)" value={secretOnce} />
       )}
