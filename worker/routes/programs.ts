@@ -7,6 +7,7 @@ import {
   listAffiliates,
   listClickLog,
   listConversionLog,
+  listProgramSourceLinks,
   listPrograms,
   recordSampleClick,
   updateProgram,
@@ -29,6 +30,7 @@ import { campaignTrackingBaseUrl, getCampaignTrackingDomain } from "../db/tracki
 import { getBrand } from "../db/brands";
 import { inferNetworkId } from "../lib/network-infer";
 import { findNetworkTemplate } from "../lib/source-templates";
+import { COST_PROVIDERS } from "../cron/cost-providers";
 
 const programs = new Hono<{ Bindings: Env }>();
 
@@ -50,9 +52,22 @@ programs.get("/", async (c) => {
   const session = await requireUser(c);
   if (!session) return c.json({ error: "Unauthorized" }, 401);
   // Deleted campaigns are archived (kept for reports) and hidden from the list.
-  const items = (await listPrograms(c.env.DB, session.account_id)).filter(
-    (program) => program.status !== "archived",
-  );
+  const [listed, links] = await Promise.all([
+    listPrograms(c.env.DB, session.account_id),
+    listProgramSourceLinks(c.env.DB, session.account_id),
+  ]);
+  const items = listed
+    .filter((program) => program.status !== "archived")
+    .map((program) => {
+      const link = links.get(program.id);
+      const apiProvider = link?.api_provider ?? null;
+      return {
+        ...program,
+        linked_external_campaign_ids: link?.external_ids ?? [],
+        source_api_provider: apiProvider,
+        source_api_provider_name: apiProvider ? (COST_PROVIDERS[apiProvider]?.name ?? apiProvider) : null,
+      };
+    });
   return c.json({ programs: items });
 });
 

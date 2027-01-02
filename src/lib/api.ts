@@ -139,6 +139,12 @@ export type Program = {
   status: string;
   lenient_postbacks: number;
   created_at: number;
+  /** External advertising-platform campaign ids linked for this campaign. List endpoint only. */
+  linked_external_campaign_ids?: string[];
+  /** Cost/status API provider id when the traffic source has one. List endpoint only. */
+  source_api_provider?: string | null;
+  /** Human-readable advertising platform name. List endpoint only. */
+  source_api_provider_name?: string | null;
 };
 
 export type TrafficSource = {

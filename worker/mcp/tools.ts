@@ -211,7 +211,8 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "list_campaigns",
     title: "List campaigns",
-    description: "List this account’s active and paused campaigns in programs, with names, tracking keys, default destinations, status, group/source assignments and tags. Archived campaigns are excluded.",
+    description:
+      "List this account’s active and paused campaigns in programs, with names, tracking keys, default destinations, status, group/source assignments and tags. Each row also includes linked advertising-platform campaign ids and whether a cost/status API provider is configured; tokens are never returned. Archived campaigns are excluded.",
     inputSchema: schema({}),
     annotations: read,
     call: () => ({ method: "GET", path: "/api/programs" }),

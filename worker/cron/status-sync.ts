@@ -1,3 +1,4 @@
+import { recordStatusSyncResult } from "../db/sources";
 import { openSecret } from "../lib/secret-box";
 import type { Env } from "../types";
 import type { FetchFn } from "./cost-providers";
@@ -218,8 +219,18 @@ export async function syncCampaignStatuses(
   const exchanged = new Set<string>();
   const accessBySource = new Map<string, string | null>();
   const credentialBySource = new Map<string, string | null>();
+  /** Per-source outcome for the API connections page. First failure wins. */
+  const sourceSync = new Map<string, string | null>();
   let readsUsed = 0;
   const handled: Row[][] = [];
+
+  const markSource = (sourceId: string, error: string | null) => {
+    if (!sourceSync.has(sourceId)) {
+      sourceSync.set(sourceId, error);
+      return;
+    }
+    if (error && sourceSync.get(sourceId) == null) sourceSync.set(sourceId, error);
+  };
 
   const credential = async (row: Row): Promise<string | null> => {
     if (credentialBySource.has(row.traffic_source_id)) return credentialBySource.get(row.traffic_source_id) ?? null;
@@ -253,6 +264,7 @@ export async function syncCampaignStatuses(
       try {
         const secret = await credential(row);
         if (!secret) {
+          markSource(row.traffic_source_id, "Status API credential could not be opened");
           observe(decisions, row, { kind: "failed" });
           continue;
         }
@@ -272,9 +284,13 @@ export async function syncCampaignStatuses(
               row.traffic_source_id,
               typeof access === "string" && access.trim() ? access : null,
             );
+            if (!accessBySource.get(row.traffic_source_id)) {
+              markSource(row.traffic_source_id, "Client API token exchange failed");
+            }
           }
           const access = accessBySource.get(row.traffic_source_id);
           if (!access) {
+            markSource(row.traffic_source_id, "Client API token exchange failed");
             observe(decisions, row, { kind: "failed" });
             continue;
           }
@@ -284,10 +300,12 @@ export async function syncCampaignStatuses(
             headers: { Accept: "application/json", Authorization: `Bearer ${access}` },
           });
           if (!loaded.ok) {
+            markSource(row.traffic_source_id, "Campaign status read failed");
             observe(decisions, row, { kind: "failed" });
             continue;
           }
           const status = mapAdcashCampaignStatus(campaignRecord(loaded.body)?.status);
+          markSource(row.traffic_source_id, null);
           observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
           continue;
         }
@@ -297,11 +315,13 @@ export async function syncCampaignStatuses(
           headers: { Accept: "application/json", Authorization: `Bearer ${secret}` },
         });
         if (!loaded.ok) {
+          markSource(row.traffic_source_id, "Campaign status read failed");
           observe(decisions, row, { kind: "failed" });
           continue;
         }
         const record = campaignRecord(loaded.body);
         const status = mapPropellerCampaignStatus(record?.status, record?.is_archived);
+        markSource(row.traffic_source_id, null);
         observe(decisions, row, status ? { kind: "status", status } : { kind: "unknown" });
       } catch (err) {
         console.error("[status-sync] campaign skipped", {
@@ -309,6 +329,7 @@ export async function syncCampaignStatuses(
           programId: row.program_id,
           reason: err instanceof Error ? err.name : "error",
         });
+        markSource(row.traffic_source_id, "Campaign status read failed");
         observe(decisions, row, { kind: "failed" });
       }
     }
@@ -377,6 +398,12 @@ export async function syncCampaignStatuses(
       .bind(last)
       .first();
     nextCursor = more ? last : "";
+  }
+
+  for (const [sourceId, error] of sourceSync) {
+    if (result.queries_used >= STATUS_SYNC_QUERY_BUDGET) break;
+    count();
+    await recordStatusSyncResult(db, sourceId, error);
   }
 
   count();

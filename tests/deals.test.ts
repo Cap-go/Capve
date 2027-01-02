@@ -112,6 +112,26 @@ function at(iso: string): number {
   return Date.parse(iso);
 }
 
+/** Report `from`/`to` covering the given click/conversion timestamps (Unix ms). */
+function reportRange(...times: number[]): string {
+  expect(times.length).toBeGreaterThan(0);
+  const from = Math.min(...times) - 60_000;
+  const to = Math.max(...times) + 60_000;
+  return `from=${from}&to=${to}`;
+}
+
+function rangeQuery(...times: number[]): string {
+  return `&${reportRange(...times)}`;
+}
+
+async function clickTime(clickId: string): Promise<number> {
+  const row = await env.DB.prepare("SELECT created_at FROM converted_clicks WHERE id = ?")
+    .bind(clickId)
+    .first<{ created_at: number }>();
+  expect(row?.created_at, `missing converted_clicks.created_at for ${clickId}`).toEqual(expect.any(Number));
+  return row!.created_at;
+}
+
 describe("offer deals", () => {
   beforeAll(async () => {
     for (const statement of initSql.split(";").map((part) => part.trim()).filter(Boolean)) {
@@ -387,7 +407,7 @@ describe("offer deals", () => {
       expect(url.searchParams.get("p")).toBe("0");
       expect(url.searchParams.get("c")).toBe("USD");
 
-      const row = await grouped(program.id, "&from=2026-01-01&to=2026-12-31");
+      const row = await grouped(program.id, rangeQuery(await clickTime(clickId)));
       expect(row.revenue_by_currency).toEqual({ EUR: 1500 });
     } finally {
       fetchMock.deactivate();
@@ -490,7 +510,8 @@ describe("offer deals", () => {
     const clickId = await click(affiliate.code, "direct-banner");
     const incoming = await postback(`cnv_id=${clickId}&event=ftd&payout=0`);
     expect(incoming.conversion.amount_cents).toBe(0);
-    const row = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
+    const matchedAt = await clickTime(clickId);
+    const row = await grouped(matched.program.id, rangeQuery(matchedAt));
     expect(row.revenue_by_currency).toEqual({ USD: 1500 });
 
     const typo = await post<{ program: { id: string; offer_id: string | null } }>("/api/programs", {
@@ -503,11 +524,12 @@ describe("offer deals", () => {
     });
     const typoClick = await click(typoAffiliate.affiliate.code, "typo-banner");
     expect((await postback(`cnv_id=${typoClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
-    const open = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    const typoAt = await clickTime(typoClick);
+    const open = await grouped(typo.program.id, rangeQuery(typoAt));
     expect(open.metrics.revenue_cents).toBe(0);
     const campaigns = await json<{
       campaigns: Array<{ id: string; revenue_hint: string | null; revenue_by_currency: Record<string, number> }>;
-    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    }>(await api("GET", `/api/reports/campaigns?${reportRange(matchedAt, typoAt)}`));
     expect(campaigns.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBe("no_brand");
 
     const chosen = await api("PATCH", `/api/programs/${typo.program.id}`, {
@@ -515,11 +537,11 @@ describe("offer deals", () => {
       offer_locked: 1,
     });
     expect(chosen.status).toBe(200);
-    const priced = await grouped(typo.program.id, "&from=2026-12-01&to=2026-12-31");
+    const priced = await grouped(typo.program.id, rangeQuery(typoAt));
     expect(priced.revenue_by_currency).toEqual({ USD: 1500 });
     const after = await json<{
       campaigns: Array<{ id: string; revenue_hint: string | null }>;
-    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    }>(await api("GET", `/api/reports/campaigns?${reportRange(matchedAt, typoAt)}`));
     expect(after.campaigns.find((campaign) => campaign.id === typo.program.id)?.revenue_hint).toBeNull();
 
     const shared = await post<{ offer: { id: string } }>("/api/entities/offers", {
@@ -547,30 +569,31 @@ describe("offer deals", () => {
     });
     const noneClick = await click(noneAffiliate.affiliate.code, "none-banner");
     expect((await postback(`cnv_id=${noneClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
-    const unpriced = await grouped(cleared.program.id, "&from=2026-12-01&to=2026-12-31");
+    const noneAt = await clickTime(noneClick);
+    const unpriced = await grouped(cleared.program.id, rangeQuery(noneAt));
     expect(unpriced.metrics.revenue_cents).toBe(0);
     expect(unpriced.revenue_by_currency.USD ?? 0).toBe(0);
     const noneLog = await json<{
       conversions: Array<{ revenue_cents: number; revenue_currency: string; amount_cents: number }>;
-    }>(await api("GET", `/api/programs/${cleared.program.id}/conversions?from=2026-12-01&to=2026-12-31`));
+    }>(await api("GET", `/api/programs/${cleared.program.id}/conversions?${reportRange(noneAt)}`));
     expect(noneLog.conversions[0]?.amount_cents).toBe(0);
     expect(noneLog.conversions[0]?.revenue_cents).toBe(0);
     const noneCsv = await (
-      await api("GET", `/api/reports/conversions.csv?program_id=${cleared.program.id}&from=2026-12-01&to=2026-12-31`)
+      await api("GET", `/api/reports/conversions.csv?program_id=${cleared.program.id}&${reportRange(noneAt)}`)
     ).text();
     expect(noneCsv).toContain("0.00,USD,0.00");
     const noneCreatives = await json<{ rows: Array<{ creative: string | null; revenue_cents: number }> }>(
-      await api("GET", `/api/reports/creatives?campaign_id=${cleared.program.id}&from=2026-12-01&to=2026-12-31`),
+      await api("GET", `/api/reports/creatives?campaign_id=${cleared.program.id}&${reportRange(noneAt)}`),
     );
     expect(noneCreatives.rows.find((row) => row.creative === "none-banner")?.revenue_cents ?? 0).toBe(0);
     const noneCampaigns = await json<{
       campaigns: Array<{ id: string; revenue_hint: string | null; revenue_by_currency: Record<string, number> }>;
-    }>(await api("GET", "/api/reports/campaigns?from=2026-12-01&to=2026-12-31"));
+    }>(await api("GET", `/api/reports/campaigns?${reportRange(matchedAt, typoAt, noneAt)}`));
     const noneRow = noneCampaigns.campaigns.find((campaign) => campaign.id === cleared.program.id);
     expect(noneRow?.revenue_hint).toBe("no_brand");
     expect(noneRow?.revenue_by_currency.USD ?? 0).toBe(0);
 
-    const stillMatched = await grouped(matched.program.id, "&from=2026-12-01&to=2026-12-31");
+    const stillMatched = await grouped(matched.program.id, rangeQuery(matchedAt));
     expect(stillMatched.revenue_by_currency).toEqual({ USD: 1500 });
   });
 
@@ -599,7 +622,10 @@ describe("offer deals", () => {
     expect((await postback(`cnv_id=${depositClick}&event=deposit&payout=100`)).conversion.amount_cents).toBe(10000);
     const zeroShare = await click(rsOnly.affiliate.code, "rs-banner");
     expect((await postback(`cnv_id=${zeroShare}&event=deposit&payout=0`)).conversion.amount_cents).toBe(0);
-    const rsRow = await grouped(rsOnly.program.id, "&from=2026-01-01&to=2026-12-31");
+    const rsRow = await grouped(
+      rsOnly.program.id,
+      rangeQuery(await clickTime(depositClick), await clickTime(zeroShare)),
+    );
     expect(rsRow.revenue_by_currency).toEqual({ USD: 2500 });
 
     const hybrid = await setup("Hybrid YesPlay");
@@ -622,7 +648,13 @@ describe("offer deals", () => {
       (await postback(`cnv_id=${mismatch}&event=ftd&payout=40&cnv_currency=EUR`)).conversion.amount_cents,
     ).toBe(4000);
 
-    const hybridRow = await grouped(hybrid.program.id, "&from=2026-01-01&to=2026-12-31");
+    const hybridAt = [
+      await clickTime(ftdWithAmount),
+      await clickTime(ftdZero),
+      await clickTime(laterDeposit),
+      await clickTime(mismatch),
+    ];
+    const hybridRow = await grouped(hybrid.program.id, rangeQuery(...hybridAt));
     // FTD $50 → $15 + 30%*$50 = $30; FTD $0 → $15; deposit $200 → 30% = $60; FTD EUR mismatch → $15 only.
     expect(hybridRow.revenue_by_currency).toEqual({ USD: 3000 + 1500 + 6000 + 1500 });
     expect(hybridRow.revenue_by_currency.EUR ?? 0).toBe(0);
@@ -652,14 +684,15 @@ describe("offer deals", () => {
 
     const afterRaise = await click(hybrid.affiliate.code, "hyb");
     await postback(`cnv_id=${afterRaise}&event=ftd&payout=0`);
-    localWaeUpdateClickCreatedAt(afterRaise, at("2026-06-15T12:00:00Z"));
+    const juneAt = at("2026-06-15T12:00:00Z");
+    localWaeUpdateClickCreatedAt(afterRaise, juneAt);
     await env.DB.prepare("UPDATE converted_clicks SET created_at = ? WHERE id = ?")
-      .bind(at("2026-06-15T12:00:00Z"), afterRaise)
+      .bind(juneAt, afterRaise)
       .run();
     await env.DB.prepare("UPDATE conversions SET created_at = ? WHERE click_id = ?")
-      .bind(at("2026-06-15T12:00:00Z"), afterRaise)
+      .bind(juneAt, afterRaise)
       .run();
-    const june = await grouped(hybrid.program.id, "&from=2026-06-01&to=2026-06-30");
+    const june = await grouped(hybrid.program.id, rangeQuery(juneAt));
     expect(june.revenue_by_currency).toEqual({ USD: 2000 });
 
     const cpaOnly = await setup("CPA Still Wins");
@@ -673,7 +706,10 @@ describe("offer deals", () => {
     expect((await postback(`cnv_id=${explicit}&event=ftd&payout=7`)).conversion.amount_cents).toBe(700);
     const missing = await click(cpaOnly.affiliate.code, "cpa");
     expect((await postback(`cnv_id=${missing}&event=ftd`)).conversion.amount_cents).toBe(0);
-    const cpaRow = await grouped(cpaOnly.program.id, "&from=2026-01-01&to=2026-12-31");
+    const cpaRow = await grouped(
+      cpaOnly.program.id,
+      rangeQuery(await clickTime(explicit), await clickTime(missing)),
+    );
     expect(cpaRow.revenue_by_currency).toEqual({ USD: 700 + 1500 });
 
     const regBlocked = await api("POST", `/api/entities/offers/${cpaOnly.offer.id}/deals`, {
@@ -730,7 +766,7 @@ describe("offer deals", () => {
     expect(locked.status).toBe(200);
     const pathClick = await click(path.affiliate.code, "path-banner");
     expect((await postback(`cnv_id=${pathClick}&event=ftd&payout=0`)).conversion.amount_cents).toBe(0);
-    const pathRow = await grouped(path.program.id, "&from=2026-12-01&to=2026-12-31");
+    const pathRow = await grouped(path.program.id, rangeQuery(await clickTime(pathClick)));
     expect(pathRow.revenue_by_currency).toEqual({ USD: 1500 });
   });
 });

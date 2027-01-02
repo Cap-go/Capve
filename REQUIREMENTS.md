@@ -57,7 +57,7 @@ A Capve instance lets a user:
 
 **Session cookie only**: `/api/tokens*` (a token cannot mint tokens).
 
-Dashboard pages have dedicated paths: `/app/campaigns`, `/app/reports`, `/app/traffic-sources`, `/app/affiliate-networks`, `/app/offers`, `/app/landers`, `/app/groups`, `/app/billing`, `/app/settings`, `/app/mcp`, and `/app/admin`. Campaign sections use `/app/campaigns/:campaignId/:section`. Legacy `?entity=` and campaign `?id=` links redirect to these paths. Platform admins can inspect deployed Stripe configuration and live read-only checks in `/app/admin` (also `/api/admin/stripe` and MCP `get_stripe_setup_status`); credentials are never returned.
+Dashboard pages have dedicated paths: `/app/campaigns`, `/app/reports`, `/app/traffic-sources`, `/app/api-connections`, `/app/affiliate-networks`, `/app/offers`, `/app/landers`, `/app/groups`, `/app/billing`, `/app/settings`, `/app/mcp`, and `/app/admin`. Campaign sections use `/app/campaigns/:campaignId/:section`. Legacy `?entity=` and campaign `?id=` links redirect to these paths. Platform admins can inspect deployed Stripe configuration and live read-only checks in `/app/admin` (also `/api/admin/stripe` and MCP `get_stripe_setup_status`); credentials are never returned.
 
 `assets.run_worker_first` in `wrangler.toml` sends every request except static files (`/assets/*`, icons, `robots.txt`, `sitemap.xml`, `llms.txt`) to the Worker first, so tracking and API routes reach their handlers instead of the SPA fallback, and the host gate applies to pages too: custom tracking domains 404 everything but `/r`, `/c`, `/lp` and `/click`.
 

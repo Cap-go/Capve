@@ -10,6 +10,7 @@ import { AccountSettingsPanel, TrackingDomainPicker } from "../components/Accoun
 import { BiddingPanel } from "../components/BiddingPanel";
 import { AutomationPanel } from "../components/AutomationPanel";
 import { CampaignReportPanel } from "../components/CampaignReport";
+import { ApiConnectionsPanel } from "../components/ApiConnectionsPanel";
 import { EntityPanel } from "../components/EntityPanel";
 import { OffersPanel } from "../components/OffersPanel";
 import { PathEditor } from "../components/PathEditor";
@@ -107,6 +108,7 @@ const DASHBOARD_NAV: AppNavItem<DashboardView>[] = [
   { key: "campaigns", label: "Campaigns", icon: "campaigns", group: "Tracking" },
   { key: "reports", label: "Reports", icon: "reports", group: "Tracking" },
   { key: "sources", label: "Traffic sources", icon: "sources", group: "Inventory" },
+  { key: "apiConnections", label: "API connections", icon: "lock", group: "Inventory" },
   { key: "networks", label: "Affiliate networks", icon: "networks", group: "Inventory" },
   { key: "offers", label: "Offers", icon: "offers", group: "Inventory" },
   { key: "landers", label: "Landers", icon: "landers", group: "Inventory" },
@@ -122,6 +124,10 @@ const PAGE_COPY: Record<DashboardView, { title: string; description: string }> =
   campaigns: { title: "Campaigns", description: "Tracking links, paths, postbacks, and live stats per campaign." },
   reports: { title: "Reports", description: "Compare campaigns, drill into dimensions, and export data." },
   sources: { title: "Traffic sources", description: "Where clicks come from, their tokens, cost model, and postbacks." },
+  apiConnections: {
+    title: "API connections",
+    description: "Advertising platform tokens, sync health, and brand postback setup.",
+  },
   networks: { title: "Affiliate networks", description: "Networks that send conversions back to Capve." },
   offers: { title: "Offers", description: "Deals per brand. Active campaigns count this payout when a postback sends no amount." },
   landers: { title: "Landers", description: "Pre-sell pages shown before the offer." },
@@ -280,6 +286,7 @@ function DashboardContent({ page }: { page: DashboardView }) {
   const [brandsReady, setBrandsReady] = useState(
     () => Boolean(readCached<{ brands: Brand[] }>(accountId, "/api/entities/brands")),
   );
+  const [apiConnectionsMissing, setApiConnectionsMissing] = useState(false);
   const selectedId = campaignId;
   const [stats, setStats] = useState<ProgramStats | null>(null);
   const [tracking, setTracking] = useState<ProgramTracking | null>(null);
@@ -331,6 +338,23 @@ function DashboardContent({ page }: { page: DashboardView }) {
       })
       .finally(() => {
         if (!cancelled) setProgramsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, accountId]);
+
+  // Nav badge only: one fetch per account/session. The API connections page refreshes it after saves.
+  useEffect(() => {
+    if (!user || !accountId) return;
+    let cancelled = false;
+    sourcesApi
+      .apiConnections()
+      .then((summary) => {
+        if (!cancelled) setApiConnectionsMissing(summary.missing_required);
+      })
+      .catch(() => {
+        if (!cancelled) setApiConnectionsMissing(false);
       });
     return () => {
       cancelled = true;
@@ -693,7 +717,9 @@ function DashboardContent({ page }: { page: DashboardView }) {
       if (key === "gettingStarted" && !guideInNav) return false;
       if (user.impersonating && key === "mcp") return false;
       return true;
-    }),
+    }).map((item) =>
+      item.key === "apiConnections" && apiConnectionsMissing ? { ...item, badge: true } : item,
+    ),
     ...(user.is_platform_admin
       ? [{ key: "admin" as const, label: "Admin", icon: "admin" as const, group: "Workspace" }]
       : []),
@@ -746,6 +772,8 @@ function DashboardContent({ page }: { page: DashboardView }) {
           <McpPanel />
         ) : page === "offers" ? (
           <OffersPanel canWrite={canWrite} />
+        ) : page === "apiConnections" ? (
+          <ApiConnectionsPanel canWrite={canWrite} onMissingRequired={setApiConnectionsMissing} />
         ) : (
           <EntityPanel kind={page} canWrite={canWrite} />
         )

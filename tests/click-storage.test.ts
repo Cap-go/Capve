@@ -3429,7 +3429,7 @@ describe("spend attribution and deferred imports", () => {
     const settings = { traffic_source_id: s.sourceId, user_id: s.userId, template: null,
       tokens: JSON.stringify([{ kind: "zone", slot: "sub1" }]), api_provider: "adcash",
       api_key_sealed: await sealSecret("test", AUTH_SECRET), status_api_key_sealed: null,
-      last_sync_at: null, last_sync_error: null, updated_at: at };
+      last_sync_at: null, last_sync_error: null, last_status_sync_at: null, last_status_sync_error: null, updated_at: at };
     const provider = vi.spyOn(COST_PROVIDERS.adcash!, "fetchSpend");
     const sql = vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) => {
       const q = String(init?.body);

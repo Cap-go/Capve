@@ -5,7 +5,14 @@ import { AccountSwitcher, AccountAvatar, ImpersonationBanner } from "./AccountSw
 import { Icon, type IconName } from "./Icon";
 import { NotificationBell } from "./NotificationBell";
 
-export type AppNavItem<K extends string> = { key: K; label: string; icon: IconName; group: string };
+export type AppNavItem<K extends string> = {
+  key: K;
+  label: string;
+  icon: IconName;
+  group: string;
+  /** Small alert when something required is missing (e.g. API token). */
+  badge?: string | number | boolean;
+};
 
 const NAV_KEY = "capve.nav.collapsed";
 
@@ -98,7 +105,14 @@ export function AppShell<K extends string>({
                         aria-current={item.key === active ? "page" : undefined}
                         title={navCollapsed ? item.label : undefined}
                       >
-                        <Icon name={item.icon} />
+                        <span className="app-nav-icon-wrap">
+                          <Icon name={item.icon} />
+                          {item.badge ? (
+                            <span className="app-nav-badge" aria-label="Required credential missing">
+                              {typeof item.badge === "boolean" ? "!" : item.badge}
+                            </span>
+                          ) : null}
+                        </span>
                         <span className="nav-label">{item.label}</span>
                       </Link>
                     ))}

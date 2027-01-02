@@ -81,6 +81,7 @@ const CONSOLE_ROUTES = `
 /app/campaigns/{campaignId}/performance - campaign reports
 /app/reports - cross-campaign reports
 /app/traffic-sources - traffic sources and platform connections
+/app/api-connections - advertising platform API tokens and brand postbacks
 /app/affiliate-networks - affiliate networks
 /app/offers - offers
 /app/landers - landers

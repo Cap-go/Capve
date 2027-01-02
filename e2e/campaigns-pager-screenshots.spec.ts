@@ -156,6 +156,11 @@ async function mockCampaignsApi(page: Page, count: number) {
       return route.fulfill({ json: { enabled: false, reportsAllowed: true } });
     }
     if (apiPath === "/api/notifications") return route.fulfill({ json: { unread: 0, items: [] } });
+    if (apiPath === "/api/sources/api-connections") {
+      return route.fulfill({
+        json: { missing_required: false, warnings: [], sources: [], brands: [], postback_url: "" },
+      });
+    }
     if (apiPath === "/api/onboarding") {
       return route.fulfill({ json: { complete: true, dismissed: true, steps: { verify: true, campaign: true, click: true, conversion: true } } });
     }

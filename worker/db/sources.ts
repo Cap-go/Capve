@@ -37,6 +37,8 @@ export type SourceSettingsRow = {
   status_api_key_sealed: string | null;
   last_sync_at: number | null;
   last_sync_error: string | null;
+  last_status_sync_at: number | null;
+  last_status_sync_error: string | null;
   delayed?: number;
   updated_at: number;
 };
@@ -52,6 +54,8 @@ export type SourceSettings = {
   has_status_api_key: boolean;
   last_sync_at: number | null;
   last_sync_error: string | null;
+  last_status_sync_at: number | null;
+  last_status_sync_error: string | null;
 };
 
 export function parseTokenJson(raw: string | null | undefined, template?: string | null): SourceToken[] {
@@ -77,6 +81,8 @@ export function publicSettings(row: SourceSettingsRow | null, sourceId: string):
     last_sync_at: row?.last_sync_at ?? null,
     last_sync_error: [row?.last_sync_error, row?.delayed && "Spend processing delayed. Retrying automatically."]
       .filter(Boolean).join(" ") || null,
+    last_status_sync_at: row?.last_status_sync_at ?? null,
+    last_status_sync_error: row?.last_status_sync_error ?? null,
   };
 }
 
@@ -133,14 +139,16 @@ export async function upsertSourceSettings(
         : (current?.status_api_key_sealed ?? null),
     last_sync_at: current?.last_sync_at ?? null,
     last_sync_error: current?.last_sync_error ?? null,
+    last_status_sync_at: current?.last_status_sync_at ?? null,
+    last_status_sync_error: current?.last_status_sync_error ?? null,
     delayed: current?.delayed,
     updated_at: Date.now(),
   };
   await db
     .prepare(
       `INSERT INTO traffic_source_settings
-       (traffic_source_id, user_id, template, tokens, api_provider, api_key_sealed, status_api_key_sealed, last_sync_at, last_sync_error, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (traffic_source_id, user_id, template, tokens, api_provider, api_key_sealed, status_api_key_sealed, last_sync_at, last_sync_error, last_status_sync_at, last_status_sync_error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(traffic_source_id) DO UPDATE SET
          template = excluded.template, tokens = excluded.tokens, api_provider = excluded.api_provider,
          api_key_sealed = excluded.api_key_sealed, status_api_key_sealed = excluded.status_api_key_sealed,
@@ -156,6 +164,8 @@ export async function upsertSourceSettings(
       next.status_api_key_sealed,
       next.last_sync_at,
       next.last_sync_error,
+      next.last_status_sync_at,
+      next.last_status_sync_error,
       next.updated_at,
     )
     .run();
@@ -170,6 +180,20 @@ export async function recordSyncResult(
   await db
     .prepare(
       "UPDATE traffic_source_settings SET last_sync_at = ?, last_sync_error = ? WHERE traffic_source_id = ?",
+    )
+    .bind(Date.now(), error, sourceId)
+    .run();
+}
+
+/** Persist the daily Active/Paused status-sync attempt for one traffic source. */
+export async function recordStatusSyncResult(
+  db: D1Database,
+  sourceId: string,
+  error: string | null,
+): Promise<void> {
+  await db
+    .prepare(
+      "UPDATE traffic_source_settings SET last_status_sync_at = ?, last_status_sync_error = ? WHERE traffic_source_id = ?",
     )
     .bind(Date.now(), error, sourceId)
     .run();

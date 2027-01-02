@@ -19,10 +19,22 @@ import {
   recordSyncResult,
   upsertSourceSettings,
   type CostFilter,
+  type SourceSettingsRow,
 } from "../db/sources";
+import { listBrands } from "../db/brands";
+import { ensurePostbackKey } from "../db/postback-key";
 import { COST_PROVIDERS, publicCostProviders } from "../cron/cost-providers";
 import { syncSourceCost } from "../cron/cost-sync";
 import { requireUser, requireWrite } from "../lib/access";
+import {
+  accountPostbackUrl,
+  buildBrandConnection,
+  buildSourceConnection,
+  warningsForSource,
+  type ApiConnectionsSummary,
+  brandPostbackSince,
+  BRAND_LAST_POSTBACK_SQL,
+} from "../lib/api-connections";
 import { sealSecret } from "../lib/secret-box";
 import {
   NETWORK_TEMPLATES,
@@ -269,6 +281,101 @@ sources.get("/campaign-counts", async (c) => {
   const counts: Record<string, number> = {};
   for (const row of results ?? []) counts[row.id] = row.n;
   return c.json({ counts });
+});
+
+/**
+ * Dashboard overview of advertising-platform credentials, spend/status sync health,
+ * and brand postback/deal setup. Never returns sealed token values.
+ */
+sources.get("/api-connections", async (c) => {
+  const session = await requireUser(c);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  const accountId = session.account_id;
+
+  const [sourcesListed, settingsListed, mappingListed, brandsListed, postbackKey, lastPostbacks, offerHints] =
+    await Promise.all([
+      c.env.DB.prepare(
+        "SELECT id, name FROM traffic_sources WHERE user_id = ? ORDER BY name COLLATE NOCASE",
+      )
+        .bind(accountId)
+        .all<{ id: string; name: string }>(),
+      c.env.DB.prepare(
+        `SELECT s.*, EXISTS (SELECT 1 FROM source_cost_jobs j
+            WHERE j.source_id = s.traffic_source_id AND j.delayed = 1) AS delayed
+         FROM traffic_source_settings s WHERE s.user_id = ?`,
+      )
+        .bind(accountId)
+        .all<SourceSettingsRow>(),
+      c.env.DB.prepare(
+        `SELECT traffic_source_id AS id, COUNT(*) AS n
+         FROM traffic_source_campaign_mapping
+         WHERE user_id = ?
+         GROUP BY traffic_source_id`,
+      )
+        .bind(accountId)
+        .all<{ id: string; n: number }>(),
+      listBrands(c.env.DB, accountId),
+      // Mint the postback key here so brand cards are ready to paste (same as campaign tracking).
+      ensurePostbackKey(c.env.DB, accountId),
+      c.env.DB.prepare(BRAND_LAST_POSTBACK_SQL)
+        .bind(accountId, brandPostbackSince())
+        .all<{ brand_id: string; last_at: number }>(),
+      c.env.DB.prepare(
+        `SELECT o.brand_id, o.url, n.name AS network_name
+         FROM offers o
+         LEFT JOIN affiliate_networks n ON n.id = o.network_id
+         WHERE o.user_id = ? AND o.brand_id IS NOT NULL`,
+      )
+        .bind(accountId)
+        .all<{ brand_id: string; url: string | null; network_name: string | null }>(),
+    ]);
+
+  const settingsById = new Map((settingsListed.results ?? []).map((row) => [row.traffic_source_id, row]));
+  const linkedById = new Map((mappingListed.results ?? []).map((row) => [row.id, row.n]));
+  const lastByBrand = new Map((lastPostbacks.results ?? []).map((row) => [row.brand_id, row.last_at]));
+  // Production and every env must use APP_URL — never the request Host / localhost.
+  const postbackUrl = accountPostbackUrl(c.env.APP_URL, postbackKey.key);
+  const offersByBrand = new Map<string, { urls: string[]; names: string[] }>();
+  for (const row of offerHints.results ?? []) {
+    const bucket = offersByBrand.get(row.brand_id) ?? { urls: [], names: [] };
+    if (row.url) bucket.urls.push(row.url);
+    if (row.network_name) bucket.names.push(row.network_name);
+    offersByBrand.set(row.brand_id, bucket);
+  }
+
+  const sourcesOut = (sourcesListed.results ?? []).map((source) =>
+    buildSourceConnection({
+      id: source.id,
+      name: source.name,
+      settings: settingsById.get(source.id) ?? null,
+      linked_campaign_ids: linkedById.get(source.id) ?? 0,
+    }),
+  );
+
+  const warnings = sourcesOut.flatMap((source) => warningsForSource(source, source.credentials));
+  const brands = brandsListed.brands.map((brand) => {
+    const hints = offersByBrand.get(brand.id);
+    return buildBrandConnection({
+      id: brand.id,
+      name: brand.name,
+      click_id_param: brand.click_id_param,
+      appUrl: c.env.APP_URL,
+      postbackKey: postbackKey.key,
+      last_postback_at: lastByBrand.get(brand.id) ?? null,
+      deals: brand.deals,
+      network_names: hints?.names,
+      offer_urls: hints?.urls,
+    });
+  });
+
+  const body: ApiConnectionsSummary = {
+    missing_required: warnings.length > 0,
+    warnings,
+    sources: sourcesOut,
+    brands,
+    postback_url: postbackUrl,
+  };
+  return c.json(body);
 });
 
 sources.get("/:id/campaigns", async (c) => {
